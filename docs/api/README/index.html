@@ -301,6 +301,16 @@ curl -H &quot;Authorization: Bearer $TOKEN&quot; \
 <td>Get vote tally</td>
 </tr>
 </tbody></table>
+<p>A close refused while the governance evidence path is initializing or has failed
+returns HTTP 503. The JSON body retains its <code>error</code> message and adds <code>reason</code>,
+which is <code>pending</code> or <code>failed</code>. JSON-RPC retains error code <code>-32008</code> and the same
+message as before, with the reason in <code>error.data.reason</code>. Unrelated errors
+retain their previous wire shape. Consumers should read the reason field instead
+of matching message text.</p>
+<p>Rust code constructing or matching <code>GovernanceError::EvidenceUnavailable</code> uses
+the named <code>reason</code> and <code>detail</code> fields. Direct <code>RpcError</code> literals need a <code>data</code>
+field, which is <code>None</code> for ordinary errors. Exhaustive <code>ApiError</code> matches should
+handle <code>ServiceUnavailableWithReason</code>.</p>
 <h3 id="websocket">WebSocket</h3>
 <table>
 <thead>
