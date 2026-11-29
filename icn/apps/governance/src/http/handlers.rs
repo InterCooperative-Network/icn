@@ -80,9 +80,10 @@ fn anyhow_to_api(e: anyhow::Error) -> ApiError {
         }
         Some(G::NotAMember(_)) => ApiError::Forbidden(e.to_string()),
         // A fixed message: the internal startup cause is not client-facing.
-        Some(G::EvidenceUnavailable(_)) => {
-            ApiError::ServiceUnavailable(EVIDENCE_UNAVAILABLE_MESSAGE.to_string())
-        }
+        Some(G::EvidenceUnavailable { reason, .. }) => ApiError::ServiceUnavailableWithReason {
+            message: EVIDENCE_UNAVAILABLE_MESSAGE.to_string(),
+            reason: reason.as_str(),
+        },
         _ => ApiError::Internal(e.to_string()),
     }
 }
@@ -1293,6 +1294,21 @@ pub async fn open_proposal<E: GovernanceEventEmitter + Clone + 'static>(
 }
 
 /// POST /gov/proposals/{proposal_id}/close — Close a proposal and finalize voting.
+#[utoipa::path(
+    post,
+    path = "/gov/proposals/{proposal_id}/close",
+    tag = "governance",
+    params(("proposal_id" = String, Path, description = "Proposal identifier")),
+    responses(
+        (status = 200, description = "The finalized proposal", body = std::collections::HashMap<String, serde_json::Value>),
+        (status = 401, description = "Missing or invalid bearer token"),
+        (status = 403, description = "Caller lacks proposal write scope or domain membership"),
+        (status = 404, description = "Proposal not found"),
+        (status = 503, description = "Governance evidence is initializing or failed to initialize",
+            body = GovernanceEvidenceUnavailableResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn close_proposal<E: GovernanceEventEmitter + Clone + 'static>(
     ctx: web::Data<GovernanceContext<E>>,
     http_req: HttpRequest,
@@ -10261,19 +10277,32 @@ mod tests {
     #[tokio::test]
     async fn evidence_unavailable_is_503_with_a_fixed_message() {
         use actix_web::ResponseError;
+        use icn_governance::error::EvidenceUnavailableReason;
         use icn_governance::GovernanceError as G;
-        let refused = anyhow::Error::from(G::EvidenceUnavailable(
-            "internal startup cause: gateway_store flock".into(),
-        ))
-        .context("close_proposal");
-        let api = anyhow_to_api(refused);
-        assert_eq!(
-            api.status_code(),
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
-        );
-        let text = api.to_string();
-        assert!(text.contains(EVIDENCE_UNAVAILABLE_MESSAGE), "{text}");
-        assert!(!text.contains("flock"), "internal cause leaked: {text}");
+        for (reason, wire_reason) in [
+            (EvidenceUnavailableReason::Pending, "pending"),
+            (EvidenceUnavailableReason::Failed, "failed"),
+        ] {
+            let refused = anyhow::Error::from(G::EvidenceUnavailable {
+                reason,
+                detail: "internal startup cause: gateway_store flock".into(),
+            })
+            .context("close_proposal");
+            let api = anyhow_to_api(refused);
+            assert_eq!(
+                api.status_code(),
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            let text = api.to_string();
+            assert!(text.contains(EVIDENCE_UNAVAILABLE_MESSAGE), "{text}");
+            assert!(!text.contains("flock"), "internal cause leaked: {text}");
+            let body = actix_web::body::to_bytes(api.error_response().into_body())
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["reason"], wire_reason);
+            assert!(!body.to_string().contains("flock"));
+        }
     }
 
     /// The real vote route over an actor-backed manager: a non-member vote is

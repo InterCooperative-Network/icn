@@ -100,6 +100,18 @@ Earlier drafts of this doc used payment-rail terms. Per [ADR-0006](../adr/ADR-00
 | POST | `/v1/gov/proposals/{id}/vote` | `gov:write` | Cast vote |
 | GET | `/v1/gov/proposals/{id}/vote` | `gov:read` | Get vote tally |
 
+A close refused while the governance evidence path is initializing or has failed
+returns HTTP 503. The JSON body retains its `error` message and adds `reason`,
+which is `pending` or `failed`. JSON-RPC retains error code `-32008` and the same
+message as before, with the reason in `error.data.reason`. Unrelated errors
+retain their previous wire shape. Consumers should read the reason field instead
+of matching message text.
+
+Rust code constructing or matching `GovernanceError::EvidenceUnavailable` uses
+the named `reason` and `detail` fields. Direct `RpcError` literals need a `data`
+field, which is `None` for ordinary errors. Exhaustive `ApiError` matches should
+handle `ServiceUnavailableWithReason`.
+
 ### WebSocket
 
 | Endpoint | Description |

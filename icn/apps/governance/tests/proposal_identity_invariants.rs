@@ -53,6 +53,7 @@ async fn spawn_on(store: Arc<SledStore>) -> Fx {
     )
     .await
     .unwrap();
+    handle.declare_evidence_not_provisioned();
     let state = SledGovernanceStateStore::new(store.clone());
     Fx {
         handle,

@@ -296,6 +296,7 @@ async fn sink_records_dispatch_evidence_after_actor_accept() {
     // Install backend, close via actor — produces the IER.
     let backend = Arc::new(MemoryReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::CloseProposal {

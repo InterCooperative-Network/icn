@@ -2,6 +2,28 @@
 
 use thiserror::Error;
 
+/// Why the institutional evidence path cannot currently admit a terminal
+/// governance transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceUnavailableReason {
+    /// Startup wiring and durable close recovery have not completed yet.
+    Pending,
+    /// The configured evidence path failed to initialize.
+    Failed,
+}
+
+impl EvidenceUnavailableReason {
+    /// Stable machine-readable representation used by HTTP and JSON-RPC.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Result type for governance operations
 pub type Result<T> = std::result::Result<T, GovernanceError>;
 
@@ -56,11 +78,13 @@ pub enum GovernanceError {
     #[error("close not due: {0}")]
     CloseNotDue(String),
 
-    /// The deployment's institutional evidence path (receipt store, dispatch
-    /// evidence, close recovery) was configured but failed to initialize, so a
-    /// terminal transition would complete without its required evidence
-    #[error("governance evidence unavailable: {0}")]
-    EvidenceUnavailable(String),
+    /// The configured evidence path is initializing or has failed.
+    /// Ordinary terminal transitions require that path to be available.
+    #[error("governance evidence unavailable: {detail}")]
+    EvidenceUnavailable {
+        reason: EvidenceUnavailableReason,
+        detail: String,
+    },
 
     /// A requested period would put a deadline beyond what governance state can
     /// represent (a technical limit, not an institutional voting duration)

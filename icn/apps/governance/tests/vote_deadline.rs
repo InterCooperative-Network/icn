@@ -51,7 +51,7 @@ async fn spawn_actor(store: Arc<SledStore>) -> GovernanceHandle {
 }
 
 /// The actor alone, before startup recovery has run.
-async fn spawn_actor_unrecovered(store: Arc<SledStore>) -> GovernanceHandle {
+async fn spawn_actor_unrecovered(store: Arc<dyn Store>) -> GovernanceHandle {
     let node = new_did();
     let gossip = GossipActor::spawn(node.clone(), None);
     gossip.write().await.create_topic(Topic::new(
@@ -514,6 +514,7 @@ struct FlakyProposalReads {
     fail: std::sync::atomic::AtomicBool,
     /// Key prefix whose reads fail while armed.
     prefix: &'static [u8],
+    recovery_pause: std::sync::Mutex<Option<RecoveryScanPause>>,
 }
 
 impl Store for FlakyProposalReads {
@@ -533,6 +534,12 @@ impl Store for FlakyProposalReads {
         self.inner.delete_atomic(keys)
     }
     fn scan(&self, prefix: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if prefix == b"gov:close-intent:" {
+            if let Some(pause) = self.recovery_pause.lock().unwrap().take() {
+                pause.entered.send(()).unwrap();
+                pause.resume.recv().unwrap();
+            }
+        }
         self.inner.scan(prefix)
     }
     fn compare_and_put(
@@ -606,6 +613,7 @@ async fn a_transient_read_failure_never_closes_and_the_close_succeeds_after_reco
         // close the past-due proposal while the test inspects it.
         fail: std::sync::atomic::AtomicBool::new(true),
         prefix: b"gov:proposal:",
+        recovery_pause: std::sync::Mutex::new(None),
     });
     let node = new_did();
     let gossip = GossipActor::spawn(node.clone(), None);
@@ -635,8 +643,9 @@ async fn a_transient_read_failure_never_closes_and_the_close_succeeds_after_reco
     );
     assert_eq!(receipts.writes(), 0, "no receipt, mandate, grant or effect");
 
-    // Readable again and past the deadline: it closes, by this call or by the
-    // scheduler's own retry, whichever runs first.
+    // With the evidence sink installed, settle readiness before retrying the
+    // now-readable close. The scheduled retry may finish it first.
+    handle.recover_incomplete_closes().await;
     let _ = scheduled_close(&handle, &id).await;
     let s = wait_closed(&handle, &id).await;
     assert!(matches!(s, ProposalState::Accepted { .. }), "{s:?}");
@@ -662,6 +671,7 @@ async fn the_scheduler_retries_through_a_read_outage_and_then_closes() {
         inner: SledStore::open(tmp.path()).unwrap(),
         fail: std::sync::atomic::AtomicBool::new(true),
         prefix: b"gov:proposal:",
+        recovery_pause: std::sync::Mutex::new(None),
     });
     let node = new_did();
     let gossip = GossipActor::spawn(node.clone(), None);
@@ -711,6 +721,7 @@ async fn a_close_that_fails_after_the_scheduler_check_is_retried_not_lost() {
         inner: SledStore::open(tmp.path()).unwrap(),
         fail: std::sync::atomic::AtomicBool::new(true),
         prefix: b"gov:close-intent:",
+        recovery_pause: std::sync::Mutex::new(None),
     });
     let node = new_did();
     let gossip = GossipActor::spawn(node.clone(), None);
@@ -784,7 +795,19 @@ async fn a_rehydrated_close_waits_for_startup_recovery_before_acting() {
     plant_vote(tmp.path(), &id, &alice, VoteChoice::For);
 
     let handle = spawn_actor_unrecovered(Arc::new(SledStore::open(tmp.path()).unwrap())).await;
-    // Past at least one scheduler tick, before startup recovery: no close.
+    let refusal = handle
+        .submit(TerminalTransition::Close.command(id.clone()))
+        .await
+        .expect_err("Pending must refuse terminal transitions");
+    assert!(matches!(
+        refusal.downcast_ref::<GovernanceError>(),
+        Some(GovernanceError::EvidenceUnavailable {
+            reason: icn_governance::error::EvidenceUnavailableReason::Pending,
+            ..
+        })
+    ));
+    // The refusal must preserve the scheduled close. Past at least one
+    // scheduler tick, before startup recovery: no close.
     tokio::time::sleep(Duration::from_secs(12)).await;
     let s = state_of(&handle, &id).await;
     assert!(s.is_open(), "closed before startup recovery: {s:?}");
@@ -820,7 +843,10 @@ async fn a_rehydrated_close_waits_for_startup_recovery_before_acting() {
 fn evidence_refused(r: anyhow::Result<()>) -> bool {
     matches!(
         r.err().and_then(|e| e.downcast::<GovernanceError>().ok()),
-        Some(GovernanceError::EvidenceUnavailable(_))
+        Some(GovernanceError::EvidenceUnavailable {
+            reason: icn_governance::error::EvidenceUnavailableReason::Failed,
+            ..
+        })
     )
 }
 
@@ -938,5 +964,211 @@ async fn a_failure_after_recovery_keeps_governance_ready_and_closing_with_eviden
     let s = wait_closed(&handle, &id).await;
     assert!(matches!(s, ProposalState::Accepted { .. }), "{s:?}");
     assert!(receipts.writes() > 0);
+    handle.shutdown().await;
+}
+
+// --- S2b authoritative readiness fixtures ---
+
+#[derive(Clone, Copy, Debug)]
+enum TerminalTransition {
+    Close,
+    ScheduledClose,
+    Veto,
+    ForceAccept,
+    ForceReject,
+}
+
+impl TerminalTransition {
+    fn command(self, id: ProposalId) -> GovernanceCommand {
+        match self {
+            Self::Close => GovernanceCommand::CloseProposal {
+                proposal_id: id,
+                eligible_voters: None,
+                excluded_delegators: None,
+                capability_scope: None,
+            },
+            Self::ScheduledClose => GovernanceCommand::CloseScheduled { proposal_id: id },
+            Self::Veto => GovernanceCommand::VetoProposal {
+                proposal_id: id,
+                reason: "test veto".into(),
+            },
+            Self::ForceAccept | Self::ForceReject => GovernanceCommand::ForceCloseProposal {
+                proposal_id: id,
+                forced_outcome: match self {
+                    Self::ForceAccept => icn_governance::ForcedOutcome::Accept,
+                    _ => icn_governance::ForcedOutcome::Reject,
+                },
+                reason: "test override".into(),
+            },
+        }
+    }
+}
+
+async fn pending_refuses(transition: TerminalTransition) {
+    use icn_governance_actor::EvidenceReadiness;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let alice = new_did();
+    store_with_domain(tmp.path(), std::slice::from_ref(&alice)).await;
+    let t = now();
+    let id = plant_open(tmp.path(), &alice, t - 7200, t - 60);
+    plant_vote(tmp.path(), &id, &alice, VoteChoice::For);
+    let live = plant_open(tmp.path(), &alice, t - 60, t + 3600);
+
+    let handle = spawn_actor_unrecovered(Arc::new(SledStore::open(tmp.path()).unwrap())).await;
+    let receipts = Arc::new(RecordingReceipts::default());
+    handle.install_receipt_store(receipts.clone()).await;
+    assert_eq!(handle.evidence_readiness(), EvidenceReadiness::Pending);
+    // This unrelated vote must remain possible, while this same actor is Pending.
+    vote(&handle, &live, &alice, VoteChoice::For).await.unwrap();
+
+    let result = handle.submit(transition.command(id.clone())).await;
+    handle.shutdown().await;
+    drop(handle);
+    let reopened = SledGovernanceStateStore::new(Arc::new(SledStore::open(tmp.path()).unwrap()));
+    let error = result.expect_err("Pending must refuse terminal transitions");
+    assert!(
+        matches!(
+            error.downcast_ref::<GovernanceError>(),
+            Some(GovernanceError::EvidenceUnavailable {
+                reason: icn_governance::error::EvidenceUnavailableReason::Pending,
+                ..
+            })
+        ),
+        "{transition:?} returned the wrong Pending refusal: {error:#}"
+    );
+    assert!(reopened.get_proposal(&id).unwrap().unwrap().state.is_open());
+    assert!(reopened.get_close_intent(&id).unwrap().is_none());
+    assert_eq!(receipts.writes(), 0, "refusal must precede evidence writes");
+    assert_eq!(reopened.list_votes(&live).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn s2b_pending_refuses_manual_close() {
+    pending_refuses(TerminalTransition::Close).await;
+}
+
+#[tokio::test]
+async fn s2b_pending_refuses_due_scheduled_close() {
+    pending_refuses(TerminalTransition::ScheduledClose).await;
+}
+
+#[tokio::test]
+async fn s2b_pending_refuses_veto() {
+    pending_refuses(TerminalTransition::Veto).await;
+}
+
+#[tokio::test]
+async fn s2b_pending_refuses_force_accept() {
+    pending_refuses(TerminalTransition::ForceAccept).await;
+}
+
+#[tokio::test]
+async fn s2b_pending_refuses_force_reject() {
+    pending_refuses(TerminalTransition::ForceReject).await;
+}
+
+#[tokio::test]
+async fn s2b_recovery_cannot_promote_failed() {
+    use icn_governance_actor::EvidenceReadiness;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = spawn_actor_unrecovered(Arc::new(SledStore::open(tmp.path()).unwrap())).await;
+    handle
+        .install_receipt_store(Arc::new(RecordingReceipts::default()))
+        .await;
+    assert_eq!(
+        handle.mark_evidence_unavailable(),
+        EvidenceReadiness::Failed
+    );
+    let report = handle.recover_incomplete_closes().await;
+    assert!(report.scan_error.is_none());
+    let settled = handle.evidence_readiness();
+    handle.shutdown().await;
+    assert_eq!(
+        settled,
+        EvidenceReadiness::Failed,
+        "recovery promoted Failed"
+    );
+}
+
+/// Pause the real journal scan at a deterministic point during recovery.
+struct RecoveryScanPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2b_recovery_excludes_actor_readers_until_readiness_is_settled() {
+    use icn_governance_actor::EvidenceReadiness;
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+
+    // Tokio wakes the queued lock reader during guard release. Observe
+    // readiness in the wake itself, before either task can be rescheduled.
+    struct ObserveUnlock {
+        handle: GovernanceHandle,
+        readiness: std::sync::Mutex<Option<EvidenceReadiness>>,
+    }
+
+    impl Wake for ObserveUnlock {
+        fn wake(self: Arc<Self>) {
+            let mut readiness = self.readiness.lock().unwrap();
+            readiness.get_or_insert_with(|| self.handle.evidence_readiness());
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let alice = new_did();
+    store_with_domain(tmp.path(), std::slice::from_ref(&alice)).await;
+    let t = now();
+    let id = plant_open(tmp.path(), &alice, t - 60, t + 3600);
+    let (entered, scanning) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let store = Arc::new(FlakyProposalReads {
+        inner: SledStore::open(tmp.path()).unwrap(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+        prefix: b"gov:proposal:",
+        recovery_pause: std::sync::Mutex::new(Some(RecoveryScanPause { entered, resume })),
+    });
+    let handle = spawn_actor_unrecovered(store).await;
+    handle
+        .install_receipt_store(Arc::new(RecordingReceipts::default()))
+        .await;
+    let recovery = {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.recover_incomplete_closes().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), scanning)
+        .await
+        .expect("recovery reached the real journal scan")
+        .unwrap();
+
+    let mut read = Box::pin(handle.get_proposal(&id));
+    let unlock = Arc::new(ObserveUnlock {
+        handle: handle.clone(),
+        readiness: std::sync::Mutex::new(None),
+    });
+    let waker = Waker::from(unlock.clone());
+    let first_poll = read.as_mut().poll(&mut Context::from_waker(&waker));
+    let was_pending = handle.evidence_readiness() == EvidenceReadiness::Pending;
+    release.send(()).unwrap();
+    assert!(recovery.await.unwrap().scan_error.is_none());
+    assert_eq!(handle.evidence_readiness(), EvidenceReadiness::Ready);
+    // Assert after releasing the pause, so a failing control can always exit.
+    assert!(
+        was_pending,
+        "readiness was settled before the scan completed"
+    );
+    assert!(
+        first_poll.is_pending(),
+        "the actor admitted a reader while the journal replay was still Pending"
+    );
+    assert_eq!(
+        *unlock.readiness.lock().unwrap(),
+        Some(EvidenceReadiness::Ready),
+        "recovery released the actor lock before settling readiness"
+    );
+    assert!(read.await.unwrap().unwrap().state.is_open());
     handle.shutdown().await;
 }

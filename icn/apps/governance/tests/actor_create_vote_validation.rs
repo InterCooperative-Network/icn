@@ -45,6 +45,7 @@ async fn node() -> Node {
     )
     .await
     .unwrap();
+    handle.declare_evidence_not_provisioned();
     let manager = GovernanceManager::with_handle(
         Arc::new(handle.clone()) as Arc<dyn GovernanceOps + Send + Sync>
     );

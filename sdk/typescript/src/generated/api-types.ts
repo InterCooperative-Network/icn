@@ -254,6 +254,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/gov/proposals/{proposal_id}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /gov/proposals/{proposal_id}/close — Close a proposal and finalize voting. */
+        post: operations["close_proposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -657,6 +674,12 @@ export interface components {
             label: string;
             revoked: boolean;
         };
+        /**
+         * @description Why the institutional evidence path cannot currently admit a terminal
+         *     governance transition.
+         * @enum {string}
+         */
+        EvidenceUnavailableReason: "pending" | "failed";
         /** @description Extend term request */
         ExtendTermRequest: {
             /**
@@ -739,6 +762,13 @@ export interface components {
             pending_amendments: number;
             /** @description Recent activity events */
             recent_activity: components["schemas"]["GovernanceActivityEvent"][];
+        };
+        /** @description HTTP 503 when an ordinary governance close is refused during evidence initialization. */
+        GovernanceEvidenceUnavailableResponse: {
+            /** @description Client-safe explanation. */
+            error: string;
+            /** @description Why the actor could not admit this terminal transition. */
+            reason: components["schemas"]["EvidenceUnavailableReason"];
         };
         /** @description Health check response */
         HealthResponse: {
@@ -1663,6 +1693,61 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    close_proposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal identifier */
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The finalized proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Missing or invalid bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Caller lacks proposal write scope or domain membership */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Proposal not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Governance evidence is initializing or failed to initialize */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GovernanceEvidenceUnavailableResponse"];
+                };
             };
         };
     };

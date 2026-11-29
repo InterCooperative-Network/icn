@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use icn_governance::error::EvidenceUnavailableReason;
 use icn_governance::{
     BootstrapEntityType, DeliberationEntryKind, ProcessGateKind, ProcessGateResult,
 };
@@ -14,6 +15,15 @@ use icn_governance::{
 // ============================================================================
 // Domain
 // ============================================================================
+
+/// HTTP 503 when an ordinary governance close is refused during evidence initialization.
+#[derive(ToSchema)]
+pub struct GovernanceEvidenceUnavailableResponse {
+    /// Client-safe explanation.
+    pub error: String,
+    /// Why the actor could not admit this terminal transition.
+    pub reason: EvidenceUnavailableReason,
+}
 
 /// Create a new governance domain
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

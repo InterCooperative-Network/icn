@@ -380,6 +380,7 @@ impl Fixture {
             .unwrap();
         let backend = Arc::new(AuthorityBackend::default());
         handle.install_receipt_store(backend.clone()).await;
+        handle.recover_incomplete_closes().await;
         Self {
             backend,
             fail_store,

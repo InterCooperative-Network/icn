@@ -358,6 +358,8 @@ async fn t7_delegation_into_subject_domain_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn t8_every_closure_path_refused_proposal_stays_open() {
     let f = fx().await;
+    // Exercise the model firewall on an actor without evidence sinks.
+    f.handle.declare_evidence_not_provisioned();
     let id = ProposalId("p-subject".into());
     let before = snapshot(&f);
 
@@ -521,6 +523,8 @@ fn terminal_journal_for(
 #[tokio::test(flavor = "multi_thread")]
 async fn t8b_journal_replay_via_command_cannot_finalise_subject_proposal() {
     let f = fx().await;
+    // Exercise the model firewall on an actor without evidence sinks.
+    f.handle.declare_evidence_not_provisioned();
     f.state
         .save_close_intent(&terminal_journal_for(&f, "p-subject"))
         .unwrap();

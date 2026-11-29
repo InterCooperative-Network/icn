@@ -283,6 +283,7 @@ async fn normal_close_execution_required_emits_exactly_once() {
 
     let backend = Arc::new(CountingReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -377,6 +378,7 @@ async fn force_close_execution_required_emits_exactly_once() {
 
     let backend = Arc::new(CountingReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::ForceCloseProposal {
@@ -473,6 +475,7 @@ async fn normal_close_preflight_failure_leaves_proposal_open() {
     // Install a backend that fails put_institutional_effect during preflight.
     let backend = Arc::new(CountingReceiptBackend::new_failing_put_institutional_effect());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     let result = actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -557,6 +560,7 @@ async fn force_close_preflight_failure_leaves_proposal_open() {
 
     let backend = Arc::new(CountingReceiptBackend::new_failing_put_institutional_effect());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     let result = actor_handle
         .submit(GovernanceCommand::ForceCloseProposal {
@@ -620,6 +624,7 @@ async fn veto_redispatch_is_idempotent() {
         GovernanceActor::spawn(did.clone(), store.clone(), gossip, resolver, None, None)
             .await
             .expect("GovernanceActor::spawn");
+    actor_handle.declare_evidence_not_provisioned();
 
     let domain_id = GovernanceDomainId("veto-redispatch-domain".to_string());
     let manager = GovernanceManager::with_handle(
@@ -758,6 +763,7 @@ async fn force_close_redispatch_does_not_repeat_effects() {
 
     let backend = Arc::new(CountingReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // First force-close (force-accept) succeeds and emits the outcome effect once.
     actor_handle
