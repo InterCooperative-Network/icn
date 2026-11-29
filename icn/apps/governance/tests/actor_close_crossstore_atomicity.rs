@@ -467,6 +467,7 @@ async fn terminal_save_failure_after_receipt_is_recovered_on_restart() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Arm the terminal-save fault and close. The receipt write lands; the
     // terminal proposal save fails.
@@ -568,6 +569,7 @@ async fn recovery_replay_is_idempotent() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     fail_store.arm();
     let _ = actor_handle
@@ -675,6 +677,7 @@ async fn recovery_replays_downstream_side_effects() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, Some(events.clone() as Arc<dyn EventEmitter>)).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Terminal-save failure: the close aborts before its downstream event fires.
     fail_store.arm();
@@ -760,6 +763,7 @@ async fn recovery_retains_journal_when_durable_side_effect_fails() {
         .expect("spawn")
         .with_action_item_store(action_items.clone());
     actor.install_receipt_store(backend.clone()).await;
+    actor.recover_incomplete_closes().await;
 
     let domain_id = GovernanceDomainId("crossstore-se-domain".to_string());
     let manager = GovernanceManager::with_handle(
@@ -899,6 +903,7 @@ async fn install_receipt_store_does_not_trigger_recovery() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
     fail_store.arm();
     let _ = actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -940,9 +945,38 @@ async fn install_receipt_store_does_not_trigger_recovery() {
          until recovery is invoked explicitly (after all downstream sinks are wired)"
     );
 
-    // The explicit recovery step (what the gateway calls after wiring all sinks)
-    // completes the close.
-    actor2.recover_incomplete_closes().await;
+    use icn_governance::error::EvidenceUnavailableReason;
+    use icn_governance::GovernanceError;
+    use icn_governance_actor::EvidenceReadiness;
+
+    let pending_intent = state.get_close_intent(&proposal_id).unwrap().unwrap();
+    assert_eq!(actor2.evidence_readiness(), EvidenceReadiness::Pending);
+    let refusal = actor2
+        .submit(GovernanceCommand::CloseProposal {
+            proposal_id: proposal_id.clone(),
+            eligible_voters: None,
+            excluded_delegators: None,
+            capability_scope: None,
+        })
+        .await
+        .expect_err("an ordinary retry cannot bypass Pending through an existing intent");
+    assert!(matches!(
+        refusal.downcast_ref::<GovernanceError>(),
+        Some(GovernanceError::EvidenceUnavailable {
+            reason: EvidenceUnavailableReason::Pending,
+            ..
+        })
+    ));
+    let unchanged = state.get_close_intent(&proposal_id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_vec(&pending_intent).unwrap(),
+        serde_json::to_vec(&unchanged).unwrap()
+    );
+
+    // Privileged recovery completes that same intent and settles readiness.
+    let report = actor2.recover_incomplete_closes().await;
+    assert_eq!(report.completed, 1);
+    assert_eq!(actor2.evidence_readiness(), EvidenceReadiness::Ready);
     assert_eq!(
         state
             .list_close_intents()
@@ -1060,6 +1094,7 @@ async fn recovery_completes_partially_materialized_action_items() {
         .expect("spawn")
         .with_action_item_store(action_items.clone());
     actor.install_receipt_store(backend.clone()).await;
+    actor.recover_incomplete_closes().await;
 
     let manager = GovernanceManager::with_handle(
         Arc::new(actor.clone()) as Arc<dyn GovernanceOps + Send + Sync>
@@ -1178,6 +1213,7 @@ async fn save_close_intent_forces_durable_flush() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     let flushes_before = fail_store.flush_count();
     // Fail the terminal proposal save so the close stops right after writing (and
@@ -1221,6 +1257,7 @@ async fn receipt_flush_failure_retains_journal() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // The terminal save succeeds (state store not armed), but the receipt store's
     // durability barrier fails — the close must commit yet RETAIN the journal.
@@ -1295,6 +1332,7 @@ async fn close_retry_completes_existing_intent_without_overwrite() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Attempt 1: the terminal save fails after the execution-closure preflight +
     // receipt write → the journal entry is retained and the proposal stays Open.
@@ -1395,6 +1433,7 @@ async fn close_retry_propagates_completion_failure() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Attempt 1: terminal save fails → journal entry retained, proposal Open.
     fail_store.arm();
@@ -1472,6 +1511,7 @@ async fn interrupted_close(
 ) {
     let (backend, fail_store, handle, proposal_id) = open_voted_proposal(db_path, None).await;
     handle.install_receipt_store(backend.clone()).await;
+    handle.recover_incomplete_closes().await;
     fail_store.arm();
     assert!(handle
         .submit(GovernanceCommand::CloseProposal {
@@ -1600,9 +1640,9 @@ async fn after_restart_a_veto_still_completes_the_decided_close_first() {
     let tmp = tempfile::tempdir().unwrap();
     let (backend, fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
     handle.shutdown().await;
-    fail_store.disarm();
 
-    // Restart without running recovery: the veto itself must honour the intent.
+    // Startup recovery encounters the same save failure. The actor becomes
+    // Ready while the durable decision remains journaled for the veto to see.
     let bundle = IdentityBundle::generate().unwrap();
     let gossip = gossip_with_governance_topic(bundle.did().clone()).await;
     let store2: Arc<dyn Store> = fail_store.clone();
@@ -1617,6 +1657,13 @@ async fn after_restart_a_veto_still_completes_the_decided_close_first() {
     .await
     .unwrap();
     actor2.install_receipt_store(backend.clone()).await;
+    let report = actor2.recover_incomplete_closes().await;
+    assert_eq!(report.residual.len(), 1);
+    assert_eq!(
+        actor2.evidence_readiness(),
+        icn_governance_actor::EvidenceReadiness::Ready
+    );
+    fail_store.disarm();
 
     assert!(actor2.submit(veto(&id)).await.is_err());
     assert_decided_close_completed(&state, &backend, &id);

@@ -151,6 +151,7 @@ async fn make_actor() -> Result<(
     actor
         .install_receipt_store(Arc::new(TestReceiptBackend::default()))
         .await;
+    actor.recover_incomplete_closes().await;
 
     let domain_id = GovernanceDomainId::new("vertical-slice-domain");
     actor

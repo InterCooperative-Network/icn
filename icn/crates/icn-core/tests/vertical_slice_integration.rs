@@ -412,6 +412,7 @@ async fn test_tool_library_cooperative_vertical_slice() -> Result<()> {
     gov_handle
         .install_receipt_store(Arc::new(TestReceiptBackend::default()))
         .await;
+    gov_handle.recover_incomplete_closes().await;
 
     // Create governance domain for the cooperative
     let domain_id = GovernanceDomainId::new("tool-library-gov");

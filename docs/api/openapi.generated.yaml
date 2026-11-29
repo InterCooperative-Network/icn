@@ -331,6 +331,43 @@ paths:
           description: Token lacks the `governance:read` scope
       security:
       - bearer_auth: []
+  /gov/proposals/{proposal_id}/close:
+    post:
+      tags:
+      - governance
+      summary: POST /gov/proposals/{proposal_id}/close — Close a proposal and finalize voting.
+      operationId: close_proposal
+      parameters:
+      - name: proposal_id
+        in: path
+        description: Proposal identifier
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The finalized proposal
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+                propertyNames:
+                  type: string
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Caller lacks proposal write scope or domain membership
+        '404':
+          description: Proposal not found
+        '503':
+          description: Governance evidence is initializing or failed to initialize
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernanceEvidenceUnavailableResponse'
+      security:
+      - bearer_auth: []
 components:
   schemas:
     AccountDeltaResponse:
@@ -1139,6 +1176,14 @@ components:
           type: string
         revoked:
           type: boolean
+    EvidenceUnavailableReason:
+      type: string
+      description: |-
+        Why the institutional evidence path cannot currently admit a terminal
+        governance transition.
+      enum:
+      - pending
+      - failed
     ExtendTermRequest:
       type: object
       description: Extend term request
@@ -1309,6 +1354,19 @@ components:
           items:
             $ref: '#/components/schemas/GovernanceActivityEvent'
           description: Recent activity events
+    GovernanceEvidenceUnavailableResponse:
+      type: object
+      description: HTTP 503 when an ordinary governance close is refused during evidence initialization.
+      required:
+      - error
+      - reason
+      properties:
+        error:
+          type: string
+          description: Client-safe explanation.
+        reason:
+          $ref: '#/components/schemas/EvidenceUnavailableReason'
+          description: Why the actor could not admit this terminal transition.
     HealthResponse:
       type: object
       description: Health check response

@@ -794,11 +794,12 @@ fn close_refusal_response(id: u64, e: anyhow::Error) -> RpcResponse {
     // Aliased from the module-level import (see `vote_refusal_response`).
     use self::GovernanceError as G;
     match e.downcast_ref::<G>() {
-        Some(G::EvidenceUnavailable(_)) => RpcResponse::error(
+        Some(G::EvidenceUnavailable { reason, .. }) => RpcResponse::error_with_data(
             id,
             crate::error_codes::SERVICE_UNAVAILABLE,
             "Governance decision evidence is unavailable on this node; the proposal was not closed"
                 .to_string(),
+            serde_json::json!({ "reason": reason.as_str() }),
         ),
         _ => RpcResponse::internal_error(id, e),
     }
@@ -1392,7 +1393,10 @@ mod delegation_auth_tests {
             *gov.vote_refusal.lock().unwrap() = Some(refusal);
             let state = test_state(gov);
             let resp = handle_governance_vote_cast(1, &params, &state, Some(&ctx)).await;
-            let err = resp.error.expect("refusal must be an error response");
+            let err = resp
+                .error
+                .as_ref()
+                .expect("refusal must be an error response");
             assert_eq!(err.code, want, "message: {}", err.message);
         }
         // Control: an accepted vote is a success.
@@ -1406,33 +1410,57 @@ mod delegation_auth_tests {
         use super::GovernanceError as G;
         let ctx = RpcContext::new(new_did(), None, vec![]);
         let params = serde_json::json!({ "proposal_id": "p" });
-        let cases: Vec<(anyhow::Error, i32)> = vec![
+        let cases: Vec<(anyhow::Error, i32, Option<&str>)> = vec![
             (
-                anyhow::Error::from(G::EvidenceUnavailable("gateway_store flock".into()))
-                    .context("close"),
+                anyhow::Error::from(G::EvidenceUnavailable {
+                    reason: icn_governance::error::EvidenceUnavailableReason::Pending,
+                    detail: "gateway_store flock".into(),
+                })
+                .context("close"),
                 crate::error_codes::SERVICE_UNAVAILABLE,
+                Some("pending"),
+            ),
+            (
+                anyhow::Error::from(G::EvidenceUnavailable {
+                    reason: icn_governance::error::EvidenceUnavailableReason::Failed,
+                    detail: "gateway_store flock".into(),
+                })
+                .context("close"),
+                crate::error_codes::SERVICE_UNAVAILABLE,
+                Some("failed"),
             ),
             (
                 G::ProposalNotFound("p".into()).into(),
                 crate::error_codes::INTERNAL_ERROR,
+                None,
             ),
             (
                 anyhow::anyhow!("store failure"),
                 crate::error_codes::INTERNAL_ERROR,
+                None,
             ),
         ];
-        for (refusal, want) in cases {
+        for (refusal, want, wire_reason) in cases {
             let gov = RecordingGovernance::default();
             *gov.close_refusal.lock().unwrap() = Some(refusal);
             let state = test_state(gov);
             let resp = handle_governance_proposal_close(1, &params, &state, Some(&ctx)).await;
-            let err = resp.error.expect("refusal must be an error response");
+            let err = resp
+                .error
+                .as_ref()
+                .expect("refusal must be an error response");
             assert_eq!(err.code, want, "message: {}", err.message);
             assert!(
                 !err.message.contains("flock"),
                 "internal cause leaked: {}",
                 err.message
             );
+            let encoded = serde_json::to_value(&resp).unwrap();
+            if let Some(wire_reason) = wire_reason {
+                assert_eq!(encoded["error"]["data"]["reason"], wire_reason);
+            } else {
+                assert!(encoded["error"].get("data").is_none(), "{encoded}");
+            }
         }
         // Control: an accepted close is a success.
         let state = test_state(RecordingGovernance::default());

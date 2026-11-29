@@ -509,7 +509,7 @@ async fn store_locked_by_another_holder_fails_and_holds_governance() {
     assert!(
         matches!(
             err.downcast::<GovernanceError>(),
-            Ok(GovernanceError::EvidenceUnavailable(_))
+            Ok(GovernanceError::EvidenceUnavailable { .. })
         ),
         "refusal must be the typed evidence error"
     );

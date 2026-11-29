@@ -399,8 +399,9 @@ pub struct CloseRecoveryResidual {
 /// the receipt store and dispatch-evidence sink, with incomplete closes
 /// replayed — is in place.
 ///
-/// The scheduler dispatches only in `Ready` or `NotProvisioned`; terminal
-/// transitions (close, veto, force-close) are refused only in `Failed`.
+/// Ordinary terminal transitions are refused in `Pending` and `Failed`.
+/// The scheduler holds all events in `Pending` and closes in `Failed`.
+/// Privileged journal recovery remains callable in any state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EvidenceReadiness {
@@ -799,16 +800,14 @@ impl GovernanceHandle {
     /// Also releases the scheduler: no scheduled event (including closes
     /// rehydrated at spawn) is dispatched until this has run.
     ///
-    /// Returns what the replay did. Readiness becomes `Ready` whatever the
-    /// report says: entries that did not complete (and a journal that could
-    /// not be scanned) stay durable for the next startup and are surfaced by
-    /// the caller rather than holding governance.
+    /// Replay and readiness settlement share the actor write lock. Pending
+    /// settles to Ready after the replay attempt; a previously settled state
+    /// is preserved. Residual entries and scan failures are reported to the
+    /// caller and durable entries remain available for a later retry.
     pub async fn recover_incomplete_closes(&self) -> CloseRecoveryReport {
-        let report = self.inner.read().await.recover_incomplete_closes().await;
-        self.evidence.store(
-            EvidenceReadiness::Ready as u8,
-            std::sync::atomic::Ordering::Release,
-        );
+        let actor = self.inner.write().await;
+        let report = actor.recover_incomplete_closes().await;
+        EvidenceReadiness::settle(&actor.evidence, EvidenceReadiness::Ready);
         report
     }
 
@@ -2380,21 +2379,35 @@ impl GovernanceActor {
             }
             other => other,
         };
-        // A terminal transition writes institutional evidence. Where the
-        // configured evidence path failed to initialize, refuse rather than
-        // complete the decision without it.
-        if matches!(
+        // Ordinary terminal transitions write institutional evidence. Refuse
+        // while a configured path is initializing or has failed to initialize.
+        let terminal = matches!(
             cmd,
             GovernanceCommand::CloseProposal { .. }
                 | GovernanceCommand::VetoProposal { .. }
                 | GovernanceCommand::ForceCloseProposal { .. }
-        ) && EvidenceReadiness::load(&self.evidence) == EvidenceReadiness::Failed
-        {
-            return Err(icn_governance::GovernanceError::EvidenceUnavailable(
-                "the configured receipt/evidence path failed to initialize; \
-                 terminal transitions are refused until it is available"
-                    .to_string(),
-            )
+        );
+        use icn_governance::error::EvidenceUnavailableReason;
+        let refusal = if terminal {
+            match EvidenceReadiness::load(&self.evidence) {
+                EvidenceReadiness::Pending => Some((
+                    EvidenceUnavailableReason::Pending,
+                    "the receipt/evidence path is still initializing; terminal transitions are refused until recovery completes",
+                )),
+                EvidenceReadiness::Failed => Some((
+                    EvidenceUnavailableReason::Failed,
+                    "the configured receipt/evidence path failed to initialize; terminal transitions are refused until it is available",
+                )),
+                EvidenceReadiness::Ready | EvidenceReadiness::NotProvisioned => None,
+            }
+        } else {
+            None
+        };
+        if let Some((reason, detail)) = refusal {
+            return Err(icn_governance::GovernanceError::EvidenceUnavailable {
+                reason,
+                detail: detail.to_string(),
+            }
             .into());
         }
         match cmd {

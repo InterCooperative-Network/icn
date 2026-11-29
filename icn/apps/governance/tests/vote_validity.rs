@@ -45,7 +45,7 @@ async fn spawn_actor(node: &Did, store: Arc<SledStore>) -> GovernanceHandle {
         "governance:proposal".into(),
         AccessControl::Public,
     ));
-    GovernanceActor::spawn(
+    let handle = GovernanceActor::spawn(
         node.clone(),
         store,
         gossip,
@@ -54,7 +54,9 @@ async fn spawn_actor(node: &Did, store: Arc<SledStore>) -> GovernanceHandle {
         None,
     )
     .await
-    .unwrap()
+    .unwrap();
+    handle.declare_evidence_not_provisioned();
+    handle
 }
 
 struct Fx {

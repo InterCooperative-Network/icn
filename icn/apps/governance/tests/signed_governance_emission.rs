@@ -159,6 +159,10 @@ impl Node {
         )
         .await
         .expect("init_governance_actor_with_store");
+        // This replication fixture installs no evidence backend.
+        services
+            .governance_handle
+            .declare_evidence_not_provisioned();
 
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {

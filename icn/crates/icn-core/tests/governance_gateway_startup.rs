@@ -244,7 +244,7 @@ async fn assert_held_and_fail_closed(fx: &Fixture) {
     assert!(
         matches!(
             err.downcast::<GovernanceError>(),
-            Ok(GovernanceError::EvidenceUnavailable(_))
+            Ok(GovernanceError::EvidenceUnavailable { .. })
         ),
         "refusal must be the typed evidence error"
     );

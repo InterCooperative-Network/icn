@@ -287,6 +287,7 @@ async fn actor_close_proposal_accept_mints_mandate_and_grant() {
 
     let backend = Arc::new(MandateTrackingBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -406,6 +407,7 @@ async fn actor_close_proposal_accept_text_mints_mandate_without_grants() {
 
     let backend = Arc::new(MandateTrackingBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -507,6 +509,7 @@ async fn actor_close_proposal_mandate_mint_is_idempotent() {
 
     let backend = Arc::new(MandateTrackingBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // First close → mandate minted.
     actor_handle

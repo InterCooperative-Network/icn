@@ -202,6 +202,7 @@ async fn actor_force_close_accept_emits_appoint_steward_effect() {
     // after the supervisor has already spawned the actor.
     let backend = Arc::new(MemoryReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Force-close accept. The normal close path would also emit, but the
     // specific regression this test pins is the actor-path force-close.
@@ -294,6 +295,7 @@ async fn actor_force_close_accept_emits_revoke_steward_effect() {
 
     let backend = Arc::new(MemoryReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::ForceCloseProposal {
@@ -339,6 +341,7 @@ async fn actor_force_close_accept_without_receipt_store_is_rejected() {
         GovernanceActor::spawn(did.clone(), store.clone(), gossip, resolver, None, None)
             .await
             .expect("GovernanceActor::spawn");
+    actor_handle.declare_evidence_not_provisioned();
 
     let domain_id = GovernanceDomainId("nostore-domain".to_string());
     let manager = GovernanceManager::with_handle(

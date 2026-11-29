@@ -1113,7 +1113,7 @@ async fn test_overdue_appointment_is_held_then_closes_once_when_recovered_after_
     assert!(
         matches!(
             err.downcast::<GovernanceError>(),
-            Ok(GovernanceError::EvidenceUnavailable(_))
+            Ok(GovernanceError::EvidenceUnavailable { .. })
         ),
         "refusal is the typed evidence error"
     );
