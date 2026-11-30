@@ -837,18 +837,9 @@ impl ActionItemStoreBackend for SledActionItemStore {
         Ok(items)
     }
 
-    /// Delete an action item and every projection row that names it.
-    ///
-    /// The canonical row goes first and the projection rows after it, so a
-    /// crash can only leave the projection a *superset* of canonical
-    /// assignment — rows that name a missing item, which
-    /// [`Self::list_by_assignee`] filters and which can never manufacture
-    /// work — and never a canonical row whose rows are already gone.
-    ///
-    /// Every spelling is removed, not just the one the current version carries:
-    /// a store written before #2627 M4c can hold a superseded alias row for
-    /// these coordinates, and leaving it behind would keep a row pointing at an
-    /// item that no longer exists.
+    /// Decision-derived creation (H1): see the trait. Tombstone check,
+    /// existence check and insert (with the assignee projection row `save`
+    /// would write) commit in one sled transaction.
     fn create_derived_if_absent(
         &self,
         item: &ActionItem,
@@ -896,6 +887,19 @@ impl ActionItemStoreBackend for SledActionItemStore {
             })
     }
 
+    /// Delete an action item and every projection row that names it, and
+    /// record its tombstone (H1) in the same transaction.
+    ///
+    /// The canonical row goes first and the projection rows after it, so a
+    /// crash can only leave the projection a *superset* of canonical
+    /// assignment — rows that name a missing item, which
+    /// [`Self::list_by_assignee`] filters and which can never manufacture
+    /// work — and never a canonical row whose rows are already gone.
+    ///
+    /// Every spelling is removed, not just the one the current version carries:
+    /// a store written before #2627 M4c can hold a superseded alias row for
+    /// these coordinates, and leaving it behind would keep a row pointing at an
+    /// item that no longer exists.
     fn delete(
         &self,
         domain_id: &GovernanceDomainId,
