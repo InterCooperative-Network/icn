@@ -82,7 +82,10 @@ spec:
             configMapKeyRef:
               name: icn-config
               key: RUST_LOG
-        - name: JWT_SECRET
+        # icnd reads the gateway JWT secret from ICN_GATEWAY_JWT_SECRET (it does
+        # not read JWT_SECRET). It is consulted only when the gateway is
+        # enabled; this manifest does not enable it.
+        - name: ICN_GATEWAY_JWT_SECRET
           valueFrom:
             secretKeyRef:
               name: icn-secrets
