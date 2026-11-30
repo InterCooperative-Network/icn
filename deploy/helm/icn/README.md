@@ -25,7 +25,7 @@ helm install my-icn ./icn
 | `icn.replicaCount` | Replicas | `1` |
 | `icn.image.repository` | Image | `icn/icnd` |
 | `icn.persistence.size` | Storage | `10Gi` |
-| `icn.secrets.jwtSecret` | JWT secret | `change-me` |
+| `icn.secrets.jwtSecret` | Gateway JWT secret, passed to `icnd` as `ICN_GATEWAY_JWT_SECRET` (used only if the gateway is enabled; this chart does not enable it) | `""` (required) |
 | `icn.secrets.keystorePassphrase` | Node identity keystore passphrase (required) | `""` |
 
 Governance requires a node identity. The `init-identity` init container runs the
@@ -70,6 +70,31 @@ helm install icn ./icn \
 Generate the passphrase once (for example `openssl rand -base64 32`), keep it in
 your secret manager, and prefer a values file kept out of git (`-f
 values-secrets.yaml`) over `--set`, which leaves the value in shell history.
+
+## Uninstalling and the identity volume
+
+The data PVC carries `helm.sh/resource-policy: keep`, so **`helm uninstall` does
+not delete it**. The volume holds the node identity (`identity.age`) and node
+state; deleting it destroys that identity for good.
+
+Consequence: a later `helm install` with the same release name and namespace
+adopts the kept PVC (it still carries the release's Helm ownership metadata) and
+reuses the **same node identity and state**. The init container
+verifies the existing keystore, so the original keystore passphrase is required;
+a different one fails the pod. If you want a new node, use a different release
+name (new PVC) or destroy the old volume deliberately, as below.
+
+Destroying the identity volume is a deliberate, separate step:
+
+1. Confirm the node identity is no longer needed, or back up `identity.age` and
+   its passphrase (and any node state you must keep) first.
+2. Uninstall the release: `helm uninstall <release> -n <namespace>`.
+3. Find the claim (it is named `<fullname>-pvc`: `<release>-icn-pvc`, or
+   `<release>-pvc` when the release name already contains `icn`):
+   `kubectl get pvc -n <namespace> -l app.kubernetes.io/instance=<release>`
+4. Delete it explicitly: `kubectl delete pvc <name> -n <namespace>`.
+   Whether the underlying PersistentVolume and its data are then deleted
+   depends on the StorageClass `reclaimPolicy`.
 
 ## License
 
