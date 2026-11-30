@@ -124,6 +124,16 @@ upgrading an existing installation, check for an existing key with
 The gateway is not enabled by this manifest: `icnd`'s gateway stays disabled
 unless explicitly enabled.
 
+**Health probes: none for now.** The earlier liveness and readiness probes targeted gateway routes
+that do not exist, and the gateway is disabled, so they would have restart-looped a healthy
+`icnd`. `icnd` has no daemon-native health endpoint that works without the gateway (a tracked
+follow-up). Until it does:
+
+- Kubernetes restarts `icnd` only when the process exits. Identity, storage and config failures
+  do exit; a hang is not detected.
+- `Ready` means "containers started". It says nothing about node service, gateway or authority
+  readiness. Check `kubectl -n icn logs deploy/icn-node` for `Identity loaded: did:icn:`.
+
 ### Resource Requests
 
 | Resource | Request | Limit |

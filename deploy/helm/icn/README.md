@@ -33,6 +33,12 @@ the identity keystore on the data volume before `icnd` starts (an existing
 keystore is kept); `icnd` reads it only at startup. Keep `icn.persistence.enabled`
 on: with an `emptyDir` volume every new pod gets a new node identity.
 
+The chart renders **no liveness or readiness probes**. The earlier probes targeted gateway routes
+that do not exist, and the chart does not enable the gateway. `icnd` has no daemon-native health
+endpoint yet, so Kubernetes restarts it only when the process exits, and `Ready` means only
+"containers started". Run a single replica (`icn.replicaCount: 1`, enforced): one identity and
+one locked data dir per volume, rolled out with `strategy: Recreate`.
+
 ### Monitoring
 
 | Parameter | Description | Default |
