@@ -283,17 +283,13 @@ fn mint_once(
     grants.extend(lifecycle_grants);
     let grant_ids: Vec<_> = grants.iter().map(|g| g.id.clone()).collect();
 
-    // When we derived grants, attempt the atomic
-    // `put_mandate_with_grants` commit: mandate + all grants land
-    // together or neither does. The gateway sled-backed ReceiptStore
-    // overrides this with a real transaction; the default impl (used by
-    // in-memory test backends and the sled backend's inherited no-op
-    // for grant storage) does sequential writes with read-after-write
-    // verification, returning the sentinel
-    // `grant_durability_not_supported` error if a grant cannot be
-    // round-tripped. That sentinel is the cue to degrade to a
-    // pending-grants mandate so no orphan grant IDs appear in the
-    // mandate record.
+    // A nonempty derived grant set requires an atomic mandate-and-grants
+    // writer: either the mandate and all grants land together, or none do.
+    // The gateway sled store implements that transaction. The trait default
+    // refuses a nonempty batch before writing and returns
+    // `grant_durability_not_supported`; the seam then records a
+    // pending-grants mandate with no orphan grants. A backend override may
+    // return that sentinel only when it can guarantee no batch write began.
     if !grant_ids.is_empty() {
         let strict_mandate = match Mandate::new(
             decision_prov.clone(),
@@ -325,13 +321,11 @@ fn mint_once(
                 tracing::warn!(
                     proposal_id = %proposal_id,
                     error = %e,
-                    "Backend does not durably persist authority grants; mandate will be recorded as pending-grants"
+                    "Atomic mandate/grant persistence is unavailable; mandate will be recorded as pending-grants"
                 );
-                // Fall through to pending-grants record. No orphan grants
-                // because the sequential default bails out on the first
-                // failed read-after-write before persisting subsequent
-                // grants; the atomic override leaves the store unchanged
-                // on abort.
+                // Fall through to pending-grants. The default refuses
+                // before writes; an override using this sentinel must give
+                // the same no-write guarantee.
             }
             Err(e) => {
                 tracing::error!(
@@ -1351,12 +1345,9 @@ mod tests {
 
     #[test]
     fn no_op_grant_backend_falls_back_to_pending_grants_mandate() {
-        // AppointSteward would normally mint a grant. But if the
-        // backend's `put_authority_grant` is the defaulted no-op and
-        // `get_authority_grant` returns None, the read-after-write
-        // check must fail the grant, and the mandate must fall back to
-        // `new_pending_grants` rather than referencing a non-durable
-        // grant ID.
+        // AppointSteward would normally mint a grant. This backend has
+        // no atomic mandate/grant writer, so the default refuses before
+        // any grant write and the seam records a pending-grants mandate.
         let backend = MandateOnlyBackend::new();
         let payload = ProposalPayload::Sdis {
             proposal: SdisProposal::AppointSteward {
@@ -1440,13 +1431,9 @@ mod tests {
 
     #[test]
     fn default_put_mandate_with_grants_returns_sentinel_when_grant_not_durable() {
-        // The default `put_mandate_with_grants` must surface the
-        // `grant_durability_not_supported` sentinel *directly* when a grant
-        // cannot be round-tripped (read-after-write returns None), so the
-        // acceptance seam can recognize the case. This asserts the trait
-        // method's returned error string — the seam-level fallback to a
-        // pending-grants mandate is covered separately by
-        // `no_op_grant_backend_falls_back_to_pending_grants_mandate`.
+        // The default batch must return the durability sentinel before
+        // writing a nonempty grant set. The seam-level pending-grants
+        // fallback is covered separately.
         let backend = MandateOnlyBackend::new();
         let payload = ProposalPayload::Sdis {
             proposal: SdisProposal::AppointSteward {
@@ -1475,30 +1462,26 @@ mod tests {
 
         let err = backend
             .put_mandate_with_grants(&mandate, &grants)
-            .expect_err("no-op grant storage must fail the read-after-write check");
+            .expect_err("default batch must refuse nonempty grants");
         assert!(
             err.starts_with("grant_durability_not_supported"),
             "expected the grant_durability_not_supported sentinel, got: {err}"
         );
-        // The default bails on the failed read-after-write *before* the
-        // `put_mandate` call — no mandate is recorded.
+        // No grant or mandate write was attempted.
         assert!(
             backend.mandates.lock().unwrap().is_empty(),
             "mandate must not be written when a grant fails to round-trip"
         );
     }
 
-    /// Backend that durably stores authority grants (so `put`/`get` round-trip)
-    /// but fails `put_mandate`. Exercises the documented non-atomic boundary of
-    /// the default [`GovernanceReceiptBackend::put_mandate_with_grants`]: grants
-    /// land, the later mandate write fails, and the earlier grants are durable
-    /// orphans.
-    struct OrphanProneGrantBackend {
+    /// Backend with direct grant storage but no atomic batch override.
+    /// Its inherited default refuses a nonempty batch before any write.
+    struct DirectGrantOnlyBackend {
         grants: std::sync::Mutex<Vec<AuthorityGrant>>,
         mandates: std::sync::Mutex<Vec<Mandate>>,
     }
 
-    impl OrphanProneGrantBackend {
+    impl DirectGrantOnlyBackend {
         fn new() -> Self {
             Self {
                 grants: std::sync::Mutex::new(vec![]),
@@ -1507,7 +1490,7 @@ mod tests {
         }
     }
 
-    impl GovernanceReceiptBackend for OrphanProneGrantBackend {
+    impl GovernanceReceiptBackend for DirectGrantOnlyBackend {
         fn put_governance(
             &self,
             _: &icn_governance::GovernanceDecisionReceipt,
@@ -1538,10 +1521,17 @@ mod tests {
         ) -> Result<Vec<icn_kernel_api::AllocationReceipt>, String> {
             Ok(vec![])
         }
-        // Grants persist durably and round-trip, so the default's
-        // read-after-write check passes for each grant.
         fn put_authority_grant(&self, grant: &AuthorityGrant) -> Result<(), String> {
-            self.grants.lock().unwrap().push(grant.clone());
+            let mut held = self.grants.lock().unwrap();
+            if let Some(stored) = held.iter().find(|g| g.id == grant.id) {
+                let mut definition = stored.clone();
+                definition.revoked_at = grant.revoked_at;
+                if definition != *grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            } else {
+                held.push(grant.clone());
+            }
             Ok(())
         }
         fn get_authority_grant(
@@ -1572,13 +1562,10 @@ mod tests {
     }
 
     #[test]
-    fn default_put_mandate_with_grants_leaves_orphan_grant_when_mandate_write_fails() {
-        // The documented non-atomic boundary: when grants persist durably but
-        // `put_mandate` fails, the default sequential path has already written
-        // the grant — a durable orphan — and returns the (non-sentinel)
-        // `put_mandate` error. Lock in that behavior so the boundary cannot
-        // silently change, and prove the partial state is observable.
-        let backend = OrphanProneGrantBackend::new();
+    fn g6a_default_batch_refuses_before_any_grant_write() {
+        // An implementation without an atomic batch override must refuse
+        // before it can leave an orphan grant behind.
+        let backend = DirectGrantOnlyBackend::new();
         let payload = ProposalPayload::Sdis {
             proposal: SdisProposal::AppointSteward {
                 candidate: did(9),
@@ -1608,24 +1595,13 @@ mod tests {
         let err = backend
             .put_mandate_with_grants(&mandate, &grants)
             .expect_err("put_mandate failure must surface");
-        // The grant *did* round-trip; this is the mandate write failing
-        // afterward, not a durability failure. It must not masquerade as the
-        // sentinel, or the seam would wrongly degrade to a pending-grants
-        // mandate and silently bury the orphan.
         assert!(
-            !err.starts_with("grant_durability_not_supported"),
-            "mandate-write failure must not masquerade as the durability sentinel, got: {err}"
+            err.starts_with("grant_durability_not_supported"),
+            "default batch must refuse atomically, got: {err}"
         );
         assert!(
-            err.contains("injected"),
-            "expected the injected put_mandate error, got: {err}"
-        );
-
-        // Partial state is observable: the grant is a durable orphan while no
-        // mandate exists.
-        assert!(
-            backend.get_authority_grant(&grant_id).unwrap().is_some(),
-            "grant must be durable (orphan) after the non-atomic partial failure"
+            backend.get_authority_grant(&grant_id).unwrap().is_none(),
+            "refused batch must not leave an orphan grant"
         );
         assert!(
             backend
@@ -1637,13 +1613,12 @@ mod tests {
     }
 
     #[test]
-    fn seam_propagates_hard_put_mandate_failure_without_recording_mandate() {
-        // The seam's *non-sentinel* branch: when `put_mandate_with_grants`
-        // returns a hard (non-durability) error, `mint_and_persist_for_accepted`
-        // propagates it and records no mandate. This is distinct from the
-        // sentinel path, which degrades to a pending-grants mandate (covered by
-        // `no_op_grant_backend_falls_back_to_pending_grants_mandate`).
-        let backend = OrphanProneGrantBackend::new();
+    fn seam_propagates_hard_atomic_batch_failure_without_writes() {
+        // An atomic backend can fail with a hard non-sentinel error
+        // before any write. The seam propagates it without creating a
+        // pending-grants or strict mandate.
+        let backend = InMemoryGrantBackend::new();
+        backend.arm_next_batch_failure();
         let payload = ProposalPayload::Sdis {
             proposal: SdisProposal::AppointSteward {
                 candidate: did(9),
@@ -1657,23 +1632,22 @@ mod tests {
         let result = mint_and_persist_for_accepted(
             &backend,
             &committed(&backend),
-            "prop-orphan",
+            "prop-hard-batch",
             &domain(),
             [9u8; 32],
             &payload,
             1_000,
         );
 
-        assert!(
-            result.is_err(),
-            "hard put_mandate failure must propagate as Err; got {result:?}"
-        );
+        let err = result.expect_err("hard atomic batch failure must propagate");
+        assert!(err.contains("injected hard batch failure"), "{err}");
+        assert!(backend.grants.lock().unwrap().is_empty());
         assert!(
             backend
-                .get_mandate_by_proposal("prop-orphan")
+                .get_mandate_by_proposal("prop-hard-batch")
                 .unwrap()
                 .is_none(),
-            "seam must not record a mandate when the atomic commit hard-fails"
+            "hard atomic batch failure must leave no mandate"
         );
     }
 
@@ -1716,6 +1690,8 @@ mod tests {
         /// error and clears the flag. Used to simulate a revocation
         /// write failure and verify the acceptance seam propagates it.
         fail_next_revoke: std::sync::atomic::AtomicBool,
+        /// One-shot hard batch error for the non-sentinel seam control.
+        fail_next_batch: std::sync::atomic::AtomicBool,
         /// One-shot fault-injection switch: when `true`, the next call
         /// to `list_authority_grants_by_grantee` returns a transient
         /// backend error and clears the flag. Used to verify
@@ -1731,15 +1707,27 @@ mod tests {
     }
 
     impl InMemoryGrantBackend {
+        fn same_grant_definition(stored: &AuthorityGrant, proposed: &AuthorityGrant) -> bool {
+            let mut definition = stored.clone();
+            definition.revoked_at = proposed.revoked_at;
+            definition == *proposed
+        }
+
         fn new() -> Self {
             Self {
                 receipts: std::sync::Mutex::new(vec![]),
                 mandates: std::sync::Mutex::new(vec![]),
                 grants: std::sync::Mutex::new(vec![]),
                 fail_next_revoke: std::sync::atomic::AtomicBool::new(false),
+                fail_next_batch: std::sync::atomic::AtomicBool::new(false),
                 fail_next_list_all: std::sync::atomic::AtomicBool::new(false),
                 fail_next_list_active: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        fn arm_next_batch_failure(&self) {
+            self.fail_next_batch
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn arm_next_revoke_failure(&self) {
@@ -1822,10 +1810,45 @@ mod tests {
                 .cloned()
                 .collect())
         }
+        fn put_mandate_with_grants(
+            &self,
+            mandate: &Mandate,
+            grants: &[AuthorityGrant],
+        ) -> Result<(), String> {
+            if self
+                .fail_next_batch
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("injected hard batch failure".into());
+            }
+            let mut held_grants = self.grants.lock().unwrap();
+            let mut held_mandates = self.mandates.lock().unwrap();
+            for (index, grant) in grants.iter().enumerate() {
+                if let Some(stored) = held_grants.iter().find(|g| g.id == grant.id) {
+                    if !Self::same_grant_definition(stored, grant) {
+                        return Err(format!("grant_definition_conflict: {}", grant.id));
+                    }
+                }
+                if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                    if prior != grant {
+                        return Err(format!("grant_definition_conflict: {}", grant.id));
+                    }
+                }
+            }
+            for grant in grants {
+                if !held_grants.iter().any(|g| g.id == grant.id) {
+                    held_grants.push(grant.clone());
+                }
+            }
+            held_mandates.push(mandate.clone());
+            Ok(())
+        }
         fn put_authority_grant(&self, grant: &AuthorityGrant) -> Result<(), String> {
             let mut guard = self.grants.lock().unwrap();
-            if let Some(existing) = guard.iter_mut().find(|g| g.id == grant.id) {
-                *existing = grant.clone();
+            if let Some(existing) = guard.iter().find(|g| g.id == grant.id) {
+                if !Self::same_grant_definition(existing, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
             } else {
                 guard.push(grant.clone());
             }
@@ -1909,6 +1932,98 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn g6a_in_memory_direct_conflict_and_replay_preserve_revocation() {
+        let backend = InMemoryGrantBackend::new();
+        let grant = planted_grant(&did(17), &domain(), decision(), 100, None);
+        backend.put_authority_grant(&grant).unwrap();
+
+        let mut conflict = grant.clone();
+        conflict.scope.proposal_class.push("Budget".into());
+        assert!(backend.put_authority_grant(&conflict).is_err());
+        assert_eq!(
+            backend.get_authority_grant(&grant.id).unwrap(),
+            Some(grant.clone())
+        );
+
+        backend.revoke_authority_grant(&grant.id, 250).unwrap();
+        backend.revoke_authority_grant(&grant.id, 200).unwrap();
+        backend.put_authority_grant(&grant).unwrap();
+        let mut revoked = grant.clone();
+        revoked.revoked_at = Some(200);
+        assert_eq!(
+            backend.get_authority_grant(&grant.id).unwrap(),
+            Some(revoked)
+        );
+
+        let fresh = planted_grant(&did(17), &domain(), decision(), 300, None);
+        backend.put_authority_grant(&fresh).unwrap();
+        assert_eq!(backend.get_authority_grant(&fresh.id).unwrap(), Some(fresh));
+    }
+
+    #[test]
+    fn g6a_in_memory_batch_conflict_refuses_all_grants_and_mandate() {
+        let backend = InMemoryGrantBackend::new();
+        let grant = planted_grant(&did(18), &domain(), decision(), 100, None);
+        backend.put_authority_grant(&grant).unwrap();
+        let before = backend.grants.lock().unwrap().clone();
+        let fresh = planted_grant(&did(19), &domain(), decision(), 200, None);
+        let mut conflict = grant.clone();
+        conflict.grantee = Grantee::Person(did(20));
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-fixture-batch".into(),
+                decision_hash: [7; 32],
+            },
+            [5; 32],
+            vec![fresh.id.clone(), conflict.id.clone()],
+            None,
+            None,
+            300,
+        )
+        .unwrap();
+        assert!(backend
+            .put_mandate_with_grants(&mandate, &[fresh, conflict])
+            .is_err());
+        assert_eq!(*backend.grants.lock().unwrap(), before);
+        assert!(backend.mandates.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn g6a_in_memory_batch_refuses_inconsistent_revocation_representations() {
+        let active = planted_grant(&did(21), &domain(), decision(), 100, None);
+        let mut revoked = active.clone();
+        revoked.revoked_at = Some(150);
+        let mut outcomes = Vec::new();
+        for grants in [
+            vec![active.clone(), revoked.clone()],
+            vec![revoked.clone(), active.clone()],
+        ] {
+            let backend = InMemoryGrantBackend::new();
+            let mandate = Mandate::new(
+                DecisionProvenance {
+                    proposal_id: "g6a-revocation-duplicate".into(),
+                    decision_hash: [7; 32],
+                },
+                [5; 32],
+                vec![active.id.clone()],
+                None,
+                None,
+                100,
+            )
+            .unwrap();
+            let refused = backend.put_mandate_with_grants(&mandate, &grants).is_err();
+            let no_grants = backend.grants.lock().unwrap().is_empty();
+            let no_mandate = backend.mandates.lock().unwrap().is_empty();
+            outcomes.push((refused, no_grants, no_mandate));
+        }
+        assert_eq!(
+            outcomes,
+            vec![(true, true, true), (true, true, true)],
+            "both fixture input orders must refuse without mutation"
+        );
     }
 
     #[test]

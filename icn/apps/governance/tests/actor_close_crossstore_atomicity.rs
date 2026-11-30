@@ -42,6 +42,15 @@ use icn_identity::IdentityBundle;
 use icn_kernel_api::events::{EventEmitter, SystemEvent};
 use icn_store::{ContentHash, ReplicaMetadata, SledStore, Store};
 
+fn same_grant_definition(
+    stored: &icn_governance::AuthorityGrant,
+    proposed: &icn_governance::AuthorityGrant,
+) -> bool {
+    let mut definition = stored.clone();
+    definition.revoked_at = proposed.revoked_at;
+    definition == *proposed
+}
+
 /// Records downstream `SystemEvent`s emitted via the actor's event bus so a test
 /// can assert that write-ahead recovery replays the post-commit close side
 /// effects (here: the `ProposalAccepted` event that drives event-driven
@@ -286,17 +295,37 @@ impl GovernanceReceiptBackend for RecordingReceiptBackend {
         mandate: &icn_governance::Mandate,
         grants: &[icn_governance::AuthorityGrant],
     ) -> Result<(), String> {
-        self.mandates.lock().unwrap().push(mandate.clone());
-        for g in grants {
-            self.put_authority_grant(g)?;
+        let mut held_grants = self.grants.lock().unwrap();
+        let mut held_mandates = self.mandates.lock().unwrap();
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(stored) = held_grants.get(&grant.id) {
+                if !same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
         }
+        for grant in grants {
+            held_grants
+                .entry(grant.id.clone())
+                .or_insert_with(|| grant.clone());
+        }
+        held_mandates.push(mandate.clone());
         Ok(())
     }
     fn put_authority_grant(&self, grant: &icn_governance::AuthorityGrant) -> Result<(), String> {
-        self.grants
-            .lock()
-            .unwrap()
-            .insert(grant.id.clone(), grant.clone());
+        let mut held_grants = self.grants.lock().unwrap();
+        if let Some(stored) = held_grants.get(&grant.id) {
+            if !same_grant_definition(stored, grant) {
+                return Err(format!("grant_definition_conflict: {}", grant.id));
+            }
+        } else {
+            held_grants.insert(grant.id.clone(), grant.clone());
+        }
         Ok(())
     }
     fn get_authority_grant(
