@@ -1918,12 +1918,41 @@ impl ReceiptStore {
         Ok(out)
     }
 
+    /// Check a grant identity inside the transaction that may first write it.
+    ///
+    /// The definition is write-once. A later revocation is a separate,
+    /// monotone update and must survive an exact definition replay. An
+    /// unreadable stored primary is refused rather than replaced.
+    fn stored_grant_definition_matches(
+        tx: &sled::transaction::TransactionalTree,
+        primary_key: &[u8],
+        proposed: &AuthorityGrant,
+    ) -> Result<bool, ConflictableTransactionError<String>> {
+        let Some(bytes) = tx.get(primary_key)? else {
+            return Ok(false);
+        };
+        let mut stored: AuthorityGrant = serde_json::from_slice(&bytes).map_err(|e| {
+            ConflictableTransactionError::Abort(format!(
+                "deserialize stored AuthorityGrant {}: {e}",
+                proposed.id
+            ))
+        })?;
+        stored.revoked_at = proposed.revoked_at;
+        if stored != *proposed {
+            return Err(ConflictableTransactionError::Abort(format!(
+                "grant_definition_conflict: grant {} is already stored with different commitments",
+                proposed.id
+            )));
+        }
+        Ok(true)
+    }
+
     /// Persist an authority grant with its decision-hash secondary index
     /// (when `granted_by` is set) in a single sled transaction.
     ///
-    /// Same-`AuthorityGrantId` rewrites overwrite primary bytes; index
-    /// keys are deterministic from `(valid_from, id)` so they are
-    /// idempotent. Grants with `granted_by = None` (charter-direct
+    /// A same-`AuthorityGrantId` retry may only repeat the immutable
+    /// definition. The stored primary, including any later revocation,
+    /// is preserved. Grants with `granted_by = None` (charter-direct
     /// grants, future work) are stored by primary only; the trait's
     /// `list_authority_grants_by_decision` skips them by construction.
     pub fn put_authority_grant(&self, grant: &AuthorityGrant) -> Result<(), String> {
@@ -1939,14 +1968,19 @@ impl ReceiptStore {
 
         self.db
             .transaction(|tx| {
-                tx.insert(primary_key.as_slice(), value.as_slice())?;
+                if !Self::stored_grant_definition_matches(tx, &primary_key, grant)? {
+                    tx.insert(primary_key.as_slice(), value.as_slice())?;
+                }
                 if let Some(idx) = decision_idx.as_ref() {
                     tx.insert(idx.as_slice(), id_bytes.as_slice())?;
                 }
                 tx.insert(grantee_idx.as_slice(), id_bytes.as_slice())?;
-                Ok::<(), ConflictableTransactionError<()>>(())
+                Ok::<(), ConflictableTransactionError<String>>(())
             })
-            .map_err(|e: TransactionError<()>| format!("sled grant tx: {e:?}"))
+            .map_err(|e: TransactionError<String>| match e {
+                TransactionError::Abort(msg) => msg,
+                TransactionError::Storage(err) => format!("sled grant tx: {err}"),
+            })
     }
 
     /// Backfill the by-grantee secondary index for grants persisted
@@ -2228,6 +2262,20 @@ impl ReceiptStore {
         mandate: &Mandate,
         grants: &[AuthorityGrant],
     ) -> Result<(), String> {
+        // Validate repeated IDs before legacy identity adoption or any write.
+        // A batch cannot assign two different representations to one ID,
+        // including conflicting revocation fields. A later legitimate
+        // revocation uses the dedicated monotone writer instead.
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!(
+                        "grant_definition_conflict: batch repeats grant {} with different representations",
+                        grant.id
+                    ));
+                }
+            }
+        }
         self.settle_legacy_mandate_identity(mandate)?;
         let identity_key = Self::mandate_identity_key(&mandate.decision.proposal_id);
         // Pre-serialize everything outside the transaction so a serde
@@ -2317,8 +2365,10 @@ impl ReceiptStore {
                 }
             }
             tx.insert(identity_key.as_slice(), mandate_id_bytes.as_slice())?;
-            for pg in &prepared {
-                tx.insert(pg.primary_key.as_slice(), pg.value.as_slice())?;
+            for (grant, pg) in grants.iter().zip(&prepared) {
+                if !Self::stored_grant_definition_matches(tx, &pg.primary_key, grant)? {
+                    tx.insert(pg.primary_key.as_slice(), pg.value.as_slice())?;
+                }
                 if let Some(idx) = pg.decision_idx.as_ref() {
                     tx.insert(idx.as_slice(), pg.id_bytes.as_slice())?;
                 }
@@ -2338,10 +2388,8 @@ impl ReceiptStore {
             tx.insert(mandate_primary_key.as_slice(), mandate_value.as_slice())?;
             tx.insert(mandate_proposal_idx.as_slice(), mandate_id_bytes.as_slice())?;
             tx.insert(mandate_decision_idx.as_slice(), mandate_id_bytes.as_slice())?;
-            // Error type carries `String` (vs `()`) only to let the
-            // test-only abort above attach its marker. Production never
-            // aborts here — only `?`-propagated `Storage` errors occur —
-            // so the error string and behavior are unchanged.
+            // Error type carries the mandate identity, grant-definition,
+            // and test-only fault-injection abort markers.
             Ok::<(), ConflictableTransactionError<String>>(())
         });
         match outcome {
@@ -4698,6 +4746,368 @@ mod tests {
                 .len(),
             1,
             "same AuthorityGrantId must not produce two entries"
+        );
+    }
+
+    #[test]
+    fn g6a_direct_definition_conflict_preserves_primary_and_indexes() {
+        let store = ReceiptStore::new(temp_db());
+        let grant = make_grant([0x67; 32], 100);
+        store.put_authority_grant(&grant).unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        let mut changed_scope = grant.clone();
+        changed_scope.scope.proposal_class.push("Budget".into());
+        assert!(
+            store.put_authority_grant(&changed_scope).is_err(),
+            "same grant ID accepted a different scope"
+        );
+        let mut changed_indexes = grant.clone();
+        changed_indexes.grantee = Grantee::Entity("svc:other".into());
+        changed_indexes.valid_from += 1;
+        changed_indexes.granted_by.as_mut().unwrap().decision_hash = [0x68; 32];
+        assert!(store.put_authority_grant(&changed_indexes).is_err());
+
+        assert_eq!(store.get_authority_grant(&grant.id).unwrap(), Some(grant));
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn g6a_conflicting_batch_preserves_grants_mandate_and_indexes() {
+        let store = ReceiptStore::new(temp_db());
+        let grant = make_grant([0x69; 32], 100);
+        store.put_authority_grant(&grant).unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        let fresh = make_grant([0x69; 32], 200);
+        let mut conflict = grant.clone();
+        conflict.scope.proposal_class.push("Budget".into());
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-conflicting-batch".into(),
+                decision_hash: [0x69; 32],
+            },
+            [0x70; 32],
+            vec![fresh.id.clone(), conflict.id.clone()],
+            None,
+            None,
+            300,
+        )
+        .unwrap();
+        assert!(
+            store
+                .put_mandate_with_grants_atomic(&mandate, &[fresh, conflict])
+                .is_err(),
+            "conflicting batch accepted a different grant definition"
+        );
+        assert!(store
+            .get_mandate_by_proposal("g6a-conflicting-batch")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn g6a_intra_batch_same_id_conflict_writes_nothing() {
+        let store = ReceiptStore::new(temp_db());
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+        let first = make_grant([0x6c; 32], 100);
+        let mut conflicting = first.clone();
+        conflicting.scope.proposal_class.push("Budget".into());
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-intra-batch".into(),
+                decision_hash: [0x6c; 32],
+            },
+            [0x70; 32],
+            vec![first.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        assert!(store
+            .put_mandate_with_grants_atomic(&mandate, &[first, conflicting])
+            .is_err());
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn g6a_intra_batch_revocation_mismatch_is_refused_in_both_orders() {
+        let active = make_grant([0x6d; 32], 100);
+        let mut revoked = active.clone();
+        revoked.revoked_at = Some(150);
+        let mut outcomes = Vec::new();
+        for grants in [
+            vec![active.clone(), revoked.clone()],
+            vec![revoked.clone(), active.clone()],
+        ] {
+            let store = ReceiptStore::new(temp_db());
+            let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+            let mandate = Mandate::new(
+                DecisionProvenance {
+                    proposal_id: "g6a-revocation-duplicate".into(),
+                    decision_hash: [0x6d; 32],
+                },
+                [0x70; 32],
+                vec![active.id.clone()],
+                None,
+                None,
+                100,
+            )
+            .unwrap();
+            let refused = store
+                .put_mandate_with_grants_atomic(&mandate, &grants)
+                .is_err();
+            let unchanged = store.db.iter().map(Result::unwrap).collect::<Vec<_>>() == before;
+            outcomes.push((refused, unchanged));
+        }
+        assert_eq!(
+            outcomes,
+            vec![(true, true), (true, true)],
+            "both input orders must refuse without mutation"
+        );
+    }
+
+    /// An unreadable stored grant primary is refused by both writers, never replaced.
+    #[test]
+    fn g6a_unreadable_stored_primary_is_refused_and_never_replaced() {
+        let store = ReceiptStore::new(temp_db());
+        let grant = make_grant([0x71; 32], 100);
+        store.put_authority_grant(&grant).unwrap();
+        let primary_key = ReceiptStore::grant_primary_key(&grant.id);
+        store
+            .db
+            .insert(primary_key.as_slice(), b"not a grant".as_slice())
+            .unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        let direct = store.put_authority_grant(&grant);
+        assert!(
+            direct
+                .as_ref()
+                .is_err_and(|e| e.contains("deserialize stored AuthorityGrant")),
+            "{direct:?}"
+        );
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-unreadable".into(),
+                decision_hash: [0x71; 32],
+            },
+            [0x70; 32],
+            vec![grant.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let batch = store.put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&grant));
+        assert!(
+            batch
+                .as_ref()
+                .is_err_and(|e| e.contains("deserialize stored AuthorityGrant")),
+            "{batch:?}"
+        );
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before,
+            "an unreadable primary was replaced or a mandate was written"
+        );
+    }
+
+    /// Maintainer contract (2026-11-30): creation, replay and revocation are distinct. A replay
+    /// whose immutable definition matches leaves the persisted grant byte-identical, whatever
+    /// `revoked_at` it carries; only `revoke_authority_grant` changes revocation.
+    #[test]
+    fn g6a_incoming_revocation_on_matching_replay_never_mutates() {
+        let store = ReceiptStore::new(temp_db());
+        let active = make_grant([0x6e; 32], 100);
+        let mut revoked_stored = make_grant([0x6f; 32], 100);
+        revoked_stored.revoked_at = None;
+        let mandate = |id: &str, grant: &AuthorityGrant| {
+            Mandate::new(
+                DecisionProvenance {
+                    proposal_id: id.into(),
+                    decision_hash: [0x6e; 32],
+                },
+                [0x70; 32],
+                vec![grant.id.clone()],
+                None,
+                None,
+                100,
+            )
+            .unwrap()
+        };
+        store.put_authority_grant(&active).unwrap();
+        store.put_authority_grant(&revoked_stored).unwrap();
+        store
+            .revoke_authority_grant(&revoked_stored.id, 200)
+            .unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        // Stored active, incoming revoked: no revocation is applied by replay.
+        let mut incoming_revoked = active.clone();
+        incoming_revoked.revoked_at = Some(150);
+        store.put_authority_grant(&incoming_revoked).unwrap();
+        // Stored revoked at 200, incoming earlier (120) or cleared: neither moves it.
+        let mut incoming_earlier = revoked_stored.clone();
+        incoming_earlier.revoked_at = Some(120);
+        store.put_authority_grant(&incoming_earlier).unwrap();
+        store.put_authority_grant(&revoked_stored).unwrap();
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before,
+            "a matching direct replay mutated persisted state"
+        );
+
+        // The same through the atomic batch writer (a fresh mandate per replay).
+        store
+            .put_mandate_with_grants_atomic(
+                &mandate("g6a-incoming-revoked", &incoming_revoked),
+                std::slice::from_ref(&incoming_revoked),
+            )
+            .unwrap();
+        store
+            .put_mandate_with_grants_atomic(
+                &mandate("g6a-incoming-earlier", &incoming_earlier),
+                std::slice::from_ref(&incoming_earlier),
+            )
+            .unwrap();
+        assert_eq!(store.get_authority_grant(&active.id).unwrap(), Some(active));
+        let mut expected_revoked = revoked_stored.clone();
+        expected_revoked.revoked_at = Some(200);
+        assert_eq!(
+            store.get_authority_grant(&revoked_stored.id).unwrap(),
+            Some(expected_revoked)
+        );
+    }
+
+    #[test]
+    fn g6a_exact_replays_preserve_earliest_revocation_across_reopen() {
+        let path = tempfile::tempdir().unwrap();
+        let grant = make_grant([0x6a; 32], 100);
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-replay".into(),
+                decision_hash: [0x6a; 32],
+            },
+            [0x70; 32],
+            vec![grant.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let mut expected = grant.clone();
+        expected.revoked_at = Some(200);
+
+        {
+            let store = ReceiptStore::new(sled::open(path.path()).unwrap());
+            store
+                .put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&grant))
+                .unwrap();
+            store.revoke_authority_grant(&grant.id, 250).unwrap();
+            store.revoke_authority_grant(&grant.id, 200).unwrap();
+            store.revoke_authority_grant(&grant.id, 275).unwrap();
+            let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+            store.put_authority_grant(&grant).unwrap();
+            assert_eq!(
+                store.get_authority_grant(&grant.id).unwrap(),
+                Some(expected.clone()),
+                "direct replay erased the earliest revocation"
+            );
+
+            store
+                .put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&grant))
+                .unwrap();
+            assert_eq!(
+                store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+                before
+            );
+            store.db.flush().unwrap();
+        }
+
+        let store = ReceiptStore::new(sled::open(path.path()).unwrap());
+        assert_eq!(
+            store.get_authority_grant(&grant.id).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            store.get_mandate_by_proposal("g6a-replay").unwrap(),
+            Some(mandate)
+        );
+        let fresh = make_grant([0x6a; 32], 300);
+        store.put_authority_grant(&fresh).unwrap();
+        let active = store
+            .list_active_authority_grants_by_grantee(&fresh.grantee, 350)
+            .unwrap();
+        assert_eq!(active, vec![fresh]);
+    }
+
+    #[test]
+    fn g6a_concurrent_direct_and_batch_writers_accept_one_definition() {
+        let store = ReceiptStore::new(temp_db());
+        let direct = make_grant([0x6b; 32], 100);
+        let mut batched = direct.clone();
+        batched.scope.proposal_class.push("Budget".into());
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-concurrent".into(),
+                decision_hash: [0x6b; 32],
+            },
+            [0x70; 32],
+            vec![batched.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let start = std::sync::Barrier::new(2);
+
+        let (direct_result, batch_result) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                start.wait();
+                store.put_authority_grant(&direct)
+            });
+            start.wait();
+            let result =
+                store.put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&batched));
+            (other.join().unwrap(), result)
+        });
+        assert_ne!(
+            direct_result.is_ok(),
+            batch_result.is_ok(),
+            "exactly one conflicting definition may persist"
+        );
+
+        let admitted = if direct_result.is_ok() {
+            direct
+        } else {
+            batched
+        };
+        assert_eq!(
+            store.get_authority_grant(&admitted.id).unwrap(),
+            Some(admitted.clone())
+        );
+        assert_eq!(
+            store
+                .list_authority_grants_by_decision(&[0x6b; 32])
+                .unwrap(),
+            vec![admitted]
+        );
+        assert_eq!(
+            store.get_mandate_by_proposal("g6a-concurrent").unwrap(),
+            batch_result.is_ok().then_some(mandate)
         );
     }
 

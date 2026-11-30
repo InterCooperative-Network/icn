@@ -38,6 +38,15 @@ use std::sync::{
     Arc, Mutex,
 };
 
+fn same_grant_definition(
+    stored: &icn_governance::AuthorityGrant,
+    proposed: &icn_governance::AuthorityGrant,
+) -> bool {
+    let mut definition = stored.clone();
+    definition.revoked_at = proposed.revoked_at;
+    definition == *proposed
+}
+
 /// Counting receipt backend. Records every call to `put_institutional_effect`,
 /// `put_mandate_with_grants`, and `put_mandate`, and supports forcing those
 /// writes to fail via a `fail_put_institutional_effect` flag.
@@ -163,22 +172,37 @@ impl GovernanceReceiptBackend for CountingReceiptBackend {
     ) -> Result<(), String> {
         self.put_mandate_with_grants_calls
             .fetch_add(1, Ordering::SeqCst);
-        // Durably record the mandate and every grant so the seam's
-        // read-after-write contract holds.
-        self.mandates_by_proposal
-            .lock()
-            .unwrap()
-            .push(mandate.clone());
-        for g in grants {
-            self.put_authority_grant(g)?;
+        let mut held_grants = self.grants.lock().unwrap();
+        let mut held_mandates = self.mandates_by_proposal.lock().unwrap();
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(stored) = held_grants.get(&grant.id) {
+                if !same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
         }
+        for grant in grants {
+            held_grants
+                .entry(grant.id.clone())
+                .or_insert_with(|| grant.clone());
+        }
+        held_mandates.push(mandate.clone());
         Ok(())
     }
     fn put_authority_grant(&self, grant: &icn_governance::AuthorityGrant) -> Result<(), String> {
-        self.grants
-            .lock()
-            .unwrap()
-            .insert(grant.id.clone(), grant.clone());
+        let mut held_grants = self.grants.lock().unwrap();
+        if let Some(stored) = held_grants.get(&grant.id) {
+            if !same_grant_definition(stored, grant) {
+                return Err(format!("grant_definition_conflict: {}", grant.id));
+            }
+        } else {
+            held_grants.insert(grant.id.clone(), grant.clone());
+        }
         Ok(())
     }
     fn get_authority_grant(
