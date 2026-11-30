@@ -11,9 +11,13 @@
 # Usage: icn-identity-init <data_dir>
 #
 # Passphrase: read by icnctl from ICN_KEYSTORE_PASSPHRASE (or legacy
-# ICN_PASSPHRASE). It must be SET (it may be empty for a throwaway demo), and
-# icnd must receive the same value, or icnd cannot unlock the keystore. The
-# value is never printed.
+# ICN_PASSPHRASE). It must be set AND non-empty, and icnd must receive the same
+# value, or icnd cannot unlock the keystore. icnctl and icnd use
+# ICN_KEYSTORE_PASSPHRASE whenever it is set, even when it is empty, and fall
+# back to ICN_PASSPHRASE only when it is unset; this check follows the same
+# precedence, so an empty ICN_KEYSTORE_PASSPHRASE is refused even when
+# ICN_PASSPHRASE holds a value. An empty passphrase is refused before anything
+# else, including for an existing keystore. The value is never printed.
 #
 # Idempotent: an existing non-empty keystore is kept, never overwritten, and
 # verified (opened and unlocked with the passphrase via `icnctl id show`). A
@@ -33,9 +37,23 @@ if [ -z "$DATA_DIR" ]; then
 fi
 KEYSTORE="$DATA_DIR/identity.age"
 
-if [ -z "${ICN_KEYSTORE_PASSPHRASE+set}" ] && [ -z "${ICN_PASSPHRASE+set}" ]; then
+# Resolve the passphrase variable icnctl and icnd will actually use.
+if [ -n "${ICN_KEYSTORE_PASSPHRASE+set}" ]; then
+    PASS_VAR=ICN_KEYSTORE_PASSPHRASE
+    PASS_LEN=${#ICN_KEYSTORE_PASSPHRASE}
+elif [ -n "${ICN_PASSPHRASE+set}" ]; then
+    PASS_VAR=ICN_PASSPHRASE
+    PASS_LEN=${#ICN_PASSPHRASE}
+else
     echo "icn-identity-init: ICN_KEYSTORE_PASSPHRASE is not set; refusing." >&2
     echo "icn-identity-init: icnd needs the same passphrase non-interactively to unlock the keystore." >&2
+    exit 1
+fi
+if [ "$PASS_LEN" -eq 0 ]; then
+    echo "icn-identity-init: $PASS_VAR is set but empty; refusing. An empty passphrase does not protect the node identity." >&2
+    if [ "$PASS_VAR" = ICN_KEYSTORE_PASSPHRASE ]; then
+        echo "icn-identity-init: icnctl and icnd use ICN_KEYSTORE_PASSPHRASE whenever it is set (ICN_PASSPHRASE is not consulted)." >&2
+    fi
     exit 1
 fi
 
