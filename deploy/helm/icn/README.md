@@ -26,6 +26,12 @@ helm install my-icn ./icn
 | `icn.image.repository` | Image | `icn/icnd` |
 | `icn.persistence.size` | Storage | `10Gi` |
 | `icn.secrets.jwtSecret` | JWT secret | `change-me` |
+| `icn.secrets.keystorePassphrase` | Node identity keystore passphrase (required) | `""` |
+
+Governance requires a node identity. The `init-identity` init container creates
+the identity keystore on the data volume before `icnd` starts (an existing
+keystore is kept); `icnd` reads it only at startup. Keep `icn.persistence.enabled`
+on: with an `emptyDir` volume every new pod gets a new node identity.
 
 ### Monitoring
 
@@ -43,7 +49,8 @@ helm install icn ./icn
 # Production
 helm install icn ./icn \
   --set global.domain="mycoop.org" \
-  --set icn.secrets.jwtSecret="$(openssl rand -base64 32)"
+  --set icn.secrets.jwtSecret="$(openssl rand -base64 32)" \
+  --set icn.secrets.keystorePassphrase="$(openssl rand -base64 32)"
 ```
 
 ## License

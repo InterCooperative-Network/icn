@@ -101,6 +101,29 @@ Generate secure JWT secret:
 openssl rand -base64 32
 ```
 
+### Node identity
+
+`KEYSTORE_PASSPHRASE` (required, non-empty) protects the node identity keystore
+`/data/icn/identity.age` on `icn-data-pvc`. Before `icnd` starts, the
+`init-identity` init container:
+
+- keeps an existing non-empty keystore and never overwrites it;
+- fails the pod (`Init:Error`) if the keystore path is empty or not a regular file;
+- creates a keystore only when the volume has none.
+
+A corrupt keystore or a wrong passphrase makes `icnd` exit at unlock. Nothing
+generates a replacement identity. On success, the `icnd` log shows
+`Identity loaded: did:icn:…`. The identity survives pod restarts and Deployment
+replacement because it lives on the PVC; deleting the PVC deletes the identity.
+
+The Deployment runs exactly one replica with `strategy: Recreate`, so one
+identity and one locked data dir are never used by two pods at once. Before
+upgrading an existing installation, check for an existing key with
+`kubectl -n icn exec deploy/icn-node -- ls -l /data/icn/identity.age`.
+
+The gateway is not enabled by this manifest: `icnd`'s gateway stays disabled
+unless explicitly enabled.
+
 ### Resource Requests
 
 | Resource | Request | Limit |

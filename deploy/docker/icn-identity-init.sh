@@ -1,0 +1,71 @@
+#!/bin/sh
+# icn-identity-init — provision the node identity keystore BEFORE icnd starts.
+#
+# icnd reads its identity keystore (<data_dir>/identity.age) only at startup
+# (icn/bins/icnd/src/main.rs, "Check for identity keystore"). A node started
+# without one runs identity-less and has no governance authority; creating
+# the keystore afterwards does nothing until icnd restarts. Run this as a
+# one-shot step (compose service / init container) on the SAME volume icnd
+# mounts, and start icnd only after it exits 0.
+#
+# Usage: icn-identity-init <data_dir>
+#
+# Passphrase: read by icnctl from ICN_KEYSTORE_PASSPHRASE (or legacy
+# ICN_PASSPHRASE). It must be SET (it may be empty for a throwaway demo), and
+# icnd must receive the same value, or icnd cannot unlock the keystore. The
+# value is never printed.
+#
+# Idempotent: an existing non-empty keystore is kept, never overwritten, and
+# verified (opened and unlocked with the passphrase via `icnctl id show`). A
+# keystore is created only when none exists. Fails loudly (non-zero) when the
+# keystore path is empty or not a regular file, when an existing keystore is
+# corrupt, unreadable or the passphrase is wrong, and when no usable keystore
+# results. It never replaces an identity that fails to load.
+set -eu
+
+DATA_DIR="${1:-}"
+if [ -z "$DATA_DIR" ]; then
+    echo "icn-identity-init: usage: icn-identity-init <data_dir>" >&2
+    exit 64
+fi
+KEYSTORE="$DATA_DIR/identity.age"
+
+if [ -z "${ICN_KEYSTORE_PASSPHRASE+set}" ] && [ -z "${ICN_PASSPHRASE+set}" ]; then
+    echo "icn-identity-init: ICN_KEYSTORE_PASSPHRASE is not set; refusing." >&2
+    echo "icn-identity-init: icnd needs the same passphrase non-interactively to unlock the keystore." >&2
+    exit 1
+fi
+
+if [ -e "$KEYSTORE" ] && [ ! -f "$KEYSTORE" ]; then
+    echo "icn-identity-init: $KEYSTORE exists but is not a regular file; refusing." >&2
+    exit 1
+fi
+
+verify_keystore() {
+    if ! icnctl --data-dir "$DATA_DIR" id show </dev/null >/dev/null 2>&1; then
+        echo "icn-identity-init: $KEYSTORE cannot be opened or unlocked (corrupt, unreadable, or wrong passphrase); refusing. It is left untouched." >&2
+        exit 1
+    fi
+}
+
+if [ -s "$KEYSTORE" ]; then
+    verify_keystore
+    echo "icn-identity-init: identity keystore present at $KEYSTORE and unlocks; keeping it."
+    exit 0
+fi
+
+if [ -e "$KEYSTORE" ]; then
+    echo "icn-identity-init: $KEYSTORE is empty; refusing to overwrite. Inspect or remove it." >&2
+    exit 1
+fi
+
+echo "icn-identity-init: no keystore at $KEYSTORE; creating node identity..."
+mkdir -p "$DATA_DIR"
+icnctl --data-dir "$DATA_DIR" id init </dev/null
+
+if [ ! -s "$KEYSTORE" ]; then
+    echo "icn-identity-init: icnctl id init exited 0 but $KEYSTORE is missing or empty." >&2
+    exit 1
+fi
+verify_keystore
+echo "icn-identity-init: identity keystore created at $KEYSTORE and unlocks."

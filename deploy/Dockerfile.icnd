@@ -52,6 +52,13 @@ COPY --from=builder /build/icn/target/release/icnctl /usr/local/bin/
 COPY deploy/devnet/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
+# One-shot identity provisioner: run it on the data volume BEFORE icnd starts
+# (compose init service / k8s init container). icnd loads identity only at
+# startup, so a keystore created after start is not used. ENTRYPOINT is
+# unchanged; callers select this with `entrypoint:`.
+COPY deploy/docker/icn-identity-init.sh /usr/local/bin/icn-identity-init
+RUN chmod +x /usr/local/bin/icn-identity-init
+
 # Create data directory
 RUN mkdir -p /root/.icn
 
