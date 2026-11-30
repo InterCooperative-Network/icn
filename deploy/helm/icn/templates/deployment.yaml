@@ -26,10 +26,11 @@ spec:
     spec:
       # Provision the node identity on the data volume BEFORE icnd starts.
       # icnd reads its keystore only at startup; governance requires a node
-      # identity. Idempotent: an existing non-empty keystore is kept and never
-      # overwritten; an empty or non-regular keystore path fails the pod. A
-      # corrupt keystore, or a wrong passphrase, makes icnd itself exit at
-      # unlock; nothing generates a replacement identity. The gateway posture
+      # identity. icn-identity-init keeps and verifies an existing keystore and
+      # never overwrites it; an empty, non-regular, corrupt or unreadable
+      # keystore, or a wrong passphrase, fails the pod here (untouched). A
+      # keystore is created only on empty storage; nothing generates a
+      # replacement identity. The gateway posture
       # is unchanged (icnd's gateway is disabled unless explicitly enabled).
       initContainers:
       - name: init-identity

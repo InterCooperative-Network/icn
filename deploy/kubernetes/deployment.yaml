@@ -28,10 +28,10 @@ spec:
     spec:
       # Provision the node identity on the data volume BEFORE icnd starts (icnd
       # reads its keystore only at startup). icn-identity-init keeps an existing
-      # non-empty keystore and never overwrites it, refuses an empty or
-      # non-regular keystore path, and creates one only on genuinely
-      # uninitialized storage. A corrupt keystore or a wrong passphrase makes
-      # icnd itself exit at unlock; nothing generates a replacement identity.
+      # keystore, verifies it unlocks, and never overwrites it; an empty,
+      # non-regular, corrupt or unreadable keystore, or a wrong passphrase,
+      # fails the pod here (untouched). It creates a keystore only on empty
+      # storage; nothing generates a replacement identity.
       initContainers:
       - name: init-identity
         image: icn/icnd:latest  # Same image as icnd (provides icn-identity-init)

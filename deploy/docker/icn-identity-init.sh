@@ -66,6 +66,11 @@ fi
 
 # Initialize only genuinely uninitialized storage.
 if [ -d "$DATA_DIR" ]; then
+    # A directory that cannot be listed cannot be shown to be empty: fail closed.
+    if [ ! -r "$DATA_DIR" ] || [ ! -x "$DATA_DIR" ]; then
+        echo "icn-identity-init: cannot list $DATA_DIR to confirm it is empty; refusing to create a node identity." >&2
+        exit 1
+    fi
     other=""
     for entry in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
         { [ -e "$entry" ] || [ -L "$entry" ]; } || continue
