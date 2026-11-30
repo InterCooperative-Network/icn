@@ -8,7 +8,7 @@ tags: ["governance", "evidence", "supervisor", "gateway", "durability", "topolog
 supersedes: []
 superseded_by: []
 amends: ["ADR-0011"]
-implementation_status: "partially implemented. S1 merged via PR #2980 as db075e081; S2a in-flight decision recovery ordering merged via PR #2983 as d7c38dcc9; S2b terminal command evidence readiness merged via PR #2985 as 752b19c22. Each stage merged under branch protection with its hosted required checks passing. The real-backend abrupt daemon restart witness for S2a has not been executed: recovery is covered by in-process flush-then-reopen tests only, not by process restart or abrupt termination. Two durability findings in the decision-execution hand-off were identified after S2b and are not resolved: F1 (an accepted decision's execution obligation was not durable before the close journal entry was cleared), reproduced by a local fail-first test, with a correction under review and not merged; and F2 (possible duplicate dispatch evidence on recovery), unconfirmed. S3 (no governance authority without an identity, gated on the deployment identity-provisioning fixes) and S4 (test-only standalone constructors) remain pending."
+implementation_status: "partially implemented. S1 merged via PR #2980 as db075e081; S2a in-flight decision recovery ordering merged via PR #2983 as d7c38dcc9; S2b terminal command evidence readiness merged via PR #2985 as 752b19c22. Each stage merged under branch protection with its hosted required checks passing. The real-backend abrupt daemon restart witness for S2a has not been executed: recovery is covered by in-memory recovery tests and a store-level reopen test only, not by process restart or abrupt termination. Two durability findings in the decision-execution hand-off were identified after S2b and are not resolved: F1 (an accepted decision's execution obligation was not durable before the close journal entry was cleared), reproduced by a local fail-first test, with a local, unpublished correction that is not merged; and F2 (duplicate dispatch evidence on recovery), refuted as stated, with two adjacent dispatch-evidence gaps (duplicate rows when a failed execution is retried; evidence lost across the failure-persistence crash boundary) identified by code reading and not yet reproduced. S3 (no governance authority without an identity, gated on the deployment identity-provisioning fixes) and S4 (test-only standalone constructors) remain pending."
 references:
   - "ADR-0011 (amended: §Fallback / Standalone Mode for governance; Audit Results Domain Map, Governance row)"
   - "ADR-0014 (mandates and authority grants written through the receipt backend)"
@@ -95,7 +95,7 @@ The other domains in ADR-0011 are unaffected.
 | Stage | Scope |
 |---|---|
 | S1 | Evidence initialization ownership and ordering (this ADR's core) |
-| S2a | In-flight decision recovery is serialized and ordered before retry terminalization (PR #2983) |
+| S2a | In-flight decision recovery is serialized per decision and ordered after evidence initialization and before RPC/gateway ingress, deferring rather than terminalizing decisions that need settled evidence (PR #2983) |
 | S2b | The actor refuses terminal transitions while evidence is Pending or Failed (PR #2985) |
 | S3 | No governance authority without an identity (gated on deployment-path fixes) |
 | S4 | Test-only standalone constructors |
