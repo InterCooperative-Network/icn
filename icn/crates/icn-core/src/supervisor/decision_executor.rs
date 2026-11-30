@@ -135,6 +135,47 @@ impl DecisionExecutor {
         &self.store
     }
 
+    /// Durably record an accepted decision's execution obligation (F1).
+    ///
+    /// The accepted-effects hand-off calls this **before** it returns. The
+    /// governance actor clears the decision's close write-ahead journal entry
+    /// once the accepted event has been emitted. From then on, the execution
+    /// record is the decision's only recovery handle: `recover_in_flight`
+    /// re-dispatches non-terminal records with stored effects. Without a
+    /// durable record at that point, a process death before the spawned
+    /// execution writes one loses the accepted decision.
+    ///
+    /// The obligation is a [`ExecutionStatus::Pending`] record under
+    /// `decision_hash`, inserted only if no record exists there, so an
+    /// existing (possibly terminal) record is never touched. `execute` adopts
+    /// it like any non-terminal record. If a legacy receipt-keyed record
+    /// already holds this decision (the rule `execute` uses to adopt that
+    /// key), the obligation already exists and nothing is written.
+    ///
+    /// Returns `Ok(true)` when a new obligation was recorded.
+    pub fn record_obligation(
+        &self,
+        effects: &[KernelEffect],
+        decision_receipt_id: &str,
+        decision_hash: &str,
+        proposal_id: &str,
+    ) -> Result<bool> {
+        if decision_hash != decision_receipt_id {
+            if let Some(legacy) = self.store.get(decision_receipt_id)? {
+                if extract_decision_hash(&legacy.effects).as_deref() == Some(decision_hash) {
+                    return Ok(false);
+                }
+            }
+        }
+        let record = ExecutionRecord::new_pending(
+            decision_hash,
+            proposal_id,
+            decision_receipt_id,
+            effects.to_vec(),
+        );
+        self.store.record_obligation(&record)
+    }
+
     /// Recover in-flight executions from a prior crash.
     ///
     /// Scans the ExecutionStore for records in non-terminal states
@@ -926,6 +967,22 @@ pub fn create_decision_executor_callback_with_sink(
         // Use receipt_id as proposal_id fallback — the app layer should
         // pass a richer context once the bridge is fully wired.
         let proposal_id = decision_receipt_id.clone();
+
+        // F1: the execution obligation must be durable before this hand-off
+        // returns, because the governance actor clears its close journal as
+        // soon as the accepted event has been emitted.
+        if let Err(e) =
+            executor.record_obligation(&effects, &decision_receipt_id, &decision_hash, &proposal_id)
+        {
+            error!(
+                decision_hash = %decision_hash,
+                receipt_id = %decision_receipt_id,
+                error = %e,
+                "Could not durably record the execution obligation; a process death \
+                 before this execution records it would lose the accepted decision"
+            );
+            icn_obs::metrics::supervisor::error_inc("execution_obligation_unrecorded");
+        }
 
         let execution = async move {
             // Backpressure: wait for a slot before executing.

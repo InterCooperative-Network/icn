@@ -297,6 +297,25 @@ pub trait ExecutionStore: Send + Sync {
 
     /// Count records by status.
     fn count_by_status(&self) -> anyhow::Result<std::collections::HashMap<ExecutionStatus, usize>>;
+
+    /// Durably record `record` as an execution obligation, **only if** no record
+    /// exists under its decision hash.
+    ///
+    /// Returns `Ok(true)` when the record was written and `Ok(false)` when a
+    /// record already existed; an existing record is never modified. Either
+    /// way, the record under that key is on stable storage when this returns
+    /// `Ok`.
+    ///
+    /// The absence check and the insert must be one atomic step. A
+    /// get-then-put could overwrite a record that a concurrent execution wrote
+    /// in between, for example turning a terminal record back into a
+    /// non-terminal one that recovery would dispatch again. A store that
+    /// cannot make the insert atomic and durable keeps this default, which
+    /// refuses.
+    fn record_obligation(&self, record: &ExecutionRecord) -> anyhow::Result<bool> {
+        let _ = record;
+        anyhow::bail!("this execution store cannot durably record an execution obligation")
+    }
 }
 
 #[cfg(test)]

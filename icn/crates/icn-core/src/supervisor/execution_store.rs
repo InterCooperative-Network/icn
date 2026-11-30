@@ -92,6 +92,25 @@ impl<S: icn_store::Store> ExecutionStore for SledExecutionStore<S> {
 
         Ok(counts)
     }
+
+    fn record_obligation(&self, record: &ExecutionRecord) -> Result<bool> {
+        let key = Self::entry_key(&record.decision_hash);
+        let value = serde_json::to_vec(record).context("Failed to serialize execution record")?;
+        let inserted = match self
+            .store
+            .compare_and_put(&key, None, &value)
+            .context("Failed to record execution obligation")?
+        {
+            icn_store::CompareAndPut::Applied => true,
+            icn_store::CompareAndPut::Conflict { .. } => false,
+        };
+        // Flush in both cases: an existing record may itself not have reached
+        // stable storage yet, and the caller relies on durability either way.
+        self.store
+            .flush()
+            .context("Failed to flush execution obligation")?;
+        Ok(inserted)
+    }
 }
 
 #[cfg(test)]
