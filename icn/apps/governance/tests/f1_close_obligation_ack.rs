@@ -52,16 +52,6 @@ impl MemoryReceiptBackend {
             .cloned()
             .collect()
     }
-
-    fn evidence_for(&self, proposal_id: &str) -> Vec<EffectDispatchEvidence> {
-        self.evidence
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| e.proposal_id == proposal_id)
-            .cloned()
-            .collect()
-    }
 }
 
 impl GovernanceReceiptBackend for MemoryReceiptBackend {
