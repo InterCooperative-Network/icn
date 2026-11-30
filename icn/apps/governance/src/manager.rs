@@ -536,6 +536,32 @@ impl SledActionItemStore {
         format!("action_item:{}:{}", domain_id.0, id.0)
     }
 
+    /// Tombstone namespace (H1). Deliberately NOT under `action_item:` so the
+    /// per-domain item scans (`action_item:<domain>:`) never see it.
+    const TOMBSTONE_PREFIX: &'static str = "action_item_tombstone:";
+
+    /// Durable record that `(domain, id)` was deliberately deleted. Same
+    /// framing as [`Self::item_key`]. Value: `{"v":1,"deleted_at":<unix s>}`.
+    fn tombstone_key(domain_id: &GovernanceDomainId, id: &ActionItemId) -> String {
+        format!("{}{}:{}", Self::TOMBSTONE_PREFIX, domain_id.0, id.0)
+    }
+
+    /// Tombstone key for an item key produced by [`Self::item_key`].
+    fn tombstone_key_for_item_key(item_key: &[u8]) -> Option<Vec<u8>> {
+        let rest = item_key.strip_prefix(b"action_item:")?;
+        let mut key = Self::TOMBSTONE_PREFIX.as_bytes().to_vec();
+        key.extend_from_slice(rest);
+        Some(key)
+    }
+
+    fn tombstone_value() -> Vec<u8> {
+        let deleted_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{{\"v\":1,\"deleted_at\":{deleted_at}}}").into_bytes()
+    }
+
     /// Generate prefix for all action items in a domain
     fn domain_prefix(domain_id: &GovernanceDomainId) -> String {
         format!("action_item:{}:", domain_id.0)
@@ -823,6 +849,53 @@ impl ActionItemStoreBackend for SledActionItemStore {
     /// a store written before #2627 M4c can hold a superseded alias row for
     /// these coordinates, and leaving it behind would keep a row pointing at an
     /// item that no longer exists.
+    fn create_derived_if_absent(
+        &self,
+        item: &ActionItem,
+    ) -> std::result::Result<icn_governance::DerivedItemCreate, GovernanceError> {
+        use icn_governance::DerivedItemCreate;
+        if let Some(assignee) = item.assignee.as_ref() {
+            if !assignee_spelling_is_framable(assignee) {
+                return Err(GovernanceError::Internal(
+                    "action-item assignee projection: unframable-assignee-spelling".to_string(),
+                ));
+            }
+        }
+        let _guard = assignee_projection_write_guard();
+        let key = Self::item_key(&item.domain_id, &item.id);
+        let tombstone = Self::tombstone_key(&item.domain_id, &item.id);
+        let new_assignee_idx: Option<String> = item
+            .assignee
+            .as_ref()
+            .map(|assignee| Self::assignee_idx_key(assignee, &item.domain_id, &item.id));
+        let value = icn_encoding::encode_versioned(item)
+            .map_err(|e| GovernanceError::Internal(format!("Failed to encode action item: {e}")))?;
+
+        // Tombstone check, existence check and insert in one transaction, so a
+        // concurrent delete is ordered entirely before or after it.
+        self.db
+            .transaction(|tx| {
+                if tx.get(tombstone.as_bytes())?.is_some() {
+                    return Ok(DerivedItemCreate::Deleted);
+                }
+                if tx.get(key.as_bytes())?.is_some() {
+                    return Ok(DerivedItemCreate::AlreadyExists);
+                }
+                tx.insert(key.as_bytes(), value.as_slice())?;
+                if let Some(ref idx) = new_assignee_idx {
+                    tx.insert(idx.as_bytes(), b"1" as &[u8])?;
+                }
+                Ok::<DerivedItemCreate, sled::transaction::ConflictableTransactionError<()>>(
+                    DerivedItemCreate::Created,
+                )
+            })
+            .map_err(|e: sled::transaction::TransactionError<()>| {
+                GovernanceError::Internal(format!(
+                    "Sled derived action-item create tx failed: {e:?}"
+                ))
+            })
+    }
+
     fn delete(
         &self,
         domain_id: &GovernanceDomainId,
@@ -830,13 +903,19 @@ impl ActionItemStoreBackend for SledActionItemStore {
     ) -> std::result::Result<bool, GovernanceError> {
         let _guard = assignee_projection_write_guard();
         let key = Self::item_key(domain_id, id);
+        let tombstone = Self::tombstone_key(domain_id, id);
+        let tombstone_value = Self::tombstone_value();
         let projection_rows = self.assignee_idx_keys_for(domain_id, id)?;
 
+        // The item, its projection rows and its tombstone (H1) commit together.
         self.db
             .transaction(|tx| {
                 let existed = tx.remove(key.as_bytes())?.is_some();
                 for row in &projection_rows {
                     tx.remove(row.as_ref())?;
+                }
+                if existed {
+                    tx.insert(tombstone.as_bytes(), tombstone_value.as_slice())?;
                 }
                 Ok::<bool, sled::transaction::ConflictableTransactionError<()>>(existed)
             })
@@ -1010,13 +1089,26 @@ impl ActionItemStoreBackend for SledActionItemStore {
             keys.push(key);
         }
 
+        // Each removal commits together with its tombstone (H1), so a replay of
+        // the decision that created an item cannot recreate it.
+        let tombstone_value = Self::tombstone_value();
         for key in keys {
-            if self
+            let tombstone = Self::tombstone_key_for_item_key(&key).ok_or_else(|| {
+                GovernanceError::Internal("action-item key outside its namespace".to_string())
+            })?;
+            let removed = self
                 .db
-                .remove(key)
-                .map_err(|e| GovernanceError::Internal(format!("Sled delete failed: {e}")))?
-                .is_some()
-            {
+                .transaction(|tx| {
+                    let existed = tx.remove(key.as_ref())?.is_some();
+                    if existed {
+                        tx.insert(tombstone.as_slice(), tombstone_value.as_slice())?;
+                    }
+                    Ok::<bool, sled::transaction::ConflictableTransactionError<()>>(existed)
+                })
+                .map_err(|e: sled::transaction::TransactionError<()>| {
+                    GovernanceError::Internal(format!("Sled delete failed: {e:?}"))
+                })?;
+            if removed {
                 deleted_count += 1;
             }
         }

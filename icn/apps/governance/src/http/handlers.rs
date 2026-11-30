@@ -7921,6 +7921,94 @@ mod tests {
         );
     }
 
+    /// DELETE route with the given caller injected as `governance:write`.
+    macro_rules! action_item_delete_test_app {
+        ($ctx:expr, $caller_did:expr) => {{
+            let ctx_data = web::Data::new($ctx);
+            let caller_did_str = $caller_did.to_string();
+            test::init_service(
+                App::new()
+                    .app_data(ctx_data)
+                    .wrap_fn(move |req, srv| {
+                        req.extensions_mut().insert(BasicClaims {
+                            sub: caller_did_str.clone(),
+                            scope: Some("governance:write".to_string()),
+                        });
+                        srv.call(req)
+                    })
+                    .service(
+                        web::resource("/domains/{domain_id}/action-items/{item_id}")
+                            .route(web::delete().to(delete_action_item::<NoopEventEmitter>)),
+                    ),
+            )
+            .await
+        }};
+    }
+
+    /// H1: the deletion tombstone is written only by an authorized delete. A
+    /// refused DELETE changes nothing (the item survives, so a replayed close
+    /// still finds it); an authorized member's DELETE removes it (the store
+    /// writes the tombstone in the same transaction; covered by store tests).
+    #[tokio::test]
+    async fn h1_refused_delete_leaves_item_and_authorized_delete_tombstones_it() {
+        use icn_identity::KeyPair;
+        let member = KeyPair::generate().unwrap().did().clone();
+        let outsider = KeyPair::generate().unwrap().did().clone();
+        let domain = GovernanceDomainId("h1-auth".to_string());
+
+        let mgr = trust_threshold_domain("h1-auth").await;
+        let item = mgr
+            .create_action_item(
+                domain.clone(),
+                "derived follow-up".to_string(),
+                None,
+                member.clone(),
+                None,
+                None,
+                Default::default(),
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+        let uri = format!("/domains/h1-auth/action-items/{}", item.id.0);
+
+        let excluded: Arc<dyn MembershipResolver> = Arc::new(FakeMembershipResolver {
+            outcome: Ok(vec![member.clone()]),
+        });
+        let ctx = membership_mutation_ctx(
+            mgr.clone(),
+            Some(excluded),
+            GovernanceContextBuildMode::Test,
+        );
+        let app = action_item_delete_test_app!(ctx, outsider);
+        let resp =
+            test::call_service(&app, test::TestRequest::delete().uri(&uri).to_request()).await;
+        assert_eq!(resp.status().as_u16(), 403, "a non-member may not delete");
+        assert!(
+            mgr.get_action_item(&domain, &item.id).unwrap().is_some(),
+            "a refused delete changes nothing"
+        );
+
+        let resolver: Arc<dyn MembershipResolver> = Arc::new(FakeMembershipResolver {
+            outcome: Ok(vec![member.clone()]),
+        });
+        let ctx = membership_mutation_ctx(
+            mgr.clone(),
+            Some(resolver),
+            GovernanceContextBuildMode::Test,
+        );
+        let app = action_item_delete_test_app!(ctx, member);
+        let resp =
+            test::call_service(&app, test::TestRequest::delete().uri(&uri).to_request()).await;
+        assert!(
+            resp.status().is_success(),
+            "member delete: {}",
+            resp.status()
+        );
+        assert!(mgr.get_action_item(&domain, &item.id).unwrap().is_none());
+    }
+
     /// A TrustThreshold caller the resolver positively excludes is rejected.
     #[tokio::test]
     async fn create_action_item_trust_threshold_resolved_non_member_rejected() {

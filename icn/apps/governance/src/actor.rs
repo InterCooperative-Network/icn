@@ -4013,30 +4013,31 @@ impl GovernanceActor {
                 now,
             );
             item.id = Self::deterministic_action_item_id(proposal_id, index);
-            match store.get(&proposal.domain_id, &item.id) {
+            // One atomic store step (H1): create only if the item neither exists
+            // nor was deliberately deleted. Replaying this close must not undo a
+            // later authorized deletion, and must not clobber a later edit.
+            match store.create_derived_if_absent(&item) {
+                Ok(icn_governance::DerivedItemCreate::Created) => created += 1,
                 // Already materialized — preserve its current state (e.g. an
                 // in-progress/completed status), do not re-create.
-                Ok(Some(_)) => continue,
-                Ok(None) => match store.save(&item) {
-                    Ok(()) => created += 1,
-                    Err(e) => {
-                        warn!(
-                            "Failed to create action item '{}' from proposal {}: {e}",
-                            spec.title, proposal_id.0
-                        );
-                        failures.push(format!("{}: {e}", spec.title));
-                    }
-                },
-                Err(e) => {
-                    // Cannot confirm whether this obligation already exists, so do
-                    // not risk duplicating or clobbering it. Treat as a failure so
-                    // the write-ahead journal entry is retained for a later
-                    // idempotent replay.
-                    warn!(
-                        "Failed to check existing action item '{}' for proposal {}: {e}",
+                Ok(icn_governance::DerivedItemCreate::AlreadyExists) => continue,
+                // Materialized earlier and then deliberately deleted: the
+                // obligation was met and later undone by an authorized action.
+                Ok(icn_governance::DerivedItemCreate::Deleted) => {
+                    info!(
+                        "Action item '{}' from proposal {} was deleted after creation; not recreating",
                         spec.title, proposal_id.0
                     );
-                    failures.push(format!("{} (existence check failed): {e}", spec.title));
+                }
+                Err(e) => {
+                    // Cannot establish existence or deletion state: do not risk
+                    // resurrecting or duplicating it. Treat as a failure so the
+                    // write-ahead journal entry is retained for a later replay.
+                    warn!(
+                        "Failed to materialize action item '{}' for proposal {}: {e}",
+                        spec.title, proposal_id.0
+                    );
+                    failures.push(format!("{}: {e}", spec.title));
                 }
             }
         }

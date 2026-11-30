@@ -343,6 +343,21 @@ struct FailingActionItemStore {
     fail: AtomicBool,
 }
 impl icn_governance::ActionItemStoreBackend for FailingActionItemStore {
+    /// Failure-injection double without deletion state: models a store that
+    /// never deletes, so derived creation is its get-then-save path and the
+    /// injected `save` failures stay observable (H1 tombstones are covered by
+    /// the real stores' tests).
+    fn create_derived_if_absent(
+        &self,
+        item: &icn_governance::ActionItem,
+    ) -> icn_governance::Result<icn_governance::DerivedItemCreate> {
+        if self.get(&item.domain_id, &item.id)?.is_some() {
+            return Ok(icn_governance::DerivedItemCreate::AlreadyExists);
+        }
+        self.save(item)?;
+        Ok(icn_governance::DerivedItemCreate::Created)
+    }
+
     fn save(&self, _item: &icn_governance::ActionItem) -> icn_governance::Result<()> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(icn_governance::GovernanceError::Storage(
@@ -1049,6 +1064,21 @@ impl PartialFailActionItemStore {
     }
 }
 impl icn_governance::ActionItemStoreBackend for PartialFailActionItemStore {
+    /// Failure-injection double without deletion state: models a store that
+    /// never deletes, so derived creation is its get-then-save path and the
+    /// injected `save` failures stay observable (H1 tombstones are covered by
+    /// the real stores' tests).
+    fn create_derived_if_absent(
+        &self,
+        item: &icn_governance::ActionItem,
+    ) -> icn_governance::Result<icn_governance::DerivedItemCreate> {
+        if self.get(&item.domain_id, &item.id)?.is_some() {
+            return Ok(icn_governance::DerivedItemCreate::AlreadyExists);
+        }
+        self.save(item)?;
+        Ok(icn_governance::DerivedItemCreate::Created)
+    }
+
     fn save(&self, item: &icn_governance::ActionItem) -> icn_governance::Result<()> {
         let n = self.saves.fetch_add(1, Ordering::SeqCst);
         if n >= 1 && self.fail_after_first.load(Ordering::SeqCst) {
