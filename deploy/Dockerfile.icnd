@@ -65,9 +65,15 @@ RUN mkdir -p /root/.icn
 # Expose ports: 8000=gateway, 9000=p2p
 EXPOSE 8000 9000
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8000/v1/health || exit 1
+# No HEALTHCHECK. The previous one probed the gateway (:8000/v1/health), but
+# the gateway is disabled unless explicitly enabled, so it reported a correctly
+# running node as unhealthy. icnd has no daemon-native health endpoint
+# independent of the gateway yet (separate engineering obligation), and this
+# image does not substitute a fabricated readiness signal (same rationale as
+# the removed Kubernetes probes). Consequence: Docker reports no health status
+# for this image, and a container is restarted (per its restart policy) only
+# when icnd exits, not when it hangs. Compose services that define their own
+# `healthcheck:` are unaffected and are not changed here.
 
 # Run icnd
 ENTRYPOINT ["icnd"]
