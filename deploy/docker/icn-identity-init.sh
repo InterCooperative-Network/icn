@@ -17,7 +17,10 @@
 #
 # Idempotent: an existing non-empty keystore is kept, never overwritten, and
 # verified (opened and unlocked with the passphrase via `icnctl id show`). A
-# keystore is created only when none exists. Fails loudly (non-zero) when the
+# keystore is created only when none exists AND the data directory is otherwise
+# empty (only `lost+found` may be present): a missing keystore on a volume that
+# already holds node state is a lost identity, not uninitialized storage, and
+# `icnctl id init` would mint a new DID under that state. Fails loudly (non-zero) when the
 # keystore path is empty or not a regular file, when an existing keystore is
 # corrupt, unreadable or the passphrase is wrong, and when no usable keystore
 # results. It never replaces an identity that fails to load.
@@ -42,7 +45,9 @@ if [ -e "$KEYSTORE" ] && [ ! -f "$KEYSTORE" ]; then
 fi
 
 verify_keystore() {
-    if ! icnctl --data-dir "$DATA_DIR" id show </dev/null >/dev/null 2>&1; then
+    # icnctl's diagnostics are kept (they never contain the passphrase); its
+    # stdout (the identity summary) is not needed here.
+    if ! icnctl --data-dir "$DATA_DIR" id show </dev/null >/dev/null; then
         echo "icn-identity-init: $KEYSTORE cannot be opened or unlocked (corrupt, unreadable, or wrong passphrase); refusing. It is left untouched." >&2
         exit 1
     fi
@@ -59,7 +64,23 @@ if [ -e "$KEYSTORE" ]; then
     exit 1
 fi
 
-echo "icn-identity-init: no keystore at $KEYSTORE; creating node identity..."
+# Initialize only genuinely uninitialized storage.
+if [ -d "$DATA_DIR" ]; then
+    other=""
+    for entry in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
+        { [ -e "$entry" ] || [ -L "$entry" ]; } || continue
+        [ "${entry##*/}" = "lost+found" ] && continue
+        other=1
+        break
+    done
+    if [ -n "$other" ]; then
+        echo "icn-identity-init: no keystore at $KEYSTORE, but $DATA_DIR already holds node state; refusing to create a new node identity over it." >&2
+        echo "icn-identity-init: restore the original identity.age (and its passphrase), or initialize a new node on empty storage." >&2
+        exit 1
+    fi
+fi
+
+echo "icn-identity-init: no keystore at $KEYSTORE; creating node identity on empty storage..."
 mkdir -p "$DATA_DIR"
 icnctl --data-dir "$DATA_DIR" id init </dev/null
 

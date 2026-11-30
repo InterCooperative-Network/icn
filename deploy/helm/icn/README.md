@@ -28,10 +28,18 @@ helm install my-icn ./icn
 | `icn.secrets.jwtSecret` | JWT secret | `change-me` |
 | `icn.secrets.keystorePassphrase` | Node identity keystore passphrase (required) | `""` |
 
-Governance requires a node identity. The `init-identity` init container creates
-the identity keystore on the data volume before `icnd` starts (an existing
-keystore is kept); `icnd` reads it only at startup. Keep `icn.persistence.enabled`
-on: with an `emptyDir` volume every new pod gets a new node identity.
+Governance requires a node identity. The `init-identity` init container runs the
+image's `icn-identity-init` helper before `icnd` starts. It keeps and verifies an
+existing keystore. It creates one **only on empty storage**: if the volume
+already holds node state but no `identity.age` (a lost or unrestored keystore),
+the pod fails rather than minting a new node identity over that state. `icnd`
+reads the keystore only at startup. Keep `icn.persistence.enabled` on: with an
+`emptyDir` volume every new pod gets a new node identity.
+
+**The keystore passphrase must stay the same for the life of the node.** Generate
+it once, store it in your secret manager, and pass the same value on every
+`helm upgrade`. A different passphrase does not create a new identity; the pod
+fails to start until the original passphrase is supplied.
 
 The chart renders **no liveness or readiness probes**. The earlier probes targeted gateway routes
 that do not exist, and the chart does not enable the gateway. `icnd` has no daemon-native health
@@ -56,8 +64,12 @@ helm install icn ./icn
 helm install icn ./icn \
   --set global.domain="mycoop.org" \
   --set icn.secrets.jwtSecret="$(openssl rand -base64 32)" \
-  --set icn.secrets.keystorePassphrase="$(openssl rand -base64 32)"
+  --set icn.secrets.keystorePassphrase="$KEYSTORE_PASSPHRASE"   # generated ONCE and stored; reuse on upgrade
 ```
+
+Generate the passphrase once (for example `openssl rand -base64 32`), keep it in
+your secret manager, and prefer a values file kept out of git (`-f
+values-secrets.yaml`) over `--set`, which leaves the value in shell history.
 
 ## License
 

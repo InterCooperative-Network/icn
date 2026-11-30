@@ -107,12 +107,18 @@ openssl rand -base64 32
 `/data/icn/identity.age` on `icn-data-pvc`. Before `icnd` starts, the
 `init-identity` init container:
 
-- keeps an existing non-empty keystore and never overwrites it;
-- fails the pod (`Init:Error`) if the keystore path is empty or not a regular file;
-- creates a keystore only when the volume has none.
+- keeps an existing keystore, never overwrites it, and verifies that it opens and
+  unlocks with the passphrase;
+- fails the pod (`Init:Error`) if the keystore is empty, not a regular file,
+  corrupt, unreadable, or the passphrase is wrong, and leaves it untouched;
+- creates a keystore **only on empty storage**. If the volume already holds node
+  state but no `identity.age` (a lost or unrestored keystore), the pod fails
+  instead of minting a new node identity over that state. Restore the original
+  keystore and passphrase, or start a new node on an empty volume.
 
-A corrupt keystore or a wrong passphrase makes `icnd` exit at unlock. Nothing
-generates a replacement identity. On success, the `icnd` log shows
+`icnd` also refuses to start on a keystore it cannot unlock. Nothing generates a
+replacement identity. Keep `KEYSTORE_PASSPHRASE` the same for the life of the
+node. On success, the `icnd` log shows
 `Identity loaded: did:icn:…`. The identity survives pod restarts and Deployment
 replacement because it lives on the PVC; deleting the PVC deletes the identity.
 
