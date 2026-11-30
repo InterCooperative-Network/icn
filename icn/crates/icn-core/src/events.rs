@@ -12,7 +12,12 @@ use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 // Re-export event types and trait from kernel-api
-pub use icn_kernel_api::events::{EventCallback, EventEmitter, SystemEvent};
+pub use icn_kernel_api::events::{
+    AckEventCallback, EmitAck, EventCallback, EventEmitter, SubscriberAck, SystemEvent,
+};
+
+/// A stored subscriber: plain subscribers acknowledge nothing (`None`).
+type StoredCallback = Arc<dyn Fn(SystemEvent) -> Option<SubscriberAck> + Send + Sync>;
 
 /// Subscription handle that automatically unsubscribes when dropped
 ///
@@ -20,7 +25,7 @@ pub use icn_kernel_api::events::{EventCallback, EventEmitter, SystemEvent};
 /// This prevents memory leaks when subscriptions are added dynamically.
 pub struct SubscriptionHandle {
     id: usize,
-    subscribers: Arc<RwLock<Vec<(usize, EventCallback)>>>,
+    subscribers: Arc<RwLock<Vec<(usize, StoredCallback)>>>,
 }
 
 impl Drop for SubscriptionHandle {
@@ -55,7 +60,7 @@ impl Drop for SubscriptionHandle {
 /// when dropped, preventing memory leaks.
 #[derive(Clone)]
 pub struct EventBus {
-    subscribers: Arc<RwLock<Vec<(usize, EventCallback)>>>,
+    subscribers: Arc<RwLock<Vec<(usize, StoredCallback)>>>,
     next_id: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -76,6 +81,29 @@ impl EventBus {
     /// Returns a SubscriptionHandle that will automatically unsubscribe when dropped.
     /// This prevents memory leaks if subscriptions are dynamically added and removed.
     pub async fn subscribe(&self, callback: EventCallback) -> SubscriptionHandle {
+        self.add_subscriber(Arc::new(move |event| {
+            callback(event);
+            None
+        }))
+        .await
+    }
+
+    /// Subscribe with a callback that acknowledges what it did with each event
+    /// (see [`EventEmitter::emit_acknowledged`]).
+    pub async fn subscribe_acknowledged(&self, callback: AckEventCallback) -> SubscriptionHandle {
+        // A panicking acknowledging subscriber has not recorded its obligation.
+        self.add_subscriber(Arc::new(move |event| {
+            Some(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)))
+                    .unwrap_or_else(|_| {
+                        SubscriberAck::Failed("acknowledging subscriber panicked".to_string())
+                    }),
+            )
+        }))
+        .await
+    }
+
+    async fn add_subscriber(&self, callback: StoredCallback) -> SubscriptionHandle {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -94,6 +122,12 @@ impl EventBus {
     /// This is a synchronous operation - all subscribers are called immediately.
     /// Subscribers should spawn tasks for any async work.
     pub async fn emit(&self, event: SystemEvent) {
+        self.emit_acknowledged(event).await;
+    }
+
+    /// Emit an event and fold the acknowledgements of acknowledging subscribers
+    /// (see [`EventEmitter::emit_acknowledged`]).
+    pub async fn emit_acknowledged(&self, event: SystemEvent) -> EmitAck {
         let subs = self.subscribers.read().await;
         let event_type = match &event {
             SystemEvent::ProposalAccepted { .. } => "ProposalAccepted",
@@ -112,14 +146,17 @@ impl EventBus {
             subs.len()
         );
 
+        let mut ack = EmitAck::NotAcknowledged;
         for (id, callback) in subs.iter() {
             // Call subscriber, but don't let one subscriber's panic crash everything
-            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(event.clone());
-            })) {
-                warn!("Event subscriber {} panicked: {:?}", id, e);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event.clone())))
+            {
+                Ok(Some(subscriber_ack)) => ack = ack.fold(subscriber_ack),
+                Ok(None) => {}
+                Err(e) => warn!("Event subscriber {} panicked: {:?}", id, e),
             }
         }
+        ack
     }
 }
 
@@ -128,6 +165,10 @@ impl EventEmitter for EventBus {
     async fn emit(&self, event: SystemEvent) {
         // Delegate to the inherent method
         EventBus::emit(self, event).await;
+    }
+
+    async fn emit_acknowledged(&self, event: SystemEvent) -> EmitAck {
+        EventBus::emit_acknowledged(self, event).await
     }
 }
 
@@ -139,6 +180,59 @@ impl Default for EventBus {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn f1_plain_subscribers_do_not_acknowledge() {
+        let bus = EventBus::new();
+        let _h = bus.subscribe(Arc::new(|_| {})).await;
+        assert_eq!(
+            bus.emit_acknowledged(SystemEvent::ProtocolParametersInitialized {
+                count: 0,
+                initialized_at: 0,
+            })
+            .await,
+            EmitAck::NotAcknowledged
+        );
+    }
+
+    #[tokio::test]
+    async fn f1_acknowledgements_fold_failed_over_recorded_over_not_applicable() {
+        let bus = EventBus::new();
+        let _a = bus
+            .subscribe_acknowledged(Arc::new(|_| SubscriberAck::NotApplicable))
+            .await;
+        let _b = bus
+            .subscribe_acknowledged(Arc::new(|_| SubscriberAck::Recorded))
+            .await;
+        let event = || SystemEvent::ProtocolParametersInitialized {
+            count: 0,
+            initialized_at: 0,
+        };
+        assert_eq!(bus.emit_acknowledged(event()).await, EmitAck::Recorded);
+        let _c = bus
+            .subscribe_acknowledged(Arc::new(|_| SubscriberAck::Failed("x".into())))
+            .await;
+        assert!(matches!(
+            bus.emit_acknowledged(event()).await,
+            EmitAck::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn f1_panicking_acknowledging_subscriber_counts_as_failed() {
+        let bus = EventBus::new();
+        let _h = bus
+            .subscribe_acknowledged(Arc::new(|_| -> SubscriberAck { panic!("boom") }))
+            .await;
+        assert!(matches!(
+            bus.emit_acknowledged(SystemEvent::ProtocolParametersInitialized {
+                count: 0,
+                initialized_at: 0,
+            })
+            .await,
+            EmitAck::Failed(_)
+        ));
+    }
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

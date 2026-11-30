@@ -932,6 +932,23 @@ pub fn create_decision_executor_callback_with_sink(
     executor: Arc<DecisionExecutor>,
     sink: Option<Arc<dyn DispatchEvidenceSink>>,
 ) -> Arc<dyn Fn(Vec<KernelEffect>, String) + Send + Sync> {
+    let acknowledging = create_decision_executor_ack_callback_with_sink(executor, sink);
+    Arc::new(move |effects, decision_receipt_id| {
+        acknowledging(effects, decision_receipt_id);
+    })
+}
+
+/// Acknowledging variant of [`create_decision_executor_callback_with_sink`]
+/// (F1). Returns [`SubscriberAck::Recorded`] once the decision's execution
+/// obligation is on stable storage, [`SubscriberAck::Failed`] when it could not
+/// be recorded, and [`SubscriberAck::NotApplicable`] for an empty batch. The
+/// governance actor keeps its close journal entry unless the obligation is
+/// acknowledged.
+pub fn create_decision_executor_ack_callback_with_sink(
+    executor: Arc<DecisionExecutor>,
+    sink: Option<Arc<dyn DispatchEvidenceSink>>,
+) -> Arc<dyn Fn(Vec<KernelEffect>, String) -> icn_kernel_api::events::SubscriberAck + Send + Sync> {
+    use icn_kernel_api::events::SubscriberAck;
     // Gap C: capture the runtime active at construction — the daemon's main
     // MULTI-THREADED runtime (`icnd` is `#[tokio::main]`). This callback is
     // invoked from the gateway HTTP proposal-close path, which runs on an
@@ -951,7 +968,7 @@ pub fn create_decision_executor_callback_with_sink(
                 receipt_id = %decision_receipt_id,
                 "No effects to execute (empty batch)"
             );
-            return;
+            return SubscriberAck::NotApplicable;
         }
 
         let executor = executor.clone();
@@ -971,18 +988,25 @@ pub fn create_decision_executor_callback_with_sink(
         // F1: the execution obligation must be durable before this hand-off
         // returns, because the governance actor clears its close journal as
         // soon as the accepted event has been emitted.
-        if let Err(e) =
-            executor.record_obligation(&effects, &decision_receipt_id, &decision_hash, &proposal_id)
-        {
-            error!(
-                decision_hash = %decision_hash,
-                receipt_id = %decision_receipt_id,
-                error = %e,
-                "Could not durably record the execution obligation; a process death \
-                 before this execution records it would lose the accepted decision"
-            );
-            icn_obs::metrics::supervisor::error_inc("execution_obligation_unrecorded");
-        }
+        let ack = match executor.record_obligation(
+            &effects,
+            &decision_receipt_id,
+            &decision_hash,
+            &proposal_id,
+        ) {
+            Ok(_) => SubscriberAck::Recorded,
+            Err(e) => {
+                error!(
+                    decision_hash = %decision_hash,
+                    receipt_id = %decision_receipt_id,
+                    error = %e,
+                    "Could not durably record the execution obligation; a process death \
+                     before this execution records it would lose the accepted decision"
+                );
+                icn_obs::metrics::supervisor::error_inc("execution_obligation_unrecorded");
+                SubscriberAck::Failed(format!("execution obligation not recorded: {e}"))
+            }
+        };
 
         let execution = async move {
             // Backpressure: wait for a slot before executing.
@@ -1074,6 +1098,7 @@ pub fn create_decision_executor_callback_with_sink(
                 tokio::spawn(execution);
             }
         }
+        ack
     })
 }
 
