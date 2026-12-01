@@ -31,6 +31,7 @@ use tracing::{info, warn};
 
 use crate::store::{
     AnchorEnrollmentClassification, CommonsStore, CommonsStoreBackend, HolderMintClassification,
+    StewardPrincipalClassification,
 };
 
 /// CommonsInner holds all substrate-type operations for the commons layer.
@@ -929,9 +930,40 @@ impl CommonsInner {
             bail!("Steward requires at least Strong POP level");
         }
 
-        // Check not already a steward
-        if self.get_steward_by_did(steward_did).await?.is_some() {
-            bail!("Already registered as steward");
+        // Check not already a steward — asked of the index this registration
+        // will write, which is keyed by the *holder*, and answered for the
+        // holder *principal* (`Did` equality), not one spelling. The former
+        // check read `by_did/<steward_did>`, so a holder registering a second
+        // steward under another steward DID re-pointed its row and orphaned the
+        // first record, and an alias spelling was caught only by the N2-A gate
+        // at the next start. A steward DID already filed as a steward is still
+        // refused by `store_steward`'s primary-existence check, and
+        // `put_steward` re-checks all of this at write time.
+        match self.store.classify_steward_principal(holder_did)? {
+            StewardPrincipalClassification::ProvenAbsent => {}
+            StewardPrincipalClassification::Held(_) => {
+                bail!("Already registered as steward");
+            }
+            StewardPrincipalClassification::SamePrincipalOtherSpelling => {
+                warn!(
+                    target: "commons_audit",
+                    action = "steward_registration_refused",
+                    reason = "steward_principal_already_indexed",
+                    "Refusing to register a second steward for a holder principal \
+                     already named in the steward-by-DID namespace"
+                );
+                bail!("steward_principal_already_indexed");
+            }
+            StewardPrincipalClassification::Unreadable(defect) => {
+                warn!(
+                    target: "commons_audit",
+                    action = "steward_registration_refused",
+                    reason = defect.reason_class(),
+                    "Refusing to register a steward: the steward-by-DID namespace \
+                     cannot be read as proof that this holder is not a steward"
+                );
+                bail!(defect.reason_class());
+            }
         }
 
         // Calculate term

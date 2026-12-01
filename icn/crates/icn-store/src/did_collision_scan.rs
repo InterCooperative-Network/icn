@@ -2001,10 +2001,12 @@ pub fn n2a_keyspaces() -> Vec<KeyspaceDescriptor> {
                         pointing at one steward id are refused on the same ground: equal values \
                         do not authorize collapsing the spellings. RuleBasis::Established records \
                         only that refusal is the rule — no merge rule is authorized and none is \
-                        proposed. One row per principal is clear. No writer-side alias guard \
-                        exists yet: the registration seam checks exact-spelling absence only, so \
-                        an alias registration is caught here at the next start, not at write \
-                        time. Already-split steward records are not dispositioned here.",
+                        proposed. One row per principal is clear. The one writer refuses, at write time, \
+                        an alias spelling of a holder already indexed, a second steward for one \
+                        holder, and any record whose identity disagrees with its key or with the \
+                        record already filed, so this refusal is the backstop for state \
+                        written before that guard. Already-split steward records are not \
+                        dispositioned here.",
         },
     ]
 }

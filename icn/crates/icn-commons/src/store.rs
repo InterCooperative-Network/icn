@@ -20,7 +20,7 @@
 //! ```
 
 use anyhow::{Context, Result};
-use icn_governance::{Amendment, Appeal, Charter, StewardRecord};
+use icn_governance::{Amendment, Appeal, Charter, StewardId, StewardRecord};
 use icn_identity::{
     identifier_bytes_of_spelling, CommonsHolderRecord, Did, PersonhoodAnchor, RevocationRecord,
 };
@@ -224,6 +224,78 @@ pub enum HolderMintClassification {
     ProvenAbsent,
     /// The namespace cannot be read as evidence about this principal.
     Unreadable(HolderIndexDefect),
+}
+
+// ============================================================================
+// Steward-by-holder-DID write integrity (N2-A)
+// ============================================================================
+
+/// Byte length of a [`StewardId`]; its stored form is `hex::encode` of these
+/// bytes, so 64 lowercase hex digits.
+const STEWARD_ID_BYTES: usize = 32;
+
+/// Why the steward-by-holder-DID namespace could not be read as evidence about
+/// one principal.
+///
+/// Carried as a class and never as content, for the reason
+/// [`HolderIndexDefect`] is: a diagnostic that reproduced the spelling or the
+/// stored steward id would put the office holder's identity into logs and error
+/// bodies the refusal exists to protect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StewardIndexDefect {
+    /// A key under the prefix carries a suffix that is not UTF-8 or does not
+    /// parse as a DID, or a row's value is not the hex steward id
+    /// `put_steward` writes. Such a row names *some* principal this read cannot
+    /// identify, so it cannot be ruled out as the one being asked about.
+    MalformedRow,
+    /// A row names this principal, but the steward id it carries resolves to no
+    /// primary record. The evidence that a steward exists is real; writing
+    /// over it would discard durable evidence this layer has no authority to
+    /// discard.
+    PrimaryMissing,
+    /// A row resolves to a primary filed under a different holder spelling than
+    /// the row's own suffix. `put_steward` derives the key from
+    /// `steward.holder_did`, so every row it writes agrees with its body; a
+    /// disagreement is a defect, and re-filing it would be a normalization no
+    /// rule here permits.
+    PrimaryMismatch,
+}
+
+impl StewardIndexDefect {
+    /// A stable, payload-free reason class for diagnostics.
+    pub fn reason_class(self) -> &'static str {
+        match self {
+            StewardIndexDefect::MalformedRow => "steward_index_malformed",
+            StewardIndexDefect::PrimaryMissing => "steward_index_primary_missing",
+            StewardIndexDefect::PrimaryMismatch => "steward_index_primary_mismatch",
+        }
+    }
+}
+
+/// What the steward-by-holder-DID namespace proves about one holder principal.
+///
+/// The index is keyed by the holder's *textual* spelling, and its value — a
+/// `StewardId` — is `SHA-256("steward:" ‖ steward_did.as_str())`, a hash over
+/// another spelling. Two spellings of one holder therefore reach two
+/// independent steward records, which the N2-A startup gate refuses
+/// (`icn-commons/steward_by_did`, `FailClosed`). An exact-key miss proves only
+/// that one spelling is unused; this states the difference so neither the
+/// writer nor registration can act on a spelling answer as if it were a
+/// principal answer. Principals are compared with `Did` equality, which
+/// decodes — the same relation the collision scan groups rows by.
+#[derive(Debug)]
+pub enum StewardPrincipalClassification {
+    /// A row under this holder's exact spelling resolves to a primary record
+    /// filed under that same spelling. Boxed: much larger than the others.
+    Held(Box<StewardRecord>),
+    /// A row under a *different* spelling of this holder principal exists. No
+    /// rule chooses which office holder survives, so a writer must stop.
+    SamePrincipalOtherSpelling,
+    /// No row names this principal, and every row was readable enough for that
+    /// to be a proof rather than a guess.
+    ProvenAbsent,
+    /// The namespace cannot be read as evidence about this principal.
+    Unreadable(StewardIndexDefect),
 }
 
 // ============================================================================
@@ -1223,8 +1295,153 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
     // StewardRecord Operations
     // ========================================================================
 
-    /// Store a StewardRecord
+    /// Classify what the steward-by-holder-DID namespace proves about `holder`.
+    ///
+    /// Follows [`Self::classify_holder_mint`] (#2627 M3): the exact spelling is
+    /// read first, because the ordinary case — one canonical spelling, and every
+    /// lifecycle update of a healthy record — must not pay for a scan; only a
+    /// miss reads the whole namespace, and absence of the *principal* is
+    /// established there, never inferred from the one key that missed.
+    ///
+    /// This is deliberately not a change to [`Self::get_steward_by_did`]: reads
+    /// stay fail-closed per spelling. It answers only what a write, and the
+    /// registration that precedes one, must ask.
+    pub fn classify_steward_principal(
+        &self,
+        holder: &Did,
+    ) -> Result<StewardPrincipalClassification> {
+        let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &holder.to_string());
+        if let Some(id_bytes) = self.store.get(&did_key)? {
+            let Ok(id) = String::from_utf8(id_bytes) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            if id.len() != 2 * STEWARD_ID_BYTES
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            }
+            let Some(steward) = self.get_steward(&id)? else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::PrimaryMissing,
+                ));
+            };
+            // Byte-identical, not merely the same principal: a primary filed
+            // under one spelling but carrying another is an index/body
+            // disagreement whichever principal it names.
+            if steward.holder_did.as_str() != holder.as_str() {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::PrimaryMismatch,
+                ));
+            }
+            return Ok(StewardPrincipalClassification::Held(Box::new(steward)));
+        }
+
+        for (key, _) in self.store.scan(STEWARD_BY_DID_PREFIX)? {
+            // A key without the prefix it was scanned under is a backend
+            // contract this store cannot interpret; skipping it would turn
+            // unreadable evidence back into inferred absence.
+            let Some(suffix) = key.strip_prefix(STEWARD_BY_DID_PREFIX) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            let Ok(spelling) = std::str::from_utf8(suffix) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            let Ok(row_did) = Did::from_str(spelling) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            if row_did == *holder {
+                return Ok(StewardPrincipalClassification::SamePrincipalOtherSpelling);
+            }
+        }
+
+        Ok(StewardPrincipalClassification::ProvenAbsent)
+    }
+
+    /// Refuse a steward write that would leave the steward-by-holder-DID index
+    /// disagreeing with the records it names, before any byte is written.
+    ///
+    /// The checks, in order:
+    /// 1. the record's `steward_id` is the id its own `steward_did` derives, so
+    ///    the primary key and the index value name the steward the body does;
+    /// 2. if a primary is already filed under that id, its `steward_did` and
+    ///    `holder_did` are byte-identical to this record's — identity fields
+    ///    are immutable once filed, so an update cannot move a steward to
+    ///    another holder and leave the old holder's row pointing at it;
+    /// 3. the holder principal (`Did` equality) is classified: a row under the
+    ///    exact spelling must already name *this* steward; a row under another
+    ///    spelling of the holder refuses (the startup gate would refuse it);
+    ///    an unreadable namespace refuses; and proven absence admits only a
+    ///    record that is not yet filed — an existing primary with no index row
+    ///    is refused rather than silently re-indexed.
+    ///
+    /// Refusal is the whole remedy: nothing is adopted, re-keyed, merged,
+    /// repaired or removed. Diagnostics carry reason classes, never DIDs.
+    fn check_steward_write(&self, steward: &StewardRecord) -> Result<()> {
+        if steward.steward_id != StewardId::from_did(&steward.steward_did) {
+            return Self::refuse_steward_write("steward_record_identity_mismatch");
+        }
+        let id = steward.id().to_hex();
+        let filed = self.get_steward(&id)?;
+        if let Some(existing) = &filed {
+            if existing.steward_did.as_str() != steward.steward_did.as_str()
+                || existing.holder_did.as_str() != steward.holder_did.as_str()
+            {
+                return Self::refuse_steward_write("steward_record_identity_mismatch");
+            }
+        }
+        match self.classify_steward_principal(&steward.holder_did)? {
+            StewardPrincipalClassification::Held(held) => {
+                if held.steward_id != steward.steward_id {
+                    return Self::refuse_steward_write("steward_principal_held_by_other_steward");
+                }
+            }
+            StewardPrincipalClassification::SamePrincipalOtherSpelling => {
+                return Self::refuse_steward_write("steward_principal_already_indexed");
+            }
+            StewardPrincipalClassification::Unreadable(defect) => {
+                return Self::refuse_steward_write(defect.reason_class());
+            }
+            StewardPrincipalClassification::ProvenAbsent => {
+                if filed.is_some() {
+                    return Self::refuse_steward_write("steward_primary_unindexed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn refuse_steward_write(reason: &'static str) -> Result<()> {
+        warn!(
+            target: "commons_audit",
+            action = "steward_write_refused",
+            reason = reason,
+            "Refusing a steward write that would leave the steward-by-holder-DID \
+             index disagreeing with the records it names"
+        );
+        anyhow::bail!(reason)
+    }
+
+    /// Store a StewardRecord.
+    ///
+    /// The only writer of `commons/stewards/by_did/`. Every write — the first
+    /// registration and each lifecycle transition — passes
+    /// `check_steward_write` first, so the index this writes is one the
+    /// N2-A startup gate opens.
     pub fn put_steward(&self, steward: &StewardRecord) -> Result<()> {
+        self.check_steward_write(steward)?;
+
         let id = steward.id().to_hex();
         let did = steward.holder_did.to_string();
 
