@@ -290,3 +290,99 @@ async fn refused_steward_writes_leave_a_store_the_gate_still_opens() {
         "the holder/steward DID split is preserved across restart"
     );
 }
+
+/// Revocation safety (option 2): a store written before the write-side
+/// guard can hold an orphaned steward (its holder's row names a later steward)
+/// and an unindexed one (crash between the primary and index puts). Revoking
+/// either through the live seam succeeds as a record-only write, creates or
+/// moves no index row, and leaves a store the N2-A gate still opens.
+#[tokio::test]
+async fn revoking_pre_guard_orphaned_and_unindexed_stewards_keeps_the_gate_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let m1 = spelling_a(78);
+
+    let orphan = {
+        let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
+        enroll_strong_holder(&handle, &m1, &spelling_a(79)).await;
+        let s = handle
+            .register_steward(&m1, &m1, 365, 1000, "p-1".to_string(), None, vec![])
+            .await
+            .unwrap();
+        handle.flush().await.unwrap();
+        s
+    };
+
+    // Plant the pre-guard state below the seam.
+    let later = icn_governance::StewardRecord::new(
+        spelling_a(81),
+        m1.clone(),
+        1_000,
+        2_000_000_000,
+        1000,
+        "p-legacy".to_string(),
+    );
+    let unindexed = icn_governance::StewardRecord::new(
+        spelling_a(82),
+        spelling_a(83),
+        1_000,
+        2_000_000_000,
+        1000,
+        "p-crash".to_string(),
+    );
+    let index_key = {
+        let mut k = STEWARD_BY_DID_PREFIX.to_vec();
+        k.extend_from_slice(m1.to_string().as_bytes());
+        k
+    };
+    {
+        let store = SledCommonsStore::open(commons_path(dir.path())).unwrap();
+        for rec in [&later, &unindexed] {
+            let mut k = icn_commons::store::STEWARD_PREFIX.to_vec();
+            k.extend_from_slice(rec.steward_id.to_hex().as_bytes());
+            store.put(&k, &serde_json::to_vec(rec).unwrap()).unwrap();
+        }
+        store
+            .put(&index_key, later.steward_id.to_hex().as_bytes())
+            .unwrap();
+        store.flush().unwrap();
+    }
+    let rows_before = steward_index_rows(dir.path());
+    assert_eq!(rows_before.len(), 1);
+
+    {
+        let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
+        handle
+            .revoke_steward(&orphan.steward_id.to_hex(), "cause".to_string(), vec![])
+            .await
+            .expect("INVARIANT revocation-safe: an orphaned steward can be revoked");
+        handle
+            .revoke_steward(&unindexed.steward_id.to_hex(), "cause".to_string(), vec![])
+            .await
+            .expect("INVARIANT revocation-safe: an unindexed steward can be revoked");
+        handle
+            .reinstate_steward(&orphan.steward_id.to_hex())
+            .await
+            .expect_err("INVARIANT authority-increasing-refused: no reinstate of an orphan");
+        handle.flush().await.unwrap();
+    }
+
+    assert_eq!(
+        steward_index_rows(dir.path()),
+        rows_before,
+        "INVARIANT record-only: no index row created, moved or rewritten"
+    );
+    let receipt = enforce(dir.path(), SystemTime::now())
+        .expect("INVARIANT write-side-agrees-with-startup-gate: the store restarts");
+    assert_eq!(receipt.verdict, Verdict::Clear);
+
+    let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
+    assert!(
+        !handle
+            .get_steward(&orphan.steward_id.to_hex())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_active(),
+        "the orphan's revocation is durable"
+    );
+}

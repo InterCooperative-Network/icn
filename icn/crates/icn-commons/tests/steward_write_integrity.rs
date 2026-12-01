@@ -31,7 +31,7 @@ use icn_commons::store::{
     CommonsStore, CommonsStoreBackend, InMemoryCommonsStore, STEWARD_BY_DID_PREFIX, STEWARD_PREFIX,
 };
 use icn_commons::CommonsInner;
-use icn_governance::{StewardId, StewardRecord};
+use icn_governance::{StewardId, StewardRecord, StewardStatus};
 use icn_identity::{CommonsHolderRecord, Did, POPLevel};
 
 /// A principal, spelled the way `Did::from_public_key` spells it (base58btc).
@@ -415,4 +415,195 @@ async fn distinct_principals_register_and_transition_independently() {
         s2,
         "a holder/steward DID split is preserved, not normalized"
     );
+}
+
+// ─── Revocation safety for state written before the guard (option 2) ────
+//
+// Stores written before the write-side guard can hold an *orphaned* primary (a
+// holder registered a second steward, re-pointing its row) or an *unindexed*
+// primary (a crash between the primary and index puts). The guard refuses to
+// re-index either; but refusing to suspend, slash or revoke them would block
+// removing authority from a possibly-compromised steward. An authority-reducing
+// transition on a filed record with unchanged identity is therefore written to
+// the primary only — no index row is created, moved or rewritten — and every
+// other write class keeps its refusal.
+
+/// File `steward` as its primary record only, as a pre-guard writer could
+/// have left it, without passing the write-side check.
+fn plant_primary(store: &Arc<dyn CommonsStoreBackend>, steward: &StewardRecord) {
+    let mut key = STEWARD_PREFIX.to_vec();
+    key.extend_from_slice(steward.steward_id.to_hex().as_bytes());
+    store
+        .put(&key, &serde_json::to_vec(steward).unwrap())
+        .unwrap();
+}
+
+/// Point `holder`'s index row at `steward_id`, bypassing the writer.
+fn plant_index_row(store: &Arc<dyn CommonsStoreBackend>, holder: &Did, steward_id: &StewardId) {
+    let mut key = STEWARD_BY_DID_PREFIX.to_vec();
+    key.extend_from_slice(holder.to_string().as_bytes());
+    store.put(&key, steward_id.to_hex().as_bytes()).unwrap();
+}
+
+/// A legacy orphan: `holder`'s row names `current`, while `orphan` — filed
+/// under the same holder — is reachable only by id.
+fn plant_orphan(
+    store: &Arc<dyn CommonsStoreBackend>,
+    holder: &Did,
+    orphan_seed: u8,
+    current_seed: u8,
+) -> (StewardRecord, StewardRecord) {
+    let orphan = record(&principal(orphan_seed), holder);
+    let current = record(&principal(current_seed), holder);
+    plant_primary(store, &orphan);
+    plant_primary(store, &current);
+    plant_index_row(store, holder, &current.steward_id);
+    (orphan, current)
+}
+
+fn stored(store: &Arc<dyn CommonsStoreBackend>, id: &StewardId) -> StewardRecord {
+    let mut key = STEWARD_PREFIX.to_vec();
+    key.extend_from_slice(id.to_hex().as_bytes());
+    serde_json::from_slice(&store.get(&key).unwrap().unwrap()).unwrap()
+}
+
+/// (a) INVARIANT (revocation is never blocked by index state): suspending,
+/// slashing and revoking an orphaned record succeed as record-only writes, and
+/// the holder's index row is byte-for-byte untouched.
+#[tokio::test]
+async fn authority_reducing_writes_on_an_orphaned_record_succeed_record_only() {
+    let store = backend();
+    let inner = CommonsInner::new(store.clone());
+    let holder = principal(30);
+    let (orphan, current) = plant_orphan(&store, &holder, 31, 32);
+    let index_before = index_rows(&store);
+    let id = orphan.steward_id.to_hex();
+
+    inner
+        .suspend_steward(&id, "review".to_string())
+        .await
+        .expect("INVARIANT revocation-safe: suspending an orphaned record must succeed");
+    assert_eq!(
+        index_rows(&store),
+        index_before,
+        "INVARIANT record-only: suspend must not touch the index"
+    );
+    inner
+        .slash_steward_bond(&id, 100)
+        .await
+        .expect("INVARIANT revocation-safe: slashing an orphaned record must succeed");
+    inner
+        .revoke_steward(&id, "cause".to_string(), vec![[7u8; 32]])
+        .await
+        .expect("INVARIANT revocation-safe: revoking an orphaned record must succeed");
+
+    assert_eq!(
+        index_rows(&store),
+        index_before,
+        "INVARIANT record-only: the holder's row still names the current steward, unrepaired"
+    );
+    let after = stored(&store, &orphan.steward_id);
+    assert!(matches!(after.status, StewardStatus::Revoked { .. }));
+    assert_eq!(after.bond_amount, orphan.bond_amount - 100);
+    assert_eq!(
+        stored(&store, &current.steward_id).status,
+        StewardStatus::Active,
+        "the current steward is untouched"
+    );
+}
+
+/// (b) INVARIANT (revocation is never blocked by index state; no silent
+/// re-index): revoking an unindexed record succeeds and creates no index row.
+#[tokio::test]
+async fn revoking_an_unindexed_record_succeeds_without_creating_an_index_row() {
+    let store = backend();
+    let inner = CommonsInner::new(store.clone());
+    let unindexed = record(&principal(33), &principal(34));
+    plant_primary(&store, &unindexed);
+
+    inner
+        .revoke_steward(&unindexed.steward_id.to_hex(), "cause".to_string(), vec![])
+        .await
+        .expect("INVARIANT revocation-safe: revoking an unindexed record must succeed");
+
+    assert!(
+        index_rows(&store).is_empty(),
+        "INVARIANT no-silent-repair: revocation must not create the missing index row"
+    );
+    assert!(matches!(
+        stored(&store, &unindexed.steward_id).status,
+        StewardStatus::Revoked { .. }
+    ));
+}
+
+/// (c) INVARIANT (only authority-reducing writes bypass the index check):
+/// reinstating, extending, bonding or crediting an orphaned record still
+/// refuses, and writes nothing.
+#[tokio::test]
+async fn authority_restoring_writes_on_an_orphaned_record_are_still_refused() {
+    let store = backend();
+    let inner = CommonsInner::new(store.clone());
+    let holder = principal(35);
+    let (mut orphan, _current) = plant_orphan(&store, &holder, 36, 37);
+    orphan.suspend("legacy".to_string());
+    plant_primary(&store, &orphan);
+    let id = orphan.steward_id.to_hex();
+    let index_before = index_rows(&store);
+    let primaries_before = primary_rows(&store);
+
+    inner
+        .reinstate_steward(&id)
+        .await
+        .expect_err("INVARIANT authority-increasing-refused: reinstate of an orphan must refuse");
+    inner
+        .extend_steward_term(&id, orphan.term_end + 86_400)
+        .await
+        .expect_err("INVARIANT authority-increasing-refused: term extension must refuse");
+    inner
+        .add_steward_bond(&id, 10)
+        .await
+        .expect_err("INVARIANT authority-increasing-refused: bond increase must refuse");
+    inner
+        .record_steward_dispute_won(&id)
+        .await
+        .expect_err("INVARIANT authority-increasing-refused: a non-reducing update must refuse");
+
+    assert_eq!(index_rows(&store), index_before, "nothing re-indexed");
+    assert_eq!(primary_rows(&store), primaries_before, "nothing rewritten");
+}
+
+/// (d) INVARIANT (identity fields are immutable): an authority-reducing write
+/// that also changes an identity field, or any other field, is refused.
+#[test]
+fn an_authority_reducing_write_that_changes_identity_is_refused() {
+    let store = backend();
+    let holder = principal(38);
+    let (orphan, _current) = plant_orphan(&store, &holder, 39, 40);
+    let stewards = CommonsStore::new(store.clone());
+    let index_before = index_rows(&store);
+    let primaries_before = primary_rows(&store);
+
+    let mut moved = orphan.clone();
+    moved.revoke("cause".to_string(), vec![]);
+    moved.holder_did = principal(41);
+    stewards
+        .put_steward(&moved)
+        .expect_err("INVARIANT identity-fields-immutable: holder change must refuse");
+
+    let mut respelled = orphan.clone();
+    respelled.revoke("cause".to_string(), vec![]);
+    respelled.steward_did = alternate_spelling(&orphan.steward_did);
+    stewards
+        .put_steward(&respelled)
+        .expect_err("INVARIANT identity-fields-immutable: steward DID re-spelling must refuse");
+
+    let mut smuggled = orphan.clone();
+    smuggled.revoke("cause".to_string(), vec![]);
+    smuggled.term_end += 86_400;
+    stewards.put_steward(&smuggled).expect_err(
+        "INVARIANT record-only-is-reduction-only: a reduction carrying another change must refuse",
+    );
+
+    assert_eq!(index_rows(&store), index_before, "nothing re-indexed");
+    assert_eq!(primary_rows(&store), primaries_before, "nothing rewritten");
 }
