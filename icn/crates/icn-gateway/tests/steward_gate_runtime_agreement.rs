@@ -1,0 +1,161 @@
+//! The N2-A startup gate accepts the `commons/stewards/by_did/` state that the
+//! live steward-registration path writes, and still refuses the alias state.
+//!
+//! Observed at runtime: after one steward was registered through
+//! `CommonsHandle::register_steward` — the seam `POST /v1/steward` and governed
+//! steward appointment both reach — `icnd` refused to restart with
+//! `UNCOVERED … shape commons/stewards/by_did/<did>`. Any node holding a
+//! steward record could not start.
+//!
+//! Both halves run against one real `commons.sled` at the data-directory level,
+//! where `icn_core::supervisor::lifecycle` and `icn_gateway::server` open it, so
+//! the gate reads exactly the bytes Commons wrote.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use icn_commons::store::{CommonsStoreBackend, SledCommonsStore, STEWARD_BY_DID_PREFIX};
+use icn_commons::CommonsHandle;
+use icn_governance::{Charter, DisputePolicy, GovernanceConfig, MembershipPolicy, OrgType};
+use icn_identity::{Did, POPLevel};
+use icn_store::n2a_startup_gate::{enforce, GateRefusal, Verdict};
+
+fn principal_bytes(seed: u8) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+        .verifying_key()
+        .to_bytes()
+}
+
+/// One principal, spelled base58btc — what `Did::from_public_key` produces.
+fn spelling_a(seed: u8) -> Did {
+    Did::from_public_key(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key())
+}
+
+/// The same principal, spelled base16-lower. A different string, one identity.
+fn spelling_b(seed: u8) -> Did {
+    format!("did:icn:f{}", hex::encode(principal_bytes(seed)))
+        .parse()
+        .unwrap()
+}
+
+fn commons_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("commons.sled")
+}
+
+fn steward_index_rows(data_dir: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let store = SledCommonsStore::open(commons_path(data_dir)).unwrap();
+    let rows = store.scan(STEWARD_BY_DID_PREFIX).unwrap();
+    drop(store);
+    rows
+}
+
+fn blocker_lines(
+    refusal: Result<icn_store::n2a_startup_gate::GateReceipt, GateRefusal>,
+) -> Vec<String> {
+    match refusal {
+        Err(GateRefusal::Blocked { receipt, .. }) => receipt
+            .stores
+            .iter()
+            .flat_map(|s| s.blocking.iter().map(|b| b.describe()))
+            .collect(),
+        other => panic!("expected the start to be blocked, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_steward_registered_through_the_live_seam_is_a_store_the_gate_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let member = spelling_a(70);
+    let voucher = spelling_a(71);
+    let domain = "coop:steward-gate".to_string();
+
+    // --- Runtime: the real registration path, end to end. -------------------
+    {
+        let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
+        handle
+            .store_charter(Charter::new(
+                OrgType::Cooperative,
+                domain.clone(),
+                "Steward gate coop".to_string(),
+                GovernanceConfig::cooperative_default(),
+                MembershipPolicy::default(),
+                DisputePolicy::default(),
+            ))
+            .await
+            .unwrap();
+        let anchor = handle
+            .create_anchor_from_enrollment(&member, Some(&voucher))
+            .await
+            .unwrap();
+        assert_eq!(anchor.pop_level(), Some(POPLevel::Strong));
+        let holder = handle
+            .create_holder_from_anchor(&hex::encode(anchor.id()), &member)
+            .await
+            .unwrap();
+        assert_eq!(holder.personhood_level, POPLevel::Strong);
+
+        let steward = handle
+            .register_steward(
+                &member,
+                &member,
+                365,
+                1000,
+                "governance-proposal-steward-gate".to_string(),
+                Some(domain.clone()),
+                vec!["enrollment".to_string()],
+            )
+            .await
+            .expect("a Strong, active holder registers as steward");
+        assert!(steward.is_active());
+        handle.flush().await.unwrap();
+    }
+
+    let rows = steward_index_rows(dir.path());
+    assert_eq!(rows.len(), 1, "registration wrote exactly one index row");
+    let mut expected_key = STEWARD_BY_DID_PREFIX.to_vec();
+    expected_key.extend_from_slice(member.to_string().as_bytes());
+    assert_eq!(
+        rows[0].0, expected_key,
+        "the index key is the prefix plus the holder spelling and nothing else"
+    );
+
+    // --- Gate: the state the live seam produced is one a restart accepts. ---
+    let receipt = enforce(dir.path(), SystemTime::now())
+        .expect("a store the steward-registration seam wrote is a store the gate opens");
+    assert_eq!(receipt.verdict, Verdict::Clear);
+
+    // And the gate changed nothing: the steward is still found by its holder.
+    {
+        let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
+        assert!(
+            handle.get_steward_by_did(&member).await.unwrap().is_some(),
+            "the steward survives the gate and the restart"
+        );
+    }
+
+    // --- The alias state, planted below the seam. --------------------------
+    // A second index row for the same principal under another spelling,
+    // naming a second steward id. No domain rule chooses a survivor.
+    {
+        let store = SledCommonsStore::open(commons_path(dir.path())).unwrap();
+        let mut key = STEWARD_BY_DID_PREFIX.to_vec();
+        key.extend_from_slice(spelling_b(70).to_string().as_bytes());
+        store.put(&key, hex::encode([9u8; 32]).as_bytes()).unwrap();
+        store.flush().unwrap();
+    }
+
+    let blockers = blocker_lines(enforce(dir.path(), SystemTime::now()));
+    assert!(
+        blockers
+            .iter()
+            .any(|b| b.contains("icn-commons/steward_by_did") && b.contains("FAIL-CLOSED")),
+        "{blockers:?}"
+    );
+    assert_eq!(
+        steward_index_rows(dir.path()).len(),
+        2,
+        "the refusal repaired nothing — no survivor is chosen"
+    );
+}
