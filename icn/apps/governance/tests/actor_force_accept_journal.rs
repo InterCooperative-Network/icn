@@ -40,7 +40,10 @@ use icn_governance_actor::{
 };
 use icn_identity::IdentityBundle;
 use icn_kernel_api::events::{EventEmitter, SystemEvent};
-use icn_store::{ContentHash, ReplicaMetadata, SledStore, Store};
+use icn_store::{
+    CompareAndPut, CompareAndWrite, ContentHash, Expectation, Mutation, ReplicaMetadata, SledStore,
+    Store,
+};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -114,6 +117,15 @@ impl Store for PrefixFailStore {
     fn flush(&self) -> anyhow::Result<()> {
         self.inner.flush().map(|_| ())
     }
+}
+
+fn same_grant_definition(
+    stored: &icn_governance::AuthorityGrant,
+    proposed: &icn_governance::AuthorityGrant,
+) -> bool {
+    let mut definition = stored.clone();
+    definition.revoked_at = proposed.revoked_at;
+    definition == *proposed
 }
 
 /// In-memory receipt store that keeps every authority artifact a force-accept
@@ -240,18 +252,38 @@ impl GovernanceReceiptBackend for AuthorityBackend {
         if self.fail_mandate_write.load(Ordering::SeqCst) {
             return Err("injected mandate write failure".to_string());
         }
-        self.mandate_writes.fetch_add(1, Ordering::SeqCst);
-        self.mandates.lock().unwrap().push(mandate.clone());
-        for g in grants {
-            self.put_authority_grant(g)?;
+        let mut held_grants = self.grants.lock().unwrap();
+        let mut held_mandates = self.mandates.lock().unwrap();
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(stored) = held_grants.get(&grant.id) {
+                if !same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
         }
+        for grant in grants {
+            held_grants
+                .entry(grant.id.clone())
+                .or_insert_with(|| grant.clone());
+        }
+        self.mandate_writes.fetch_add(1, Ordering::SeqCst);
+        held_mandates.push(mandate.clone());
         Ok(())
     }
     fn put_authority_grant(&self, grant: &icn_governance::AuthorityGrant) -> Result<(), String> {
-        self.grants
-            .lock()
-            .unwrap()
-            .insert(grant.id.clone(), grant.clone());
+        let mut held_grants = self.grants.lock().unwrap();
+        if let Some(stored) = held_grants.get(&grant.id) {
+            if !same_grant_definition(stored, grant) {
+                return Err(format!("grant_definition_conflict: {}", grant.id));
+            }
+        } else {
+            held_grants.insert(grant.id.clone(), grant.clone());
+        }
         Ok(())
     }
     fn get_authority_grant(
@@ -1181,6 +1213,13 @@ impl SledAuthorityBackend {
             .put(key.as_bytes(), &serde_json::to_vec(value).unwrap())
             .map_err(|e| e.to_string())
     }
+    fn grant_key(id: &icn_governance::AuthorityGrantId) -> Result<Vec<u8>, String> {
+        Ok(format!(
+            "grant:{}",
+            serde_json::to_string(id).map_err(|e| e.to_string())?
+        )
+        .into_bytes())
+    }
 }
 
 impl GovernanceReceiptBackend for SledAuthorityBackend {
@@ -1251,16 +1290,96 @@ impl GovernanceReceiptBackend for SledAuthorityBackend {
         mandate: &icn_governance::Mandate,
         grants: &[icn_governance::AuthorityGrant],
     ) -> Result<(), String> {
-        for g in grants {
-            self.put_authority_grant(g)?;
+        if grants.is_empty() {
+            return self.put_mandate(mandate);
         }
-        self.put_mandate(mandate)
+        let mut unique = Vec::new();
+        for grant in grants {
+            if let Some(prior) = unique
+                .iter()
+                .copied()
+                .find(|g: &&icn_governance::AuthorityGrant| g.id == grant.id)
+            {
+                if prior != grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            } else {
+                unique.push(grant);
+            }
+        }
+        let mandate_key = format!("mandate:{}", mandate.id).into_bytes();
+        let mandate_bytes = serde_json::to_vec(mandate).map_err(|e| e.to_string())?;
+
+        for _ in 0..128 {
+            let mut keys = Vec::with_capacity(unique.len());
+            let mut observed = Vec::with_capacity(unique.len());
+            let mut write_keys = vec![mandate_key.clone()];
+            let mut write_values = vec![mandate_bytes.clone()];
+            for grant in &unique {
+                let key = Self::grant_key(&grant.id)?;
+                let current = self.store.get(&key).map_err(|e| e.to_string())?;
+                if let Some(bytes) = &current {
+                    let stored: icn_governance::AuthorityGrant =
+                        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                    if !same_grant_definition(&stored, grant) {
+                        return Err(format!("grant_definition_conflict: {}", grant.id));
+                    }
+                } else {
+                    write_keys.push(key.clone());
+                    write_values.push(serde_json::to_vec(grant).map_err(|e| e.to_string())?);
+                }
+                keys.push(key);
+                observed.push(current);
+            }
+            let expectations: Vec<_> = keys
+                .iter()
+                .zip(&observed)
+                .map(|(key, current)| Expectation {
+                    key: key.as_slice(),
+                    value: current.as_deref(),
+                })
+                .collect();
+            let writes: Vec<_> = write_keys
+                .iter()
+                .zip(&write_values)
+                .map(|(key, value)| Mutation {
+                    key: key.as_slice(),
+                    value: Some(value.as_slice()),
+                })
+                .collect();
+            match self
+                .store
+                .compare_and_write(&expectations, &writes)
+                .map_err(|e| e.to_string())?
+            {
+                CompareAndWrite::Applied => return Ok(()),
+                CompareAndWrite::Conflict { .. } => continue,
+            }
+        }
+        Err("grant batch contention exceeded retry bound".into())
     }
     fn put_authority_grant(&self, grant: &icn_governance::AuthorityGrant) -> Result<(), String> {
-        self.put_json(
-            format!("grant:{}", serde_json::to_string(&grant.id).unwrap()),
-            grant,
-        )
+        let key = Self::grant_key(&grant.id)?;
+        let value = serde_json::to_vec(grant).map_err(|e| e.to_string())?;
+        for _ in 0..128 {
+            if let Some(bytes) = self.store.get(&key).map_err(|e| e.to_string())? {
+                let stored: icn_governance::AuthorityGrant =
+                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                if !same_grant_definition(&stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+                return Ok(());
+            }
+            match self
+                .store
+                .compare_and_put(&key, None, &value)
+                .map_err(|e| e.to_string())?
+            {
+                CompareAndPut::Applied => return Ok(()),
+                CompareAndPut::Conflict { .. } => continue,
+            }
+        }
+        Err("grant write contention exceeded retry bound".into())
     }
     fn get_authority_grant(
         &self,

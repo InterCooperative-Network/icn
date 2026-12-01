@@ -9477,6 +9477,15 @@ mod tests {
     }
 
     impl InMemoryReceiptBackend {
+        fn same_grant_definition(
+            stored: &icn_governance::AuthorityGrant,
+            proposed: &icn_governance::AuthorityGrant,
+        ) -> bool {
+            let mut definition = stored.clone();
+            definition.revoked_at = proposed.revoked_at;
+            definition == *proposed
+        }
+
         fn new() -> Self {
             Self {
                 governance: std::sync::Mutex::new(vec![]),
@@ -9623,11 +9632,45 @@ mod tests {
             items.sort_by_key(|m| m.issued_at);
             Ok(items)
         }
+        fn put_mandate_with_grants(
+            &self,
+            mandate: &icn_governance::Mandate,
+            grants: &[icn_governance::AuthorityGrant],
+        ) -> Result<(), String> {
+            let mut held_grants = self.authority_grants.lock().unwrap();
+            let mut held_mandates = self.mandates.lock().unwrap();
+            for (index, grant) in grants.iter().enumerate() {
+                if let Some(stored) = held_grants.iter().find(|g| g.id == grant.id) {
+                    if !Self::same_grant_definition(stored, grant) {
+                        return Err(format!("grant_definition_conflict: {}", grant.id));
+                    }
+                }
+                if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                    if prior != grant {
+                        return Err(format!("grant_definition_conflict: {}", grant.id));
+                    }
+                }
+            }
+            for grant in grants {
+                if !held_grants.iter().any(|g| g.id == grant.id) {
+                    held_grants.push(grant.clone());
+                }
+            }
+            held_mandates.push(mandate.clone());
+            Ok(())
+        }
         fn put_authority_grant(
             &self,
             grant: &icn_governance::AuthorityGrant,
         ) -> Result<(), String> {
-            self.authority_grants.lock().unwrap().push(grant.clone());
+            let mut held_grants = self.authority_grants.lock().unwrap();
+            if let Some(stored) = held_grants.iter().find(|g| g.id == grant.id) {
+                if !Self::same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            } else {
+                held_grants.push(grant.clone());
+            }
             Ok(())
         }
         fn get_authority_grant(
