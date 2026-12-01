@@ -340,8 +340,13 @@ fn steward_status_reduces(from: &StewardStatus, to: &StewardStatus) -> bool {
 /// - identity fields (`steward_id`, `steward_did`, `holder_did`) byte-identical;
 /// - status unchanged or moved by [`steward_status_reduces`];
 /// - bond unchanged or lower (`slash_steward_bond[_for_decision]`);
-/// - `applied_sanctions` a superset of the filed set (a slash's replay marker);
-/// - at least one actual reduction: a reducing status move or a lower bond;
+/// - `applied_sanctions` a superset of the filed set, with AT MOST ONE new
+///   marker, and only as part of a sanction: the status unchanged and either
+///   the bond lowered or the bond already zero (a valid sanction whose bond is
+///   exhausted still records its marker). A write may not pre-add markers,
+///   which would turn a later legitimate sanction into a replay no-op;
+/// - at least one actual reduction: a reducing status move, a lower bond, or
+///   a single sanction marker recorded at zero bond;
 /// - every other field — term, jurisdiction, specializations, contact,
 ///   reputation, attestation and dispute counters, approval, timestamps of
 ///   creation — unchanged. `updated_at` may move.
@@ -370,7 +375,16 @@ fn steward_write_reduces_authority(
     {
         return Ok(false);
     }
-    if !status_reduced && incoming.bond_amount == existing.bond_amount {
+    let added_markers = incoming.applied_sanctions.len() - existing.applied_sanctions.len();
+    let bond_lowered = incoming.bond_amount < existing.bond_amount;
+    let zero_bond_sanction = existing.bond_amount == 0 && incoming.bond_amount == 0;
+    if added_markers > 1
+        || (added_markers == 1
+            && (existing.status != incoming.status || !(bond_lowered || zero_bond_sanction)))
+    {
+        return Ok(false);
+    }
+    if !status_reduced && !bond_lowered && added_markers == 0 {
         return Ok(false);
     }
 
