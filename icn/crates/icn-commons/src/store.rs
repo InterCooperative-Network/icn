@@ -20,7 +20,7 @@
 //! ```
 
 use anyhow::{Context, Result};
-use icn_governance::{Amendment, Appeal, Charter, StewardId, StewardRecord};
+use icn_governance::{Amendment, Appeal, Charter, StewardId, StewardRecord, StewardStatus};
 use icn_identity::{
     identifier_bytes_of_spelling, CommonsHolderRecord, Did, PersonhoodAnchor, RevocationRecord,
 };
@@ -296,6 +296,92 @@ pub enum StewardPrincipalClassification {
     ProvenAbsent,
     /// The namespace cannot be read as evidence about this principal.
     Unreadable(StewardIndexDefect),
+}
+
+/// How [`CommonsStore::put_steward`] may write a record that passed its check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StewardWriteMode {
+    /// Primary record and its steward-by-holder-DID row.
+    Full,
+    /// Primary record only: an authority-reducing transition on a pre-guard
+    /// orphaned or unindexed record. The index is left exactly as found.
+    RecordOnly,
+}
+
+/// Whether moving a steward from status `from` to `to` strictly reduces the
+/// authority it holds.
+///
+/// `Active` is the only status that can act (`can_attest`). `Suspended` is
+/// reversible (`reinstate`), `Retired` and `Revoked` are terminal, and
+/// `Revoked` additionally records cause. The allowed moves are therefore
+/// exactly the lifecycle callers that remove authority — `suspend_steward`,
+/// `retire_steward`, `revoke_steward` — applied in the reducing direction:
+///
+/// - `Active → Suspended | Retired | Revoked`
+/// - `Suspended → Retired | Revoked`
+/// - `Retired → Revoked`
+///
+/// Everything else — `reinstate` (`Suspended → Active`), re-suspending with a
+/// new reason, rewriting a revocation — is not a reduction.
+fn steward_status_reduces(from: &StewardStatus, to: &StewardStatus) -> bool {
+    use StewardStatus::{Active, Retired, Revoked, Suspended};
+    matches!(
+        (from, to),
+        (Active, Suspended { .. } | Retired | Revoked { .. })
+            | (Suspended { .. }, Retired | Revoked { .. })
+            | (Retired, Revoked { .. })
+    )
+}
+
+/// Whether `incoming` differs from the `existing` filed record only by
+/// removing authority.
+///
+/// Required, all of:
+/// - identity fields (`steward_id`, `steward_did`, `holder_did`) byte-identical;
+/// - status unchanged or moved by [`steward_status_reduces`];
+/// - bond unchanged or lower (`slash_steward_bond[_for_decision]`);
+/// - `applied_sanctions` a superset of the filed set (a slash's replay marker);
+/// - at least one actual reduction: a reducing status move or a lower bond;
+/// - every other field — term, jurisdiction, specializations, contact,
+///   reputation, attestation and dispute counters, approval, timestamps of
+///   creation — unchanged. `updated_at` may move.
+///
+/// The last rule is checked by normalizing the four permitted fields and
+/// comparing the serialized records, so a field added to `StewardRecord`
+/// later is held equal by default (fail-closed) rather than silently allowed.
+fn steward_write_reduces_authority(
+    existing: &StewardRecord,
+    incoming: &StewardRecord,
+) -> Result<bool> {
+    if existing.steward_id != incoming.steward_id
+        || existing.steward_did.as_str() != incoming.steward_did.as_str()
+        || existing.holder_did.as_str() != incoming.holder_did.as_str()
+    {
+        return Ok(false);
+    }
+    let status_reduced = steward_status_reduces(&existing.status, &incoming.status);
+    if !status_reduced && existing.status != incoming.status {
+        return Ok(false);
+    }
+    if incoming.bond_amount > existing.bond_amount
+        || !existing
+            .applied_sanctions
+            .is_subset(&incoming.applied_sanctions)
+    {
+        return Ok(false);
+    }
+    if !status_reduced && incoming.bond_amount == existing.bond_amount {
+        return Ok(false);
+    }
+
+    let mut normalized = incoming.clone();
+    normalized.status = existing.status.clone();
+    normalized.bond_amount = existing.bond_amount;
+    normalized.applied_sanctions = existing.applied_sanctions.clone();
+    normalized.updated_at = existing.updated_at;
+    let a = serde_json::to_vec(&normalized).context("Serialization failed")?;
+    let b = serde_json::to_vec(existing).context("Serialization failed")?;
+    Ok(a == b)
 }
 
 // ============================================================================
@@ -1386,9 +1472,16 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
     ///    record that is not yet filed — an existing primary with no index row
     ///    is refused rather than silently re-indexed.
     ///
+    /// One exception, so that index state written before this guard can never
+    /// block removing authority: an *orphaned* primary (its holder's row names
+    /// another steward) or an *unindexed* one (no row) may still take an
+    /// authority-reducing transition — see [`steward_write_reduces_authority`]
+    /// — as a [`StewardWriteMode::RecordOnly`] write that creates, moves or
+    /// rewrites no index row. Every other write to such a record refuses.
+    ///
     /// Refusal is the whole remedy: nothing is adopted, re-keyed, merged,
     /// repaired or removed. Diagnostics carry reason classes, never DIDs.
-    fn check_steward_write(&self, steward: &StewardRecord) -> Result<()> {
+    fn check_steward_write(&self, steward: &StewardRecord) -> Result<StewardWriteMode> {
         if steward.steward_id != StewardId::from_did(&steward.steward_did) {
             return Self::refuse_steward_write("steward_record_identity_mismatch");
         }
@@ -1404,6 +1497,9 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         match self.classify_steward_principal(&steward.holder_did)? {
             StewardPrincipalClassification::Held(held) => {
                 if held.steward_id != steward.steward_id {
+                    if Self::reduction_of(filed.as_ref(), steward)? {
+                        return Ok(Self::record_only("steward_principal_held_by_other_steward"));
+                    }
                     return Self::refuse_steward_write("steward_principal_held_by_other_steward");
                 }
             }
@@ -1415,14 +1511,37 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
             }
             StewardPrincipalClassification::ProvenAbsent => {
                 if filed.is_some() {
+                    if Self::reduction_of(filed.as_ref(), steward)? {
+                        return Ok(Self::record_only("steward_primary_unindexed"));
+                    }
                     return Self::refuse_steward_write("steward_primary_unindexed");
                 }
             }
         }
-        Ok(())
+        Ok(StewardWriteMode::Full)
     }
 
-    fn refuse_steward_write(reason: &'static str) -> Result<()> {
+    /// Whether `incoming` is an authority-reducing transition of the record
+    /// already `filed` under its id. No filed record ⇒ no (a registration).
+    fn reduction_of(filed: Option<&StewardRecord>, incoming: &StewardRecord) -> Result<bool> {
+        match filed {
+            Some(existing) => steward_write_reduces_authority(existing, incoming),
+            None => Ok(false),
+        }
+    }
+
+    fn record_only(index_state: &'static str) -> StewardWriteMode {
+        warn!(
+            target: "commons_audit",
+            action = "steward_write_record_only",
+            index_state = index_state,
+            "Writing an authority-reducing steward transition to the primary record \
+             only; the steward-by-holder-DID index is left exactly as found"
+        );
+        StewardWriteMode::RecordOnly
+    }
+
+    fn refuse_steward_write<T>(reason: &'static str) -> Result<T> {
         warn!(
             target: "commons_audit",
             action = "steward_write_refused",
@@ -1440,7 +1559,7 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
     /// `check_steward_write` first, so the index this writes is one the
     /// N2-A startup gate opens.
     pub fn put_steward(&self, steward: &StewardRecord) -> Result<()> {
-        self.check_steward_write(steward)?;
+        let mode = self.check_steward_write(steward)?;
 
         let id = steward.id().to_hex();
         let did = steward.holder_did.to_string();
@@ -1450,9 +1569,12 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         let value = Self::serialize(steward)?;
         self.store.put(&key, &value)?;
 
-        // Update DID index
-        let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &did);
-        self.store.put(&did_key, id.as_bytes())?;
+        // Update DID index — never for a record-only write, which must not
+        // create, move or rewrite a row the guard refused to vouch for.
+        if mode == StewardWriteMode::Full {
+            let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &did);
+            self.store.put(&did_key, id.as_bytes())?;
+        }
 
         // Update cache
         self.steward_cache
