@@ -159,3 +159,134 @@ async fn a_steward_registered_through_the_live_seam_is_a_store_the_gate_opens() 
         "the refusal repaired nothing — no survivor is chosen"
     );
 }
+
+/// Register a Strong, active holder for `member` through the live enrollment
+/// path, vouched by `voucher`.
+async fn enroll_strong_holder(handle: &CommonsHandle, member: &Did, voucher: &Did) {
+    let anchor = handle
+        .create_anchor_from_enrollment(member, Some(voucher))
+        .await
+        .unwrap();
+    assert_eq!(anchor.pop_level(), Some(POPLevel::Strong));
+    handle
+        .create_holder_from_anchor(&hex::encode(anchor.id()), member)
+        .await
+        .unwrap();
+}
+
+/// Write-side integrity: legitimate stewards — including a holder whose
+/// steward DID differs from its holder DID — register and transition, the
+/// writes that would split or re-point the index are refused *at write time*,
+/// and the store those seams leave behind is one the N2-A gate still opens.
+///
+/// Before the write-side guard both refused writes succeeded: the second
+/// registration silently re-pointed the holder's row (orphaning the first
+/// steward), and the alias write produced a store the next start refused.
+#[tokio::test]
+async fn refused_steward_writes_leave_a_store_the_gate_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let m1 = spelling_a(72);
+    let m2 = spelling_a(74);
+    let m2_operational = spelling_a(76);
+
+    let (id1, id2) = {
+        let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
+        enroll_strong_holder(&handle, &m1, &spelling_a(73)).await;
+        enroll_strong_holder(&handle, &m2, &spelling_a(75)).await;
+
+        let s1 = handle
+            .register_steward(&m1, &m1, 365, 1000, "p-1".to_string(), None, vec![])
+            .await
+            .expect("INVARIANT distinct-principals-independent: m1 registers");
+        let s2 = handle
+            .register_steward(
+                &m2,
+                &m2_operational,
+                365,
+                1000,
+                "p-2".to_string(),
+                None,
+                vec![],
+            )
+            .await
+            .expect("INVARIANT distinct-principals-independent: m2 registers a split steward DID");
+        let (id1, id2) = (s1.steward_id.to_hex(), s2.steward_id.to_hex());
+
+        handle
+            .suspend_steward(&id1, "review".to_string())
+            .await
+            .unwrap();
+        handle.reinstate_steward(&id1).await.unwrap();
+        handle.record_steward_attestation(&id2).await.unwrap();
+
+        // Defect 2: a second steward for a holder that already is one.
+        handle
+            .register_steward(
+                &m1,
+                &spelling_a(77),
+                365,
+                1000,
+                "p-3".to_string(),
+                None,
+                vec![],
+            )
+            .await
+            .expect_err(
+                "INVARIANT registration-lookup-by-holder: m1 is already a steward under its \
+                 holder principal",
+            );
+
+        // Defect 1: an alias spelling of m1 at the writer seam.
+        let alias = spelling_b(72);
+        let mut forged = s1.clone();
+        forged.steward_did = alias.clone();
+        forged.holder_did = alias.clone();
+        forged.steward_id = icn_governance::StewardId::from_did(&alias);
+        handle.store_steward(forged).await.expect_err(
+            "INVARIANT one-principal-one-steward-row: an alias spelling is refused at write time",
+        );
+        handle.flush().await.unwrap();
+        (id1, id2)
+    };
+
+    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = steward_index_rows(dir.path());
+    rows.sort();
+    let row = |did: &Did, id: &str| {
+        let mut key = STEWARD_BY_DID_PREFIX.to_vec();
+        key.extend_from_slice(did.to_string().as_bytes());
+        (key, id.as_bytes().to_vec())
+    };
+    let mut expected = vec![row(&m1, &id1), row(&m2, &id2)];
+    expected.sort();
+    assert_eq!(
+        rows, expected,
+        "INVARIANT refusal-writes-nothing: one row per principal, each naming its own steward"
+    );
+
+    let receipt = enforce(dir.path(), SystemTime::now())
+        .expect("INVARIANT write-side-agrees-with-startup-gate: the store restarts");
+    assert_eq!(receipt.verdict, Verdict::Clear);
+
+    let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
+    assert_eq!(
+        handle
+            .get_steward_by_did(&m1)
+            .await
+            .unwrap()
+            .unwrap()
+            .steward_id
+            .to_hex(),
+        id1,
+        "m1's steward survives the restart, not orphaned"
+    );
+    assert_eq!(
+        handle
+            .get_steward_by_did(&m2)
+            .await
+            .unwrap()
+            .unwrap()
+            .steward_did,
+        m2_operational,
+        "the holder/steward DID split is preserved across restart"
+    );
+}
