@@ -607,3 +607,129 @@ fn an_authority_reducing_write_that_changes_identity_is_refused() {
     assert_eq!(index_rows(&store), index_before, "nothing re-indexed");
     assert_eq!(primary_rows(&store), primaries_before, "nothing rewritten");
 }
+
+/// (e) INVARIANT (sanction markers): the record-only exception admits at most
+/// one new sanction marker, only with the sanction's bond reduction, and never
+/// together with a status move. Pre-adding markers would turn a later
+/// legitimate sanction into a replay no-op.
+#[test]
+fn sanction_markers_are_admitted_one_per_sanction_with_its_bond_reduction() {
+    let store = backend();
+    let holder = principal(42);
+    let (orphan, _current) = plant_orphan(&store, &holder, 43, 44);
+    let stewards = CommonsStore::new(store.clone());
+    let primaries_before = primary_rows(&store);
+
+    let mut two = orphan.clone();
+    two.bond_amount -= 10;
+    two.applied_sanctions.insert("decision-a".to_string());
+    two.applied_sanctions.insert("decision-b".to_string());
+    stewards
+        .put_steward(&two)
+        .expect_err("INVARIANT one-marker-per-sanction: two new markers in one write must refuse");
+
+    let mut with_status = orphan.clone();
+    with_status.suspend("review".to_string());
+    with_status
+        .applied_sanctions
+        .insert("decision-a".to_string());
+    stewards.put_steward(&with_status).expect_err(
+        "INVARIANT marker-only-with-sanction: a marker riding on a status move must refuse",
+    );
+
+    let mut no_bond_change = orphan.clone();
+    no_bond_change
+        .applied_sanctions
+        .insert("decision-a".to_string());
+    stewards.put_steward(&no_bond_change).expect_err(
+        "INVARIANT marker-only-with-sanction: a marker without the bond reduction must refuse",
+    );
+    assert_eq!(primary_rows(&store), primaries_before, "nothing written");
+
+    let mut slash = orphan.clone();
+    slash.slash_bond_for_decision(25, "decision-a");
+    stewards
+        .put_steward(&slash)
+        .expect("CONTROL: a sanction's single marker with its bond reduction is admitted");
+    let after = stored(&store, &orphan.steward_id);
+    assert_eq!(after.bond_amount, orphan.bond_amount - 25);
+    assert!(after.applied_sanctions.contains("decision-a"));
+    assert_eq!(
+        after.status, orphan.status,
+        "status untouched by the sanction"
+    );
+}
+
+/// (f) INVARIANT (zero-bond sanction keeps its evidence): a legitimate
+/// sanction on an orphaned record whose bond is already zero records its
+/// marker (and nothing else); a replay is a no-op; a second marker in the
+/// same write still refuses.
+#[tokio::test]
+async fn a_zero_bond_sanction_on_an_orphan_records_its_marker() {
+    let store = backend();
+    let inner = CommonsInner::new(store.clone());
+    let holder = principal(45);
+    let (mut orphan, _current) = plant_orphan(&store, &holder, 46, 47);
+    orphan.bond_amount = 0;
+    plant_primary(&store, &orphan);
+    let id = orphan.steward_id.to_hex();
+    let index_before = index_rows(&store);
+
+    let mut two = orphan.clone();
+    two.applied_sanctions.insert("decision-z1".to_string());
+    two.applied_sanctions.insert("decision-z2".to_string());
+    CommonsStore::new(store.clone())
+        .put_steward(&two)
+        .expect_err("INVARIANT one-marker-per-sanction at zero bond");
+
+    let remaining = inner
+        .slash_steward_bond_for_decision(&id, 100, "decision-z1")
+        .await
+        .expect("INVARIANT zero-bond-sanction: the sanction is recorded, not refused");
+    assert_eq!(remaining, 0);
+    let after = stored(&store, &orphan.steward_id);
+    assert!(
+        after.applied_sanctions.contains("decision-z1"),
+        "marker recorded"
+    );
+    assert_eq!(after.applied_sanctions.len(), 1);
+    assert_eq!(after.bond_amount, 0);
+    assert_eq!(after.status, orphan.status);
+
+    inner
+        .slash_steward_bond_for_decision(&id, 100, "decision-z1")
+        .await
+        .expect("replay is an idempotent no-op");
+    assert_eq!(
+        serde_json::to_vec(&stored(&store, &orphan.steward_id)).unwrap(),
+        serde_json::to_vec(&after).unwrap(),
+        "replay wrote nothing"
+    );
+    assert_eq!(index_rows(&store), index_before, "record-only");
+}
+
+/// (g) INVARIANT (terminal state): once Revoked, an orphaned record admits no
+/// further status rewrite (Revoked→Revoked is not a reduction) and no
+/// reactivation.
+#[test]
+fn a_revoked_orphan_admits_no_further_status_rewrite() {
+    let store = backend();
+    let holder = principal(48);
+    let (mut orphan, _current) = plant_orphan(&store, &holder, 49, 50);
+    orphan.revoke("cause".to_string(), vec![]);
+    plant_primary(&store, &orphan);
+    let stewards = CommonsStore::new(store.clone());
+    let primaries_before = primary_rows(&store);
+
+    let mut again = orphan.clone();
+    again.revoke("another cause".to_string(), vec![[9u8; 32]]);
+    stewards
+        .put_steward(&again)
+        .expect_err("INVARIANT terminal: re-revoking with new detail must refuse");
+    let mut active = orphan.clone();
+    active.status = StewardStatus::Active;
+    stewards
+        .put_steward(&active)
+        .expect_err("INVARIANT terminal: reactivation must refuse");
+    assert_eq!(primary_rows(&store), primaries_before, "nothing written");
+}

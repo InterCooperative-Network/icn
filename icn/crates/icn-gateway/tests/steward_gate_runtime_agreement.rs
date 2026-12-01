@@ -352,6 +352,28 @@ async fn revoking_pre_guard_orphaned_and_unindexed_stewards_keeps_the_gate_clear
     {
         let handle = CommonsHandle::with_sled_path(commons_path(dir.path())).unwrap();
         handle
+            .suspend_steward(&orphan.steward_id.to_hex(), "review".to_string())
+            .await
+            .expect("INVARIANT revocation-safe: an orphaned steward can be suspended");
+        // A real authority increase (Suspended -> Active), so the refusal comes
+        // from the increase rule, not from a no-op.
+        handle
+            .reinstate_steward(&orphan.steward_id.to_hex())
+            .await
+            .expect_err("INVARIANT authority-increasing-refused: no reinstate of an orphan");
+        assert!(
+            matches!(
+                handle
+                    .get_steward(&orphan.steward_id.to_hex())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                icn_governance::StewardStatus::Suspended { .. }
+            ),
+            "the refused reinstate left the orphan Suspended"
+        );
+        handle
             .revoke_steward(&orphan.steward_id.to_hex(), "cause".to_string(), vec![])
             .await
             .expect("INVARIANT revocation-safe: an orphaned steward can be revoked");
@@ -359,10 +381,6 @@ async fn revoking_pre_guard_orphaned_and_unindexed_stewards_keeps_the_gate_clear
             .revoke_steward(&unindexed.steward_id.to_hex(), "cause".to_string(), vec![])
             .await
             .expect("INVARIANT revocation-safe: an unindexed steward can be revoked");
-        handle
-            .reinstate_steward(&orphan.steward_id.to_hex())
-            .await
-            .expect_err("INVARIANT authority-increasing-refused: no reinstate of an orphan");
         handle.flush().await.unwrap();
     }
 
