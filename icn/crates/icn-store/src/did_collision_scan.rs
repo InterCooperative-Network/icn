@@ -1971,6 +1971,41 @@ pub fn n2a_keyspaces() -> Vec<KeyspaceDescriptor> {
                         Assignment is not authority: the action-item routes authorize by \
                         domain membership and creator identity, never by this index.",
         },
+        KeyspaceDescriptor {
+            name: "icn-commons/steward_by_did",
+            // `commons/stewards/by_did/<spelling>` is the whole key: the one
+            // writer (`CommonsStore::put_steward`, reached by registration and
+            // every lifecycle transition) appends `holder_did.to_string()` and
+            // nothing else, so `did_ends_key` states the writer's exact shape.
+            // The primary subspace `commons/stewards/<hex StewardId>` is a
+            // lexical neighbour, not a member: it is keyed by opaque hex,
+            // carries no spelling in the key, lies outside this prefix and is
+            // neither claimed nor cleared by it. A `did:icn:` in a primary's
+            // stored *value* is not key material and is invisible to a key
+            // scan. Any other key under `commons/stewards/` that carries a
+            // spelling stays UNCOVERED until its own disposition is argued.
+            prefix: b"commons/stewards/by_did/",
+            inventory_rows: &[64],
+            disposition: MergeDisposition::FailClosed,
+            basis: RuleBasis::Established,
+            slash_ends_did: false,
+            did_ends_key: true,
+            principal_region: PrincipalRegion::WholeKey,
+            rationale: "Steward-by-holder-DID index over the StewardRecord namespace: key = holder \
+                        spelling, value = hex StewardId. A StewardId is SHA-256(\"steward:\" || \
+                        steward_did.as_str()) — a hash over a spelling, not over the principal — \
+                        so two spellings of one holder can reach two independent StewardRecords \
+                        with their own status, term, bond, jurisdiction and attestation history. \
+                        Merging the index rows that reach them would first decide which office \
+                        holder survives, and no rule in the repository decides that. Two rows \
+                        pointing at one steward id are refused on the same ground: equal values \
+                        do not authorize collapsing the spellings. RuleBasis::Established records \
+                        only that refusal is the rule — no merge rule is authorized and none is \
+                        proposed. One row per principal is clear. No writer-side alias guard \
+                        exists yet: the registration seam checks exact-spelling absence only, so \
+                        an alias registration is caught here at the next start, not at write \
+                        time. Already-split steward records are not dispositioned here.",
+        },
     ]
 }
 
@@ -1983,11 +2018,12 @@ mod tests {
     /// gathered with, unchanged, then the Commons holder-by-DID index
     /// (#2627 M3), the Commons anchor-by-DID index (#2627 M4a), the treasury
     /// primary rows (#2627 M1) and the listing-interest uniqueness rows
-    /// (#2627 M4b). Registry order is not merge order — treasury registered
-    /// first but sits second-to-last here — so this list is the order itself,
-    /// pinned, and every addition appends to the tail of the registry rather
-    /// than reordering what preceded it.
-    const WHOLE_KEY_NAMES: [&str; 16] = [
+    /// (#2627 M4b), then the Commons steward-by-DID index. Registry
+    /// order is not merge order — treasury registered first but sits
+    /// third-to-last here — so this list is the order itself, pinned, and
+    /// every addition appends to the tail of the registry rather than
+    /// reordering what preceded it.
+    const WHOLE_KEY_NAMES: [&str; 17] = [
         "icn-net/replay_max_seq",
         "icn-net/replay_finalized",
         "icn-net/replay_sender_regime",
@@ -2004,6 +2040,7 @@ mod tests {
         "icn-commons/anchor_by_did",
         "icn-ledger/treasury",
         "icn-gateway/listing_interest_uniqueness",
+        "icn-commons/steward_by_did",
     ];
 
     /// Build a `did:icn:` spelling of `bytes` in the given multibase base.
