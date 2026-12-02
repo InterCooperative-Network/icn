@@ -609,9 +609,8 @@ fn an_authority_reducing_write_that_changes_identity_is_refused() {
 }
 
 /// (e) INVARIANT (sanction markers): the record-only exception admits at most
-/// one new sanction marker, only with the sanction's bond reduction, and never
-/// together with a status move. Pre-adding markers would turn a later
-/// legitimate sanction into a replay no-op.
+/// one new sanction marker per write, only with the sanction's bond reduction,
+/// and never together with a status move.
 #[test]
 fn sanction_markers_are_admitted_one_per_sanction_with_its_bond_reduction() {
     let store = backend();
@@ -619,6 +618,7 @@ fn sanction_markers_are_admitted_one_per_sanction_with_its_bond_reduction() {
     let (orphan, _current) = plant_orphan(&store, &holder, 43, 44);
     let stewards = CommonsStore::new(store.clone());
     let primaries_before = primary_rows(&store);
+    let index_before = index_rows(&store);
 
     let mut two = orphan.clone();
     two.bond_amount -= 10;
@@ -635,6 +635,18 @@ fn sanction_markers_are_admitted_one_per_sanction_with_its_bond_reduction() {
         .insert("decision-a".to_string());
     stewards.put_steward(&with_status).expect_err(
         "INVARIANT marker-only-with-sanction: a marker riding on a status move must refuse",
+    );
+
+    // The same status move with a real bond reduction: every other clause
+    // admits this write, so only the status condition can refuse it.
+    let mut with_status_and_slash = orphan.clone();
+    with_status_and_slash.suspend("review".to_string());
+    with_status_and_slash.bond_amount -= 10;
+    with_status_and_slash
+        .applied_sanctions
+        .insert("decision-a".to_string());
+    stewards.put_steward(&with_status_and_slash).expect_err(
+        "INVARIANT marker-only-with-sanction: a marker with a bond reduction must still not ride on a status move",
     );
 
     let mut no_bond_change = orphan.clone();
@@ -657,6 +669,11 @@ fn sanction_markers_are_admitted_one_per_sanction_with_its_bond_reduction() {
     assert_eq!(
         after.status, orphan.status,
         "status untouched by the sanction"
+    );
+    assert_eq!(
+        index_rows(&store),
+        index_before,
+        "record-only: no index row touched"
     );
 }
 
@@ -681,6 +698,17 @@ async fn a_zero_bond_sanction_on_an_orphan_records_its_marker() {
     CommonsStore::new(store.clone())
         .put_steward(&two)
         .expect_err("INVARIANT one-marker-per-sanction at zero bond");
+
+    // A single marker at zero bond is admitted only with the status unchanged:
+    // here only the status condition can refuse it.
+    let mut zero_bond_with_status = orphan.clone();
+    zero_bond_with_status.suspend("review".to_string());
+    zero_bond_with_status
+        .applied_sanctions
+        .insert("decision-z1".to_string());
+    CommonsStore::new(store.clone())
+        .put_steward(&zero_bond_with_status)
+        .expect_err("INVARIANT marker-only-with-sanction: a zero-bond marker must not ride on a status move");
 
     let remaining = inner
         .slash_steward_bond_for_decision(&id, 100, "decision-z1")
