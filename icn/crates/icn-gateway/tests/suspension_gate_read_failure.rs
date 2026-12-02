@@ -220,3 +220,59 @@ async fn test_suspension_gate_reports_not_suspended_for_active_member_alias() {
         Ok(false)
     ));
 }
+
+// ------------------------------------------- duplicate spellings, coop framing
+
+/// One principal, two rows: Suspended under its original spelling and Active
+/// under an alias spelling (member adds do no alias check). Queried by the
+/// alias, the exact-key hit is the Active row; the Suspended row under the
+/// other spelling must still make the principal suspended.
+#[tokio::test]
+async fn test_suspension_gate_reports_suspended_when_alias_row_is_active_but_original_suspended() {
+    let (db, stored) = store_with_member(MemberStatus::Suspended);
+    let alias = base16_alias(&stored);
+    let store = CoopStore::new(Arc::new(db.clone()));
+    let mut alias_row = Member::new(alias.clone(), COOP.to_string(), MemberRole::Member);
+    alias_row.status = MemberStatus::Active;
+    store.save_member(&alias_row).expect("save alias row");
+    assert!(
+        store.get_member(COOP, &alias).is_ok(),
+        "CONTROL: the alias spelling has its own exact-key row"
+    );
+    let mgr = manager_over(db);
+    let result = mgr.is_member_suspended(COOP, &alias).await;
+    assert!(
+        matches!(result, Ok(true)),
+        "a principal with a Suspended row under any spelling must read as suspended, \
+         got {result:?}"
+    );
+}
+
+/// The member-row prefix `member:{coop}:` also matches rows of a coop whose
+/// id extends it with a colon. A Suspended row in coop `{COOP}:sub` must not
+/// make the same principal suspended in `COOP`.
+#[tokio::test]
+async fn test_suspension_gate_ignores_suspended_row_of_colon_extended_coop() {
+    let db = sled::Config::new()
+        .temporary(true)
+        .open()
+        .expect("temporary sled db");
+    let store = CoopStore::new(Arc::new(db.clone()));
+    let did = new_did();
+    let other_coop = format!("{COOP}:sub");
+    let mut member = Member::new(did.clone(), other_coop.clone(), MemberRole::Member);
+    member.status = MemberStatus::Suspended;
+    store.save_member(&member).expect("save member");
+    assert_eq!(
+        store.list_members(COOP).expect("list").len(),
+        1,
+        "CONTROL: the {COOP} prefix scan sees the {other_coop} row"
+    );
+    let mgr = manager_over(db);
+    let result = mgr.is_member_suspended(COOP, &did).await;
+    assert!(
+        matches!(result, Ok(false)),
+        "a suspension in coop {other_coop} must not read as a suspension in {COOP}, \
+         got {result:?}"
+    );
+}
