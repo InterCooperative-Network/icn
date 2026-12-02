@@ -1545,8 +1545,8 @@ impl GatewayServer {
         //   FreezeMember    → ledger.freeze_member_with_metadata() + commons Suspended
         //   UnfreezeMember  → ledger.unfreeze_member_with_metadata() + commons Member
         //   DeployCharter   → commons.store_charter() (minimal stub, enables jurisdiction binding)
-        //   AppointSteward  → commons.register_steward(jurisdiction = domain_id)
-        //   RevokeSteward   → commons.revoke_steward()
+        //   AppointSteward / RevokeSteward → no-op here: owned by the kernel
+        //                     executor path (SdisServiceImpl → commons)
         //   (other types)   → no-op until wired
         let ledger_mgr_for_gov = ledger_manager.clone();
         let commons_mgr_for_gov = commons_manager.clone();

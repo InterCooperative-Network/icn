@@ -903,7 +903,9 @@ impl CommonsInner {
     /// Requirements:
     /// - Must be an active Commons Holder
     /// - Must have at least Strong POP level
-    /// - Must have governance approval (proposal ID)
+    /// - The caller must be the governed AppointSteward dispatch
+    ///   (`SdisServiceImpl::appoint_steward`). `governance_approval` is recorded
+    ///   as provenance text; it is NOT verified here.
     pub async fn register_steward(
         &self,
         holder_did: &Did,
