@@ -341,10 +341,11 @@ fn steward_status_reduces(from: &StewardStatus, to: &StewardStatus) -> bool {
 /// - status unchanged or moved by [`steward_status_reduces`];
 /// - bond unchanged or lower (`slash_steward_bond[_for_decision]`);
 /// - `applied_sanctions` a superset of the filed set, with AT MOST ONE new
-///   marker, and only as part of a sanction: the status unchanged and either
-///   the bond lowered or the bond already zero (a valid sanction whose bond is
-///   exhausted still records its marker). A write may not pre-add markers,
-///   which would turn a later legitimate sanction into a replay no-op;
+///   marker per write, and only alongside a sanction's effect: the status
+///   unchanged and either the bond lowered or the bond already zero (a valid
+///   sanction whose bond is exhausted still records its marker). The store
+///   limits markers per write; it does not bind a marker to a dispatched
+///   decision, so marker provenance is not established here;
 /// - at least one actual reduction: a reducing status move, a lower bond, or
 ///   a single sanction marker recorded at zero bond;
 /// - every other field — term, jurisdiction, specializations, contact,
