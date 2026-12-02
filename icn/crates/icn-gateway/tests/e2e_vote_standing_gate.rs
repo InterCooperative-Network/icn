@@ -403,8 +403,15 @@ async fn build_app_with_suspension_checker(
         .await
         .expect("open_proposal");
 
-    let suspension_checker: SuspensionChecker =
-        Arc::new(move |_did, _domain| Box::pin(async move { is_suspended }));
+    let suspension_checker: SuspensionChecker = Arc::new(move |_did, _domain| {
+        Box::pin(async move {
+            if is_suspended {
+                icn_governance_actor::http::configure::SuspensionStanding::Suspended
+            } else {
+                icn_governance_actor::http::configure::SuspensionStanding::NotSuspended
+            }
+        })
+    });
 
     let jwt_secret = b"suspension-gate-test-jwt-secret32".to_vec();
     let auth_manager = Arc::new(AuthManager::new(jwt_secret).with_self_asserted_coop(true));

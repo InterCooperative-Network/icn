@@ -301,7 +301,9 @@ impl MandateGate for RejectingMandateGate {
 fn make_production_ctx() -> GovernanceContext<NoopEventEmitter> {
     let mut ctx = make_ctx(GovernanceContextBuildMode::Production);
     ctx.member_checker = Some(Arc::new(|_did, _domain| Box::pin(async { true })));
-    ctx.suspension_checker = Some(Arc::new(|_did, _domain| Box::pin(async { false })));
+    ctx.suspension_checker = Some(Arc::new(|_did, _domain| {
+        Box::pin(async { icn_governance_actor::http::configure::SuspensionStanding::NotSuspended })
+    }));
     ctx.membership_resolver = Some(Arc::new(StaticMembershipResolver::new()));
     ctx.mandate_gate = Some(Arc::new(RejectingMandateGate));
     ctx

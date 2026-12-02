@@ -2,19 +2,17 @@
 //! Fail-first probes: the gateway suspension gate on a failed read.
 //!
 //! The gateway's suspension checker is `CoopManager::is_member_suspended`
-//! (wired in `server.rs`), consumed by the proposal submit, open, vote and
-//! delegation gates. It returns `bool` and maps every COOP read error to
-//! `false` ("not suspended"). `CoopStore::list_members` fails as a whole when
-//! any single row under `member:{coop}:` does not decode.
+//! (wired in `server.rs`), consumed by the proposal submit, open, vote, close
+//! and delegation gates. It returns `Result<bool>`; `server.rs` maps `Err` to
+//! `SuspensionStanding::Unavailable`, which the governance handlers refuse.
+//! It reads the caller's single member record, so an undecodable row
+//! belonging to another member does not affect the answer, whereas
+//! `CoopStore::list_members` fails as a whole on any undecodable row.
 //!
-//! These tests assert the fail-closed contract with the current signature: an
-//! unreadable suspension state must not be reported as "not suspended", and a
-//! genuinely suspended member must stay blocked. On the current code the two
-//! `..._when_read_fails` / `..._when_unrelated_row_is_corrupt` tests are
-//! expected to FAIL; that failure is the observation. The controls must pass.
-//!
-//! If a fix changes the signature (e.g. `Result<bool>` or a tri-state), these
-//! assertions become "is not Ok(false)" plus a handler-level refusal test.
+//! An unreadable suspension state must never be reported as "not suspended"
+//! (`Ok(false)`), and a genuinely suspended member must stay blocked. The
+//! handler-level refusal (503) is covered in the governance app's handler
+//! tests.
 
 use std::sync::Arc;
 
@@ -62,7 +60,10 @@ fn insert_undecodable_member_row(db: &sled::Db) {
 async fn test_suspension_gate_reports_suspended_when_store_readable() {
     let (db, did) = store_with_member(MemberStatus::Suspended);
     let mgr = manager_over(db);
-    assert!(mgr.is_member_suspended(COOP, &did).await);
+    assert!(matches!(
+        mgr.is_member_suspended(COOP, &did).await,
+        Ok(true)
+    ));
 }
 
 /// Control: a readable store reports an active member as not suspended
@@ -71,7 +72,22 @@ async fn test_suspension_gate_reports_suspended_when_store_readable() {
 async fn test_suspension_gate_reports_not_suspended_when_member_active() {
     let (db, did) = store_with_member(MemberStatus::Active);
     let mgr = manager_over(db);
-    assert!(!mgr.is_member_suspended(COOP, &did).await);
+    assert!(matches!(
+        mgr.is_member_suspended(COOP, &did).await,
+        Ok(false)
+    ));
+}
+
+/// Control: a DID with no member record in the coop is not suspended.
+#[tokio::test]
+async fn test_suspension_gate_reports_not_suspended_for_non_member() {
+    let (db, _did) = store_with_member(MemberStatus::Suspended);
+    let mgr = manager_over(db);
+    let stranger = new_did();
+    assert!(matches!(
+        mgr.is_member_suspended(COOP, &stranger).await,
+        Ok(false)
+    ));
 }
 
 /// Mechanism control: one undecodable row under the coop prefix makes the
@@ -99,10 +115,11 @@ async fn test_suspension_gate_does_not_report_not_suspended_when_read_fails() {
     drop(rx);
     let mgr = CoopManager::with_handle(CoopHandle::new(tx));
     let did = new_did();
+    let result = mgr.is_member_suspended(COOP, &did).await;
     assert!(
-        mgr.is_member_suspended(COOP, &did).await,
-        "OBSERVED: the COOP membership read failed and the suspension gate answered \
-         'not suspended'; every governance gate consuming it admits the caller"
+        result.is_err(),
+        "the COOP membership read failed and the suspension gate must report that \
+         standing could not be established, got {result:?}"
     );
 }
 
@@ -113,9 +130,32 @@ async fn test_suspension_gate_keeps_suspended_member_blocked_when_unrelated_row_
     let (db, suspended) = store_with_member(MemberStatus::Suspended);
     insert_undecodable_member_row(&db);
     let mgr = manager_over(db);
+    let result = mgr.is_member_suspended(COOP, &suspended).await;
     assert!(
-        mgr.is_member_suspended(COOP, &suspended).await,
-        "OBSERVED: a genuinely Suspended member is reported not-suspended because an \
-         unrelated row in the same coop failed to decode"
+        matches!(result, Ok(true)),
+        "a genuinely Suspended member must stay Suspended when an unrelated row in \
+         the same coop fails to decode, got {result:?}"
+    );
+}
+
+/// The member's own record does not decode: standing cannot be established
+/// and must not be reported as "not suspended".
+#[tokio::test]
+async fn test_suspension_gate_reports_unavailable_when_own_row_is_corrupt() {
+    let db = sled::Config::new()
+        .temporary(true)
+        .open()
+        .expect("temporary sled db");
+    let did = new_did();
+    db.insert(
+        format!("member:{COOP}:{did}").as_bytes(),
+        b"not a versioned member".to_vec(),
+    )
+    .expect("insert corrupt own row");
+    let mgr = manager_over(db);
+    let result = mgr.is_member_suspended(COOP, &did).await;
+    assert!(
+        result.is_err(),
+        "an undecodable own member record must not read as not-suspended, got {result:?}"
     );
 }
