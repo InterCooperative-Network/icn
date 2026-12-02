@@ -77,12 +77,9 @@ pub fn make_member_checker(commons: Arc<CommonsManager>) -> MemberStandingChecke
     })
 }
 
-/// Identical to the production `steward_checker` wiring in `server.rs`.
+/// The production `steward_checker` wiring in `server.rs` (domain-scoped).
 pub fn make_steward_checker(commons: Arc<CommonsManager>) -> StewardStandingChecker {
-    Arc::new(move |did: Did| {
-        let c = commons.clone();
-        Box::pin(async move { c.is_active_steward(&did).await.unwrap_or(false) })
-    })
+    icn_gateway::server::steward_standing_checker(commons)
 }
 
 /// Router mounting `/v1/{steward,gov}` behind `jwt_auth`, sharing one
