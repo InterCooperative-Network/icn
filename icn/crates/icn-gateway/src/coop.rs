@@ -359,15 +359,21 @@ impl CoopManager {
     /// in cooperative `coop_id`.
     ///
     /// - `Ok(true)`: the member record exists and is `Suspended`.
-    /// - `Ok(false)`: the member record exists and is not `Suspended`, or
-    ///   `did` has no member record in `coop_id` (a non-member is not
+    /// - `Ok(false)`: the member record exists and is not `Suspended`, or no
+    ///   member of `coop_id` is equal to `did` (a non-member is not
     ///   suspended).
     /// - `Err(_)`: standing could not be established (actor gone, store
     ///   error, undecodable record). Callers must not treat this as "not
     ///   suspended".
     ///
-    /// Reads the single `member:{coop_id}:{did}` record, so an undecodable row
-    /// belonging to another member does not affect the answer.
+    /// Fast path: the single `member:{coop_id}:{did}` record. A hit answers
+    /// directly, so an undecodable row belonging to another member does not
+    /// affect a member stored under the caller's spelling.
+    ///
+    /// A miss on that exact key is NOT evidence of non-membership: member rows
+    /// are keyed by the DID's spelling, and one principal can be spelled more
+    /// than one way. On a miss the whole member list is read and compared by
+    /// `Did` equality; if that list cannot be read, standing is unavailable.
     ///
     /// Standalone (no-handle) mode returns `Ok(false)`: suspension is never set
     /// without a live `MembershipService`/`CoopActor`, so there is no
@@ -383,7 +389,12 @@ impl CoopManager {
         };
         match handle.get_member(coop_id.to_string(), did.clone()).await {
             Ok(member) => Ok(member.status == MemberStatus::Suspended),
-            Err(CoopError::MemberNotFound(_)) => Ok(false),
+            Err(CoopError::MemberNotFound(_)) => {
+                let members = handle.list_members(coop_id.to_string()).await?;
+                Ok(members
+                    .iter()
+                    .any(|m| &m.did == did && m.status == MemberStatus::Suspended))
+            }
             Err(e) => Err(e),
         }
     }

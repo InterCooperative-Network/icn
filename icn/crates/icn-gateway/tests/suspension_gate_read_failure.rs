@@ -5,9 +5,11 @@
 //! (wired in `server.rs`), consumed by the proposal submit, open, vote, close
 //! and delegation gates. It returns `Result<bool>`; `server.rs` maps `Err` to
 //! `SuspensionStanding::Unavailable`, which the governance handlers refuse.
-//! It reads the caller's single member record, so an undecodable row
-//! belonging to another member does not affect the answer, whereas
-//! `CoopStore::list_members` fails as a whole on any undecodable row.
+//! It reads the caller's single member record first, so an undecodable row
+//! belonging to another member does not affect a hit. An exact-key miss falls
+//! back to `list_members` with `Did` equality (a DID has more than one
+//! spelling), and `CoopStore::list_members` fails as a whole on any
+//! undecodable row, so that fallback reports standing unavailable.
 //!
 //! An unreadable suspension state must never be reported as "not suspended"
 //! (`Ok(false)`), and a genuinely suspended member must stay blocked. The
@@ -158,4 +160,63 @@ async fn test_suspension_gate_reports_unavailable_when_own_row_is_corrupt() {
         result.is_err(),
         "an undecodable own member record must not read as not-suspended, got {result:?}"
     );
+}
+
+/// Re-spell `did` with the base16 multibase alphabet: a different string that
+/// names the same principal.
+fn base16_alias(did: &Did) -> Did {
+    let bytes = did.identifier_bytes().expect("identifier bytes");
+    let alias: Did = format!("did:icn:f{}", hex::encode(bytes))
+        .parse()
+        .expect("base16 spelling parses");
+    assert_ne!(
+        alias.as_str(),
+        did.as_str(),
+        "CONTROL: alias must be a different string"
+    );
+    assert_eq!(&alias, did, "CONTROL: alias must be the same principal");
+    alias
+}
+
+/// A member stored under one spelling and queried with an equal `Did` in
+/// another spelling: the exact-key read misses, and that miss must not be
+/// read as "not suspended".
+#[tokio::test]
+async fn test_suspension_gate_reports_suspended_when_queried_with_alias_spelling() {
+    let (db, stored) = store_with_member(MemberStatus::Suspended);
+    let mgr = manager_over(db);
+    let alias = base16_alias(&stored);
+    let result = mgr.is_member_suspended(COOP, &alias).await;
+    assert!(
+        matches!(result, Ok(true)),
+        "a Suspended member queried under an alias spelling must stay Suspended, got {result:?}"
+    );
+}
+
+/// Alias query whose fallback list read fails: standing is unavailable, not
+/// "not suspended".
+#[tokio::test]
+async fn test_suspension_gate_reports_unavailable_when_alias_fallback_read_fails() {
+    let (db, stored) = store_with_member(MemberStatus::Suspended);
+    insert_undecodable_member_row(&db);
+    let mgr = manager_over(db);
+    let alias = base16_alias(&stored);
+    let result = mgr.is_member_suspended(COOP, &alias).await;
+    assert!(
+        result.is_err(),
+        "an alias-spelled query whose fallback list read fails must report unavailable, \
+         got {result:?}"
+    );
+}
+
+/// Control: an Active member queried under an alias spelling is not suspended.
+#[tokio::test]
+async fn test_suspension_gate_reports_not_suspended_for_active_member_alias() {
+    let (db, stored) = store_with_member(MemberStatus::Active);
+    let mgr = manager_over(db);
+    let alias = base16_alias(&stored);
+    assert!(matches!(
+        mgr.is_member_suspended(COOP, &alias).await,
+        Ok(false)
+    ));
 }
