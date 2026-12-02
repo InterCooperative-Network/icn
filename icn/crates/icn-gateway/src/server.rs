@@ -2716,12 +2716,26 @@ fn get_static_dir() -> PathBuf {
 /// The production steward standing gate for SDIS proposals (AppointSteward,
 /// RemoveSteward), backed by commons as the sole source of institutional
 /// authority. Public so integration tests exercise this exact wiring.
+///
+/// Standing is domain-scoped: the proposer's steward record must be active
+/// (the same predicate as `is_active_steward`) AND its jurisdiction must be the
+/// deciding domain. A record with no jurisdiction grants nothing; any lookup
+/// failure fails closed.
 pub fn steward_standing_checker(
     commons: Arc<CommonsManager>,
 ) -> icn_governance_actor::http::configure::StewardStandingChecker {
-    Arc::new(move |did| {
+    Arc::new(move |did, domain_id: String| {
         let commons = commons.clone();
-        Box::pin(async move { commons.is_active_steward(&did).await.unwrap_or(false) })
+        Box::pin(async move {
+            match commons.get_steward_by_did(&did).await {
+                Ok(Some(steward)) => {
+                    steward.is_active()
+                        && steward.can_attest()
+                        && steward.jurisdiction.as_deref() == Some(domain_id.as_str())
+                }
+                Ok(None) | Err(_) => false,
+            }
+        })
     })
 }
 
