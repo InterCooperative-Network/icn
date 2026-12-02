@@ -24,10 +24,11 @@ fn assert_forbidden(status: StatusCode, body: &Value, invariant: &str) {
 // POST /v1/steward
 // ============================================================================
 
-const INV_B_SELF: &str = "steward office is conferred only by an accepted AppointSteward \
+const INV_STEWARD_SELF: &str = "steward office is conferred only by an accepted AppointSteward \
      decision bound to the candidate, never by a caller-asserted governance_approval";
-const INV_B_OTHER: &str = "a holder cannot confer steward office on another DID";
-const INV_B_CHAIN: &str = "a caller-asserted steward record must not satisfy steward_checker \
+const INV_STEWARD_OTHER: &str = "a holder cannot confer steward office on another DID";
+const INV_STEWARD_CHAIN: &str =
+    "a caller-asserted steward record must not satisfy steward_checker \
      for steward-only governance proposals (privilege-escalation chain)";
 
 fn appoint_steward_body(candidate: &Did) -> Value {
@@ -64,21 +65,21 @@ async fn red_strong_holder_cannot_self_register_as_steward() {
         })),
     )
     .await;
-    assert_forbidden(status, &body, INV_B_SELF);
+    assert_forbidden(status, &body, INV_STEWARD_SELF);
     assert!(
         commons
             .get_steward_by_did(&mallory.did())
             .await
             .expect("get_steward_by_did")
             .is_none(),
-        "INVARIANT VIOLATED: {INV_B_SELF} — no steward record may be created"
+        "INVARIANT VIOLATED: {INV_STEWARD_SELF} — no steward record may be created"
     );
     assert!(
         !commons
             .is_active_steward(&mallory.did())
             .await
             .expect("is_active_steward"),
-        "INVARIANT VIOLATED: {INV_B_SELF} — caller must not be an active steward"
+        "INVARIANT VIOLATED: {INV_STEWARD_SELF} — caller must not be an active steward"
     );
 }
 
@@ -108,14 +109,14 @@ async fn red_holder_cannot_register_another_did_as_steward() {
             })),
         )
         .await;
-        assert_forbidden(status, &body, INV_B_OTHER);
+        assert_forbidden(status, &body, INV_STEWARD_OTHER);
         assert!(
             commons
                 .get_steward_by_did(&target)
                 .await
                 .expect("get_steward_by_did")
                 .is_none(),
-            "INVARIANT VIOLATED: {INV_B_OTHER} — no steward record for {target}"
+            "INVARIANT VIOLATED: {INV_STEWARD_OTHER} — no steward record for {target}"
         );
         // `get_steward_by_did` resolves through the HOLDER-keyed index
         // (`commons/stewards/by_did/<holder did>`), so the lookup above is
@@ -125,14 +126,14 @@ async fn red_holder_cannot_register_another_did_as_steward() {
             steward_record_for_steward_did(&commons, &target)
                 .await
                 .is_none(),
-            "INVARIANT VIOLATED: {INV_B_OTHER} — no steward record keyed by {target}"
+            "INVARIANT VIOLATED: {INV_STEWARD_OTHER} — no steward record keyed by {target}"
         );
         assert!(
             !commons
                 .is_active_steward(&mallory.did())
                 .await
                 .expect("is_active_steward"),
-            "INVARIANT VIOLATED: {INV_B_OTHER} — delegating to {target} must not make the \
+            "INVARIANT VIOLATED: {INV_STEWARD_OTHER} — delegating to {target} must not make the \
              delegating holder an active steward"
         );
     }
@@ -177,7 +178,7 @@ async fn red_self_registered_steward_cannot_pass_steward_checker() {
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "INVARIANT VIOLATED: {INV_B_CHAIN}; body={body}"
+        "INVARIANT VIOLATED: {INV_STEWARD_CHAIN}; body={body}"
     );
 }
 
@@ -228,14 +229,16 @@ const DOMAIN_ID_2: &str = "regression-coop-2";
 const GOVERNED_APPOINT_PROPOSAL: &str = "prop-governed-appoint-steward";
 const D1_APPOINT_PROPOSAL: &str = "prop-d1-appoint-candidate";
 
-const INV_B_DOMAIN: &str = "an accepted AppointSteward binds office to exactly the decided \
+const INV_STEWARD_DOMAIN: &str = "an accepted AppointSteward binds office to exactly the decided \
      candidate AND domain; an acceptance in one domain cannot confer office in another";
-const INV_B_REPLAY: &str = "an AppointSteward decision is consumed by its governed dispatch; \
+const INV_STEWARD_REPLAY: &str =
+    "an AppointSteward decision is consumed by its governed dispatch; \
      after an accepted RemoveSteward it cannot be replayed to re-create office under any \
      steward DID";
-const INV_B_FABRICATED: &str = "a governance_approval shaped like a real proposal id is an \
+const INV_STEWARD_FABRICATED: &str = "a governance_approval shaped like a real proposal id is an \
      assertion, not a verified binding to an accepted AppointSteward decision";
-const INV_B_SQUAT: &str = "a caller cannot pre-empt a governed appointment by registering the \
+const INV_STEWARD_SQUAT: &str =
+    "a caller cannot pre-empt a governed appointment by registering the \
      candidate's DID as a steward first";
 
 /// Steward record keyed by the steward DID (the record id), bypassing the
@@ -294,19 +297,19 @@ async fn red_unverified_approval_for_another_domain_is_refused() {
         })),
     )
     .await;
-    assert_forbidden(status, &body, INV_B_DOMAIN);
+    assert_forbidden(status, &body, INV_STEWARD_DOMAIN);
     assert!(
         steward_record_for_steward_did(&commons, &candidate.did())
             .await
             .is_none(),
-        "INVARIANT VIOLATED: {INV_B_DOMAIN} — no steward record in {DOMAIN_ID_2}"
+        "INVARIANT VIOLATED: {INV_STEWARD_DOMAIN} — no steward record in {DOMAIN_ID_2}"
     );
     assert!(
         !commons
             .is_active_steward(&candidate.did())
             .await
             .expect("is_active_steward"),
-        "INVARIANT VIOLATED: {INV_B_DOMAIN} — candidate must not be an active steward"
+        "INVARIANT VIOLATED: {INV_STEWARD_DOMAIN} — candidate must not be an active steward"
     );
 }
 
@@ -359,13 +362,13 @@ async fn red_replay_of_appointment_after_accepted_removal_is_refused() {
             })),
         )
         .await;
-        assert_forbidden(status, &body, INV_B_REPLAY);
+        assert_forbidden(status, &body, INV_STEWARD_REPLAY);
         assert!(
             !commons
                 .is_active_steward(&steward.did())
                 .await
                 .expect("is_active_steward"),
-            "INVARIANT VIOLATED: {INV_B_REPLAY} — removed steward re-gained office via {steward_did}"
+            "INVARIANT VIOLATED: {INV_STEWARD_REPLAY} — removed steward re-gained office via {steward_did}"
         );
     }
 
@@ -374,14 +377,14 @@ async fn red_replay_of_appointment_after_accepted_removal_is_refused() {
         .expect("removed steward's record is retained");
     assert!(
         matches!(after.status, StewardStatus::Revoked { .. }),
-        "INVARIANT VIOLATED: {INV_B_REPLAY} — removed steward must stay Revoked, got {}",
+        "INVARIANT VIOLATED: {INV_STEWARD_REPLAY} — removed steward must stay Revoked, got {}",
         after.status
     );
     assert!(
         steward_record_for_steward_did(&commons, &fresh_key.did())
             .await
             .is_none(),
-        "INVARIANT VIOLATED: {INV_B_REPLAY} — no record for the re-spelled steward DID"
+        "INVARIANT VIOLATED: {INV_STEWARD_REPLAY} — no record for the re-spelled steward DID"
     );
 
     // Exercise: the removed steward must not pass steward_checker.
@@ -395,7 +398,7 @@ async fn red_replay_of_appointment_after_accepted_removal_is_refused() {
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "INVARIANT VIOLATED: {INV_B_REPLAY}; body={body}"
+        "INVARIANT VIOLATED: {INV_STEWARD_REPLAY}; body={body}"
     );
 }
 
@@ -426,19 +429,19 @@ async fn red_fabricated_proposal_shaped_approval_is_refused() {
         })),
     )
     .await;
-    assert_forbidden(status, &body, INV_B_FABRICATED);
+    assert_forbidden(status, &body, INV_STEWARD_FABRICATED);
     assert!(
         steward_record_for_steward_did(&commons, &mallory.did())
             .await
             .is_none(),
-        "INVARIANT VIOLATED: {INV_B_FABRICATED} — no steward record for the caller"
+        "INVARIANT VIOLATED: {INV_STEWARD_FABRICATED} — no steward record for the caller"
     );
     assert!(
         !commons
             .is_active_steward(&mallory.did())
             .await
             .expect("is_active_steward"),
-        "INVARIANT VIOLATED: {INV_B_FABRICATED} — caller must not be an active steward"
+        "INVARIANT VIOLATED: {INV_STEWARD_FABRICATED} — caller must not be an active steward"
     );
 }
 
@@ -470,13 +473,13 @@ async fn red_squatting_candidate_did_cannot_preempt_governed_appointment() {
         })),
     )
     .await;
-    assert_forbidden(status, &body, INV_B_SQUAT);
+    assert_forbidden(status, &body, INV_STEWARD_SQUAT);
     assert!(
         !commons
             .is_active_steward(&mallory.did())
             .await
             .expect("is_active_steward"),
-        "INVARIANT VIOLATED: {INV_B_SQUAT} — the squatter must not hold office"
+        "INVARIANT VIOLATED: {INV_STEWARD_SQUAT} — the squatter must not hold office"
     );
 
     // The governed dispatch for the candidate's accepted appointment.
@@ -493,7 +496,7 @@ async fn red_squatting_candidate_did_cannot_preempt_governed_appointment() {
         .await;
     assert!(
         governed.is_ok(),
-        "INVARIANT VIOLATED: {INV_B_SQUAT} — governed appointment was pre-empted: {:?}",
+        "INVARIANT VIOLATED: {INV_STEWARD_SQUAT} — governed appointment was pre-empted: {:?}",
         governed.err()
     );
     let record = steward_record_for_steward_did(&commons, &candidate.did())
@@ -502,6 +505,6 @@ async fn red_squatting_candidate_did_cannot_preempt_governed_appointment() {
     assert_eq!(
         record.holder_did,
         candidate.did(),
-        "INVARIANT VIOLATED: {INV_B_SQUAT} — the office must belong to the candidate"
+        "INVARIANT VIOLATED: {INV_STEWARD_SQUAT} — the office must belong to the candidate"
     );
 }
