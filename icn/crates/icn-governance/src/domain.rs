@@ -230,4 +230,106 @@ mod tests {
         let id = GovernanceDomainId::new("test-domain");
         assert_eq!(format!("{id}"), "test-domain");
     }
+
+    // ---- Domain ↔ Commons jurisdiction correspondence ----
+
+    fn domain_with_id(id: &str) -> GovernanceDomain {
+        GovernanceDomain::with_id(
+            GovernanceDomainId::new(id),
+            format!("domain {id}"),
+            GovernanceConfig::cooperative_default(),
+        )
+    }
+
+    #[test]
+    fn jurisdiction_is_the_domain_id_byte_for_byte() {
+        for id in [
+            "x",
+            "coop:x",
+            "coop:a:b",
+            "a:b:c:",
+            "coöp-ünïcode_日本",
+            "x ",
+        ] {
+            let dj = DomainJurisdiction::of(&domain_with_id(id));
+            assert_eq!(dj.jurisdiction_id().as_str().as_bytes(), id.as_bytes());
+            assert_eq!(dj.domain_id().0.as_bytes(), id.as_bytes());
+            assert!(dj.is_jurisdiction(&icn_identity::JurisdictionId::new(id)));
+        }
+    }
+
+    #[test]
+    fn prefixed_and_bare_domain_ids_are_distinct_jurisdictions() {
+        let bare = DomainJurisdiction::of(&domain_with_id("x"));
+        let prefixed = DomainJurisdiction::of(&domain_with_id("coop:x"));
+        assert_ne!(bare, prefixed);
+        assert_ne!(bare.jurisdiction_id(), prefixed.jurisdiction_id());
+        assert_eq!(prefixed.jurisdiction_id().as_str(), "coop:x");
+        assert_eq!(bare.jurisdiction_id().as_str(), "x");
+        assert!(!bare.is_jurisdiction(&prefixed.jurisdiction_id()));
+        assert!(!prefixed.is_jurisdiction(&bare.jurisdiction_id()));
+        // The prefix convention constructor names neither by accident of
+        // parsing: `coop("x")` is exactly the domain `coop:x`, never `x`.
+        assert!(!bare.is_jurisdiction(&icn_identity::JurisdictionId::coop("x")));
+    }
+
+    #[test]
+    fn non_ascii_domain_id_round_trips_exactly() {
+        let id = "кооп:日本-ünï_ß";
+        let dj = DomainJurisdiction::of(&domain_with_id(id));
+        let j = dj.jurisdiction_id();
+        assert_eq!(j.as_str(), id);
+        let back = DomainJurisdiction::reverse_lookup_key(&j);
+        assert_eq!(back.0.as_bytes(), id.as_bytes());
+    }
+
+    #[test]
+    fn resolved_requires_an_existing_domain_with_the_exact_id() {
+        let requested = GovernanceDomainId::new("x");
+        assert_eq!(DomainJurisdiction::resolved(&requested, None), None);
+
+        let other = domain_with_id("coop:x");
+        assert_eq!(DomainJurisdiction::resolved(&requested, Some(&other)), None);
+
+        let found = domain_with_id("x");
+        let dj = DomainJurisdiction::resolved(&requested, Some(&found)).unwrap();
+        assert_eq!(dj.domain_id(), &requested);
+    }
+
+    #[test]
+    fn reverse_lookup_key_is_the_unparsed_jurisdiction() {
+        for j in ["coop:x", "community:y", "a:b:c", "x", "кооп:日本"] {
+            let key = DomainJurisdiction::reverse_lookup_key(&icn_identity::JurisdictionId::new(j));
+            assert_eq!(key.0, j);
+        }
+    }
+
+    #[test]
+    fn reverse_resolution_never_strips_a_prefix() {
+        // Only domain `x` exists. The jurisdiction `coop:x` is looked up under
+        // its own exact key, finds nothing, and is not a governance domain.
+        let only_x = domain_with_id("x");
+        let lookup = |key: &GovernanceDomainId| (key.0 == "x").then_some(&only_x);
+
+        let j = icn_identity::JurisdictionId::new("coop:x");
+        let key = DomainJurisdiction::reverse_lookup_key(&j);
+        assert_eq!(
+            DomainJurisdiction::resolve_reverse(&j, lookup(&key)),
+            JurisdictionDomain::NotAGovernanceDomain
+        );
+
+        // A lookup that hands back a different domain than the exact key is
+        // refused, too: `coop:x` is never classified as `x`.
+        assert_eq!(
+            DomainJurisdiction::resolve_reverse(&j, Some(&only_x)),
+            JurisdictionDomain::NotAGovernanceDomain
+        );
+
+        let bare = icn_identity::JurisdictionId::new("x");
+        let key = DomainJurisdiction::reverse_lookup_key(&bare);
+        assert_eq!(
+            DomainJurisdiction::resolve_reverse(&bare, lookup(&key)),
+            JurisdictionDomain::GovernanceDomain(DomainJurisdiction::of(&only_x))
+        );
+    }
 }
