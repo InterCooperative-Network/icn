@@ -5,11 +5,12 @@
 //! (wired in `server.rs`), consumed by the proposal submit, open, vote, close
 //! and delegation gates. It returns `Result<bool>`; `server.rs` maps `Err` to
 //! `SuspensionStanding::Unavailable`, which the governance handlers refuse.
-//! It reads the caller's single member record first, so an undecodable row
-//! belonging to another member does not affect a hit. An exact-key miss falls
-//! back to `list_members` with `Did` equality (a DID has more than one
-//! spelling), and `CoopStore::list_members` fails as a whole on any
-//! undecodable row, so that fallback reports standing unavailable.
+//! It reads the caller's single member record first; a `Suspended` hit
+//! answers directly, so an undecodable row belonging to another member cannot
+//! unblock it. Any other outcome scans `list_members` for an equal `Did` (a DID
+//! has more than one spelling) in the same `coop_id` that is `Suspended`, and
+//! `CoopStore::list_members` fails as a whole on any undecodable row, so that
+//! scan reports standing unavailable.
 //!
 //! An unreadable suspension state must never be reported as "not suspended"
 //! (`Ok(false)`), and a genuinely suspended member must stay blocked. The

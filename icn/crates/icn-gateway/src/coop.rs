@@ -366,14 +366,20 @@ impl CoopManager {
     ///   error, undecodable record). Callers must not treat this as "not
     ///   suspended".
     ///
-    /// Fast path: the single `member:{coop_id}:{did}` record. A hit answers
-    /// directly, so an undecodable row belonging to another member does not
-    /// affect a member stored under the caller's spelling.
+    /// Fast path: the single `member:{coop_id}:{did}` record. A hit that is
+    /// `Suspended` answers directly, so an undecodable row belonging to
+    /// another member cannot unblock a suspended member stored under the
+    /// caller's spelling.
     ///
-    /// A miss on that exact key is NOT evidence of non-membership: member rows
-    /// are keyed by the DID's spelling, and one principal can be spelled more
-    /// than one way. On a miss the whole member list is read and compared by
-    /// `Did` equality; if that list cannot be read, standing is unavailable.
+    /// Any other outcome (a hit that is not `Suspended`, or a miss) is NOT
+    /// evidence of non-suspension: member rows are keyed by the DID's spelling,
+    /// one principal can be spelled more than one way, and adds do no alias
+    /// check, so the same principal can hold a `Suspended` row under another
+    /// spelling. The whole member list is then read and searched for ANY row
+    /// with an equal `Did` that is `Suspended`; if that list cannot be read,
+    /// standing is unavailable. The list scan prefix `member:{coop_id}:` also
+    /// matches a coop whose id extends `coop_id` with a colon, so rows are
+    /// filtered on `coop_id` too.
     ///
     /// Standalone (no-handle) mode returns `Ok(false)`: suspension is never set
     /// without a live `MembershipService`/`CoopActor`, so there is no
@@ -387,16 +393,16 @@ impl CoopManager {
         let Some(ref handle) = self.coop_handle else {
             return Ok(false);
         };
+        let is_suspended_row = |m: &icn_coop::Member| {
+            m.coop_id == coop_id && &m.did == did && m.status == MemberStatus::Suspended
+        };
         match handle.get_member(coop_id.to_string(), did.clone()).await {
-            Ok(member) => Ok(member.status == MemberStatus::Suspended),
-            Err(CoopError::MemberNotFound(_)) => {
-                let members = handle.list_members(coop_id.to_string()).await?;
-                Ok(members
-                    .iter()
-                    .any(|m| &m.did == did && m.status == MemberStatus::Suspended))
-            }
-            Err(e) => Err(e),
+            Ok(member) if is_suspended_row(&member) => return Ok(true),
+            Ok(_) | Err(CoopError::MemberNotFound(_)) => {}
+            Err(e) => return Err(e),
         }
+        let members = handle.list_members(coop_id.to_string()).await?;
+        Ok(members.iter().any(is_suspended_row))
     }
 
     /// List all cooperative IDs (for cleanup tasks)
