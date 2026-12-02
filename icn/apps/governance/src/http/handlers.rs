@@ -1331,7 +1331,10 @@ pub async fn open_proposal<E: GovernanceEventEmitter + Clone + 'static>(
         (status = 401, description = "Missing or invalid bearer token"),
         (status = 403, description = "Caller lacks proposal write scope or domain membership"),
         (status = 404, description = "Proposal not found"),
-        (status = 503, description = "Governance evidence is initializing or failed to initialize",
+        (status = 503, description = "The close was not carried out: governance evidence is \
+            initializing or failed to initialize (body carries `reason`), or the suspension \
+            standing of a domain member could not be established, including when the domain's \
+            members could not be resolved (body carries `error` only; `reason` is absent)",
             body = GovernanceEvidenceUnavailableResponse)
     ),
     security(("bearer_auth" = []))
