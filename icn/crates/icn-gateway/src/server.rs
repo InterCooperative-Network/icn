@@ -1550,6 +1550,7 @@ impl GatewayServer {
         //   (other types)   → no-op until wired
         let ledger_mgr_for_gov = ledger_manager.clone();
         let commons_mgr_for_gov = commons_manager.clone();
+        let governance_mgr_for_effects = governance_manager.clone();
         let on_proposal_accepted: icn_governance_actor::http::configure::ProposalAcceptedHook =
             std::sync::Arc::new(move |effect| {
                 use icn_governance_actor::http::configure::GovernanceEffect;
@@ -1598,46 +1599,47 @@ impl GatewayServer {
                         // If the member has no commons holder record (not enrolled), this
                         // is a no-op — commons enrollment is not required for governance.
                         let commons_mgr = commons_mgr_for_gov.clone();
+                        let governance_mgr = governance_mgr_for_effects.clone();
                         tokio::spawn(async move {
-                            use icn_identity::{JurisdictionId, MembershipStatus};
-                            let jurisdiction = JurisdictionId::new(&domain_id);
-                            match commons_mgr.get_holder_by_did(&member).await {
-                                Ok(Some(holder)) => {
-                                    let holder_id = hex::encode(holder.id());
-                                    if let Err(e) = commons_mgr
-                                        .update_affiliation_status(
-                                            &holder_id,
-                                            &jurisdiction,
-                                            MembershipStatus::Suspended,
-                                        )
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            error = %e,
-                                            did = %member,
-                                            jurisdiction = %domain_id,
-                                            "FreezeMember: failed to suspend commons affiliation"
-                                        );
-                                    } else {
-                                        tracing::info!(
-                                            did = %member,
-                                            jurisdiction = %domain_id,
-                                            "FreezeMember: commons affiliation suspended"
-                                        );
-                                    }
+                            use crate::domain_jurisdiction::{
+                                set_domain_commons_status, DomainCommonsStatusOutcome,
+                            };
+                            use icn_identity::MembershipStatus;
+                            match set_domain_commons_status(
+                                &commons_mgr,
+                                &governance_mgr,
+                                &domain_id,
+                                &member,
+                                MembershipStatus::Suspended,
+                            )
+                            .await
+                            {
+                                DomainCommonsStatusOutcome::Updated => {
+                                    tracing::info!(
+                                        did = %member,
+                                        jurisdiction = %domain_id,
+                                        "FreezeMember: commons affiliation suspended"
+                                    );
                                 }
-                                Ok(None) => {
-                                    // Member not enrolled in commons — acceptable, no-op.
+                                DomainCommonsStatusOutcome::NotEnrolled => {
                                     tracing::debug!(
                                         did = %member,
                                         "FreezeMember: member has no commons holder record, skipping suspension"
                                     );
                                 }
-                                Err(e) => {
+                                DomainCommonsStatusOutcome::NotAGovernanceDomain => {
                                     tracing::warn!(
-                                        error = %e,
                                         did = %member,
-                                        "FreezeMember: commons holder lookup failed"
+                                        domain_id = %domain_id,
+                                        "FreezeMember: no governance domain has this id; commons affiliation not changed"
+                                    );
+                                }
+                                DomainCommonsStatusOutcome::Failed(error) => {
+                                    tracing::warn!(
+                                        error = %error,
+                                        did = %member,
+                                        jurisdiction = %domain_id,
+                                        "FreezeMember: failed to suspend commons affiliation"
                                     );
                                 }
                             }
@@ -1680,45 +1682,47 @@ impl GatewayServer {
 
                         // Side-effect 2: reinstate commons affiliation to Member standing.
                         let commons_mgr = commons_mgr_for_gov.clone();
+                        let governance_mgr = governance_mgr_for_effects.clone();
                         tokio::spawn(async move {
-                            use icn_identity::{JurisdictionId, MembershipStatus};
-                            let jurisdiction = JurisdictionId::new(&domain_id);
-                            match commons_mgr.get_holder_by_did(&member).await {
-                                Ok(Some(holder)) => {
-                                    let holder_id = hex::encode(holder.id());
-                                    if let Err(e) = commons_mgr
-                                        .update_affiliation_status(
-                                            &holder_id,
-                                            &jurisdiction,
-                                            MembershipStatus::Member,
-                                        )
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            error = %e,
-                                            did = %member,
-                                            jurisdiction = %domain_id,
-                                            "UnfreezeMember: failed to reinstate commons affiliation"
-                                        );
-                                    } else {
-                                        tracing::info!(
-                                            did = %member,
-                                            jurisdiction = %domain_id,
-                                            "UnfreezeMember: commons affiliation reinstated to Member"
-                                        );
-                                    }
+                            use crate::domain_jurisdiction::{
+                                set_domain_commons_status, DomainCommonsStatusOutcome,
+                            };
+                            use icn_identity::MembershipStatus;
+                            match set_domain_commons_status(
+                                &commons_mgr,
+                                &governance_mgr,
+                                &domain_id,
+                                &member,
+                                MembershipStatus::Member,
+                            )
+                            .await
+                            {
+                                DomainCommonsStatusOutcome::Updated => {
+                                    tracing::info!(
+                                        did = %member,
+                                        jurisdiction = %domain_id,
+                                        "UnfreezeMember: commons affiliation reinstated to Member"
+                                    );
                                 }
-                                Ok(None) => {
+                                DomainCommonsStatusOutcome::NotEnrolled => {
                                     tracing::debug!(
                                         did = %member,
                                         "UnfreezeMember: member has no commons holder record, skipping reinstatement"
                                     );
                                 }
-                                Err(e) => {
+                                DomainCommonsStatusOutcome::NotAGovernanceDomain => {
                                     tracing::warn!(
-                                        error = %e,
                                         did = %member,
-                                        "UnfreezeMember: commons holder lookup failed"
+                                        domain_id = %domain_id,
+                                        "UnfreezeMember: no governance domain has this id; commons affiliation not changed"
+                                    );
+                                }
+                                DomainCommonsStatusOutcome::Failed(error) => {
+                                    tracing::warn!(
+                                        error = %error,
+                                        did = %member,
+                                        jurisdiction = %domain_id,
+                                        "UnfreezeMember: failed to reinstate commons affiliation"
                                     );
                                 }
                             }
@@ -1801,25 +1805,13 @@ impl GatewayServer {
         // target domain's jurisdiction. Wired here so the commons source of truth
         // is always consulted at submission time without the governance app importing
         // any commons types.
-        let commons_mgr_for_checker = commons_manager.clone();
+        // The domain is resolved first; the jurisdiction is exactly the
+        // resolved domain id (`DomainJurisdiction`), never a re-spelling.
         let member_checker: icn_governance_actor::http::configure::MemberStandingChecker =
-            std::sync::Arc::new(move |did, domain_id| {
-                use icn_identity::{JurisdictionId, MembershipStatus};
-                let commons = commons_mgr_for_checker.clone();
-                Box::pin(async move {
-                    let Ok(Some(holder)) = commons.get_holder_by_did(&did).await else {
-                        return false;
-                    };
-                    let holder_id = hex::encode(holder.id());
-                    let Ok(affiliations) = commons.list_affiliations(&holder_id).await else {
-                        return false;
-                    };
-                    affiliations.iter().any(|a| {
-                        a.jurisdiction_id == JurisdictionId::new(&domain_id)
-                            && a.membership_status == MembershipStatus::Member
-                    })
-                })
-            });
+            crate::domain_jurisdiction::member_standing_checker(
+                commons_manager.clone(),
+                governance_manager.clone(),
+            );
 
         // Steward standing gate: SDIS proposal types (AppointSteward, RemoveSteward)
         // may only be submitted by active stewards. Wired here so commons remains

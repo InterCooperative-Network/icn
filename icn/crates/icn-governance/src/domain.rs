@@ -201,6 +201,92 @@ impl GovernanceDomain {
     }
 }
 
+/// The Commons jurisdiction of a governance domain.
+///
+/// The correspondence is the identity on bytes: the jurisdiction id **is** the
+/// governance domain id, copied verbatim. No prefix is added, stripped or
+/// parsed in either direction, so domain `x` and domain `coop:x` (both legal
+/// domain ids) are two distinct jurisdictions and stay distinct.
+///
+/// The field is private. A value is obtained only from a [`GovernanceDomain`]
+/// row, i.e. from a domain the caller actually resolved; use
+/// [`DomainJurisdiction::resolved`] when holding a lookup result, which also
+/// refuses a lookup that returned a different domain than the one requested.
+/// Reverse resolution (jurisdiction → domain) is an exact-key lookup, see
+/// [`DomainJurisdiction::reverse_lookup_key`] and
+/// [`DomainJurisdiction::resolve_reverse`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DomainJurisdiction {
+    domain: GovernanceDomainId,
+}
+
+/// Outcome of resolving a Commons jurisdiction back to a governance domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JurisdictionDomain {
+    /// The jurisdiction id is, byte for byte, the id of an existing domain.
+    GovernanceDomain(DomainJurisdiction),
+    /// No governance domain has exactly this id. The jurisdiction confers no
+    /// governance-domain authority; it is never re-read under another spelling.
+    NotAGovernanceDomain,
+}
+
+impl DomainJurisdiction {
+    /// The jurisdiction of a resolved domain row.
+    pub fn of(domain: &GovernanceDomain) -> Self {
+        Self {
+            domain: domain.id.clone(),
+        }
+    }
+
+    /// Build from the result of looking up `requested`.
+    ///
+    /// Returns `None` when the domain does not exist, or when the lookup
+    /// returned a row whose id is not exactly `requested`.
+    pub fn resolved(
+        requested: &GovernanceDomainId,
+        found: Option<&GovernanceDomain>,
+    ) -> Option<Self> {
+        match found {
+            Some(domain) if domain.id == *requested => Some(Self::of(domain)),
+            _ => None,
+        }
+    }
+
+    /// The governance domain this jurisdiction belongs to.
+    pub fn domain_id(&self) -> &GovernanceDomainId {
+        &self.domain
+    }
+
+    /// The Commons jurisdiction id: the domain id, byte for byte.
+    pub fn jurisdiction_id(&self) -> icn_identity::JurisdictionId {
+        icn_identity::JurisdictionId::new(self.domain.0.clone())
+    }
+
+    /// Whether `jurisdiction` is exactly this domain's jurisdiction.
+    pub fn is_jurisdiction(&self, jurisdiction: &icn_identity::JurisdictionId) -> bool {
+        jurisdiction.as_str() == self.domain.0
+    }
+
+    /// The domain key to look up when resolving `jurisdiction` back to a
+    /// domain: the jurisdiction id itself, unparsed.
+    pub fn reverse_lookup_key(jurisdiction: &icn_identity::JurisdictionId) -> GovernanceDomainId {
+        GovernanceDomainId(jurisdiction.as_str().to_owned())
+    }
+
+    /// Classify `jurisdiction` given the result of looking up
+    /// [`Self::reverse_lookup_key`]. A store error is the caller's to report;
+    /// it is not representable here and must not be mapped to either variant.
+    pub fn resolve_reverse(
+        jurisdiction: &icn_identity::JurisdictionId,
+        found: Option<&GovernanceDomain>,
+    ) -> JurisdictionDomain {
+        match Self::resolved(&Self::reverse_lookup_key(jurisdiction), found) {
+            Some(dj) => JurisdictionDomain::GovernanceDomain(dj),
+            None => JurisdictionDomain::NotAGovernanceDomain,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -135,7 +135,7 @@ pub use delegation::{
 pub use discussion::{
     Comment, CommentId, Discussion, DiscussionError, DiscussionStore, InMemoryDiscussionStore,
 };
-pub use domain::{GovernanceDomain, GovernanceDomainId};
+pub use domain::{DomainJurisdiction, GovernanceDomain, GovernanceDomainId, JurisdictionDomain};
 pub use error::{GovernanceError, Result};
 pub use gate::{check_execution_gate, GateError};
 pub use handle::GovernanceOps;
