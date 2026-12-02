@@ -1447,9 +1447,10 @@ pub async fn close_proposal<E: GovernanceEventEmitter + Clone + 'static>(
                 // TrustThreshold domains cannot enumerate members from the
                 // MembershipSource directly. If a resolver is wired into the
                 // context, ask it for the current eligible set and check each
-                // member against the suspension gate. Fail-open on resolver
-                // errors: a spurious 403 is worse than a missed exclusion, and
-                // a production resolver must be reliable.
+                // member against the suspension gate. If the resolver fails,
+                // the member set (and so who is suspended) is unknown: the
+                // close is refused (503) rather than tallied without
+                // exclusions.
                 if let Some(ref resolver) = ctx.membership_resolver {
                     match resolver.resolve_members(&domain) {
                         Ok(members) => {
@@ -1472,7 +1473,19 @@ pub async fn close_proposal<E: GovernanceEventEmitter + Clone + 'static>(
                                 Some(excluded)
                             }
                         }
-                        Err(_) => None,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                domain_id = %proposal.domain_id.0,
+                                "close refused: domain members could not be resolved for the suspension gate"
+                            );
+                            return Err(ApiError::ServiceUnavailable(format!(
+                                "suspension standing of the members of domain {} could not be \
+                                 established (domain members could not be resolved); \
+                                 the request was not carried out",
+                                proposal.domain_id.0
+                            )));
+                        }
                     }
                 } else {
                     None
@@ -2691,13 +2704,24 @@ pub async fn create_delegation<E: GovernanceEventEmitter + Clone + 'static>(
                 }
             }
             DelegationScope::Proposal(p) => {
-                if let Some(domain_id) = ctx
-                    .manager
-                    .get_proposal(p)
-                    .await
-                    .unwrap_or(None)
-                    .map(|prop| prop.domain_id.0.clone())
-                {
+                // A lookup error leaves the proposal's domain, and so the
+                // delegator's standing, unknown: refuse (503). A proposal the
+                // store does not hold (Ok(None)) has no domain to gate against
+                // and keeps its established meaning: the manager decides.
+                let proposal = ctx.manager.get_proposal(p).await.map_err(|e| {
+                    tracing::warn!(
+                        error = %e,
+                        delegator = %delegator_did,
+                        proposal_id = %p.0,
+                        "proposal-scoped delegation refused: proposal could not be read"
+                    );
+                    ApiError::ServiceUnavailable(format!(
+                        "suspension standing of {delegator_did} could not be established \
+                         (proposal {} could not be read); the request was not carried out",
+                        p.0
+                    ))
+                })?;
+                if let Some(domain_id) = proposal.map(|prop| prop.domain_id.0.clone()) {
                     match checker(delegator_did.clone(), domain_id.clone()).await {
                         SuspensionStanding::NotSuspended => {}
                         SuspensionStanding::Suspended => {
