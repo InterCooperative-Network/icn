@@ -37,6 +37,21 @@ const GOVERNANCE_TOPIC: &str = "governance:proposal";
 /// 10 seconds provides reasonable responsiveness without excessive polling.
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Furthest ahead a scheduled event is placed. A longer remaining period is
+/// reached in steps: when an event fires, the scheduler re-reads the
+/// proposal's authoritative deadline and reschedules until it is due, so a
+/// distant deadline is honoured exactly without unrepresentable `Instant`s.
+const SCHEDULE_HORIZON: Duration = Duration::from_secs(24 * 3600);
+
+/// The instant to schedule an event `remaining_secs` from `now`, at most
+/// [`SCHEDULE_HORIZON`] ahead. Never panics: the bounded addition cannot
+/// overflow in practice, and if it ever did the event fires at `now` and is
+/// re-evaluated against its authoritative deadline.
+fn schedule_instant(now: Instant, remaining_secs: u64) -> Instant {
+    let delay = Duration::from_secs(remaining_secs).min(SCHEDULE_HORIZON);
+    now.checked_add(delay).unwrap_or(now)
+}
+
 /// Default voting period when domain config is unavailable.
 /// 7 days is a reasonable default for cooperative decision-making, allowing
 /// time for member participation while not delaying governance indefinitely.
@@ -81,6 +96,34 @@ impl Ord for ScheduledGovernanceEvent {
     }
 }
 
+/// Pop every due event and return those to dispatch now.
+///
+/// Events the evidence state holds (see [`EvidenceReadiness`]) are put back
+/// exactly as they were: same due instant, and never dispatched, so they
+/// consume no retry attempt. A held event never blocks a later due event that
+/// may run: every due entry is examined before any held one is re-queued.
+fn take_dispatchable(
+    heap: &mut BinaryHeap<Reverse<ScheduledGovernanceEvent>>,
+    now: Instant,
+    evidence: EvidenceReadiness,
+) -> Vec<ScheduledEvent> {
+    let mut dispatch = Vec::new();
+    let mut held = Vec::new();
+    while heap.peek().is_some_and(|Reverse(next)| next.at <= now) {
+        if let Some(Reverse(entry)) = heap.pop() {
+            if evidence.holds(&entry.event) {
+                held.push(entry);
+            } else {
+                dispatch.push(entry.event);
+            }
+        }
+    }
+    for entry in held {
+        heap.push(Reverse(entry));
+    }
+    dispatch
+}
+
 impl PartialOrd for ScheduledGovernanceEvent {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -106,6 +149,26 @@ pub struct GovernanceConfigLite {
     /// Membership configuration
     pub membership: MembershipConfig,
 }
+
+/// Why [`GovernanceCommand::RepublishProposal`] was refused. Nothing was written or emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepublishRefused {
+    /// No stored proposal has this id.
+    NotFound,
+    /// The stored proposal was authored by another principal.
+    NotAuthor,
+}
+
+impl std::fmt::Display for RepublishRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "no stored proposal has this id",
+            Self::NotAuthor => "only the proposal's author may republish it",
+        })
+    }
+}
+
+impl std::error::Error for RepublishRefused {}
 
 /// Commands that can be submitted to the governance actor
 #[derive(Debug)]
@@ -135,6 +198,22 @@ pub enum GovernanceCommand {
         scope: ProposalScope,
         /// Action items to create on acceptance (decision-to-action bridge)
         action_items_on_accept: Vec<icn_governance::ActionItemSpec>,
+    },
+    /// Re-emit a stored proposal this node authored, without touching it.
+    ///
+    /// The recovery path for "persisted, then publication failed": `CreateProposal`
+    /// stores the row before it broadcasts, so a publish error after a successful
+    /// store leaves a proposal nobody has heard of, and re-submitting the create is
+    /// refused (the id is taken). This command reads the **stored** row (refused if
+    /// absent) and publishes it through the single emission seam, which allocates a
+    /// fresh replication sequence for a signed frame. It never writes the row, so
+    /// repeating it leaves institutional state unchanged.
+    ///
+    /// Authorized only for a proposal whose proposer is this node: the node re-emits
+    /// its own authorship and never relays another principal's proposal as its own.
+    RepublishProposal {
+        /// The stored proposal to re-emit
+        proposal_id: ProposalId,
     },
     /// Start deliberation period for a proposal
     ///
@@ -207,6 +286,19 @@ pub enum GovernanceCommand {
         /// path emits no v3 because no scope was presented.
         capability_scope: Option<String>,
     },
+    /// Close a proposal on behalf of the voting-deadline scheduler.
+    ///
+    /// A typed internal origin, distinct from manual and forced closes: the
+    /// actor re-verifies, under its serialized command processing, that the
+    /// proposal is Open with a trustworthy deadline that has passed on a
+    /// readable clock, and only then performs an ordinary close (no
+    /// eligibility filter, no capability scope). A storage error, an
+    /// unreadable clock, a malformed deadline or a deadline not yet reached
+    /// refuses with nothing written.
+    CloseScheduled {
+        /// Proposal whose voting deadline is believed to have passed
+        proposal_id: ProposalId,
+    },
     /// Emergency veto - marks a proposal as vetoed
     VetoProposal {
         /// Proposal to veto
@@ -271,9 +363,118 @@ pub struct GovernanceHandle {
     /// Stored so `shutdown()` can await task completion deterministically instead
     /// of relying on a fixed sleep. Taken (set to None) on first shutdown call.
     scheduler_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Read-only decision-commitment evidence over this actor's durable state
+    /// and installed receipt store (verdicts only).
+    commitments: crate::decision_commitment::ActorDecisionCommitments,
+    /// Institutional evidence readiness, shared with the actor and the
+    /// scheduler task (see [`EvidenceReadiness`]).
+    evidence: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// What one startup replay of the governance close journal did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloseRecoveryReport {
+    /// Journal entries found and attempted.
+    pub scanned: usize,
+    /// Entries driven to completion and cleared.
+    pub completed: usize,
+    /// Entries that did not complete; each stays in the journal for the next
+    /// startup's replay.
+    pub residual: Vec<CloseRecoveryResidual>,
+    /// The journal could not be scanned; nothing was replayed and the number
+    /// of incomplete closes is unknown.
+    pub scan_error: Option<String>,
+}
+
+/// A journaled close that recovery left incomplete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseRecoveryResidual {
+    /// The proposal whose close remains journaled.
+    pub proposal_id: String,
+    /// Why it did not complete.
+    pub cause: String,
+}
+
+/// Whether the institutional evidence path a terminal transition writes to —
+/// the receipt store and dispatch-evidence sink, with incomplete closes
+/// replayed — is in place.
+///
+/// Ordinary terminal transitions are refused in `Pending` and `Failed`.
+/// The scheduler holds all events in `Pending` and closes in `Failed`.
+/// Privileged journal recovery remains callable in any state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EvidenceReadiness {
+    /// Startup: the evidence path has not been established yet.
+    Pending = 0,
+    /// Sinks installed and startup close recovery has run.
+    Ready = 1,
+    /// No evidence path is provisioned and none will be attempted. Not a
+    /// normal state for a node with an identity — the supervisor always
+    /// attempts evidence initialization there, settling `Ready` or `Failed`.
+    /// Kept as a defensive state for an embedding that runs the actor without
+    /// ever attempting it. Governance proceeds; no receipt-backed guarantee
+    /// is claimed.
+    NotProvisioned = 2,
+    /// The evidence path was configured but failed to initialize. Scheduled
+    /// work is held and terminal transitions are refused, so no decision
+    /// completes without its evidence.
+    Failed = 3,
+}
+
+impl EvidenceReadiness {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Ready,
+            2 => Self::NotProvisioned,
+            3 => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+
+    fn load(cell: &std::sync::atomic::AtomicU8) -> Self {
+        Self::from_u8(cell.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Whether the scheduler holds `event` rather than dispatching it.
+    ///
+    /// `Pending` holds everything until the evidence path is settled.
+    /// `Failed` holds only scheduled closes (the evidence-bearing transition,
+    /// which the actor would refuse anyway); ending deliberation writes no
+    /// evidence and proceeds.
+    fn holds(self, event: &ScheduledEvent) -> bool {
+        match self {
+            Self::Pending => true,
+            Self::Failed => matches!(event, ScheduledEvent::CloseVoting { .. }),
+            Self::Ready | Self::NotProvisioned => false,
+        }
+    }
+
+    /// Leave `Pending` for `to`; any other state is final for startup and is
+    /// kept (in particular `Ready` is never downgraded). Returns the state
+    /// in effect afterwards.
+    fn settle(cell: &std::sync::atomic::AtomicU8, to: Self) -> Self {
+        use std::sync::atomic::Ordering;
+        match cell.compare_exchange(
+            Self::Pending as u8,
+            to as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => to,
+            Err(current) => Self::from_u8(current),
+        }
+    }
 }
 
 impl GovernanceHandle {
+    /// The authoritative decision-commitment source for this actor.
+    pub fn decision_commitments(
+        &self,
+    ) -> Arc<dyn crate::decision_commitment::DecisionCommitmentSource> {
+        Arc::new(self.commitments.clone())
+    }
+
     /// Signal the background scheduler task to exit and wait for it to complete.
     ///
     /// Sends the shutdown signal and awaits the task's `JoinHandle`, giving a
@@ -555,8 +756,8 @@ impl GovernanceHandle {
     /// The builder-style `with_receipt_store` consumes `self`, which is
     /// incompatible with production wiring where the concrete
     /// `GovernanceHandle` has already been cloned into `Arc<dyn GovernanceOps>`
-    /// before the receipt_store is created (receipt_store's backing DB is only
-    /// opened when the gateway server starts, after the actor is spawned).
+    /// before the receipt store is installed (the supervisor's governance
+    /// evidence initialization installs it after the actor is spawned).
     ///
     /// This setter mutates the shared actor state via the same
     /// `Arc<RwLock<GovernanceActor>>`, so every clone of the handle sees the
@@ -577,6 +778,7 @@ impl GovernanceHandle {
         store: Arc<dyn crate::receipt_backend::GovernanceReceiptBackend>,
     ) {
         let mut actor = self.inner.write().await;
+        self.commitments.install_receipts(store.clone());
         actor.receipt_store = Some(store);
     }
 
@@ -590,11 +792,51 @@ impl GovernanceHandle {
     /// would be permanently dropped if its sink were not yet installed (the
     /// deferred sink drops batches until its backend is wired). This is
     /// deliberately DECOUPLED from `install_receipt_store` so the dispatch sink
-    /// can be installed in between — see the gateway `server.rs` wiring.
+    /// can be installed in between — see the supervisor's governance evidence
+    /// initialization (`icn-core` `init_governance_evidence`).
     ///
     /// A no-op when there is nothing to recover.
-    pub async fn recover_incomplete_closes(&self) {
-        self.inner.read().await.recover_incomplete_closes().await;
+    ///
+    /// Also releases the scheduler: no scheduled event (including closes
+    /// rehydrated at spawn) is dispatched until this has run.
+    ///
+    /// Replay and readiness settlement share the actor write lock. Pending
+    /// settles to Ready after the replay attempt; a previously settled state
+    /// is preserved. Residual entries and scan failures are reported to the
+    /// caller and durable entries remain available for a later retry.
+    pub async fn recover_incomplete_closes(&self) -> CloseRecoveryReport {
+        let actor = self.inner.write().await;
+        let report = actor.recover_incomplete_closes().await;
+        EvidenceReadiness::settle(&actor.evidence, EvidenceReadiness::Ready);
+        report
+    }
+
+    /// Current institutional evidence readiness.
+    pub fn evidence_readiness(&self) -> EvidenceReadiness {
+        EvidenceReadiness::load(&self.evidence)
+    }
+
+    /// No evidence path is provisioned and none will be attempted (defensive;
+    /// not used for a node with an identity, whose supervisor always attempts
+    /// evidence initialization): scheduled work proceeds without it.
+    /// Never overrides an already-settled state. Returns the state in effect.
+    pub fn declare_evidence_not_provisioned(&self) -> EvidenceReadiness {
+        EvidenceReadiness::settle(&self.evidence, EvidenceReadiness::NotProvisioned)
+    }
+
+    /// The configured evidence path failed before startup recovery: hold
+    /// scheduled work and refuse terminal transitions. A no-op once `Ready`
+    /// (the sinks are installed and owned by this actor, so a later API
+    /// failure does not affect them). Returns the state in effect.
+    pub fn mark_evidence_unavailable(&self) -> EvidenceReadiness {
+        EvidenceReadiness::settle(&self.evidence, EvidenceReadiness::Failed)
+    }
+
+    /// Durable close intents that contradict their proposal's stored terminal
+    /// state (see [`crate::close_journal::CloseConflict`]). Read-only: nothing is
+    /// resolved or cleared; an empty list means no contradiction exists.
+    pub async fn close_conflicts(&self) -> Result<Vec<crate::close_journal::CloseConflict>> {
+        self.inner.read().await.close_conflicts()
     }
 
     /// List all protocol parameters
@@ -1246,6 +1488,8 @@ pub struct GovernanceActor {
     /// (proposal_id, effect_kind) keeps this safe when the HTTP handler
     /// also invokes emission after the actor-backed close returns.
     receipt_store: Option<Arc<dyn crate::receipt_backend::GovernanceReceiptBackend>>,
+    /// Shared with the handle; see [`EvidenceReadiness`].
+    evidence: Arc<std::sync::atomic::AtomicU8>,
     /// Durable per-`(author, domain)` sequence source for signed governance emission (#2469).
     ///
     /// Consumed only on the emission path, and only after an operation has been found
@@ -1301,6 +1545,8 @@ impl GovernanceActor {
 
         // Wrap raw store in typed state store abstraction
         let store: Arc<dyn GovernanceStateStore> = Arc::new(SledGovernanceStateStore::new(store));
+        let commitments_source =
+            crate::decision_commitment::ActorDecisionCommitments::new(store.clone());
 
         // Subscribe to governance topic
         {
@@ -1380,7 +1626,19 @@ impl GovernanceActor {
         }
 
         // Create unified event scheduler and cancellation channel
-        let event_scheduler = Arc::new(RwLock::new(BinaryHeap::new()));
+        // The scheduler heap is in memory, so a restart would otherwise drop every
+        // pending close and leave Open proposals Open past their deadline.
+        // Rebuild it from durable proposal state.
+        // Evidence readiness starts Pending: the scheduler holds until the
+        // deployment settles it (startup recovery, or the supervisor).
+        let evidence = Arc::new(std::sync::atomic::AtomicU8::new(
+            EvidenceReadiness::Pending as u8,
+        ));
+        let event_scheduler = Arc::new(RwLock::new(rehydrate_schedule(
+            store.as_ref(),
+            Instant::now(),
+            icn_time::current_timestamp_secs(),
+        )));
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -1398,6 +1656,7 @@ impl GovernanceActor {
             executor: None,
             action_item_store: None,
             receipt_store: None,
+            evidence: evidence.clone(),
             replication_sequences,
             signing_key_did,
         };
@@ -1414,13 +1673,19 @@ impl GovernanceActor {
             executor: None,
             scheduler_shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
             scheduler_task: scheduler_task_slot.clone(),
+            commitments: commitments_source,
+            evidence: evidence.clone(),
         };
 
         // Spawn background timer task for scheduled governance events
         let handle_clone = handle.clone();
         let scheduler_clone = event_scheduler.clone();
+        let scheduler_evidence = evidence.clone();
         let scheduler_join = tokio::spawn(async move {
             let mut interval = tokio::time::interval(SCHEDULER_INTERVAL);
+            // Consecutive failed dispatches per proposal, for retry backoff.
+            let mut failed_attempts: std::collections::HashMap<ProposalId, u32> =
+                std::collections::HashMap::new();
             loop {
                 tokio::select! {
                     biased;
@@ -1429,41 +1694,80 @@ impl GovernanceActor {
                         break;
                     }
                     _ = interval.tick() => {
-                        // Check for expired events
-                        let now = Instant::now();
-                        let mut expired_events = Vec::new();
-
-                        {
-                            let mut scheduler = scheduler_clone.write().await;
-                            while let Some(Reverse(scheduled)) = scheduler.peek() {
-                                if scheduled.at <= now {
-                                    // SAFETY: We just peeked and confirmed an element exists
-                                    #[allow(clippy::unwrap_used)]
-                                    expired_events.push(scheduler.pop().unwrap().0.event.clone());
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
+                        // Due events the evidence state allows; held ones stay
+                        // queued untouched (see `take_dispatchable`).
+                        let expired_events = take_dispatchable(
+                            &mut *scheduler_clone.write().await,
+                            Instant::now(),
+                            EvidenceReadiness::load(&scheduler_evidence),
+                        );
 
                         // Process expired events.
                         // Note: Command handlers validate proposal state before executing.
                         // If a manual transition races with the scheduler, the command will
                         // fail gracefully with a warning. This is expected behavior.
                         for event in expired_events {
+                            // The scheduler only facilitates: re-read the
+                            // proposal's authoritative deadline and act only once
+                            // it is due. Not yet due -> reschedule (events are
+                            // placed at most SCHEDULE_HORIZON ahead); clock
+                            // unreadable -> retry, never act.
+                            let lookup = match handle_clone.get_proposal(event_proposal(&event)).await {
+                                Err(e) => {
+                                    warn!("Scheduled event deferred: proposal unreadable ({e})");
+                                    EventLookup::Unreadable
+                                }
+                                Ok(None) => EventLookup::Missing,
+                                Ok(Some(p)) => EventLookup::Found(match (&event, &p.state) {
+                                    (ScheduledEvent::CloseVoting { .. }, ProposalState::Open { closes_at, .. }) => Some(*closes_at),
+                                    (ScheduledEvent::EndDeliberation { .. }, ProposalState::Deliberation { ends_at, .. }) => Some(*ends_at),
+                                    _ => None,
+                                }),
+                            };
+                            let now_secs = icn_time::try_current_timestamp_secs().ok();
+                            match scheduled_event_due(lookup, now_secs) {
+                                Due::Act => {}
+                                Due::Drop => {
+                                    info!("Scheduled event dropped: proposal {} is gone or has moved on", event_proposal(&event).0);
+                                    failed_attempts.remove(event_proposal(&event));
+                                    continue;
+                                }
+                                Due::RecheckIn(secs) => {
+                                    if now_secs.is_none() {
+                                        warn!("Scheduled event deferred: clock unavailable");
+                                    }
+                                    scheduler_clone.write().await.push(Reverse(ScheduledGovernanceEvent {
+                                        at: schedule_instant(Instant::now(), secs),
+                                        event,
+                                    }));
+                                    continue;
+                                }
+                            }
                             match event {
                                 ScheduledEvent::CloseVoting { proposal_id } => {
                                     info!("Auto-closing expired proposal: {}", proposal_id.0);
-                                    if let Err(e) = handle_clone.submit(GovernanceCommand::CloseProposal {
+                                    // Typed scheduler origin: the actor re-verifies that
+                                    // the deadline has passed before closing.
+                                    if let Err(e) = handle_clone.submit(GovernanceCommand::CloseScheduled {
                                         proposal_id: proposal_id.clone(),
-                                        eligible_voters: None,
-                                        excluded_delegators: None,
-                                        // Scheduler/timer auto-close: no capability scope
-                                        // was presented, so emit no process-authorized v3.
-                                        capability_scope: None,
                                     }).await {
-                                        // May fail if proposal was manually closed (race condition - expected)
-                                        warn!("Scheduled close for proposal {} skipped: {}", proposal_id.0, e);
+                                        // Refused (not yet due on the actor's clock) or
+                                        // failed (e.g. a transient read error): re-check
+                                        // later. The next wake re-reads authoritative
+                                        // state, so a proposal closed meanwhile drops.
+                                        let delay = retry_backoff(&mut failed_attempts, &proposal_id);
+                                        warn!("Scheduled close for proposal {} deferred {}s: {}", proposal_id.0, delay, e);
+                                        // The failed attempt may already have asked
+                                        // the scheduler to cancel this proposal's
+                                        // events; that cancel must not delete this
+                                        // retry (the next wake re-reads state).
+                                        apply_cancels_except(&mut cancel_rx, &scheduler_clone, &proposal_id).await;
+                                        scheduler_clone.write().await.push(Reverse(ScheduledGovernanceEvent {
+                                            at: schedule_instant(Instant::now(), delay),
+                                            event: ScheduledEvent::CloseVoting { proposal_id },
+                                        }));
+                                    } else {
+                                        failed_attempts.remove(&proposal_id);
                                     }
                                 }
                                 ScheduledEvent::EndDeliberation { proposal_id, voting_period_seconds } => {
@@ -1472,8 +1776,17 @@ impl GovernanceActor {
                                         proposal_id: proposal_id.clone(),
                                         voting_period_seconds,
                                     }).await {
-                                        // May fail if deliberation was manually ended (race condition - expected)
-                                        warn!("Scheduled deliberation end for proposal {} skipped: {}", proposal_id.0, e);
+                                        // Re-check later; a proposal that has left
+                                        // deliberation meanwhile drops on the next wake.
+                                        let delay = retry_backoff(&mut failed_attempts, &proposal_id);
+                                        warn!("Scheduled deliberation end for proposal {} deferred {}s: {}", proposal_id.0, delay, e);
+                                        apply_cancels_except(&mut cancel_rx, &scheduler_clone, &proposal_id).await;
+                                        scheduler_clone.write().await.push(Reverse(ScheduledGovernanceEvent {
+                                            at: schedule_instant(Instant::now(), delay),
+                                            event: ScheduledEvent::EndDeliberation { proposal_id, voting_period_seconds },
+                                        }));
+                                    } else {
+                                        failed_attempts.remove(&proposal_id);
                                     }
                                 }
                             }
@@ -1482,6 +1795,7 @@ impl GovernanceActor {
 
                     Some(proposal_id) = cancel_rx.recv() => {
                         // Manual action - remove any pending events for this proposal
+                        failed_attempts.remove(&proposal_id);
                         let mut scheduler = scheduler_clone.write().await;
                         scheduler.retain(|Reverse(sc)| sc.proposal_id() != &proposal_id);
                     }
@@ -1601,6 +1915,50 @@ impl GovernanceActor {
         Some(icn_governance::ProposalThresholds::new(quorum, approval))
     }
 
+    /// Durable close intents that contradict their proposal's stored terminal
+    /// state. Read-only; see [`crate::close_journal::CloseConflict`].
+    fn close_conflicts(&self) -> Result<Vec<crate::close_journal::CloseConflict>> {
+        let mut out = Vec::new();
+        for entry in self.store.list_close_intents()? {
+            let stored = self.store.get_proposal(&entry.proposal.id)?;
+            if let Some(c) = crate::close_journal::detect_conflict(&entry, stored.as_ref())? {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A terminal operation other than close (veto, force-close) must not act on
+    /// a proposal whose close is already durably decided. Complete that close
+    /// first (exactly what the fault-free path would have done); the operation
+    /// then meets the proposal in its closed state and is refused by the
+    /// existing rule that a closed proposal cannot be vetoed or force-closed.
+    /// If completion fails, the operation is refused and nothing is written.
+    async fn complete_pending_close_first(&self, proposal_id: &ProposalId, op: &str) -> Result<()> {
+        if let Some(existing) = self.store.get_close_intent(proposal_id)? {
+            info!(
+                proposal_id = %proposal_id.0,
+                operation = op,
+                "A durable close of this proposal is pending; completing it before the {op}"
+            );
+            self.complete_journaled_close(existing).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Cannot {op} proposal '{}': its already-decided close could not be \
+                     completed first: {e}",
+                    proposal_id.0
+                )
+            })?;
+            // The decided close now stands, so the proposal is closed and the
+            // existing rule refuses this operation. Say so explicitly.
+            anyhow::bail!(
+                "Cannot {op} proposal '{}': a close of this proposal was already decided; it \
+                 has now been completed, and a closed proposal cannot be vetoed or force-closed",
+                proposal_id.0
+            );
+        }
+        Ok(())
+    }
+
     /// Replay any lingering write-ahead close-journal entries to completion.
     ///
     /// Called once a receipt backend is installed — the point at which both the
@@ -1613,27 +1971,38 @@ impl GovernanceActor {
     /// already durable in the receipt store are matched by the now-committed
     /// terminal proposal state. Recovery never deletes an append-only receipt;
     /// it only completes the close that was already decided.
-    async fn recover_incomplete_closes(&self) {
+    async fn recover_incomplete_closes(&self) -> CloseRecoveryReport {
+        let mut report = CloseRecoveryReport::default();
         let intents = match self.store.list_close_intents() {
             Ok(intents) => intents,
             Err(e) => {
                 warn!("Could not scan governance close-journal for recovery: {e}");
-                return;
+                report.scan_error = Some(e.to_string());
+                return report;
             }
         };
         if intents.is_empty() {
-            return;
+            return report;
         }
         info!(
             count = intents.len(),
             "Replaying incomplete governance close(s) from the write-ahead journal"
         );
         for entry in intents {
-            // Best-effort on startup: failures are logged inside and the entry is
-            // left for the next startup's replay, so the result is intentionally
-            // ignored here (unlike the close handler's retry path, which surfaces it).
-            let _ = self.complete_journaled_close(entry).await;
+            report.scanned += 1;
+            let proposal_id = entry.proposal.id.0.clone();
+            // Best-effort on startup: an entry that does not complete is left
+            // for the next startup's replay and reported as residual, so the
+            // caller can surface it (unlike the close handler's retry path,
+            // which returns the error to its requester).
+            match self.complete_journaled_close(entry).await {
+                Ok(()) => report.completed += 1,
+                Err(cause) => report
+                    .residual
+                    .push(CloseRecoveryResidual { proposal_id, cause }),
+            }
         }
+        report
     }
 
     /// Drive a single write-ahead close-journal entry to completion: re-commit
@@ -1675,6 +2044,28 @@ impl GovernanceActor {
             );
             return Err(e.to_string());
         }
+        // 0. Never replace a decision with a different one. If the stored
+        //    proposal is already closed with a different value, both records are
+        //    retained, nothing is written, and the contradiction is surfaced: it
+        //    needs an authorized reconciliation, not a recovery-time choice.
+        let stored = self
+            .store
+            .get_proposal(&proposal_id)
+            .map_err(|e| format!("could not read the stored proposal: {e}"))?;
+        match crate::close_journal::detect_conflict(&entry, stored.as_ref()) {
+            Ok(None) => {}
+            Ok(Some(conflict)) => {
+                error!(
+                    proposal_id = %proposal_id.0,
+                    journaled = %conflict.journaled_state,
+                    stored = %conflict.stored_state,
+                    "Close-journal entry contradicts the stored terminal proposal; \
+                     retaining both and refusing to complete it"
+                );
+                return Err(conflict.to_string());
+            }
+            Err(e) => return Err(format!("could not compare close records: {e}")),
+        }
         // 1. Re-commit the durable state (receipts + proof + proposal),
         //    idempotently. On failure, leave the entry for replay.
         if let Err(e) = entry.commit(self.receipt_store.as_deref(), self.store.as_ref()) {
@@ -1689,8 +2080,12 @@ impl GovernanceActor {
         //    action items, non-execution-required institutional-effect +
         //    mandate). All idempotent.
         let outcome = match &entry.proposal.state {
-            ProposalState::Accepted { .. } => DecisionOutcome::Accepted,
-            ProposalState::NoQuorum { .. } => DecisionOutcome::NoQuorum,
+            state if crate::close_journal::is_accepted(state) => DecisionOutcome::Accepted,
+            ProposalState::NoQuorum { .. }
+            | ProposalState::ForceClosed {
+                outcome: ProposalOutcome::NoQuorum,
+                ..
+            } => DecisionOutcome::NoQuorum,
             _ => DecisionOutcome::Rejected,
         };
         if let Err(e) = self
@@ -1847,7 +2242,8 @@ impl GovernanceActor {
 
         // Non-execution-required accepted proposals emit their
         // InstitutionalEffectRecord + ADR-0014 mandate here; execution-required
-        // ones already did so as a preflight before the journal. Idempotent on
+        // ones write them in `CloseJournalEntry::commit` (`execution_closure`).
+        // Idempotent on
         // (proposal_id, effect_kind) / mandate id.
         let requires_execution_closure = matches!(outcome, DecisionOutcome::Accepted)
             && proposal.payload.requires_execution_closure();
@@ -1858,36 +2254,67 @@ impl GovernanceActor {
                         .as_deref()
                         .and_then(|h| hex::decode(h).ok())
                         .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
-                if let Err(e) = crate::institutional_effect::emit_accepted_effect(
+                match crate::institutional_effect::emit_accepted_effect(
                     store.as_ref(),
                     &proposal.id.0,
                     &proposal.domain_id.0,
                     decision_hash,
                     &proposal.payload,
                     decided_at,
-                ) {
-                    error!(
-                        proposal_id = %proposal.id.0,
-                        error = %e,
-                        "Actor failed to emit InstitutionalEffectRecord"
-                    );
-                    failures.push(format!("institutional effect: {e}"));
+                )
+                .and_then(|outcome| {
+                    crate::close_journal::require_effect_bound_to_decision(
+                        store.as_ref(),
+                        &proposal.id.0,
+                        &outcome,
+                        decision_hash,
+                    )
+                }) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        error!(
+                            proposal_id = %proposal.id.0,
+                            error = %e,
+                            "Actor failed to emit InstitutionalEffectRecord"
+                        );
+                        failures.push(format!("institutional effect: {e}"));
+                    }
                 }
                 if let Some(decision_hash) = decision_hash {
-                    if let Err(e) = crate::grant_minting::mint_and_persist_for_accepted(
+                    // Only non-execution-required (Text) payloads reach here;
+                    // they derive no authority from prior grants. The actor's
+                    // own stores still back the source, so the seam has the
+                    // same evidence it has inside the close journal.
+                    let commitments = crate::decision_commitment::BorrowedStoreCommitments {
+                        state: self.store.as_ref(),
+                        receipts: store.as_ref(),
+                    };
+                    match crate::grant_minting::mint_and_persist_for_accepted(
                         store.as_ref(),
+                        &commitments,
                         &proposal.id.0,
                         &proposal.domain_id,
                         decision_hash,
                         &proposal.payload,
                         decided_at,
                     ) {
-                        error!(
-                            proposal_id = %proposal.id.0,
-                            error = %e,
-                            "Actor failed to persist ADR-0014 mandate"
-                        );
-                        failures.push(format!("mandate: {e}"));
+                        Ok(crate::grant_minting::MandateMintOutcome::Minted { .. })
+                        | Ok(crate::grant_minting::MandateMintOutcome::AlreadyMinted { .. }) => {}
+                        Ok(crate::grant_minting::MandateMintOutcome::HashFailed) => {
+                            error!(
+                                proposal_id = %proposal.id.0,
+                                "Failed to hash proposal payload for the ADR-0014 mandate — \
+                                 declining to mint"
+                            );
+                        }
+                        Err(e) => {
+                            error!(
+                                proposal_id = %proposal.id.0,
+                                error = %e,
+                                "Actor failed to persist ADR-0014 mandate"
+                            );
+                            failures.push(format!("mandate: {e}"));
+                        }
                     }
                 }
             }
@@ -1900,9 +2327,97 @@ impl GovernanceActor {
         }
     }
 
+    /// Refuse a scheduler-originated close unless the proposal is Open with a
+    /// trustworthy deadline that has passed on a readable clock. Proposals no
+    /// longer Open pass through: the ordinary close refuses them or completes
+    /// a durably decided close, exactly as for any other caller.
+    fn require_scheduled_close_due(&self, proposal_id: &ProposalId) -> Result<()> {
+        let proposal = self.load_proposal(proposal_id)?.ok_or_else(|| {
+            icn_governance::GovernanceError::ProposalNotFound(proposal_id.0.clone())
+        })?;
+        if let ProposalState::Open { closes_at, .. } = proposal.state {
+            if closes_at > icn_governance::MAX_REPRESENTABLE_DEADLINE_SECS {
+                return Err(icn_governance::GovernanceError::ProposalNotOpen(format!(
+                    "proposal {} has a stored deadline beyond the representable limit; \
+                     scheduled close refused, authorized reconciliation needed",
+                    proposal_id.0
+                ))
+                .into());
+            }
+            let now = icn_time::try_current_timestamp_secs().map_err(|e| {
+                anyhow::anyhow!(
+                    "scheduled close of {} refused: clock unavailable ({e})",
+                    proposal_id.0
+                )
+            })?;
+            if now < closes_at {
+                return Err(icn_governance::GovernanceError::CloseNotDue(format!(
+                    "proposal {} closes for voting at {closes_at}",
+                    proposal_id.0
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Handle a governance command
     async fn handle(&mut self, cmd: GovernanceCommand) -> Result<()> {
+        // Resolve the scheduler's typed close before dispatch: it becomes an
+        // ordinary close only once the deadline is verified to have passed.
+        let cmd = match cmd {
+            GovernanceCommand::CloseScheduled { proposal_id } => {
+                self.require_scheduled_close_due(&proposal_id)?;
+                GovernanceCommand::CloseProposal {
+                    proposal_id,
+                    eligible_voters: None,
+                    excluded_delegators: None,
+                    // Scheduler auto-close: no capability scope was presented,
+                    // so no process-authorized v3 receipt is emitted.
+                    capability_scope: None,
+                }
+            }
+            other => other,
+        };
+        // Ordinary terminal transitions write institutional evidence. Refuse
+        // while a configured path is initializing or has failed to initialize.
+        let terminal = matches!(
+            cmd,
+            GovernanceCommand::CloseProposal { .. }
+                | GovernanceCommand::VetoProposal { .. }
+                | GovernanceCommand::ForceCloseProposal { .. }
+        );
+        use icn_governance::error::EvidenceUnavailableReason;
+        let refusal = if terminal {
+            match EvidenceReadiness::load(&self.evidence) {
+                EvidenceReadiness::Pending => Some((
+                    EvidenceUnavailableReason::Pending,
+                    "the receipt/evidence path is still initializing; terminal transitions are refused until recovery completes",
+                )),
+                EvidenceReadiness::Failed => Some((
+                    EvidenceUnavailableReason::Failed,
+                    "the configured receipt/evidence path failed to initialize; terminal transitions are refused until it is available",
+                )),
+                EvidenceReadiness::Ready | EvidenceReadiness::NotProvisioned => None,
+            }
+        } else {
+            None
+        };
+        if let Some((reason, detail)) = refusal {
+            return Err(icn_governance::GovernanceError::EvidenceUnavailable {
+                reason,
+                detail: detail.to_string(),
+            }
+            .into());
+        }
         match cmd {
+            // Resolved into CloseProposal above; never dispatched as itself.
+            GovernanceCommand::CloseScheduled { proposal_id } => {
+                return Err(anyhow::anyhow!(
+                    "internal: scheduled close of {} reached dispatch unresolved",
+                    proposal_id.0
+                ));
+            }
             GovernanceCommand::CreateDomain {
                 domain_id,
                 name,
@@ -1948,6 +2463,17 @@ impl GovernanceActor {
             } => {
                 info!("Creating proposal: {} (scope: {:?})", title, scope);
 
+                // A proposal belongs to a governance domain this node holds.
+                // Refuse one for an unknown domain before anything is persisted
+                // or broadcast: such a proposal could never be voted on or
+                // closed (admission and close both resolve its domain).
+                if self.load_domain(&domain_id)?.is_none() {
+                    return Err(icn_governance::GovernanceError::DomainNotFound(
+                        domain_id.0.clone(),
+                    )
+                    .into());
+                }
+
                 let mut proposal = Proposal::new(
                     domain_id,
                     self.did.clone(),
@@ -1961,8 +2487,11 @@ impl GovernanceActor {
                 // Use the provided proposal ID instead of the generated one
                 proposal.id = proposal_id.clone();
 
-                // Persist locally
-                self.store.save_proposal(&proposal)?;
+                // Persist locally as a NEW row: an id already in use is refused
+                // atomically and the stored row is left unchanged, before
+                // anything is broadcast. (`submit` is public, so the id is
+                // caller-chosen and must not be able to replace a proposal.)
+                self.store.create_proposal(&proposal)?;
 
                 // Broadcast to network
                 self.publish(GovernanceMessage::proposal_created(proposal.clone()))
@@ -1976,6 +2505,20 @@ impl GovernanceActor {
                 .await;
 
                 info!("✓ Proposal created: {} (ID: {})", title, proposal_id.0);
+            }
+
+            GovernanceCommand::RepublishProposal { proposal_id } => {
+                // Source of truth is the persisted row; nothing here writes to the store.
+                let proposal = self
+                    .load_proposal(&proposal_id)?
+                    .ok_or(RepublishRefused::NotFound)?;
+                if proposal.proposer != self.did {
+                    return Err(RepublishRefused::NotAuthor.into());
+                }
+                let msg = GovernanceMessage::proposal_created(proposal.clone());
+                self.publish(msg.clone()).await?;
+                self.publish_federation_if_scoped(&proposal, msg).await;
+                info!("✓ Proposal republished: {}", proposal_id.0);
             }
 
             GovernanceCommand::StartDeliberation {
@@ -2025,8 +2568,7 @@ impl GovernanceActor {
                 };
 
                 // Schedule auto-transition from Deliberation to Open when deliberation ends
-                let ends_at_instant =
-                    Instant::now() + Duration::from_secs(deliberation_period_seconds);
+                let ends_at_instant = schedule_instant(Instant::now(), deliberation_period_seconds);
                 let scheduled = ScheduledGovernanceEvent {
                     at: ends_at_instant,
                     event: ScheduledEvent::EndDeliberation {
@@ -2084,7 +2626,7 @@ impl GovernanceActor {
                 self.store.save_proposal(&proposal)?;
 
                 // Schedule auto-close for voting
-                let closes_at_instant = Instant::now() + Duration::from_secs(voting_period_seconds);
+                let closes_at_instant = schedule_instant(Instant::now(), voting_period_seconds);
                 let scheduled = ScheduledGovernanceEvent {
                     at: closes_at_instant,
                     event: ScheduledEvent::CloseVoting {
@@ -2150,7 +2692,7 @@ impl GovernanceActor {
                 self.store.save_proposal(&proposal)?;
 
                 // Schedule auto-close
-                let closes_at_instant = Instant::now() + Duration::from_secs(voting_period_seconds);
+                let closes_at_instant = schedule_instant(Instant::now(), voting_period_seconds);
                 let scheduled = ScheduledGovernanceEvent {
                     at: closes_at_instant,
                     event: ScheduledEvent::CloseVoting {
@@ -2188,6 +2730,45 @@ impl GovernanceActor {
                     &proposal_id,
                     icn_governance::LegacyRailOp::VoteCast,
                 )?;
+
+                // Vote admission. This command is the single write boundary for
+                // vote rows: HTTP, JSON-RPC, the `/v1` alias, the manager and the
+                // handle all arrive here, so eligibility is decided here and not
+                // left to whichever caller happened to check. An authenticated
+                // caller DID is not by itself an eligible voter: the proposal
+                // must exist and be Open, and the voter's principal must be one
+                // the domain's membership resolver names -- the same electorate
+                // the close-time quorum denominator is drawn from. Each refusal
+                // happens before any row is read for update or written.
+                let proposal = self.load_proposal(&proposal_id)?.ok_or_else(|| {
+                    icn_governance::GovernanceError::ProposalNotFound(proposal_id.0.clone())
+                })?;
+                if !proposal.state.is_open() {
+                    return Err(icn_governance::GovernanceError::ProposalNotOpen(format!(
+                        "proposal {} is {:?}",
+                        proposal_id.0, proposal.state
+                    ))
+                    .into());
+                }
+                // The voting period is part of the decision, not a scheduler
+                // detail: a vote at or after `closes_at` is refused whether or
+                // not the close has run yet (it may be delayed, or lost across a
+                // restart). An unreadable clock refuses rather than admits.
+                let now = icn_time::try_current_timestamp_secs().map_err(|e| {
+                    anyhow::anyhow!("vote on {} refused: clock unavailable ({e})", proposal_id.0)
+                })?;
+                voting_window_admits(&proposal_id, &proposal.state, now)?;
+                let domain = self.load_domain(&proposal.domain_id)?.ok_or_else(|| {
+                    icn_governance::GovernanceError::DomainNotFound(proposal.domain_id.0.clone())
+                })?;
+                let electorate = electorate_principals(&self.resolver.resolve_members(&domain)?)?;
+                if !electorate.contains(&VotingPrincipal::of(&voter)?) {
+                    return Err(icn_governance::GovernanceError::NotAMember(format!(
+                        "{} is not an eligible voter in domain {}",
+                        voter, proposal.domain_id.0
+                    ))
+                    .into());
+                }
 
                 // One stored row per cryptographic principal (#2641). This path
                 // has no duplicate-vote guard, so a voter re-spelling their DID
@@ -2236,9 +2817,7 @@ impl GovernanceActor {
                 self.publish(vote_msg.clone()).await?;
 
                 // Forward vote to federation topic if proposal is federation-scoped
-                if let Some(proposal) = self.load_proposal(&proposal_id)? {
-                    self.publish_federation_if_scoped(&proposal, vote_msg).await;
-                }
+                self.publish_federation_if_scoped(&proposal, vote_msg).await;
 
                 info!("✓ Vote cast: {:?}", choice);
             }
@@ -2317,24 +2896,36 @@ impl GovernanceActor {
                 // is the §7.5 migration's decision, not a spelling's (#2641).
                 icn_governance::effective_votes(&all_votes)?;
 
-                let votes: Vec<Vote> = match &eligible_voters {
+                let standing_votes: Vec<Vote> = match &eligible_voters {
                     Some(filter) => all_votes
                         .into_iter()
                         .filter(|v| filter.contains(&v.voter))
                         .collect(),
                     None => all_votes,
                 };
-                // The tally that decides the outcome, so it must give one
-                // cryptographic principal one effective vote and fail closed on
-                // conflicting historical rows, exactly like the read-only
-                // `get_vote_tally` (#2641).
-                let mut tally = VoteTally::try_from_votes(&votes)?;
 
                 // Resolve eligible membership (list needed for delegation resolution).
                 // eligible_count uses the FULL member list as the quorum denominator —
                 // standing revalidation filters whose votes count but does not shrink
                 // the community for quorum purposes.
                 let eligible_members = self.resolver.resolve_members(&domain)?;
+
+                // Counted votes come from the same electorate as the quorum
+                // denominator, on every close path (handle, RPC, scheduler, HTTP).
+                // Admission enforces this at cast time; this also keeps a row
+                // stored before admission was enforced -- by a principal the
+                // resolver does not name -- out of the decision. Such rows are
+                // not deleted or rewritten: they stay in the store and simply do
+                // not count. The standing filter above can only narrow this set.
+                let votes = counted_by_electorate(
+                    &standing_votes,
+                    &electorate_principals(&eligible_members)?,
+                )?;
+                // The tally that decides the outcome, so it must give one
+                // cryptographic principal one effective vote and fail closed on
+                // conflicting historical rows, exactly like the read-only
+                // `get_vote_tally` (#2641).
+                let mut tally = VoteTally::try_from_votes(&votes)?;
 
                 // The quorum denominator counts distinct voting principals, not
                 // DID spellings. The numerator is principal-reduced (#2641), so
@@ -2370,8 +2961,11 @@ impl GovernanceActor {
                         .collect(),
                     None => eligible_members.clone(),
                 };
+                // Delegation sources are the standing-filtered rows, unchanged:
+                // a member's delegated weight follows the delegate that member
+                // chose, exactly as before. Only direct counting is narrowed.
                 self.apply_delegation_to_tally(
-                    &votes,
+                    &standing_votes,
                     &delegation_scope,
                     &proposal.domain_id,
                     &proposal_id,
@@ -2433,6 +3027,12 @@ impl GovernanceActor {
                     DecisionOutcome::Rejected => ProposalState::Rejected { closed_at: now },
                     DecisionOutcome::NoQuorum => ProposalState::NoQuorum { closed_at: now },
                 };
+
+                // Flip the proposal to its terminal state in memory FIRST. A
+                // proposal that is not Open (vetoed, already closed, still in
+                // deliberation) is refused here, before any receipt, effect
+                // record, mandate, grant or lifecycle revocation is written.
+                proposal.close(new_state)?;
 
                 let requires_execution_closure =
                     matches!(outcome_result, DecisionOutcome::Accepted)
@@ -2496,76 +3096,36 @@ impl GovernanceActor {
                         "Invariant 7 gate passed"
                     );
 
-                    // Execution-required preflight: prove closure artifacts are
-                    // persistable before committing terminal proposal state.
-                    if requires_execution_closure {
-                        if let Some(ref store) = self.receipt_store {
-                            crate::institutional_effect::emit_accepted_effect(
-                                store.as_ref(),
-                                &proposal_id.0,
-                                &proposal.domain_id.0,
-                                Some(decision_hash),
+                    // Execution-required: the execution closure (institutional
+                    // effect record + ADR-0014 mandate, grants and lifecycle
+                    // revocations) is execution authority, so it is NOT written
+                    // here. It is journaled (`execution_closure` below) and
+                    // written by `CloseJournalEntry::commit` only after the
+                    // close intent is durable.
+                    if requires_execution_closure && self.receipt_store.is_some() {
+                        // Gap C parity: capture the v1 GovernanceDecisionReceipt
+                        // + allocation/contribution receipt that the in-process
+                        // GovernanceManager close path persists
+                        // (`manager.rs::close_proposal_inner`). These v1
+                        // artifacts are what the audit read path
+                        // indexes by `decision_hash`
+                        // (`GET /v1/receipts/chain/{decision_hash}` / `icnctl
+                        // audit verify`). They are DEFERRED to after the v3 +
+                        // proof preflights (drained just before the terminal save)
+                        // so a later preflight failure can never leave a
+                        // chain-observable accepted receipt behind for a still-Open
+                        // proposal. `gate_receipt` is the canonical v1 receipt
+                        // built above for the Invariant-7 gate (same
+                        // `decision_hash`) and is unused afterwards, so it moves
+                        // into the deferred holder.
+                        let allocation_receipt =
+                            crate::manager::GovernanceManager::create_allocation_receipt(
                                 &proposal.payload,
-                                now,
-                            )
-                            .map_err(|e| {
-                                anyhow::anyhow!(
-                                    "Proposal '{}' requires execution closure but actor effect emission preflight failed: {e}",
-                                    proposal_id.0
-                                )
-                            })?;
-
-                            match crate::grant_minting::mint_and_persist_for_accepted(
-                                store.as_ref(),
-                                &proposal_id.0,
-                                &proposal.domain_id,
                                 decision_hash,
-                                &proposal.payload,
-                                now,
-                            ) {
-                                Ok(crate::grant_minting::MandateMintOutcome::Minted { .. })
-                                | Ok(crate::grant_minting::MandateMintOutcome::AlreadyMinted {
-                                    ..
-                                }) => {}
-                                Ok(crate::grant_minting::MandateMintOutcome::HashFailed) => {
-                                    anyhow::bail!(
-                                        "Proposal '{}' requires execution closure but actor mandate preflight hash failed.",
-                                        proposal_id.0
-                                    );
-                                }
-                                Err(e) => {
-                                    anyhow::bail!(
-                                        "Proposal '{}' requires execution closure but actor mandate preflight persistence failed: {e}",
-                                        proposal_id.0
-                                    );
-                                }
-                            }
-
-                            // Gap C parity: capture the v1 GovernanceDecisionReceipt
-                            // + allocation/contribution receipt that the in-process
-                            // GovernanceManager close path persists
-                            // (`manager.rs::close_proposal_inner`). The actor already
-                            // wrote the institutional-effect record and the mandate
-                            // above; these v1 artifacts are what the audit read path
-                            // indexes by `decision_hash`
-                            // (`GET /v1/receipts/chain/{decision_hash}` / `icnctl
-                            // audit verify`). They are DEFERRED to after the v3 +
-                            // proof preflights (drained just before the terminal save)
-                            // so a later preflight failure can never leave a
-                            // chain-observable accepted receipt behind for a still-Open
-                            // proposal. `gate_receipt` is the canonical v1 receipt
-                            // built above for the Invariant-7 gate (same
-                            // `decision_hash`) and is unused afterwards, so it moves
-                            // into the deferred holder.
-                            let allocation_receipt =
-                                crate::manager::GovernanceManager::create_allocation_receipt(
-                                    &proposal.payload,
-                                    decision_hash,
-                                    &proposal_id,
-                                    &proposal.domain_id,
-                                );
-                            pending_chain_receipts = Some((gate_receipt, allocation_receipt));
-                        }
+                                &proposal_id,
+                                &proposal.domain_id,
+                            );
+                        pending_chain_receipts = Some((gate_receipt, allocation_receipt));
                     }
 
                     Some(hex::encode(decision_hash))
@@ -2685,10 +3245,6 @@ impl GovernanceActor {
                     None
                 };
 
-                // Flip the proposal to its terminal state in memory. A bail here
-                // (not Open / non-terminal state) leaves nothing durable behind.
-                proposal.close(new_state)?;
-
                 // Cross-store-atomic close via the write-ahead close journal
                 // (Codex P2 on PR #1985). The v3 receipt, GovernanceProofV2 bytes,
                 // and the v1 governance/allocation receipts (`pending_chain_receipts`)
@@ -2730,6 +3286,9 @@ impl GovernanceActor {
                     },
                     decided_at: now,
                     governance_decision_hash: governance_decision_hash.clone(),
+                    // An accepted, execution-required close writes its execution
+                    // closure inside `commit`, behind this durable intent.
+                    execution_closure: requires_execution_closure,
                 };
                 self.store.save_close_intent(&journal_entry)?;
                 journal_entry.commit(self.receipt_store.as_deref(), self.store.as_ref())?;
@@ -2862,6 +3421,10 @@ impl GovernanceActor {
                 // Notify scheduler to cancel any pending events (if scheduled)
                 let _ = self.cancel_tx.send(proposal_id.clone());
 
+                // A durable close intent records an already-made decision.
+                self.complete_pending_close_first(&proposal_id, "veto")
+                    .await?;
+
                 // Load proposal
                 let mut proposal = self
                     .load_proposal(&proposal_id)?
@@ -2913,17 +3476,47 @@ impl GovernanceActor {
                 // Notify scheduler to cancel any pending events (if scheduled)
                 let _ = self.cancel_tx.send(proposal_id.clone());
 
-                // Load proposal
-                let mut proposal = self
-                    .load_proposal(&proposal_id)?
-                    .ok_or_else(|| anyhow::anyhow!("Proposal not found: {}", proposal_id.0))?;
-
                 // Map ForcedOutcome to ProposalOutcome for the state
                 let proposal_outcome = match &forced_outcome {
                     ForcedOutcome::Accept => ProposalOutcome::Accepted,
                     ForcedOutcome::Reject => ProposalOutcome::Rejected,
                     ForcedOutcome::Cancel => ProposalOutcome::NoQuorum, // Treat Cancel as NoQuorum
                 };
+
+                // A retry of a force-close whose decision is already durably
+                // journaled (an earlier attempt failed or was interrupted after
+                // its intent was written) completes THAT decision — same
+                // closed_at, same decision hash, same mandate — rather than
+                // deciding again. Only an intent that is itself a force-close
+                // with the same forced outcome counts as "the same request";
+                // anything else falls through to the generic rule below.
+                if let Some(existing) = self.store.get_close_intent(&proposal_id)? {
+                    if matches!(
+                        &existing.proposal.state,
+                        ProposalState::ForceClosed { outcome, .. } if *outcome == proposal_outcome
+                    ) {
+                        info!(
+                            proposal_id = %proposal_id.0,
+                            "In-flight force-close journal entry found; completing it instead of deciding again"
+                        );
+                        return self.complete_journaled_close(existing).await.map_err(|e| {
+                            anyhow::anyhow!(
+                                "Force-close retry for proposal '{}' could not complete the in-flight \
+                                 journal entry: {e}",
+                                proposal_id.0
+                            )
+                        });
+                    }
+                }
+
+                // A durable close intent records an already-made decision.
+                self.complete_pending_close_first(&proposal_id, "force-close")
+                    .await?;
+
+                // Load proposal
+                let mut proposal = self
+                    .load_proposal(&proposal_id)?
+                    .ok_or_else(|| anyhow::anyhow!("Proposal not found: {}", proposal_id.0))?;
 
                 let requires_execution_closure = matches!(&forced_outcome, ForcedOutcome::Accept)
                     && proposal.payload.requires_execution_closure();
@@ -2934,19 +3527,18 @@ impl GovernanceActor {
                     );
                 }
 
-                // Invariant 7 gate + closure preflight for forced accepts.
-                //
-                // Force-close is an administrative override of vote thresholds,
-                // not of governance-receipt correctness. The gate still applies:
-                // a forced Accept must produce an internally consistent
-                // GovernanceDecisionReceipt before terminal proposal state is
-                // persisted. Forced accepts use VoteTally::empty() and no votes
-                // — the receipt still verifies because the stored hash is
-                // derived from those exact inputs.
-                let force_decision_hash: Option<icn_kernel_api::receipts::Hash> = if matches!(
-                    &forced_outcome,
-                    ForcedOutcome::Accept
-                ) {
+                // Force close the proposal in memory FIRST. A proposal that is not
+                // Open/Deliberating is refused here, before anything durable —
+                // in particular before any execution authority — is written.
+                proposal.force_close(proposal_outcome.clone(), reason.clone())?;
+
+                if matches!(&forced_outcome, ForcedOutcome::Accept) {
+                    // Invariant 7 gate. Force-close overrides vote thresholds, not
+                    // governance-receipt correctness: a forced Accept must produce
+                    // an internally consistent GovernanceDecisionReceipt. Forced
+                    // accepts use VoteTally::empty() and no votes — the receipt
+                    // still verifies because the stored hash is derived from those
+                    // exact inputs. Pure: nothing is written.
                     use icn_governance::proof::ProofOutcome;
                     let forced_receipt = GovernanceDecisionReceipt::new(
                         proposal_id.0.clone(),
@@ -2973,203 +3565,48 @@ impl GovernanceActor {
                         "Invariant 7 gate passed (forced accept)"
                     );
 
-                    // Execution-required preflight: prove closure artifacts
-                    // are persistable before committing terminal state.
-                    if requires_execution_closure {
-                        if let Some(ref store) = self.receipt_store {
-                            let now = now_seconds();
-                            crate::institutional_effect::emit_accepted_effect(
-                                    store.as_ref(),
-                                    &proposal_id.0,
-                                    &proposal.domain_id.0,
-                                    Some(decision_hash),
-                                    &proposal.payload,
-                                    now,
-                                )
-                                .map_err(|e| {
-                                    anyhow::anyhow!(
-                                        "Proposal '{}' requires execution closure but force-accept effect preflight failed: {e}",
-                                        proposal_id.0
-                                    )
-                                })?;
-
-                            match crate::grant_minting::mint_and_persist_for_accepted(
-                                store.as_ref(),
-                                &proposal_id.0,
-                                &proposal.domain_id,
-                                decision_hash,
-                                &proposal.payload,
-                                now,
-                            ) {
-                                Ok(crate::grant_minting::MandateMintOutcome::Minted { .. })
-                                | Ok(crate::grant_minting::MandateMintOutcome::AlreadyMinted {
-                                    ..
-                                }) => {}
-                                Ok(crate::grant_minting::MandateMintOutcome::HashFailed) => {
-                                    anyhow::bail!(
-                                            "Proposal '{}' requires execution closure but force-accept mandate preflight hash failed.",
-                                            proposal_id.0
-                                        );
-                                }
-                                Err(e) => {
-                                    anyhow::bail!(
-                                            "Proposal '{}' requires execution closure but force-accept mandate preflight persistence failed: {e}",
-                                            proposal_id.0
-                                        );
-                                }
-                            }
-                        }
-                    }
-
-                    Some(decision_hash)
-                } else {
-                    None
-                };
-
-                // Force close the proposal
-                proposal.force_close(proposal_outcome.clone(), reason.clone())?;
-
-                // Persist updated state
-                self.store.save_proposal(&proposal)?;
-
-                // Emit appropriate event
-                if let Some(ref event_bus) = self.event_bus {
-                    let now = now_seconds();
-                    let event = match &forced_outcome {
-                        ForcedOutcome::Accept => match serde_json::to_value(&proposal.payload) {
-                            Ok(payload) => {
-                                let canonical_payload_hash = serde_json::to_string(&payload)
-                                    .ok()
-                                    .map(|s| blake3::hash(s.as_bytes()).to_hex().to_string());
-                                // Reuse the gate-verified decision hash computed in the
-                                // preflight block above. VoteTally{0,0,0} accurately
-                                // represents "forced by authority — no votes were cast."
-                                let forced_decision_hash = force_decision_hash.map(hex::encode);
-                                SystemEvent::ProposalAccepted {
-                                    proposal_id: proposal_id.0.clone(),
-                                    domain_id: proposal.domain_id.0.clone(),
-                                    payload,
-                                    decided_at: now,
-                                    canonical_payload_hash,
-                                    governance_decision_hash: forced_decision_hash,
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                        "Failed to serialize payload for force-accepted proposal {}: {e}",
-                                        proposal_id.0
-                                    );
-                                SystemEvent::ProposalExecutionFailed {
-                                    proposal_id: proposal_id.0.clone(),
-                                    proposal_type: proposal.payload.type_name().to_string(),
-                                    error: format!("payload serialization failed: {e}"),
-                                    failed_at: now,
-                                }
-                            }
-                        },
-                        _ => SystemEvent::ProposalRejected {
-                            proposal_id: proposal_id.0.clone(),
-                            domain_id: proposal.domain_id.0.clone(),
-                            decided_at: now,
-                        },
+                    // A force-accept is an institutional decision and its
+                    // execution closure (institutional-effect record + ADR-0014
+                    // mandate, grants, lifecycle revocations) is execution
+                    // authority. Route it through the write-ahead close journal,
+                    // exactly like an ordinary close: the intent is made durable
+                    // BEFORE any authority is written, and `commit` writes the
+                    // closure then the terminal proposal. A failure before the
+                    // intent leaves nothing; a failure after it leaves the intent,
+                    // which a retry (above) or startup recovery completes
+                    // idempotently. The downstream event, action items and — for
+                    // non-execution-required payloads — the effect record and
+                    // mandate are replayed by `complete_journaled_close` too.
+                    let journal_entry = crate::close_journal::CloseJournalEntry {
+                        proposal: proposal.clone(),
+                        proof_bytes: None,
+                        receipts: crate::close_journal::CloseReceipts::default(),
+                        decided_at: now_seconds(),
+                        governance_decision_hash: Some(hex::encode(decision_hash)),
+                        execution_closure: requires_execution_closure,
                     };
-                    event_bus.emit(event).await;
-                }
-
-                // Decision-to-Action bridge for force-accepted proposals
-                if matches!(forced_outcome, ForcedOutcome::Accept)
-                    && !proposal.action_items_on_accept.is_empty()
-                {
-                    if let Some(ref store) = self.action_item_store {
-                        let now = now_seconds();
-                        // Force-close is outside the write-ahead-journal close path,
-                        // so this stays best-effort: log materialization failures
-                        // rather than gating (there is no journal entry to retain).
-                        if let Err(e) =
-                            Self::materialize_action_items(store, &proposal, &proposal_id, now)
-                        {
-                            warn!(
-                                proposal_id = %proposal_id.0,
-                                error = %e,
-                                "Force-close failed to materialize one or more action items"
-                            );
-                        }
-                    }
-                }
-
-                // Canonical institutional-effect emission for force-accepted
-                // non-execution-required proposals. Execution-required
-                // payloads already emitted + minted in the preflight block
-                // above (this path's sole writer for them is the preflight);
-                // repeating the idempotent helpers here would be wasted work.
-                // For declarative / non-execution-required force-accepts we
-                // still need a writer, and this block is it — keeping audit
-                // semantics path-agnostic.
-                if matches!(&forced_outcome, ForcedOutcome::Accept) && !requires_execution_closure {
-                    // Reuse the gate-verified decision hash computed in the
-                    // preflight block above so we don't rebuild the receipt
-                    // twice per command. `force_decision_hash` is `Some`
-                    // whenever `forced_outcome == Accept`; if that invariant
-                    // ever breaks the inner block degrades to a no-op rather
-                    // than panicking.
-                    if let (Some(ref store), Some(forced_decision_hash)) =
-                        (self.receipt_store.as_ref(), force_decision_hash)
-                    {
-                        let now = now_seconds();
-                        match crate::institutional_effect::emit_accepted_effect(
-                            store.as_ref(),
-                            &proposal_id.0,
-                            &proposal.domain_id.0,
-                            Some(forced_decision_hash),
-                            &proposal.payload,
-                            now,
-                        ) {
-                            Ok(
-                                crate::institutional_effect::AcceptanceEmissionOutcome::Emitted {
-                                    ..
-                                },
-                            ) => {
-                                debug!(
-                                    proposal_id = %proposal_id.0,
-                                    "Force-accept emitted InstitutionalEffectRecord"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                error!(
-                                    proposal_id = %proposal_id.0,
-                                    error = %e,
-                                    "Force-accept failed to emit InstitutionalEffectRecord (non-fatal)"
-                                );
-                            }
-                        }
-
-                        match crate::grant_minting::mint_and_persist_for_accepted(
-                            store.as_ref(),
-                            &proposal_id.0,
-                            &proposal.domain_id,
-                            forced_decision_hash,
-                            &proposal.payload,
-                            now,
-                        ) {
-                            Ok(crate::grant_minting::MandateMintOutcome::Minted { .. })
-                            | Ok(crate::grant_minting::MandateMintOutcome::AlreadyMinted {
-                                ..
-                            }) => {}
-                            Ok(crate::grant_minting::MandateMintOutcome::HashFailed) => {
-                                tracing::error!(
-                                    proposal_id = %proposal_id.0,
-                                    "Force-accept failed to hash payload for mandate — declining to mint"
-                                );
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    proposal_id = %proposal_id.0,
-                                    error = %e,
-                                    "Force-accept failed to persist ADR-0014 mandate (non-fatal)"
-                                );
-                            }
-                        }
+                    self.store.save_close_intent(&journal_entry)?;
+                    self.complete_journaled_close(journal_entry)
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "Force-accept of proposal '{}' is durably decided but did not \
+                                 complete: {e}; a retry or restart completes it",
+                                proposal_id.0
+                            )
+                        })?;
+                } else {
+                    // Forced reject / cancel writes no authority: persist the
+                    // terminal state and notify downstream.
+                    self.store.save_proposal(&proposal)?;
+                    if let Some(ref event_bus) = self.event_bus {
+                        event_bus
+                            .emit(SystemEvent::ProposalRejected {
+                                proposal_id: proposal_id.0.clone(),
+                                domain_id: proposal.domain_id.0.clone(),
+                                decided_at: now_seconds(),
+                            })
+                            .await;
                     }
                 }
 
@@ -3606,9 +4043,26 @@ impl GovernanceActor {
     /// Get vote tally for a proposal
     fn get_vote_tally(&self, proposal_id: &ProposalId) -> Result<VoteTally> {
         let votes = self.load_votes(proposal_id)?;
+        // While a proposal is Open, show the direct votes a close would count:
+        // rows whose principal the domain's resolver names (close-time
+        // delegation expansion is not applied here). Conflicts are checked
+        // across every stored row first, as the close does. A terminal
+        // proposal is not re-derived: its decision is fixed in its receipt,
+        // and the electorate it was decided against is not recoverable here.
+        let counted = match self.load_proposal(proposal_id)? {
+            Some(p) if p.state.is_open() => {
+                icn_governance::effective_votes(&votes)?;
+                let domain = self.load_domain(&p.domain_id)?.ok_or_else(|| {
+                    icn_governance::GovernanceError::DomainNotFound(p.domain_id.0.clone())
+                })?;
+                let electorate = electorate_principals(&self.resolver.resolve_members(&domain)?)?;
+                counted_by_electorate(&votes, &electorate)?
+            }
+            _ => votes,
+        };
         // One effective vote per cryptographic principal; conflicting
         // historical rows fail closed rather than double-counting (#2641).
-        Ok(VoteTally::try_from_votes(&votes)?)
+        Ok(VoteTally::try_from_votes(&counted)?)
     }
 
     /// Get list of voter DIDs for a proposal
@@ -4199,8 +4653,326 @@ fn observe_replicated_governance_message(msg: &GovernanceMessage, local_did: &Di
 
 // ---- Utility functions ----
 
+/// The voting principals a resolved member list names.
+///
+/// Vote admission and close-time counting both test membership by
+/// cryptographic principal, the identity the tally and the quorum denominator
+/// already use (#2641), so one key named under another spelling is the same
+/// member and a key the list does not name is not. Fails closed on a member
+/// DID that names no principal, exactly as `distinct_principals` does.
+fn electorate_principals(members: &[Did]) -> Result<std::collections::HashSet<VotingPrincipal>> {
+    members
+        .iter()
+        .map(|m| VotingPrincipal::of(m).map_err(anyhow::Error::from))
+        .collect()
+}
+
+/// The rows whose voter principal is in `electorate`, in stored order.
+///
+/// The counted set for a decision: a row from a principal the resolver does not
+/// name is kept in the store but never counted.
+fn counted_by_electorate(
+    rows: &[Vote],
+    electorate: &std::collections::HashSet<VotingPrincipal>,
+) -> Result<Vec<Vote>> {
+    let mut counted = Vec::with_capacity(rows.len());
+    for v in rows {
+        if electorate.contains(&VotingPrincipal::of(&v.voter)?) {
+            counted.push(v.clone());
+        }
+    }
+    Ok(counted)
+}
+
 fn now_seconds() -> u64 {
     icn_time::current_timestamp_secs()
+}
+
+#[cfg(test)]
+mod voting_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_fired_event_acts_only_once_its_deadline_is_due() {
+        use EventLookup::*;
+        let retry = SCHEDULER_INTERVAL.as_secs();
+        assert_eq!(
+            scheduled_event_due(Found(Some(200)), Some(199)),
+            Due::RecheckIn(1)
+        );
+        assert_eq!(scheduled_event_due(Found(Some(200)), Some(200)), Due::Act);
+        assert_eq!(scheduled_event_due(Found(Some(200)), Some(201)), Due::Act);
+        // A distant deadline is re-checked, never acted on early.
+        assert_eq!(
+            scheduled_event_due(Found(Some(u64::MAX / 2)), Some(100)),
+            Due::RecheckIn(u64::MAX / 2 - 100)
+        );
+        // Unknown time: never act.
+        assert_eq!(
+            scheduled_event_due(Found(Some(200)), None),
+            Due::RecheckIn(retry)
+        );
+        // Unreadable proposal (a storage error), even past the deadline: never act.
+        assert_eq!(
+            scheduled_event_due(Unreadable, Some(10_000)),
+            Due::RecheckIn(retry)
+        );
+        assert_eq!(scheduled_event_due(Unreadable, None), Due::RecheckIn(retry));
+        // Missing proposal: discard.
+        assert_eq!(scheduled_event_due(Missing, Some(100)), Due::Drop);
+        // The proposal moved on (closed, or no longer deliberating): discard,
+        // so a refused or failed dispatch can be retried without looping.
+        assert_eq!(scheduled_event_due(Found(None), Some(100)), Due::Drop);
+    }
+
+    #[test]
+    fn retry_backoff_doubles_and_is_capped() {
+        let mut attempts = std::collections::HashMap::new();
+        let id = ProposalId("p".into());
+        let base = SCHEDULER_INTERVAL.as_secs();
+        assert_eq!(retry_backoff(&mut attempts, &id), base);
+        assert_eq!(retry_backoff(&mut attempts, &id), base * 2);
+        assert_eq!(retry_backoff(&mut attempts, &id), base * 4);
+        for _ in 0..100 {
+            let d = retry_backoff(&mut attempts, &id);
+            assert!(d > 0 && d <= MAX_RETRY_BACKOFF.as_secs(), "{d}");
+        }
+        assert_eq!(
+            retry_backoff(&mut attempts, &id),
+            MAX_RETRY_BACKOFF.as_secs()
+        );
+    }
+
+    #[test]
+    fn schedule_instant_is_bounded_and_never_panics() {
+        let now = Instant::now();
+        for secs in [0, 1, 3600, u64::MAX / 2, u64::MAX] {
+            let at = schedule_instant(now, secs);
+            assert!(at >= now && at <= now + SCHEDULE_HORIZON, "{secs}");
+        }
+        assert_eq!(schedule_instant(now, 5), now + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn window_is_open_strictly_before_closes_at() {
+        let id = ProposalId("p".into());
+        let open = ProposalState::Open {
+            opened_at: 100,
+            closes_at: 200,
+        };
+        assert!(voting_window_admits(&id, &open, 100).is_ok());
+        assert!(voting_window_admits(&id, &open, 199).is_ok());
+        for at in [200, 201, u64::MAX] {
+            assert!(matches!(
+                voting_window_admits(&id, &open, at),
+                Err(icn_governance::GovernanceError::VotingPeriodEnded(_))
+            ));
+        }
+        // Malformed stored deadline: refused even though "now" is before it.
+        let malformed = ProposalState::Open {
+            opened_at: 100,
+            closes_at: icn_governance::MAX_REPRESENTABLE_DEADLINE_SECS + 1,
+        };
+        assert!(matches!(
+            voting_window_admits(&id, &malformed, 150),
+            Err(icn_governance::GovernanceError::ProposalNotOpen(_))
+        ));
+        // The largest representable deadline is a legitimate distant deadline.
+        let distant = ProposalState::Open {
+            opened_at: 100,
+            closes_at: icn_governance::MAX_REPRESENTABLE_DEADLINE_SECS,
+        };
+        assert!(voting_window_admits(&id, &distant, 150).is_ok());
+        for state in [
+            ProposalState::Draft,
+            ProposalState::Accepted { closed_at: 150 },
+        ] {
+            assert!(matches!(
+                voting_window_admits(&id, &state, 150),
+                Err(icn_governance::GovernanceError::ProposalNotOpen(_))
+            ));
+        }
+    }
+}
+
+/// What the scheduler found when it re-read a fired event's proposal.
+#[derive(Debug, PartialEq, Eq)]
+enum EventLookup {
+    /// The proposal could not be read (a storage error): never authorizes action.
+    Unreadable,
+    /// The proposal no longer exists.
+    Missing,
+    /// The proposal was read: its authoritative deadline for this event, or
+    /// `None` when it is no longer in the event's state (nothing to do).
+    Found(Option<u64>),
+}
+
+/// What the scheduler does with a fired event.
+#[derive(Debug, PartialEq, Eq)]
+enum Due {
+    /// Due: dispatch. A scheduled close is re-verified by the actor regardless.
+    Act,
+    /// The proposal no longer exists or has left the event's state: discard.
+    Drop,
+    /// Not yet due, proposal unreadable, or clock unreadable: check again in
+    /// this many seconds.
+    RecheckIn(u64),
+}
+
+/// Decide a fired event. Never acts on unreadable evidence, early, or on an
+/// unknown time.
+fn scheduled_event_due(lookup: EventLookup, now: Option<u64>) -> Due {
+    let retry = SCHEDULER_INTERVAL.as_secs();
+    match lookup {
+        EventLookup::Unreadable => Due::RecheckIn(retry),
+        EventLookup::Missing => Due::Drop,
+        EventLookup::Found(None) => Due::Drop,
+        EventLookup::Found(Some(deadline)) => match now {
+            None => Due::RecheckIn(retry),
+            Some(n) if n < deadline => Due::RecheckIn(deadline - n),
+            Some(_) => Due::Act,
+        },
+    }
+}
+
+/// Longest delay between retries of a failing scheduled dispatch.
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(3600);
+
+/// Record one more failed dispatch for `proposal_id` and return the delay
+/// before the next attempt: SCHEDULER_INTERVAL doubling per consecutive
+/// failure, capped at MAX_RETRY_BACKOFF. Overflow-free.
+fn retry_backoff(
+    attempts: &mut std::collections::HashMap<ProposalId, u32>,
+    proposal_id: &ProposalId,
+) -> u64 {
+    let n = attempts.entry(proposal_id.clone()).or_insert(0);
+    // 2^n, then multiply: both checked, so a large n saturates to the cap
+    // instead of wrapping (a plain `checked_shl` drops shifted-out bits).
+    let delay = 1u64
+        .checked_shl(*n)
+        .and_then(|factor| SCHEDULER_INTERVAL.as_secs().checked_mul(factor))
+        .unwrap_or(u64::MAX)
+        .min(MAX_RETRY_BACKOFF.as_secs());
+    *n = n.saturating_add(1);
+    delay
+}
+
+/// Apply pending scheduler cancels, except those for `keep` (a cancel queued
+/// by `keep`'s own failed dispatch must not delete its retry).
+async fn apply_cancels_except(
+    cancel_rx: &mut mpsc::UnboundedReceiver<ProposalId>,
+    scheduler: &Arc<RwLock<BinaryHeap<Reverse<ScheduledGovernanceEvent>>>>,
+    keep: &ProposalId,
+) {
+    while let Ok(cancelled) = cancel_rx.try_recv() {
+        if &cancelled != keep {
+            scheduler
+                .write()
+                .await
+                .retain(|Reverse(sc)| sc.proposal_id() != &cancelled);
+        }
+    }
+}
+
+fn event_proposal(event: &ScheduledEvent) -> &ProposalId {
+    match event {
+        ScheduledEvent::CloseVoting { proposal_id } => proposal_id,
+        ScheduledEvent::EndDeliberation { proposal_id, .. } => proposal_id,
+    }
+}
+
+/// Scheduled transitions recovered from durable proposal state at spawn.
+///
+/// Every stored `Open` proposal gets its `CloseVoting` event at `closes_at`
+/// (immediately when that has passed). The scheduler only facilitates the
+/// close: votes at or after `closes_at` are refused at the vote boundary
+/// regardless (`voting_window_admits`), and a duplicate or late close of an
+/// already-closed proposal is refused by the close command itself.
+///
+/// `Deliberation` proposals are not rescheduled: the voting period chosen when
+/// deliberation began is not persisted, so the deliberation→open transition
+/// cannot be reproduced; such a proposal stays in deliberation (admitting no
+/// votes) until it is opened explicitly. An unreadable proposal list schedules
+/// nothing and is logged; votes past a deadline are still refused.
+fn rehydrate_schedule(
+    store: &dyn GovernanceStateStore,
+    now_instant: Instant,
+    now_secs: u64,
+) -> BinaryHeap<Reverse<ScheduledGovernanceEvent>> {
+    let mut heap = BinaryHeap::new();
+    let proposals = match store.list_proposals() {
+        Ok(p) => p,
+        Err(e) => {
+            error!(
+                "Scheduler rehydration: stored proposals unreadable ({e}); no closes rescheduled"
+            );
+            return heap;
+        }
+    };
+    for proposal in proposals {
+        if let ProposalState::Open { closes_at, .. } = proposal.state {
+            if closes_at > icn_governance::MAX_REPRESENTABLE_DEADLINE_SECS {
+                // Malformed stored state: not scheduled (votes on it are refused),
+                // reported, and never allowed to stop the actor or other proposals.
+                error!(
+                    proposal_id = %proposal.id.0,
+                    closes_at,
+                    "Scheduler rehydration: stored deadline is beyond the representable \
+                     limit; proposal left Open, votes refused, authorized reconciliation needed"
+                );
+                continue;
+            }
+            heap.push(Reverse(ScheduledGovernanceEvent {
+                at: schedule_instant(now_instant, closes_at.saturating_sub(now_secs)),
+                event: ScheduledEvent::CloseVoting {
+                    proposal_id: proposal.id.clone(),
+                },
+            }));
+        }
+    }
+    if !heap.is_empty() {
+        info!(
+            "Scheduler rehydration: {} pending close(s) restored",
+            heap.len()
+        );
+    }
+    heap
+}
+
+/// Whether a vote at `now` falls inside `state`'s voting window: Open, and
+/// strictly before `closes_at` (the instant the scheduled close fires). A
+/// proposal that is not Open has no window.
+pub(crate) fn voting_window_admits(
+    proposal_id: &ProposalId,
+    state: &ProposalState,
+    now: u64,
+) -> Result<(), icn_governance::GovernanceError> {
+    match state {
+        // A stored deadline beyond what governance state can represent is not
+        // trustworthy deadline evidence: refuse rather than admit.
+        ProposalState::Open { closes_at, .. }
+            if *closes_at > icn_governance::MAX_REPRESENTABLE_DEADLINE_SECS =>
+        {
+            // Untrustworthy stored state, not a caller error: the proposal is
+            // not open for voting until an authorized reconciliation.
+            Err(icn_governance::GovernanceError::ProposalNotOpen(format!(
+                "proposal {} has a stored deadline {closes_at} beyond the representable limit; \
+                 it needs an authorized reconciliation",
+                proposal_id.0
+            )))
+        }
+        ProposalState::Open { closes_at, .. } if now < *closes_at => Ok(()),
+        ProposalState::Open { closes_at, .. } => {
+            Err(icn_governance::GovernanceError::VotingPeriodEnded(format!(
+                "{} closed for voting at {closes_at}",
+                proposal_id.0
+            )))
+        }
+        other => Err(icn_governance::GovernanceError::ProposalNotOpen(format!(
+            "proposal {} is {:?}",
+            proposal_id.0, other
+        ))),
+    }
 }
 
 /// Validate a stored `GovernanceProofV2` before it is served to a reader.
@@ -4250,6 +5022,108 @@ mod tests {
     use super::*;
     use icn_governance::{Delegation, DelegationScope, GovernanceProfileId, Proposal};
     use icn_identity::KeyPair;
+
+    mod take_dispatchable_tests {
+        use super::*;
+
+        fn close(id: &str, at: Instant) -> Reverse<ScheduledGovernanceEvent> {
+            Reverse(ScheduledGovernanceEvent {
+                at,
+                event: ScheduledEvent::CloseVoting {
+                    proposal_id: ProposalId(id.into()),
+                },
+            })
+        }
+
+        fn end_delib(id: &str, at: Instant) -> Reverse<ScheduledGovernanceEvent> {
+            Reverse(ScheduledGovernanceEvent {
+                at,
+                event: ScheduledEvent::EndDeliberation {
+                    proposal_id: ProposalId(id.into()),
+                    voting_period_seconds: 60,
+                },
+            })
+        }
+
+        fn queued(heap: &BinaryHeap<Reverse<ScheduledGovernanceEvent>>) -> Vec<(String, Instant)> {
+            let mut v: Vec<_> = heap
+                .iter()
+                .map(|Reverse(e)| (event_proposal(&e.event).0.clone(), e.at))
+                .collect();
+            v.sort();
+            v
+        }
+
+        fn ids(events: &[ScheduledEvent]) -> Vec<String> {
+            events.iter().map(|e| event_proposal(e).0.clone()).collect()
+        }
+
+        #[test]
+        fn failed_holds_a_due_close_at_its_original_instant_without_dispatching_it() {
+            let now = Instant::now() + Duration::from_secs(3600);
+            let due = now - Duration::from_secs(30);
+            let mut heap = BinaryHeap::new();
+            heap.push(close("c", due));
+            let out = take_dispatchable(&mut heap, now, EvidenceReadiness::Failed);
+            assert!(out.is_empty(), "a held close is never dispatched: {out:?}");
+            assert_eq!(queued(&heap), vec![("c".to_string(), due)]);
+            // Still held on the next pass, still at its original instant.
+            let later = now + Duration::from_secs(10);
+            assert!(take_dispatchable(&mut heap, later, EvidenceReadiness::Failed).is_empty());
+            assert_eq!(queued(&heap), vec![("c".to_string(), due)]);
+        }
+
+        #[test]
+        fn a_held_close_does_not_starve_a_later_due_deliberation_end() {
+            let now = Instant::now() + Duration::from_secs(3600);
+            let mut heap = BinaryHeap::new();
+            heap.push(close("c", now - Duration::from_secs(20)));
+            heap.push(end_delib("d", now - Duration::from_secs(5)));
+            heap.push(close("future", now + Duration::from_secs(60)));
+            let out = take_dispatchable(&mut heap, now, EvidenceReadiness::Failed);
+            assert_eq!(ids(&out), vec!["d".to_string()]);
+            assert_eq!(
+                queued(&heap),
+                vec![
+                    ("c".to_string(), now - Duration::from_secs(20)),
+                    ("future".to_string(), now + Duration::from_secs(60)),
+                ]
+            );
+        }
+
+        #[test]
+        fn pending_holds_every_due_event_untouched() {
+            let now = Instant::now() + Duration::from_secs(3600);
+            let mut heap = BinaryHeap::new();
+            heap.push(close("c", now - Duration::from_secs(20)));
+            heap.push(end_delib("d", now - Duration::from_secs(5)));
+            let before = queued(&heap);
+            assert!(take_dispatchable(&mut heap, now, EvidenceReadiness::Pending).is_empty());
+            assert_eq!(queued(&heap), before);
+        }
+
+        #[test]
+        fn ready_and_not_provisioned_dispatch_due_events_in_order_and_keep_future_ones() {
+            for state in [EvidenceReadiness::Ready, EvidenceReadiness::NotProvisioned] {
+                let now = Instant::now() + Duration::from_secs(3600);
+                let mut heap = BinaryHeap::new();
+                heap.push(end_delib("d", now - Duration::from_secs(5)));
+                heap.push(close("c", now - Duration::from_secs(20)));
+                heap.push(close("future", now + Duration::from_secs(60)));
+                let out = take_dispatchable(&mut heap, now, state);
+                assert_eq!(
+                    ids(&out),
+                    vec!["c".to_string(), "d".to_string()],
+                    "{state:?}"
+                );
+                assert_eq!(
+                    queued(&heap),
+                    vec![("future".to_string(), now + Duration::from_secs(60))],
+                    "{state:?}"
+                );
+            }
+        }
+    }
 
     fn did() -> Did {
         KeyPair::generate().unwrap().did().clone()

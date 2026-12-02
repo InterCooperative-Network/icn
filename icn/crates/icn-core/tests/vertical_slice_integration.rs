@@ -103,6 +103,16 @@ impl GovernanceReceiptBackend for TestReceiptBackend {
             .cloned())
     }
 
+    fn list_governance_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<GovernanceDecisionReceipt>, String> {
+        Ok(self
+            .get_governance_by_proposal(proposal_id)?
+            .into_iter()
+            .collect())
+    }
+
     fn put_allocation(&self, receipt: &AllocationReceipt) -> Result<Hash, String> {
         self.allocations_by_decision
             .lock()
@@ -402,6 +412,7 @@ async fn test_tool_library_cooperative_vertical_slice() -> Result<()> {
     gov_handle
         .install_receipt_store(Arc::new(TestReceiptBackend::default()))
         .await;
+    gov_handle.recover_incomplete_closes().await;
 
     // Create governance domain for the cooperative
     let domain_id = GovernanceDomainId::new("tool-library-gov");

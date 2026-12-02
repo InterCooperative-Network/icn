@@ -60,9 +60,32 @@ fn err_internal(msg: impl Into<String>) -> ApiError {
     ApiError::Internal(msg.into())
 }
 
-/// Map anyhow error to ApiError::Internal.
+/// Client-facing message for a terminal transition refused because the
+/// governance evidence path is unavailable.
+const EVIDENCE_UNAVAILABLE_MESSAGE: &str =
+    "governance decision evidence is unavailable on this node; the transition was not carried out";
+
+/// Map anyhow error to ApiError.
+///
+/// The governance actor's typed vote refusals are client errors: an unknown
+/// proposal is 404, a proposal not open for voting is 409, and a caller who is
+/// not an eligible voter is 403. Every other error stays 500 Internal.
 fn anyhow_to_api(e: anyhow::Error) -> ApiError {
-    ApiError::Internal(e.to_string())
+    use icn_governance::GovernanceError as G;
+    match e.downcast_ref::<G>() {
+        Some(G::ProposalNotFound(_)) => ApiError::NotFound(e.to_string()),
+        Some(G::UnrepresentableDeadline(_)) => ApiError::BadRequest(e.to_string()),
+        Some(G::ProposalNotOpen(_)) | Some(G::VotingPeriodEnded(_)) => {
+            ApiError::Conflict(e.to_string())
+        }
+        Some(G::NotAMember(_)) => ApiError::Forbidden(e.to_string()),
+        // A fixed message: the internal startup cause is not client-facing.
+        Some(G::EvidenceUnavailable { reason, .. }) => ApiError::ServiceUnavailableWithReason {
+            message: EVIDENCE_UNAVAILABLE_MESSAGE.to_string(),
+            reason: reason.as_str(),
+        },
+        _ => ApiError::Internal(e.to_string()),
+    }
 }
 
 /// Parse a DID string, returning ApiError::BadRequest on failure.
@@ -1271,6 +1294,21 @@ pub async fn open_proposal<E: GovernanceEventEmitter + Clone + 'static>(
 }
 
 /// POST /gov/proposals/{proposal_id}/close — Close a proposal and finalize voting.
+#[utoipa::path(
+    post,
+    path = "/gov/proposals/{proposal_id}/close",
+    tag = "governance",
+    params(("proposal_id" = String, Path, description = "Proposal identifier")),
+    responses(
+        (status = 200, description = "The finalized proposal", body = std::collections::HashMap<String, serde_json::Value>),
+        (status = 401, description = "Missing or invalid bearer token"),
+        (status = 403, description = "Caller lacks proposal write scope or domain membership"),
+        (status = 404, description = "Proposal not found"),
+        (status = 503, description = "Governance evidence is initializing or failed to initialize",
+            body = GovernanceEvidenceUnavailableResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn close_proposal<E: GovernanceEventEmitter + Clone + 'static>(
     ctx: web::Data<GovernanceContext<E>>,
     http_req: HttpRequest,
@@ -10200,5 +10238,169 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status().as_u16(), 400);
+    }
+
+    // ------------------------------------------------------------------
+    // Typed vote refusals from the actor map to client statuses
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn typed_vote_refusals_map_to_client_statuses_and_others_stay_internal() {
+        use icn_governance::GovernanceError as G;
+        let status = |e: anyhow::Error| match anyhow_to_api(e) {
+            ApiError::NotFound(_) => 404,
+            ApiError::BadRequest(_) => 400,
+            ApiError::Conflict(_) => 409,
+            ApiError::Forbidden(_) => 403,
+            ApiError::Internal(_) => 500,
+            other => panic!("unexpected mapping {other:?}"),
+        };
+        assert_eq!(status(G::ProposalNotFound("p".into()).into()), 404);
+        assert_eq!(status(G::ProposalNotOpen("p".into()).into()), 409);
+        assert_eq!(status(G::VotingPeriodEnded("p".into()).into()), 409);
+        assert_eq!(status(G::UnrepresentableDeadline("p".into()).into()), 400);
+        assert_eq!(status(G::NotAMember("d".into()).into()), 403);
+        // Every other error keeps its existing mapping.
+        assert_eq!(status(G::DomainNotFound("d".into()).into()), 500);
+        assert_eq!(status(G::AlreadyVoted("x".into()).into()), 500);
+        assert_eq!(status(anyhow::anyhow!("Proposal not found: p")), 500);
+        // A typed refusal wrapped in context is still recognised.
+        assert_eq!(
+            status(anyhow::Error::from(G::NotAMember("d".into())).context("cast_vote")),
+            403
+        );
+    }
+
+    /// A terminal transition refused because the governance evidence path is
+    /// unavailable is 503 with a fixed message: neither an internal error nor
+    /// a client error, and the internal startup cause is not exposed.
+    #[tokio::test]
+    async fn evidence_unavailable_is_503_with_a_fixed_message() {
+        use actix_web::ResponseError;
+        use icn_governance::error::EvidenceUnavailableReason;
+        use icn_governance::GovernanceError as G;
+        for (reason, wire_reason) in [
+            (EvidenceUnavailableReason::Pending, "pending"),
+            (EvidenceUnavailableReason::Failed, "failed"),
+        ] {
+            let refused = anyhow::Error::from(G::EvidenceUnavailable {
+                reason,
+                detail: "internal startup cause: gateway_store flock".into(),
+            })
+            .context("close_proposal");
+            let api = anyhow_to_api(refused);
+            assert_eq!(
+                api.status_code(),
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            let text = api.to_string();
+            assert!(text.contains(EVIDENCE_UNAVAILABLE_MESSAGE), "{text}");
+            assert!(!text.contains("flock"), "internal cause leaked: {text}");
+            let body = actix_web::body::to_bytes(api.error_response().into_body())
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["reason"], wire_reason);
+            assert!(!body.to_string().contains("flock"));
+        }
+    }
+
+    /// The real vote route over an actor-backed manager: a non-member vote is
+    /// 403 and a vote on an unopened proposal is 409, not 500.
+    #[tokio::test]
+    async fn vote_route_returns_403_for_non_member_and_409_for_unopened() {
+        use crate::actor::GovernanceActor;
+        use icn_gossip::{AccessControl, GossipActor, Topic};
+        use icn_governance::GovernanceOps;
+        use icn_identity::KeyPair;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate().unwrap().did().clone();
+        let alice = KeyPair::generate().unwrap().did().clone();
+        let mallory = KeyPair::generate().unwrap().did().clone();
+        let store = Arc::new(icn_store::SledStore::open(tmp.path()).unwrap());
+        let gossip = GossipActor::spawn(node.clone(), None);
+        gossip.write().await.create_topic(Topic::new(
+            "governance:proposal".into(),
+            AccessControl::Public,
+        ));
+        let handle = GovernanceActor::spawn(
+            node,
+            store,
+            gossip,
+            Arc::new(icn_governance::StaticMembershipResolver::new()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mgr = Arc::new(GovernanceManager::with_handle(
+            Arc::new(handle) as Arc<dyn GovernanceOps + Send + Sync>
+        ));
+        let domain = GovernanceDomainId("http-vote".to_string());
+        mgr.create_domain(
+            domain.clone(),
+            "d".to_string(),
+            "cooperative_default".to_string(),
+            GovernanceParams::new(50, 50, 3600),
+            MembershipConfig::static_list(vec![alice.clone()]),
+        )
+        .await
+        .unwrap();
+        let mk = |t: &str| {
+            let mgr = mgr.clone();
+            let domain = domain.clone();
+            let alice = alice.clone();
+            let t = t.to_string();
+            async move {
+                mgr.create_proposal(
+                    ProposalId("_".to_string()),
+                    domain,
+                    alice,
+                    t,
+                    "d".to_string(),
+                    ProposalPayload::Text { body: "b".into() },
+                    ProposalScope::Local,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let open = mk("open").await;
+        mgr.open_proposal(open.clone(), 3600).await.unwrap();
+        let draft = mk("draft").await;
+
+        let post_vote = |caller: Did, id: ProposalId| {
+            let ctx = membership_mutation_ctx(mgr.clone(), None, GovernanceContextBuildMode::Test);
+            async move {
+                let caller_str = caller.to_string();
+                let app = test::init_service(
+                    App::new()
+                        .app_data(web::Data::new(ctx))
+                        .wrap_fn(move |req, srv| {
+                            req.extensions_mut().insert(BasicClaims {
+                                sub: caller_str.clone(),
+                                scope: Some("governance:write".to_string()),
+                            });
+                            srv.call(req)
+                        })
+                        .route(
+                            "/proposals/{proposal_id}/vote",
+                            web::post().to(cast_vote::<NoopEventEmitter>),
+                        ),
+                )
+                .await;
+                let req = test::TestRequest::post()
+                    .uri(&format!("/proposals/{}/vote", id.0))
+                    .set_json(serde_json::json!({ "choice": "for" }))
+                    .to_request();
+                test::call_service(&app, req).await.status().as_u16()
+            }
+        };
+
+        assert_eq!(post_vote(mallory, open.clone()).await, 403);
+        assert_eq!(post_vote(alice.clone(), draft).await, 409);
+        // Control: the member's vote on the open proposal succeeds.
+        assert_eq!(post_vote(alice, open).await, 200);
     }
 }

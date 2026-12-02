@@ -13,7 +13,12 @@ use icn_governance::{
     Grantee, Mandate, MandateId, MeetingAttendanceReceipt, ProofOutcome, Timestamp, VoteTally,
 };
 use icn_governance_actor::dispatch_evidence::EffectDispatchEvidence;
-use icn_governance_actor::institutional_effect::InstitutionalEffectRecord;
+use icn_governance_actor::grant_minting::{
+    MANDATE_IDENTITY_AMBIGUOUS, MANDATE_IDENTITY_CONFLICT, MANDATE_IDENTITY_TAKEN,
+};
+use icn_governance_actor::institutional_effect::{
+    InstitutionalEffectRecord, INSTITUTIONAL_EFFECT_IDENTITY_TAKEN,
+};
 use icn_governance_actor::receipt_backend::GovernanceReceiptBackend;
 use icn_identity::Did;
 use icn_kernel_api::economics::SettlementIntent;
@@ -70,6 +75,10 @@ const MEETING_ATTENDANCE_BY_MEETING_PREFIX: &[u8] = b"receipt:meeting_attendance
 const INSTITUTIONAL_EFFECT_PREFIX: &[u8] = b"effect:institutional:";
 /// Secondary index: effect records by proposal_id (sortable by recorded_at)
 const INSTITUTIONAL_EFFECT_BY_PROPOSAL_PREFIX: &[u8] = b"effect:institutional:by_proposal:";
+/// `(proposal_id, effect_kind)` → `record_id`: the semantic identity of an
+/// institutional effect record. Deliberately NOT under `effect:institutional:`,
+/// so no scan of primary records can ever match one of these keys.
+const INSTITUTIONAL_EFFECT_IDENTITY_PREFIX: &[u8] = b"effect:institutional_identity:";
 /// Key prefix for dispatch evidence (primary by evidence_id)
 const DISPATCH_EVIDENCE_PREFIX: &[u8] = b"effect:dispatch_evidence:";
 /// Secondary index: dispatch evidence by effect_record_id (sortable by recorded_at)
@@ -80,6 +89,69 @@ const MANDATE_PREFIX: &[u8] = b"adr0014:mandate:";
 const MANDATE_BY_PROPOSAL_PREFIX: &[u8] = b"adr0014:mandate:by_proposal:";
 /// Secondary index: mandate by decision_hash (sortable by issued_at)
 const MANDATE_BY_DECISION_PREFIX: &[u8] = b"adr0014:mandate:by_decision:";
+/// `proposal_id` -> `mandate_id`: the ADR-0019 identity of a proposal's one
+/// mandate. Deliberately NOT under `adr0014:mandate:`, so no scan of mandate
+/// primaries or indexes can ever match one of these keys.
+const MANDATE_IDENTITY_PREFIX: &[u8] = b"adr0014:mandate_identity:";
+/// ADR-0019 classification of one proposal's stored mandates
+/// ([`ReceiptStore::mandate_identity_report`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MandateIdentityClass {
+    /// Exactly one mandate, and the identity entry names it.
+    Keyed,
+    /// Exactly one mandate written before identity entries existed. The next
+    /// identity-checked write for the proposal adopts it if consistent.
+    LegacySingle,
+    /// More than one mandate for one proposal. Refused by reads and writes;
+    /// needs an authorized reconciliation.
+    Ambiguous,
+    /// The identity entry names no stored mandate, or a mandate other than
+    /// the only one stored.
+    Skew,
+}
+
+/// One row of [`ReceiptStore::mandate_identity_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MandateIdentityStatus {
+    /// The proposal.
+    pub proposal_id: String,
+    /// Ids of every stored mandate primary record for the proposal.
+    pub mandate_ids: Vec<String>,
+    /// The mandate id the identity entry holds, if any.
+    pub identity: Option<String>,
+    /// The classification.
+    pub class: MandateIdentityClass,
+}
+
+pub use icn_governance_actor::mandate_inventory::MandateStanding;
+
+/// A governance receipt that a proposal-scoped lookup cannot see
+/// ([`ReceiptStore::governance_receipt_index_report`]). Report only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceReceiptIndexGap {
+    /// Proposal the receipt names.
+    pub proposal_id: String,
+    /// Hex decision hash of the receipt.
+    pub decision_hash: String,
+    /// The `by_proposal` index entry is missing.
+    pub missing_proposal_index: bool,
+    /// The by-decision index entry is missing.
+    pub missing_decision_index: bool,
+}
+
+/// One row of [`ReceiptStore::mandate_authority_inventory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MandateAuthorityRow {
+    /// Identity classification of the proposal's mandates.
+    pub identity: MandateIdentityStatus,
+    /// Standing against the proposal's governance record.
+    pub standing: MandateStanding,
+    /// Hex decision hashes the stored mandates are bound to.
+    pub mandate_decision_hashes: Vec<String>,
+    /// Hex decision hash the governance record names, if any.
+    pub recorded_decision_hash: Option<String>,
+}
+
 /// Key prefix for ADR-0014 authority grant records (primary by grant id)
 const AUTHORITY_GRANT_PREFIX: &[u8] = b"adr0014:grant:";
 /// Secondary index: authority grant by decision_hash (sortable by valid_from)
@@ -388,24 +460,96 @@ impl ReceiptStore {
         let key = Self::make_key(GOVERNANCE_PREFIX, &hash);
         let value = serde_json::to_vec(receipt)
             .map_err(|e| format!("Failed to serialize governance receipt: {}", e))?;
-
-        self.db
-            .insert(&key, value)
-            .map_err(|e| format!("Failed to store governance receipt: {}", e))?;
-
-        // Index by decision_hash (for chain lookups)
         let decision_key = Self::make_decision_index_key(&hash, b"governance", &hash);
-        self.db
-            .insert(&decision_key, &hash[..])
-            .map_err(|e| format!("Failed to index governance receipt by decision_hash: {}", e))?;
-
-        // Index by proposal_id (for proposal → receipt lookups)
         let proposal_key = Self::make_proposal_index_key(&receipt.proposal_id, &hash);
-        self.db
-            .insert(&proposal_key, &hash[..])
-            .map_err(|e| format!("Failed to index governance receipt by proposal_id: {}", e))?;
 
-        Ok(hash)
+        // The primary record and both indexes commit together: a decision is
+        // never stored without the proposal index that makes it visible to
+        // `list_governance_by_proposal` (a hidden receipt could conceal a
+        // contradicting decision).
+        //
+        // Identity is the canonical decision hash, not the stored bytes: a
+        // re-put of the same decision is an idempotent no-op even when a
+        // newer binary serializes the receipt differently (close-journal
+        // replay after an upgrade must not wedge). Both records must verify
+        // against their hashed fields, so equal hashes mean equal decisions.
+        // An unreadable or unverifiable stored record, or an incoming record
+        // whose fields do not hash to its decision hash, aborts with nothing
+        // written; existing bytes are never rewritten.
+        if !receipt.verify() {
+            return Err(format!(
+                "governance receipt {} does not verify against its fields; refused",
+                hex::encode(hash)
+            ));
+        }
+        let outcome: Result<(), TransactionError<String>> = self.db.transaction(|tx| {
+            match tx.get(&key)? {
+                Some(existing) => {
+                    let stored: GovernanceDecisionReceipt = serde_json::from_slice(&existing)
+                        .map_err(|e| {
+                            ConflictableTransactionError::Abort(format!(
+                                "stored record is unreadable ({e})"
+                            ))
+                        })?;
+                    if !stored.verify() || stored.decision_hash != hash {
+                        return Err(ConflictableTransactionError::Abort(
+                            "stored record does not verify as this decision".to_string(),
+                        ));
+                    }
+                }
+                None => {
+                    tx.insert(key.as_slice(), value.as_slice())?;
+                }
+            }
+            tx.insert(decision_key.as_slice(), &hash[..])?;
+            tx.insert(proposal_key.as_slice(), &hash[..])?;
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => Ok(hash),
+            Err(TransactionError::Abort(why)) => Err(format!(
+                "governance receipt {}: {why}; a decision record is immutable",
+                hex::encode(hash)
+            )),
+            Err(TransactionError::Storage(e)) => {
+                Err(format!("sled transaction (governance receipt): {e}"))
+            }
+        }
+    }
+
+    /// Read-only: governance receipts whose proposal or decision index entry
+    /// is missing (written by the earlier non-atomic `put_governance`).
+    ///
+    /// Such a receipt is invisible to [`Self::list_governance_by_proposal`],
+    /// so it could conceal a contradicting decision. This reports; it never
+    /// writes or repairs.
+    pub fn governance_receipt_index_report(
+        &self,
+    ) -> Result<Vec<GovernanceReceiptIndexGap>, String> {
+        let mut gaps = Vec::new();
+        for entry in self.db.scan_prefix(GOVERNANCE_PREFIX) {
+            let (_, bytes) = entry.map_err(|e| format!("scan governance receipts: {e}"))?;
+            let receipt: GovernanceDecisionReceipt = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("decode governance receipt: {e}"))?;
+            let hash = receipt.decision_hash;
+            let has_proposal_index = self
+                .db
+                .contains_key(Self::make_proposal_index_key(&receipt.proposal_id, &hash))
+                .map_err(|e| format!("read proposal index: {e}"))?;
+            let has_decision_index = self
+                .db
+                .contains_key(Self::make_decision_index_key(&hash, b"governance", &hash))
+                .map_err(|e| format!("read decision index: {e}"))?;
+            if !has_proposal_index || !has_decision_index {
+                gaps.push(GovernanceReceiptIndexGap {
+                    proposal_id: receipt.proposal_id,
+                    decision_hash: hex::encode(hash),
+                    missing_proposal_index: !has_proposal_index,
+                    missing_decision_index: !has_decision_index,
+                });
+            }
+        }
+        Ok(gaps)
     }
 
     /// Test helper: store a governance receipt for a proposal in the test domain.
@@ -469,6 +613,41 @@ impl ReceiptStore {
             );
         }
         Ok(None)
+    }
+
+    /// Every governance decision receipt indexed under `proposal_id`.
+    ///
+    /// Unlike [`Self::get_governance_by_proposal`], this is strict: a malformed
+    /// index value or an index entry whose primary record is missing is an
+    /// error, because callers use the full set as commitment evidence and a
+    /// silently dropped receipt could hide a contradiction.
+    pub fn list_governance_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<GovernanceDecisionReceipt>, String> {
+        let prefix = Self::make_proposal_scan_prefix(proposal_id);
+        let mut out = Vec::new();
+        for entry in self.db.scan_prefix(&prefix) {
+            let (_, hash_bytes) =
+                entry.map_err(|e| format!("Failed to scan proposal index: {}", e))?;
+            let hash: Hash = hash_bytes.as_ref().try_into().map_err(|_| {
+                format!(
+                    "governance proposal index for '{proposal_id}' holds a malformed hash ({} bytes)",
+                    hash_bytes.len()
+                )
+            })?;
+            match self.get_governance(&hash)? {
+                Some(receipt) => out.push(receipt),
+                None => {
+                    return Err(format!(
+                        "governance proposal index skew for '{proposal_id}': receipt {} is indexed \
+                         but its primary record is missing",
+                        hex::encode(hash)
+                    ))
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// List governance decision receipts for a decision hash.
@@ -676,10 +855,25 @@ impl ReceiptStore {
     /// secondary index on `(proposal_id, recorded_at, record_id)` so
     /// reads can recover records in chronological order per proposal.
     ///
-    /// Benign duplicate writes (same `record_id`) overwrite the existing
-    /// entry with identical bytes; the index key is idempotent by
-    /// construction. The store does NOT enforce one-record-per-proposal —
-    /// callers enforce that invariant upstream.
+    /// **One record per semantic identity.** A record's identity is
+    /// `(proposal_id, effect_kind)`. The identity entry, the primary record and
+    /// the index entry are written in one sled transaction that first reads the
+    /// identity entry:
+    /// - absent: all three are written;
+    /// - present with the same `record_id`: an idempotent rewrite (identical
+    ///   bytes for an identical record);
+    /// - present with a different `record_id`: refused with an error starting
+    ///   with [`INSTITUTIONAL_EFFECT_IDENTITY_TAKEN`]; nothing is written.
+    ///
+    /// Distinct effect kinds of one proposal are distinct identities and are
+    /// all kept. A crash during the write recovers none of it, so a retry
+    /// cannot leave an unindexed primary that dedup would miss. As with every
+    /// sled transaction, an `Err` from a storage fault after the commit began
+    /// does not by itself prove that nothing was written; the caller re-reads.
+    ///
+    /// Records stored before identity entries existed have none. Emission's
+    /// list-by-proposal check still sees them, so a new duplicate of such a
+    /// record is not created through `emit_accepted_effect`.
     pub fn put_institutional_effect(
         &self,
         record: &InstitutionalEffectRecord,
@@ -688,21 +882,40 @@ impl ReceiptStore {
         primary_key.extend_from_slice(record.record_id.as_bytes());
         let value = serde_json::to_vec(record)
             .map_err(|e| format!("Failed to serialize InstitutionalEffectRecord: {e}"))?;
-        self.db
-            .insert(&primary_key, value)
-            .map_err(|e| format!("sled insert primary: {e}"))?;
-
         // Secondary index uses the colon-safe length-prefix scheme so
         // `foo` and `foo:bar` cannot alias under `scan_prefix` — required
         // because `emit_accepted_effect` dedup is
         // `list_institutional_effects_by_proposal(proposal_id)`.
         let idx_key =
             Self::ier_by_proposal_key(&record.proposal_id, record.recorded_at, &record.record_id);
-        self.db
-            .insert(&idx_key, record.record_id.as_bytes())
-            .map_err(|e| format!("sled insert index: {e}"))?;
+        let identity_key = Self::ier_identity_key(&record.proposal_id, &record.effect_kind);
+        let record_id = record.record_id.as_bytes();
 
-        Ok(())
+        let outcome: Result<(), TransactionError<Vec<u8>>> = self.db.transaction(|tx| {
+            // Read before staging anything.
+            if let Some(existing) = tx.get(&identity_key)? {
+                if existing.as_ref() != record_id {
+                    return Err(ConflictableTransactionError::Abort(existing.to_vec()));
+                }
+            }
+            tx.insert(identity_key.as_slice(), record_id)?;
+            tx.insert(primary_key.as_slice(), value.as_slice())?;
+            tx.insert(idx_key.as_slice(), record_id)?;
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(TransactionError::Abort(existing)) => Err(format!(
+                "{INSTITUTIONAL_EFFECT_IDENTITY_TAKEN}: proposal '{}' kind '{}' is already \
+                 recorded as '{}'",
+                record.proposal_id,
+                record.effect_kind,
+                String::from_utf8_lossy(&existing)
+            )),
+            Err(TransactionError::Storage(e)) => {
+                Err(format!("sled transaction (institutional effect): {e}"))
+            }
+        }
     }
 
     /// Persist a downstream dispatch evidence entry attached to a
@@ -1055,6 +1268,13 @@ impl ReceiptStore {
         key
     }
 
+    /// ADR-0019 identity key of a proposal's mandate: `prefix ‖ lp(proposal_id)`.
+    fn mandate_identity_key(proposal_id: &str) -> Vec<u8> {
+        let mut key = MANDATE_IDENTITY_PREFIX.to_vec();
+        key.extend_from_slice(&Self::len_prefixed(proposal_id.as_bytes()));
+        key
+    }
+
     fn mandate_by_proposal_scan_prefix(proposal_id: &str) -> Vec<u8> {
         let mut prefix = MANDATE_BY_PROPOSAL_PREFIX.to_vec();
         prefix.extend_from_slice(&Self::len_prefixed(proposal_id.as_bytes()));
@@ -1070,6 +1290,16 @@ impl ReceiptStore {
         key.extend_from_slice(&Self::len_prefixed(proposal_id.as_bytes()));
         key.extend_from_slice(&recorded_at.to_be_bytes());
         key.extend_from_slice(record_id.as_bytes());
+        key
+    }
+
+    /// Semantic-identity key of an institutional effect record:
+    /// `prefix ‖ lp(proposal_id) ‖ lp(effect_kind)`, length-prefixed so no two
+    /// distinct pairs can alias.
+    fn ier_identity_key(proposal_id: &str, effect_kind: &str) -> Vec<u8> {
+        let mut key = INSTITUTIONAL_EFFECT_IDENTITY_PREFIX.to_vec();
+        key.extend_from_slice(&Self::len_prefixed(proposal_id.as_bytes()));
+        key.extend_from_slice(&Self::len_prefixed(effect_kind.as_bytes()));
         key
     }
 
@@ -1385,35 +1615,162 @@ impl ReceiptStore {
     ///
     /// Same-`MandateId` rewrites overwrite primary bytes; index keys are
     /// deterministic from `(issued_at, id)` so they are idempotent.
+    ///
+    /// **One mandate per proposal (ADR-0019).** The proposal's identity entry
+    /// is read and written inside the same transaction as the primary record
+    /// and both indexes; see [`Self::put_mandate_with_grants_atomic`].
     pub fn put_mandate(&self, mandate: &Mandate) -> Result<(), String> {
-        let primary_key = Self::mandate_primary_key(&mandate.id);
-        let value =
-            serde_json::to_vec(mandate).map_err(|e| format!("Failed to serialize Mandate: {e}"))?;
-        let proposal_idx = Self::mandate_by_proposal_key(
-            &mandate.decision.proposal_id,
-            mandate.issued_at,
-            &mandate.id,
-        );
-        let decision_idx = Self::mandate_by_decision_key(
-            &mandate.decision.decision_hash,
-            mandate.issued_at,
-            &mandate.id,
-        );
-        let id_bytes = mandate.id.0.hyphenated().to_string().into_bytes();
-
-        self.db
-            .transaction(|tx| {
-                tx.insert(primary_key.as_slice(), value.as_slice())?;
-                tx.insert(proposal_idx.as_slice(), id_bytes.as_slice())?;
-                tx.insert(decision_idx.as_slice(), id_bytes.as_slice())?;
-                Ok::<(), ConflictableTransactionError<()>>(())
-            })
-            .map_err(|e: TransactionError<()>| format!("sled mandate tx: {e:?}"))
+        self.put_mandate_with_grants_atomic(mandate, &[])
     }
 
-    /// Retrieve the earliest mandate recorded for `proposal_id`, or
-    /// `None` if no mandate exists.
+    /// Ids of the mandates the by-proposal index lists for `proposal_id`,
+    /// oldest first. Used only for records written before identity entries
+    /// existed.
+    fn indexed_mandate_ids(&self, proposal_id: &str) -> Result<Vec<String>, String> {
+        let scan = Self::mandate_by_proposal_scan_prefix(proposal_id);
+        let mut out = Vec::new();
+        for entry in self.db.scan_prefix(&scan) {
+            let (_k, v) = entry.map_err(|e| format!("sled scan mandate by_proposal: {e}"))?;
+            let id = std::str::from_utf8(&v)
+                .map_err(|e| format!("mandate index value not UTF-8: {e}"))?
+                .to_string();
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_mandate(&self, id_str: &str) -> Result<Option<Mandate>, String> {
+        let uuid = uuid::Uuid::parse_str(id_str)
+            .map_err(|e| format!("mandate index value not a UUID: {e}"))?;
+        let Some(bytes) = self
+            .db
+            .get(Self::mandate_primary_key(&MandateId(uuid)))
+            .map_err(|e| format!("sled get mandate primary: {e}"))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("deserialize Mandate: {e}"))
+    }
+
+    /// Before the first identity-checked write for a proposal that already
+    /// has mandates written without an identity entry: adopt the single
+    /// existing mandate if it is bound to the same decision and payload
+    /// (recording its identity entry, writing no new mandate), refuse if it
+    /// is not, and refuse if there is more than one. Never fabricates.
+    ///
+    /// Returns `Ok(())` when there is no legacy mandate (the caller writes).
+    fn settle_legacy_mandate_identity(&self, mandate: &Mandate) -> Result<(), String> {
+        let proposal_id = &mandate.decision.proposal_id;
+        let identity_key = Self::mandate_identity_key(proposal_id);
+        if self
+            .db
+            .get(&identity_key)
+            .map_err(|e| format!("sled get mandate identity: {e}"))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let own = mandate.id.0.hyphenated().to_string();
+        let indexed = self.indexed_mandate_ids(proposal_id)?;
+        // Count every indexed mandate, including the one being written: a rewrite of one of
+        // several legacy duplicates must not make the others look like a single legacy
+        // mandate and get adopted. Ambiguous history is refused, never resolved.
+        if indexed.len() > 1 {
+            return Err(format!(
+                "{MANDATE_IDENTITY_AMBIGUOUS}: proposal '{proposal_id}' has {} mandates and no \
+                 identity entry; refusing to choose one",
+                indexed.len()
+            ));
+        }
+        let legacy: Vec<String> = indexed.into_iter().filter(|id| *id != own).collect();
+        match legacy.as_slice() {
+            [] => Ok(()),
+            [only] => {
+                let existing = self.load_mandate(only)?.ok_or_else(|| {
+                    format!(
+                        "mandate index skew: proposal '{proposal_id}' indexes mandate {only} \
+                         whose primary record is missing"
+                    )
+                })?;
+                if existing.decision.decision_hash == mandate.decision.decision_hash
+                    && existing.payload_hash == mandate.payload_hash
+                {
+                    let only_bytes = only.as_bytes();
+                    let adopted: Result<(), TransactionError<Vec<u8>>> =
+                        self.db.transaction(|tx| {
+                            if let Some(held) = tx.get(&identity_key)? {
+                                if held.as_ref() != only_bytes {
+                                    return Err(ConflictableTransactionError::Abort(held.to_vec()));
+                                }
+                            }
+                            tx.insert(identity_key.as_slice(), only_bytes)?;
+                            Ok(())
+                        });
+                    match adopted {
+                        Ok(()) | Err(TransactionError::Abort(_)) => {}
+                        Err(TransactionError::Storage(e)) => {
+                            return Err(format!("sled transaction (mandate identity): {e}"))
+                        }
+                    }
+                }
+                Err(format!(
+                    "{MANDATE_IDENTITY_TAKEN}: proposal '{proposal_id}' already has mandate {only} \
+                     (recorded before identity entries existed)"
+                ))
+            }
+            many => Err(format!(
+                "{MANDATE_IDENTITY_AMBIGUOUS}: proposal '{proposal_id}' has {} mandates and no \
+                 identity entry; refusing to choose one",
+                many.len()
+            )),
+        }
+    }
+
+    /// Retrieve the mandate recorded for `proposal_id`, or `None` if no
+    /// mandate exists.
+    ///
+    /// The identity entry, when present, names the mandate; if its primary
+    /// record is missing that is index skew and an error. Without an identity
+    /// entry (records written before it existed) a single indexed mandate is
+    /// returned, and more than one is refused with
+    /// [`MANDATE_IDENTITY_AMBIGUOUS`] rather than resolved to the earliest.
     pub fn get_mandate_by_proposal(&self, proposal_id: &str) -> Result<Option<Mandate>, String> {
+        if let Some(id) = self
+            .db
+            .get(Self::mandate_identity_key(proposal_id))
+            .map_err(|e| format!("sled get mandate identity: {e}"))?
+        {
+            let id_str = std::str::from_utf8(&id)
+                .map_err(|e| format!("mandate identity value not UTF-8: {e}"))?;
+            // An identity entry beside more than one indexed mandate is contradictory history
+            // (the identity cannot vouch for the others): fail closed.
+            let indexed = self.indexed_mandate_ids(proposal_id)?;
+            if indexed.len() > 1 {
+                return Err(format!(
+                    "{MANDATE_IDENTITY_AMBIGUOUS}: proposal '{proposal_id}' has an identity entry \
+                     and {} indexed mandates",
+                    indexed.len()
+                ));
+            }
+            return self.load_mandate(id_str)?.map(Some).ok_or_else(|| {
+                format!(
+                    "mandate identity skew: proposal '{proposal_id}' names mandate {id_str} \
+                     whose primary record is missing"
+                )
+            });
+        }
+        let ids = self.indexed_mandate_ids(proposal_id)?;
+        if ids.len() > 1 {
+            return Err(format!(
+                "{MANDATE_IDENTITY_AMBIGUOUS}: proposal '{proposal_id}' has {} mandates and no \
+                 identity entry",
+                ids.len()
+            ));
+        }
         let scan = Self::mandate_by_proposal_scan_prefix(proposal_id);
         for entry in self.db.scan_prefix(&scan) {
             let (_k, v) = entry.map_err(|e| format!("sled scan mandate by_proposal: {e}"))?;
@@ -1441,6 +1798,95 @@ impl ReceiptStore {
         Ok(None)
     }
 
+    /// Read-only ADR-0019 audit: classify every proposal that has a stored
+    /// mandate primary record or a mandate identity entry. Writes nothing and
+    /// fabricates nothing; see [`MandateIdentityClass`].
+    pub fn mandate_identity_report(&self) -> Result<Vec<MandateIdentityStatus>, String> {
+        use std::collections::BTreeMap;
+        let mut by_proposal: BTreeMap<String, (Vec<String>, Option<String>)> = BTreeMap::new();
+        for entry in self.db.scan_prefix(MANDATE_PREFIX) {
+            let (k, v) = entry.map_err(|e| format!("sled scan mandates: {e}"))?;
+            if k.starts_with(MANDATE_BY_PROPOSAL_PREFIX)
+                || k.starts_with(MANDATE_BY_DECISION_PREFIX)
+            {
+                continue;
+            }
+            let mandate: Mandate =
+                serde_json::from_slice(&v).map_err(|e| format!("deserialize Mandate: {e}"))?;
+            by_proposal
+                .entry(mandate.decision.proposal_id.clone())
+                .or_default()
+                .0
+                .push(mandate.id.0.hyphenated().to_string());
+        }
+        for entry in self.db.scan_prefix(MANDATE_IDENTITY_PREFIX) {
+            let (k, v) = entry.map_err(|e| format!("sled scan mandate identities: {e}"))?;
+            let rest = &k[MANDATE_IDENTITY_PREFIX.len()..];
+            if rest.len() < 4 {
+                return Err("malformed mandate identity key".to_string());
+            }
+            let proposal_id = String::from_utf8_lossy(&rest[4..]).into_owned();
+            let held = String::from_utf8_lossy(&v).into_owned();
+            by_proposal.entry(proposal_id).or_default().1 = Some(held);
+        }
+        Ok(by_proposal
+            .into_iter()
+            .map(|(proposal_id, (mandate_ids, identity))| {
+                let class = match (&identity, mandate_ids.len()) {
+                    (Some(id), 1) if mandate_ids[0] == *id => MandateIdentityClass::Keyed,
+                    (None, 1) => MandateIdentityClass::LegacySingle,
+                    (None, n) if n > 1 => MandateIdentityClass::Ambiguous,
+                    (Some(_), n) if n > 1 => MandateIdentityClass::Ambiguous,
+                    _ => MandateIdentityClass::Skew,
+                };
+                MandateIdentityStatus {
+                    proposal_id,
+                    mandate_ids,
+                    identity,
+                    class,
+                }
+            })
+            .collect())
+    }
+
+    /// Read-only cross-store inventory of mandate authority (ADR-0019 audit):
+    /// for every proposal with a stored mandate, compare it with the
+    /// proposal's governance record in `state`.
+    ///
+    /// Writes nothing, deletes nothing and chooses nothing. Rows that are not
+    /// [`MandateStanding::Consistent`] are inputs for an authorized
+    /// reconciliation, not something this store resolves.
+    pub fn mandate_authority_inventory(
+        &self,
+        state: &dyn icn_governance_actor::state_store::GovernanceStateStore,
+    ) -> Result<Vec<MandateAuthorityRow>, String> {
+        let mut rows = Vec::new();
+        for identity in self.mandate_identity_report()? {
+            let mut hashes = Vec::new();
+            for id in &identity.mandate_ids {
+                if let Some(m) = self.load_mandate(id)? {
+                    let h = hex::encode(m.decision.decision_hash);
+                    if !hashes.contains(&h) {
+                        hashes.push(h);
+                    }
+                }
+            }
+            let (standing, recorded) =
+                icn_governance_actor::mandate_inventory::classify_mandate_standing(
+                    &identity.proposal_id,
+                    &hashes,
+                    state,
+                    self,
+                )?;
+            rows.push(MandateAuthorityRow {
+                identity,
+                standing,
+                mandate_decision_hashes: hashes,
+                recorded_decision_hash: recorded,
+            });
+        }
+        Ok(rows)
+    }
     /// Retrieve all mandates anchored to `decision_hash`, ordered
     /// oldest-first by `issued_at`.
     pub fn list_mandates_by_decision(&self, decision_hash: &Hash) -> Result<Vec<Mandate>, String> {
@@ -1472,12 +1918,41 @@ impl ReceiptStore {
         Ok(out)
     }
 
+    /// Check a grant identity inside the transaction that may first write it.
+    ///
+    /// The definition is write-once. A later revocation is a separate,
+    /// monotone update and must survive an exact definition replay. An
+    /// unreadable stored primary is refused rather than replaced.
+    fn stored_grant_definition_matches(
+        tx: &sled::transaction::TransactionalTree,
+        primary_key: &[u8],
+        proposed: &AuthorityGrant,
+    ) -> Result<bool, ConflictableTransactionError<String>> {
+        let Some(bytes) = tx.get(primary_key)? else {
+            return Ok(false);
+        };
+        let mut stored: AuthorityGrant = serde_json::from_slice(&bytes).map_err(|e| {
+            ConflictableTransactionError::Abort(format!(
+                "deserialize stored AuthorityGrant {}: {e}",
+                proposed.id
+            ))
+        })?;
+        stored.revoked_at = proposed.revoked_at;
+        if stored != *proposed {
+            return Err(ConflictableTransactionError::Abort(format!(
+                "grant_definition_conflict: grant {} is already stored with different commitments",
+                proposed.id
+            )));
+        }
+        Ok(true)
+    }
+
     /// Persist an authority grant with its decision-hash secondary index
     /// (when `granted_by` is set) in a single sled transaction.
     ///
-    /// Same-`AuthorityGrantId` rewrites overwrite primary bytes; index
-    /// keys are deterministic from `(valid_from, id)` so they are
-    /// idempotent. Grants with `granted_by = None` (charter-direct
+    /// A same-`AuthorityGrantId` retry may only repeat the immutable
+    /// definition. The stored primary, including any later revocation,
+    /// is preserved. Grants with `granted_by = None` (charter-direct
     /// grants, future work) are stored by primary only; the trait's
     /// `list_authority_grants_by_decision` skips them by construction.
     pub fn put_authority_grant(&self, grant: &AuthorityGrant) -> Result<(), String> {
@@ -1493,14 +1968,19 @@ impl ReceiptStore {
 
         self.db
             .transaction(|tx| {
-                tx.insert(primary_key.as_slice(), value.as_slice())?;
+                if !Self::stored_grant_definition_matches(tx, &primary_key, grant)? {
+                    tx.insert(primary_key.as_slice(), value.as_slice())?;
+                }
                 if let Some(idx) = decision_idx.as_ref() {
                     tx.insert(idx.as_slice(), id_bytes.as_slice())?;
                 }
                 tx.insert(grantee_idx.as_slice(), id_bytes.as_slice())?;
-                Ok::<(), ConflictableTransactionError<()>>(())
+                Ok::<(), ConflictableTransactionError<String>>(())
             })
-            .map_err(|e: TransactionError<()>| format!("sled grant tx: {e:?}"))
+            .map_err(|e: TransactionError<String>| match e {
+                TransactionError::Abort(msg) => msg,
+                TransactionError::Storage(err) => format!("sled grant tx: {err}"),
+            })
     }
 
     /// Backfill the by-grantee secondary index for grants persisted
@@ -1761,11 +2241,43 @@ impl ReceiptStore {
     /// no half-linked mandate. This is the real-backend override of
     /// [`GovernanceReceiptBackend::put_mandate_with_grants`] and the
     /// canonical acceptance-commit path for ADR-0014.
+    ///
+    /// **One mandate per proposal (ADR-0019).** The transaction first reads
+    /// the proposal's identity entry, before staging anything:
+    /// - absent: the identity entry, the mandate, its indexes and all grants
+    ///   are written together;
+    /// - present with this mandate's id: a rewrite, allowed only when the
+    ///   stored record differs at most in its lifecycle `status`; any other
+    ///   difference is refused with [`MANDATE_IDENTITY_CONFLICT`];
+    /// - present with another id: refused with an error starting with
+    ///   [`MANDATE_IDENTITY_TAKEN`]; nothing (no grant either) is written.
+    ///
+    /// A proposal whose mandates predate identity entries is settled first by
+    /// `settle_legacy_mandate_identity` (adopt one consistent mandate, refuse
+    /// otherwise). As with every sled transaction, an `Err` from a storage
+    /// fault after the commit began does not by itself prove that nothing was
+    /// written; the caller re-reads.
     pub fn put_mandate_with_grants_atomic(
         &self,
         mandate: &Mandate,
         grants: &[AuthorityGrant],
     ) -> Result<(), String> {
+        // Validate repeated IDs before legacy identity adoption or any write.
+        // A batch cannot assign two different representations to one ID,
+        // including conflicting revocation fields. A later legitimate
+        // revocation uses the dedicated monotone writer instead.
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!(
+                        "grant_definition_conflict: batch repeats grant {} with different representations",
+                        grant.id
+                    ));
+                }
+            }
+        }
+        self.settle_legacy_mandate_identity(mandate)?;
+        let identity_key = Self::mandate_identity_key(&mandate.decision.proposal_id);
         // Pre-serialize everything outside the transaction so a serde
         // error does not partially execute the transaction body. Also
         // keeps the transaction closure `FnMut`-safe (sled retries it).
@@ -1821,38 +2333,75 @@ impl ReceiptStore {
             .fail_mandate_grants_after_grants
             .load(std::sync::atomic::Ordering::SeqCst);
 
-        self.db
-            .transaction(|tx| {
-                for pg in &prepared {
+        let outcome: Result<(), TransactionError<String>> = self.db.transaction(|tx| {
+            // ADR-0019 identity: read before staging anything.
+            if let Some(held) = tx.get(&identity_key)? {
+                if held.as_ref() != mandate_id_bytes.as_slice() {
+                    return Err(ConflictableTransactionError::Abort(format!(
+                        "{MANDATE_IDENTITY_TAKEN}: proposal '{}' is already recorded as \
+                             mandate {}",
+                        mandate.decision.proposal_id,
+                        String::from_utf8_lossy(&held)
+                    )));
+                }
+            }
+            // Same mandate id: its commitments (decision, payload, grant set,
+            // executor, deadline, issue time) are immutable. Only the
+            // lifecycle status may change on a rewrite.
+            if let Some(stored) = tx.get(mandate_primary_key.as_slice())? {
+                let mut stored: Mandate = serde_json::from_slice(&stored).map_err(|e| {
+                    ConflictableTransactionError::Abort(format!(
+                        "deserialize stored Mandate {}: {e}",
+                        mandate.id
+                    ))
+                })?;
+                stored.status = mandate.status;
+                if stored != *mandate {
+                    return Err(ConflictableTransactionError::Abort(format!(
+                        "{MANDATE_IDENTITY_CONFLICT}: mandate {} is already stored with \
+                         different commitments; refusing to replace them",
+                        mandate.id
+                    )));
+                }
+            }
+            tx.insert(identity_key.as_slice(), mandate_id_bytes.as_slice())?;
+            for (grant, pg) in grants.iter().zip(&prepared) {
+                if !Self::stored_grant_definition_matches(tx, &pg.primary_key, grant)? {
                     tx.insert(pg.primary_key.as_slice(), pg.value.as_slice())?;
-                    if let Some(idx) = pg.decision_idx.as_ref() {
-                        tx.insert(idx.as_slice(), pg.id_bytes.as_slice())?;
-                    }
-                    tx.insert(pg.grantee_idx.as_slice(), pg.id_bytes.as_slice())?;
                 }
-                // Test-only fault injection: abort after the grants are staged
-                // but before the mandate write, exercising the no-orphan
-                // rollback guarantee of the single-transaction commit. The
-                // abort carries a stable marker so the test asserts on it
-                // rather than on the generic error wording.
-                #[cfg(test)]
-                if inject_abort_after_grants {
-                    return Err(ConflictableTransactionError::Abort(
-                        INJECTED_MANDATE_GRANTS_ABORT_MARKER.to_string(),
-                    ));
+                if let Some(idx) = pg.decision_idx.as_ref() {
+                    tx.insert(idx.as_slice(), pg.id_bytes.as_slice())?;
                 }
-                tx.insert(mandate_primary_key.as_slice(), mandate_value.as_slice())?;
-                tx.insert(mandate_proposal_idx.as_slice(), mandate_id_bytes.as_slice())?;
-                tx.insert(mandate_decision_idx.as_slice(), mandate_id_bytes.as_slice())?;
-                // Error type carries `String` (vs `()`) only to let the
-                // test-only abort above attach its marker. Production never
-                // aborts here — only `?`-propagated `Storage` errors occur —
-                // so the error string and behavior are unchanged.
-                Ok::<(), ConflictableTransactionError<String>>(())
-            })
-            .map_err(|e: TransactionError<String>| {
-                format!("sled put_mandate_with_grants tx aborted: {e:?}")
-            })
+                tx.insert(pg.grantee_idx.as_slice(), pg.id_bytes.as_slice())?;
+            }
+            // Test-only fault injection: abort after the grants are staged
+            // but before the mandate write, exercising the no-orphan
+            // rollback guarantee of the single-transaction commit. The
+            // abort carries a stable marker so the test asserts on it
+            // rather than on the generic error wording.
+            #[cfg(test)]
+            if inject_abort_after_grants {
+                return Err(ConflictableTransactionError::Abort(
+                    INJECTED_MANDATE_GRANTS_ABORT_MARKER.to_string(),
+                ));
+            }
+            tx.insert(mandate_primary_key.as_slice(), mandate_value.as_slice())?;
+            tx.insert(mandate_proposal_idx.as_slice(), mandate_id_bytes.as_slice())?;
+            tx.insert(mandate_decision_idx.as_slice(), mandate_id_bytes.as_slice())?;
+            // Error type carries the mandate identity, grant-definition,
+            // and test-only fault-injection abort markers.
+            Ok::<(), ConflictableTransactionError<String>>(())
+        });
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(TransactionError::Abort(msg))
+                if msg.starts_with(MANDATE_IDENTITY_TAKEN)
+                    || msg.starts_with(MANDATE_IDENTITY_CONFLICT) =>
+            {
+                Err(msg)
+            }
+            Err(e) => Err(format!("sled put_mandate_with_grants tx aborted: {e:?}")),
+        }
     }
 
     /// Test-only fault injection: arm a switch so subsequent
@@ -2316,6 +2865,13 @@ impl GovernanceReceiptBackend for ReceiptStore {
         self.get_governance_by_proposal(proposal_id)
     }
 
+    fn list_governance_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<GovernanceDecisionReceipt>, String> {
+        self.list_governance_by_proposal(proposal_id)
+    }
+
     fn put_allocation(&self, receipt: &AllocationReceipt) -> Result<Hash, String> {
         // Gap C: persist the allocation AND its settlement/contribution intents,
         // so `get_chain_by_decision` (which reads the separate intent index)
@@ -2719,6 +3275,162 @@ mod tests {
     // ========================================================================
 
     #[test]
+    fn list_governance_by_proposal_returns_every_receipt_for_that_proposal_only() {
+        let store = ReceiptStore::new(temp_db());
+        let first = make_test_governance_receipt("prop-a");
+        // A genuinely different decision for the same proposal (other tally).
+        let second = GovernanceDecisionReceipt::new(
+            "prop-a".to_string(),
+            "test-domain".to_string(),
+            ProofOutcome::Accepted,
+            VoteTally::new(2, 1, 0),
+            &[],
+        );
+        assert_ne!(second.decision_hash, first.decision_hash);
+        store.put_governance(&first).unwrap();
+        store.put_governance(&second).unwrap();
+        store
+            .put_governance(&make_test_governance_receipt("prop-a:b"))
+            .unwrap();
+
+        let mut hashes: Vec<Hash> = store
+            .list_governance_by_proposal("prop-a")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.decision_hash)
+            .collect();
+        hashes.sort_unstable();
+        let mut expected = vec![first.decision_hash, second.decision_hash];
+        expected.sort_unstable();
+        assert_eq!(
+            hashes, expected,
+            "both receipts, and none of the prefix-sharing proposal"
+        );
+        assert!(store
+            .list_governance_by_proposal("prop-none")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn put_governance_is_atomic_idempotent_and_immutable_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = make_test_governance_receipt("prop-atomic");
+        {
+            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            store.put_governance(&receipt).unwrap();
+            // Identical replay is a no-op.
+            store.put_governance(&receipt).unwrap();
+            // Same decision hash, different content: refused, nothing changes.
+            let mut forged = receipt.clone();
+            forged.domain_id = "another-domain".into();
+            let err = store.put_governance(&forged).unwrap_err();
+            assert!(err.contains("does not verify"), "{err}");
+            assert!(store.governance_receipt_index_report().unwrap().is_empty());
+            store.db.flush().unwrap();
+        }
+        // An upgrade-era encoding of the same decision (an extra field) is the
+        // same decision: the re-put is a no-op and the stored bytes are kept.
+        {
+            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            let key = ReceiptStore::make_key(GOVERNANCE_PREFIX, &receipt.decision_hash);
+            let mut v = serde_json::to_value(&receipt).unwrap();
+            v["future_field"] = serde_json::json!(1);
+            let variant = serde_json::to_vec(&v).unwrap();
+            store.db.insert(&key, variant.clone()).unwrap();
+            store.put_governance(&receipt).unwrap();
+            assert_eq!(
+                store.db.get(&key).unwrap().unwrap().as_ref(),
+                variant.as_slice()
+            );
+            store.db.flush().unwrap();
+        }
+        // Restart: the record and both indexes are still there, unchanged.
+        let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+        let listed = store.list_governance_by_proposal("prop-atomic").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].domain_id, receipt.domain_id);
+        assert!(store
+            .get_governance_by_decision(&receipt.decision_hash)
+            .unwrap()
+            .is_some());
+        assert!(store.governance_receipt_index_report().unwrap().is_empty());
+    }
+
+    #[test]
+    fn index_report_finds_a_legacy_receipt_the_proposal_lookup_cannot_see() {
+        // A receipt as the old non-atomic writer could leave it after a crash:
+        // primary record durable, indexes never written.
+        let store = ReceiptStore::new(temp_db());
+        let visible = make_test_governance_receipt("prop-legacy");
+        store.put_governance(&visible).unwrap();
+        let mut hidden = make_test_governance_receipt("prop-legacy");
+        hidden.decision_hash = [0x5A; 32];
+        store
+            .db
+            .insert(
+                ReceiptStore::make_key(GOVERNANCE_PREFIX, &hidden.decision_hash),
+                serde_json::to_vec(&hidden).unwrap(),
+            )
+            .unwrap();
+
+        // The proposal lookup sees one decision; the report exposes the other.
+        assert_eq!(
+            store
+                .list_governance_by_proposal("prop-legacy")
+                .unwrap()
+                .len(),
+            1
+        );
+        let gaps = store.governance_receipt_index_report().unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].decision_hash, hex::encode([0x5A; 32]));
+        assert!(gaps[0].missing_proposal_index && gaps[0].missing_decision_index);
+        // Read-only: still exactly one visible.
+        assert_eq!(
+            store
+                .list_governance_by_proposal("prop-legacy")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn list_governance_by_proposal_refuses_index_skew_and_malformed_entries() {
+        let store = ReceiptStore::new(temp_db());
+        let receipt = make_test_governance_receipt("prop-a");
+        store.put_governance(&receipt).unwrap();
+        // An index entry whose primary record is missing.
+        let dangling = [0xCD; 32];
+        store
+            .db
+            .insert(
+                ReceiptStore::make_proposal_index_key("prop-a", &dangling),
+                &dangling[..],
+            )
+            .unwrap();
+        let err = store.list_governance_by_proposal("prop-a").unwrap_err();
+        assert!(err.contains("index skew"), "{err}");
+        // The lenient single lookup still answers (pre-existing behaviour).
+        assert!(store
+            .get_governance_by_proposal("prop-a")
+            .unwrap()
+            .is_some());
+
+        let store = ReceiptStore::new(temp_db());
+        store
+            .db
+            .insert(
+                ReceiptStore::make_proposal_index_key("prop-b", &[0xEE; 32]),
+                &b"short"[..],
+            )
+            .unwrap();
+        let err = store.list_governance_by_proposal("prop-b").unwrap_err();
+        assert!(err.contains("malformed"), "{err}");
+    }
+
+    #[test]
     fn test_put_get_governance() {
         let store = ReceiptStore::new(temp_db());
         let receipt = make_test_governance_receipt("prop-001");
@@ -2874,6 +3586,152 @@ mod tests {
             .list_intents_by_decision(&decision_hash)
             .unwrap();
         assert_eq!(intents.len(), 1); // Deduplicated by canonical hash
+    }
+
+    fn ier(proposal: &str, kind: &str, at: u64) -> InstitutionalEffectRecord {
+        InstitutionalEffectRecord::new(
+            proposal,
+            "coop-a",
+            Some([7u8; 32]),
+            kind,
+            Some("did:icn:x".into()),
+            None,
+            None,
+            at,
+            serde_json::json!({}),
+        )
+    }
+
+    #[test]
+    fn an_effect_identity_is_recorded_once_and_a_duplicate_writes_nothing() {
+        let store = ReceiptStore::new(temp_db());
+        let first = ier("prop-1", "freeze_member", 100);
+        store.put_institutional_effect(&first).unwrap();
+
+        // Same (proposal, kind), different record id: refused, nothing written.
+        let dup = ier("prop-1", "freeze_member", 200);
+        let err = store.put_institutional_effect(&dup).unwrap_err();
+        assert!(
+            err.starts_with(INSTITUTIONAL_EFFECT_IDENTITY_TAKEN),
+            "{err}"
+        );
+        assert!(err.contains(&first.record_id), "{err}");
+        let listed = store
+            .list_institutional_effects_by_proposal("prop-1")
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].record_id, first.record_id);
+        let mut dup_primary = INSTITUTIONAL_EFFECT_PREFIX.to_vec();
+        dup_primary.extend_from_slice(dup.record_id.as_bytes());
+        assert!(
+            store.db.get(&dup_primary).unwrap().is_none(),
+            "no orphan primary"
+        );
+
+        // Re-writing the identical record is idempotent.
+        store.put_institutional_effect(&first).unwrap();
+        assert_eq!(
+            store
+                .list_institutional_effects_by_proposal("prop-1")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn distinct_effect_kinds_of_one_proposal_are_all_kept() {
+        let store = ReceiptStore::new(temp_db());
+        store
+            .put_institutional_effect(&ier("prop-1", "freeze_member", 1))
+            .unwrap();
+        store
+            .put_institutional_effect(&ier("prop-1", "unfreeze_member", 2))
+            .unwrap();
+        store
+            .put_institutional_effect(&ier("prop-2", "freeze_member", 3))
+            .unwrap();
+        assert_eq!(
+            store
+                .list_institutional_effects_by_proposal("prop-1")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn effect_identity_keys_cannot_alias_across_the_separator() {
+        let store = ReceiptStore::new(temp_db());
+        store.put_institutional_effect(&ier("a:b", "c", 1)).unwrap();
+        store.put_institutional_effect(&ier("a", "b:c", 2)).unwrap();
+        assert_ne!(
+            ReceiptStore::ier_identity_key("a:b", "c"),
+            ReceiptStore::ier_identity_key("a", "b:c")
+        );
+        assert!(!ReceiptStore::ier_identity_key("p", "k").starts_with(INSTITUTIONAL_EFFECT_PREFIX));
+    }
+
+    #[test]
+    fn concurrent_writers_of_one_effect_identity_store_exactly_one_record() {
+        // Eight writers race to store the same (proposal, kind) under distinct record ids:
+        // the identity check and the writes are one transaction, so exactly one wins and every
+        // other is refused with the typed identity error (which `emit_accepted_effect` turns into
+        // `AlreadyEmitted`; that translation is tested in the governance crate).
+        let store = std::sync::Arc::new(ReceiptStore::new(temp_db()));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    let rec = ier("prop-race", "freeze_member", i);
+                    (rec.record_id.clone(), store.put_institutional_effect(&rec))
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let winners: Vec<&String> = results
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        for (_, r) in &results {
+            if let Err(e) = r {
+                assert!(e.starts_with(INSTITUTIONAL_EFFECT_IDENTITY_TAKEN), "{e}");
+                assert!(e.contains(winners[0].as_str()), "{e}");
+            }
+        }
+        let listed = store
+            .list_institutional_effects_by_proposal("prop-race")
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(&listed[0].record_id, winners[0]);
+    }
+
+    #[test]
+    fn a_reopened_store_still_refuses_a_duplicate_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ier("prop-1", "freeze_member", 1);
+        {
+            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            store.put_institutional_effect(&first).unwrap();
+            store.db.flush().unwrap();
+        }
+        let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+        let err = store
+            .put_institutional_effect(&ier("prop-1", "freeze_member", 2))
+            .unwrap_err();
+        assert!(
+            err.starts_with(INSTITUTIONAL_EFFECT_IDENTITY_TAKEN),
+            "{err}"
+        );
+        assert_eq!(
+            store
+                .list_institutional_effects_by_proposal("prop-1")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -3074,8 +3932,9 @@ mod tests {
     // ========================================================================
 
     use icn_governance::{
-        AuthorityClass, AuthorityGrant, AuthorityGrantId, DecisionProvenance, Grantee,
-        GrantorEntityId, Mandate, TypedScope,
+        sdis::SdisProposal, AuthorityClass, AuthorityGrant, AuthorityGrantId, DecisionProvenance,
+        GovernanceDomainId, Grantee, GrantorEntityId, Mandate, MandateStatus, Proposal,
+        ProposalOutcome, ProposalPayload, ProposalState, TypedScope,
     };
 
     fn make_mandate(proposal_id: &str, decision_hash: Hash, issued_at: u64) -> Mandate {
@@ -3891,6 +4750,368 @@ mod tests {
     }
 
     #[test]
+    fn g6a_direct_definition_conflict_preserves_primary_and_indexes() {
+        let store = ReceiptStore::new(temp_db());
+        let grant = make_grant([0x67; 32], 100);
+        store.put_authority_grant(&grant).unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        let mut changed_scope = grant.clone();
+        changed_scope.scope.proposal_class.push("Budget".into());
+        assert!(
+            store.put_authority_grant(&changed_scope).is_err(),
+            "same grant ID accepted a different scope"
+        );
+        let mut changed_indexes = grant.clone();
+        changed_indexes.grantee = Grantee::Entity("svc:other".into());
+        changed_indexes.valid_from += 1;
+        changed_indexes.granted_by.as_mut().unwrap().decision_hash = [0x68; 32];
+        assert!(store.put_authority_grant(&changed_indexes).is_err());
+
+        assert_eq!(store.get_authority_grant(&grant.id).unwrap(), Some(grant));
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn g6a_conflicting_batch_preserves_grants_mandate_and_indexes() {
+        let store = ReceiptStore::new(temp_db());
+        let grant = make_grant([0x69; 32], 100);
+        store.put_authority_grant(&grant).unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        let fresh = make_grant([0x69; 32], 200);
+        let mut conflict = grant.clone();
+        conflict.scope.proposal_class.push("Budget".into());
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-conflicting-batch".into(),
+                decision_hash: [0x69; 32],
+            },
+            [0x70; 32],
+            vec![fresh.id.clone(), conflict.id.clone()],
+            None,
+            None,
+            300,
+        )
+        .unwrap();
+        assert!(
+            store
+                .put_mandate_with_grants_atomic(&mandate, &[fresh, conflict])
+                .is_err(),
+            "conflicting batch accepted a different grant definition"
+        );
+        assert!(store
+            .get_mandate_by_proposal("g6a-conflicting-batch")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn g6a_intra_batch_same_id_conflict_writes_nothing() {
+        let store = ReceiptStore::new(temp_db());
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+        let first = make_grant([0x6c; 32], 100);
+        let mut conflicting = first.clone();
+        conflicting.scope.proposal_class.push("Budget".into());
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-intra-batch".into(),
+                decision_hash: [0x6c; 32],
+            },
+            [0x70; 32],
+            vec![first.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        assert!(store
+            .put_mandate_with_grants_atomic(&mandate, &[first, conflicting])
+            .is_err());
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn g6a_intra_batch_revocation_mismatch_is_refused_in_both_orders() {
+        let active = make_grant([0x6d; 32], 100);
+        let mut revoked = active.clone();
+        revoked.revoked_at = Some(150);
+        let mut outcomes = Vec::new();
+        for grants in [
+            vec![active.clone(), revoked.clone()],
+            vec![revoked.clone(), active.clone()],
+        ] {
+            let store = ReceiptStore::new(temp_db());
+            let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+            let mandate = Mandate::new(
+                DecisionProvenance {
+                    proposal_id: "g6a-revocation-duplicate".into(),
+                    decision_hash: [0x6d; 32],
+                },
+                [0x70; 32],
+                vec![active.id.clone()],
+                None,
+                None,
+                100,
+            )
+            .unwrap();
+            let refused = store
+                .put_mandate_with_grants_atomic(&mandate, &grants)
+                .is_err();
+            let unchanged = store.db.iter().map(Result::unwrap).collect::<Vec<_>>() == before;
+            outcomes.push((refused, unchanged));
+        }
+        assert_eq!(
+            outcomes,
+            vec![(true, true), (true, true)],
+            "both input orders must refuse without mutation"
+        );
+    }
+
+    /// An unreadable stored grant primary is refused by both writers, never replaced.
+    #[test]
+    fn g6a_unreadable_stored_primary_is_refused_and_never_replaced() {
+        let store = ReceiptStore::new(temp_db());
+        let grant = make_grant([0x71; 32], 100);
+        store.put_authority_grant(&grant).unwrap();
+        let primary_key = ReceiptStore::grant_primary_key(&grant.id);
+        store
+            .db
+            .insert(primary_key.as_slice(), b"not a grant".as_slice())
+            .unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        let direct = store.put_authority_grant(&grant);
+        assert!(
+            direct
+                .as_ref()
+                .is_err_and(|e| e.contains("deserialize stored AuthorityGrant")),
+            "{direct:?}"
+        );
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-unreadable".into(),
+                decision_hash: [0x71; 32],
+            },
+            [0x70; 32],
+            vec![grant.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let batch = store.put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&grant));
+        assert!(
+            batch
+                .as_ref()
+                .is_err_and(|e| e.contains("deserialize stored AuthorityGrant")),
+            "{batch:?}"
+        );
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before,
+            "an unreadable primary was replaced or a mandate was written"
+        );
+    }
+
+    /// Maintainer contract (2026-11-30): creation, replay and revocation are distinct. A replay
+    /// whose immutable definition matches leaves the persisted grant byte-identical, whatever
+    /// `revoked_at` it carries; only `revoke_authority_grant` changes revocation.
+    #[test]
+    fn g6a_incoming_revocation_on_matching_replay_never_mutates() {
+        let store = ReceiptStore::new(temp_db());
+        let active = make_grant([0x6e; 32], 100);
+        let mut revoked_stored = make_grant([0x6f; 32], 100);
+        revoked_stored.revoked_at = None;
+        let mandate = |id: &str, grant: &AuthorityGrant| {
+            Mandate::new(
+                DecisionProvenance {
+                    proposal_id: id.into(),
+                    decision_hash: [0x6e; 32],
+                },
+                [0x70; 32],
+                vec![grant.id.clone()],
+                None,
+                None,
+                100,
+            )
+            .unwrap()
+        };
+        store.put_authority_grant(&active).unwrap();
+        store.put_authority_grant(&revoked_stored).unwrap();
+        store
+            .revoke_authority_grant(&revoked_stored.id, 200)
+            .unwrap();
+        let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+        // Stored active, incoming revoked: no revocation is applied by replay.
+        let mut incoming_revoked = active.clone();
+        incoming_revoked.revoked_at = Some(150);
+        store.put_authority_grant(&incoming_revoked).unwrap();
+        // Stored revoked at 200, incoming earlier (120) or cleared: neither moves it.
+        let mut incoming_earlier = revoked_stored.clone();
+        incoming_earlier.revoked_at = Some(120);
+        store.put_authority_grant(&incoming_earlier).unwrap();
+        store.put_authority_grant(&revoked_stored).unwrap();
+        assert_eq!(
+            store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+            before,
+            "a matching direct replay mutated persisted state"
+        );
+
+        // The same through the atomic batch writer (a fresh mandate per replay).
+        store
+            .put_mandate_with_grants_atomic(
+                &mandate("g6a-incoming-revoked", &incoming_revoked),
+                std::slice::from_ref(&incoming_revoked),
+            )
+            .unwrap();
+        store
+            .put_mandate_with_grants_atomic(
+                &mandate("g6a-incoming-earlier", &incoming_earlier),
+                std::slice::from_ref(&incoming_earlier),
+            )
+            .unwrap();
+        assert_eq!(store.get_authority_grant(&active.id).unwrap(), Some(active));
+        let mut expected_revoked = revoked_stored.clone();
+        expected_revoked.revoked_at = Some(200);
+        assert_eq!(
+            store.get_authority_grant(&revoked_stored.id).unwrap(),
+            Some(expected_revoked)
+        );
+    }
+
+    #[test]
+    fn g6a_exact_replays_preserve_earliest_revocation_across_reopen() {
+        let path = tempfile::tempdir().unwrap();
+        let grant = make_grant([0x6a; 32], 100);
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-replay".into(),
+                decision_hash: [0x6a; 32],
+            },
+            [0x70; 32],
+            vec![grant.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let mut expected = grant.clone();
+        expected.revoked_at = Some(200);
+
+        {
+            let store = ReceiptStore::new(sled::open(path.path()).unwrap());
+            store
+                .put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&grant))
+                .unwrap();
+            store.revoke_authority_grant(&grant.id, 250).unwrap();
+            store.revoke_authority_grant(&grant.id, 200).unwrap();
+            store.revoke_authority_grant(&grant.id, 275).unwrap();
+            let before: Vec<_> = store.db.iter().map(Result::unwrap).collect();
+
+            store.put_authority_grant(&grant).unwrap();
+            assert_eq!(
+                store.get_authority_grant(&grant.id).unwrap(),
+                Some(expected.clone()),
+                "direct replay erased the earliest revocation"
+            );
+
+            store
+                .put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&grant))
+                .unwrap();
+            assert_eq!(
+                store.db.iter().map(Result::unwrap).collect::<Vec<_>>(),
+                before
+            );
+            store.db.flush().unwrap();
+        }
+
+        let store = ReceiptStore::new(sled::open(path.path()).unwrap());
+        assert_eq!(
+            store.get_authority_grant(&grant.id).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            store.get_mandate_by_proposal("g6a-replay").unwrap(),
+            Some(mandate)
+        );
+        let fresh = make_grant([0x6a; 32], 300);
+        store.put_authority_grant(&fresh).unwrap();
+        let active = store
+            .list_active_authority_grants_by_grantee(&fresh.grantee, 350)
+            .unwrap();
+        assert_eq!(active, vec![fresh]);
+    }
+
+    #[test]
+    fn g6a_concurrent_direct_and_batch_writers_accept_one_definition() {
+        let store = ReceiptStore::new(temp_db());
+        let direct = make_grant([0x6b; 32], 100);
+        let mut batched = direct.clone();
+        batched.scope.proposal_class.push("Budget".into());
+        let mandate = Mandate::new(
+            DecisionProvenance {
+                proposal_id: "g6a-concurrent".into(),
+                decision_hash: [0x6b; 32],
+            },
+            [0x70; 32],
+            vec![batched.id.clone()],
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let start = std::sync::Barrier::new(2);
+
+        let (direct_result, batch_result) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                start.wait();
+                store.put_authority_grant(&direct)
+            });
+            start.wait();
+            let result =
+                store.put_mandate_with_grants_atomic(&mandate, std::slice::from_ref(&batched));
+            (other.join().unwrap(), result)
+        });
+        assert_ne!(
+            direct_result.is_ok(),
+            batch_result.is_ok(),
+            "exactly one conflicting definition may persist"
+        );
+
+        let admitted = if direct_result.is_ok() {
+            direct
+        } else {
+            batched
+        };
+        assert_eq!(
+            store.get_authority_grant(&admitted.id).unwrap(),
+            Some(admitted.clone())
+        );
+        assert_eq!(
+            store
+                .list_authority_grants_by_decision(&[0x6b; 32])
+                .unwrap(),
+            vec![admitted]
+        );
+        assert_eq!(
+            store.get_mandate_by_proposal("g6a-concurrent").unwrap(),
+            batch_result.is_ok().then_some(mandate)
+        );
+    }
+
+    #[test]
     fn charter_direct_grant_stores_primary_but_not_decision_index() {
         // Grants with `granted_by = None` (charter-direct, future work)
         // should be retrievable by primary id but must not appear in
@@ -4401,6 +5622,9 @@ mod tests {
 
         let outcome_foo_bar = mint_and_persist_for_accepted(
             &store,
+            &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                "test: no template provenance consulted",
+            ),
             "foo:bar",
             &domain,
             [0xbbu8; 32],
@@ -4408,9 +5632,18 @@ mod tests {
             1_000,
         )
         .unwrap();
-        let outcome_foo =
-            mint_and_persist_for_accepted(&store, "foo", &domain, [0xaau8; 32], &payload, 1_000)
-                .unwrap();
+        let outcome_foo = mint_and_persist_for_accepted(
+            &store,
+            &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                "test: no template provenance consulted",
+            ),
+            "foo",
+            &domain,
+            [0xaau8; 32],
+            &payload,
+            1_000,
+        )
+        .unwrap();
 
         match outcome_foo_bar {
             MandateMintOutcome::Minted { .. } => {}
@@ -4460,6 +5693,9 @@ mod tests {
 
         let outcome = mint_and_persist_for_accepted(
             &store,
+            &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                "test: no template provenance consulted",
+            ),
             "prop-seam-real",
             &domain,
             decision_hash,
@@ -4511,6 +5747,9 @@ mod tests {
         // Seam idempotency: re-invoking must not duplicate mandate or grant
         let outcome2 = mint_and_persist_for_accepted(
             &store,
+            &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                "test: no template provenance consulted",
+            ),
             "prop-seam-real",
             &domain,
             decision_hash,
@@ -5553,5 +6792,628 @@ mod tests {
         // Exactly one persisted entry exists for the triple.
         let chain = store.list_opaque_for("race_class", "domain-r").unwrap();
         assert_eq!(chain.len(), 1);
+    }
+
+    /// ADR-0019: exactly one mandate per accepted proposal, enforced by the
+    /// receipt store itself (the seam's read-then-write is not enough when two
+    /// writers share one store).
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    mod mandate_identity_tests {
+        use super::*;
+        use icn_governance_actor::grant_minting::{
+            mint_and_persist_for_accepted, MandateMintOutcome, MANDATE_IDENTITY_CONFLICT,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const TAKEN: &str = "mandate identity already recorded";
+
+        fn temp_db() -> Db {
+            sled::Config::new().temporary(true).open().unwrap()
+        }
+
+        fn mandate(proposal_id: &str, decision_hash: Hash, payload_hash: Hash, at: u64) -> Mandate {
+            Mandate::new_pending_grants(
+                DecisionProvenance {
+                    proposal_id: proposal_id.to_string(),
+                    decision_hash,
+                },
+                payload_hash,
+                None,
+                None,
+                at,
+            )
+        }
+
+        /// Mandate ids the by-proposal index lists (independent of the read path
+        /// under test).
+        fn indexed(store: &ReceiptStore, proposal_id: &str) -> Vec<String> {
+            store
+                .db
+                .scan_prefix(ReceiptStore::mandate_by_proposal_scan_prefix(proposal_id))
+                .map(|e| String::from_utf8(e.unwrap().1.to_vec()).unwrap())
+                .collect()
+        }
+
+        fn appoint() -> ProposalPayload {
+            ProposalPayload::Sdis {
+                proposal: SdisProposal::AppointSteward {
+                    candidate: Did::from_anchor_id(&[9u8; 32]),
+                    sponsors: vec![],
+                    region: "nyc".into(),
+                    bond_amount: 1_000,
+                    term_length: 3_600,
+                },
+            }
+        }
+
+        /// A second mandate id for a proposal that already has one is refused and
+        /// writes nothing — not the mandate, its indexes, nor its grants. Before
+        /// the identity entry both were stored.
+        #[test]
+        fn a_second_mandate_for_one_proposal_is_refused() {
+            let store = ReceiptStore::new(temp_db());
+            let first = mandate("p-two", [1u8; 32], [7u8; 32], 10);
+            let second = mandate("p-two", [1u8; 32], [7u8; 32], 11);
+            store.put_mandate(&first).unwrap();
+            let err = store.put_mandate(&second).unwrap_err();
+            assert!(err.starts_with(TAKEN), "{err}");
+            assert!(err.contains(&first.id.0.hyphenated().to_string()), "{err}");
+            assert_eq!(
+                indexed(&store, "p-two"),
+                vec![first.id.0.hyphenated().to_string()]
+            );
+            assert_eq!(store.get_mandate_by_proposal("p-two").unwrap(), Some(first));
+            assert!(store
+                .db
+                .get(ReceiptStore::mandate_primary_key(&second.id))
+                .unwrap()
+                .is_none());
+        }
+
+        /// The same, for a contradictory decision hash: no overwrite, no second.
+        #[test]
+        fn a_contradictory_mandate_for_one_proposal_is_refused() {
+            let store = ReceiptStore::new(temp_db());
+            let first = mandate("p-contra", [1u8; 32], [7u8; 32], 10);
+            store.put_mandate(&first).unwrap();
+            let contra = mandate("p-contra", [2u8; 32], [7u8; 32], 10);
+            let err = store.put_mandate(&contra).unwrap_err();
+            assert!(err.starts_with(TAKEN), "{err}");
+            assert_eq!(indexed(&store, "p-contra").len(), 1);
+            assert!(store
+                .list_mandates_by_decision(&[2u8; 32])
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                store.get_mandate_by_proposal("p-contra").unwrap(),
+                Some(first)
+            );
+        }
+
+        /// Eight writers race to record a mandate for one proposal: exactly one
+        /// lands; every other is refused naming the winner.
+        #[test]
+        fn concurrent_writers_record_exactly_one_mandate() {
+            let store = Arc::new(ReceiptStore::new(temp_db()));
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|i| {
+                    let store = store.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let m = mandate("p-race", [3u8; 32], [7u8; 32], 100 + i);
+                        barrier.wait();
+                        (m.id.0.hyphenated().to_string(), store.put_mandate(&m))
+                    })
+                })
+                .collect();
+            let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let winners: Vec<&String> = results
+                .iter()
+                .filter(|(_, r)| r.is_ok())
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(winners.len(), 1, "{results:?}");
+            for (_, r) in &results {
+                if let Err(e) = r {
+                    assert!(
+                        e.starts_with(TAKEN) && e.contains(winners[0].as_str()),
+                        "{e}"
+                    );
+                }
+            }
+            assert_eq!(indexed(&store, "p-race"), vec![winners[0].clone()]);
+        }
+
+        /// Receipt store whose first `stale` by-proposal reads report no mandate:
+        /// models a second writer that read before the first one wrote.
+        struct StaleRead {
+            inner: ReceiptStore,
+            stale: AtomicUsize,
+        }
+
+        impl GovernanceReceiptBackend for StaleRead {
+            fn put_governance(&self, r: &GovernanceDecisionReceipt) -> Result<(), String> {
+                GovernanceReceiptBackend::put_governance(&self.inner, r)
+            }
+            fn get_governance_by_proposal(
+                &self,
+                p: &str,
+            ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+                GovernanceReceiptBackend::get_governance_by_proposal(&self.inner, p)
+            }
+            fn put_allocation(&self, r: &AllocationReceipt) -> Result<Hash, String> {
+                GovernanceReceiptBackend::put_allocation(&self.inner, r)
+            }
+            fn get_governance_by_decision(
+                &self,
+                h: &Hash,
+            ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+                GovernanceReceiptBackend::get_governance_by_decision(&self.inner, h)
+            }
+            fn list_allocations_by_decision(
+                &self,
+                h: &Hash,
+            ) -> Result<Vec<AllocationReceipt>, String> {
+                GovernanceReceiptBackend::list_allocations_by_decision(&self.inner, h)
+            }
+            fn put_mandate(&self, m: &Mandate) -> Result<(), String> {
+                self.inner.put_mandate(m)
+            }
+            fn get_mandate_by_proposal(&self, p: &str) -> Result<Option<Mandate>, String> {
+                if self
+                    .stale
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Ok(None);
+                }
+                self.inner.get_mandate_by_proposal(p)
+            }
+            fn put_mandate_with_grants(
+                &self,
+                m: &Mandate,
+                g: &[AuthorityGrant],
+            ) -> Result<(), String> {
+                self.inner.put_mandate_with_grants_atomic(m, g)
+            }
+            fn put_authority_grant(&self, g: &AuthorityGrant) -> Result<(), String> {
+                self.inner.put_authority_grant(g)
+            }
+            fn get_authority_grant(
+                &self,
+                id: &AuthorityGrantId,
+            ) -> Result<Option<AuthorityGrant>, String> {
+                self.inner.get_authority_grant(id)
+            }
+        }
+
+        /// Through the acceptance seam: a writer whose idempotency read was stale
+        /// reports the existing mandate (AlreadyMinted) for the same decision and
+        /// writes no second mandate or grant.
+        #[test]
+        fn seam_with_a_stale_read_reports_the_existing_mandate() {
+            let store = StaleRead {
+                inner: ReceiptStore::new(temp_db()),
+                stale: AtomicUsize::new(0),
+            };
+            let dom = GovernanceDomainId("coop:tech".into());
+            let first = mint_and_persist_for_accepted(
+                &store,
+                &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                    "test: no template provenance consulted",
+                ),
+                "p-seam",
+                &dom,
+                [5u8; 32],
+                &appoint(),
+                1_000,
+            )
+            .unwrap();
+            let MandateMintOutcome::Minted { mandate_id, .. } = first else {
+                panic!("{first:?}")
+            };
+            let grants_before = store
+                .inner
+                .list_authority_grants_by_decision(&[5u8; 32])
+                .unwrap();
+
+            store.stale.store(1, Ordering::SeqCst);
+            let again = mint_and_persist_for_accepted(
+                &store,
+                &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                    "test: no template provenance consulted",
+                ),
+                "p-seam",
+                &dom,
+                [5u8; 32],
+                &appoint(),
+                2_000,
+            )
+            .unwrap();
+            assert!(
+                matches!(&again, MandateMintOutcome::AlreadyMinted { mandate_id: id } if *id == mandate_id),
+                "{again:?}"
+            );
+            assert_eq!(indexed(&store.inner, "p-seam").len(), 1);
+            assert_eq!(
+                store
+                    .inner
+                    .list_authority_grants_by_decision(&[5u8; 32])
+                    .unwrap(),
+                grants_before,
+                "no second grant"
+            );
+        }
+
+        /// The same race with a contradictory decision is a conflict, not reuse.
+        #[test]
+        fn seam_with_a_stale_read_and_another_decision_is_a_conflict() {
+            let store = StaleRead {
+                inner: ReceiptStore::new(temp_db()),
+                stale: AtomicUsize::new(0),
+            };
+            let dom = GovernanceDomainId("coop:tech".into());
+            mint_and_persist_for_accepted(
+                &store,
+                &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                    "test: no template provenance consulted",
+                ),
+                "p-seam2",
+                &dom,
+                [5u8; 32],
+                &appoint(),
+                1_000,
+            )
+            .unwrap();
+            store.stale.store(1, Ordering::SeqCst);
+            let err = mint_and_persist_for_accepted(
+                &store,
+                &icn_governance_actor::decision_commitment::UnavailableCommitments(
+                    "test: no template provenance consulted",
+                ),
+                "p-seam2",
+                &dom,
+                [6u8; 32],
+                &appoint(),
+                2_000,
+            )
+            .unwrap_err();
+            assert!(err.starts_with(MANDATE_IDENTITY_CONFLICT), "{err}");
+            assert_eq!(indexed(&store.inner, "p-seam2").len(), 1);
+            assert!(store
+                .inner
+                .list_authority_grants_by_decision(&[6u8; 32])
+                .unwrap()
+                .is_empty());
+        }
+
+        /// The identity survives a real reopen of the sled `Db`.
+        #[test]
+        fn a_reopened_store_still_refuses_a_second_mandate() {
+            let dir = tempfile::tempdir().unwrap();
+            let first = mandate("p-reopen", [1u8; 32], [7u8; 32], 10);
+            {
+                let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+                store.put_mandate(&first).unwrap();
+                store.db.flush().unwrap();
+            }
+            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            let err = store
+                .put_mandate(&mandate("p-reopen", [1u8; 32], [7u8; 32], 11))
+                .unwrap_err();
+            assert!(err.starts_with(TAKEN), "{err}");
+            assert_eq!(
+                indexed(&store, "p-reopen"),
+                vec![first.id.0.hyphenated().to_string()]
+            );
+            assert_eq!(
+                store.get_mandate_by_proposal("p-reopen").unwrap(),
+                Some(first)
+            );
+        }
+
+        /// The same mandate id must not let a rewrite replace its immutable
+        /// commitments (decision hash, payload hash, grant set). Only the lifecycle
+        /// status may change; the stored record and indexes stay as they were.
+        #[test]
+        fn same_id_rewrite_cannot_replace_commitments() {
+            let store = ReceiptStore::new(temp_db());
+            let first = mandate("p-same-id", [1u8; 32], [7u8; 32], 10);
+            store.put_mandate(&first).unwrap();
+            let stored = |s: &ReceiptStore| {
+                s.db.get(ReceiptStore::mandate_primary_key(&first.id))
+                    .unwrap()
+                    .unwrap()
+                    .to_vec()
+            };
+            let before = stored(&store);
+
+            let mut other_decision = first.clone();
+            other_decision.decision.decision_hash = [2u8; 32];
+            let mut other_payload = first.clone();
+            other_payload.payload_hash = [8u8; 32];
+            let mut other_grants = first.clone();
+            other_grants.grants = vec![AuthorityGrantId::new()];
+            for (what, m) in [
+                ("decision", other_decision),
+                ("payload", other_payload),
+                ("grants", other_grants),
+            ] {
+                let res = store.put_mandate(&m);
+                assert!(
+                    res.is_err(),
+                    "{what}: a same-id rewrite replaced a commitment"
+                );
+                assert_eq!(stored(&store), before, "{what}: stored bytes changed");
+            }
+            assert!(store
+                .list_mandates_by_decision(&[2u8; 32])
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                store.get_mandate_by_proposal("p-same-id").unwrap(),
+                Some(first.clone())
+            );
+
+            // A lifecycle status change on the same id is still a permitted rewrite.
+            let mut progressed = first.clone();
+            progressed.status = MandateStatus::InProgress;
+            store.put_mandate(&progressed).unwrap();
+            assert_eq!(
+                store
+                    .get_mandate_by_proposal("p-same-id")
+                    .unwrap()
+                    .map(|m| m.status),
+                Some(MandateStatus::InProgress)
+            );
+        }
+
+        /// Write a mandate exactly as a pre-identity binary did: primary + both
+        /// indexes, no identity entry.
+        fn put_legacy(store: &ReceiptStore, m: &Mandate) {
+            let id = m.id.0.hyphenated().to_string();
+            store
+                .db
+                .insert(
+                    ReceiptStore::mandate_primary_key(&m.id),
+                    serde_json::to_vec(m).unwrap(),
+                )
+                .unwrap();
+            store
+                .db
+                .insert(
+                    ReceiptStore::mandate_by_proposal_key(
+                        &m.decision.proposal_id,
+                        m.issued_at,
+                        &m.id,
+                    ),
+                    id.as_bytes(),
+                )
+                .unwrap();
+            store
+                .db
+                .insert(
+                    ReceiptStore::mandate_by_decision_key(
+                        &m.decision.decision_hash,
+                        m.issued_at,
+                        &m.id,
+                    ),
+                    id.as_bytes(),
+                )
+                .unwrap();
+        }
+
+        #[test]
+        fn rewriting_one_of_two_consistent_legacy_duplicates_does_not_adopt_the_other() {
+            // S30 review FOLLOW_UP: two legacy mandates bound to the same decision and payload.
+            // A same-id write of one of them must not make the other look like a single legacy
+            // mandate and adopt it: ambiguous history is refused on write and on read.
+            let store = ReceiptStore::new(temp_db());
+            let a = mandate("p-dup", [1u8; 32], [7u8; 32], 10);
+            let b = mandate("p-dup", [1u8; 32], [7u8; 32], 11);
+            put_legacy(&store, &a);
+            put_legacy(&store, &b);
+            let err = store.put_mandate(&a).unwrap_err();
+            assert!(err.starts_with(MANDATE_IDENTITY_AMBIGUOUS), "{err}");
+            let err = store.get_mandate_by_proposal("p-dup").unwrap_err();
+            assert!(err.starts_with(MANDATE_IDENTITY_AMBIGUOUS), "{err}");
+            assert_eq!(indexed(&store, "p-dup").len(), 2, "nothing removed");
+            let report = store.mandate_identity_report().unwrap();
+            assert_eq!(
+                report
+                    .iter()
+                    .find(|r| r.proposal_id == "p-dup")
+                    .unwrap()
+                    .class,
+                MandateIdentityClass::Ambiguous,
+                "no identity entry was written"
+            );
+            // An identity entry beside several indexed mandates (contradictory history) is not
+            // trusted on read: the read fails closed instead of returning the named mandate.
+            store
+                .db
+                .insert(
+                    ReceiptStore::mandate_identity_key("p-dup"),
+                    a.id.0.hyphenated().to_string().as_bytes(),
+                )
+                .unwrap();
+            let err = store.get_mandate_by_proposal("p-dup").unwrap_err();
+            assert!(err.starts_with(MANDATE_IDENTITY_AMBIGUOUS), "{err}");
+        }
+
+        /// Legacy records: a single consistent mandate is adopted (its identity is
+        /// recorded, no new mandate written); an inconsistent one is refused and
+        /// not adopted; two are refused by reads and writes alike. The report
+        /// classifies each without writing.
+        #[test]
+        fn legacy_mandates_are_adopted_only_when_single_and_consistent() {
+            let store = ReceiptStore::new(temp_db());
+            let single = mandate("p-legacy-1", [1u8; 32], [7u8; 32], 10);
+            put_legacy(&store, &single);
+            let other = mandate("p-legacy-x", [1u8; 32], [7u8; 32], 10);
+            put_legacy(&store, &other);
+            let a = mandate("p-legacy-2", [1u8; 32], [7u8; 32], 10);
+            let b = mandate("p-legacy-2", [1u8; 32], [7u8; 32], 11);
+            put_legacy(&store, &a);
+            put_legacy(&store, &b);
+
+            let report = store.mandate_identity_report().unwrap();
+            let class = |p: &str| report.iter().find(|r| r.proposal_id == p).unwrap().class;
+            assert_eq!(class("p-legacy-1"), MandateIdentityClass::LegacySingle);
+            assert_eq!(class("p-legacy-2"), MandateIdentityClass::Ambiguous);
+            assert_eq!(
+                store.mandate_identity_report().unwrap(),
+                report,
+                "read-only"
+            );
+
+            // Consistent: adopted.
+            let err = store
+                .put_mandate(&mandate("p-legacy-1", [1u8; 32], [7u8; 32], 20))
+                .unwrap_err();
+            assert!(err.starts_with(TAKEN), "{err}");
+            assert_eq!(
+                indexed(&store, "p-legacy-1"),
+                vec![single.id.0.hyphenated().to_string()]
+            );
+            let report = store.mandate_identity_report().unwrap();
+            assert_eq!(
+                report
+                    .iter()
+                    .find(|r| r.proposal_id == "p-legacy-1")
+                    .unwrap()
+                    .class,
+                MandateIdentityClass::Keyed
+            );
+
+            // Inconsistent: refused, nothing adopted.
+            let err = store
+                .put_mandate(&mandate("p-legacy-x", [9u8; 32], [7u8; 32], 20))
+                .unwrap_err();
+            assert!(err.starts_with(TAKEN), "{err}");
+            assert_eq!(
+                store
+                    .mandate_identity_report()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.proposal_id == "p-legacy-x")
+                    .unwrap()
+                    .class,
+                MandateIdentityClass::LegacySingle
+            );
+
+            // Two: refused by reads and writes, nothing chosen.
+            let err = store.get_mandate_by_proposal("p-legacy-2").unwrap_err();
+            assert!(err.starts_with(MANDATE_IDENTITY_AMBIGUOUS), "{err}");
+            let err = store
+                .put_mandate(&mandate("p-legacy-2", [1u8; 32], [7u8; 32], 20))
+                .unwrap_err();
+            assert!(err.starts_with(MANDATE_IDENTITY_AMBIGUOUS), "{err}");
+            assert_eq!(indexed(&store, "p-legacy-2").len(), 2);
+        }
+
+        /// An identity entry whose mandate primary is missing is skew: reads fail
+        /// closed and the report flags it.
+        #[test]
+        fn identity_without_its_mandate_is_skew() {
+            let store = ReceiptStore::new(temp_db());
+            let m = mandate("p-skew", [1u8; 32], [7u8; 32], 10);
+            store.put_mandate(&m).unwrap();
+            store
+                .db
+                .remove(ReceiptStore::mandate_primary_key(&m.id))
+                .unwrap();
+            assert!(store.get_mandate_by_proposal("p-skew").is_err());
+            let report = store.mandate_identity_report().unwrap();
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0].class, MandateIdentityClass::Skew);
+        }
+        /// Cross-store inventory: an orphan mandate (proposal vetoed), a hash
+        /// mismatch against the stored governance receipt, a consistent accepted
+        /// close, a forced accept with nothing to compare against, and a mandate
+        /// whose proposal is missing — each classified, nothing written.
+        #[test]
+        fn authority_inventory_classifies_orphans_and_mismatches() {
+            use icn_governance_actor::state_store::{
+                GovernanceStateStore, SledGovernanceStateStore,
+            };
+            let store = ReceiptStore::new(temp_db());
+            let state_dir = tempfile::tempdir().unwrap();
+            let state_db: Arc<dyn icn_store::Store> =
+                Arc::new(icn_store::SledStore::open(state_dir.path()).unwrap());
+            let state = SledGovernanceStateStore::new(state_db);
+            let dom = GovernanceDomainId("coop:tech".into());
+            let proposal = |s: ProposalState| {
+                let mut p = Proposal::new(
+                    dom.clone(),
+                    Did::from_anchor_id(&[1u8; 32]),
+                    "t".into(),
+                    String::new(),
+                    appoint(),
+                );
+                p.state = s;
+                state.save_proposal(&p).unwrap();
+                p.id.0
+            };
+            let receipt = |pid: &str| {
+                let r = GovernanceDecisionReceipt::new(
+                    pid.to_string(),
+                    dom.0.clone(),
+                    ProofOutcome::Accepted,
+                    VoteTally::empty(),
+                    &[],
+                );
+                store.put_governance(&r).unwrap();
+                r.decision_hash
+            };
+
+            let orphan = proposal(ProposalState::Vetoed {
+                vetoed_at: 1,
+                reason: "v".into(),
+            });
+            store
+                .put_mandate(&mandate(&orphan, [1u8; 32], [7u8; 32], 1))
+                .unwrap();
+            let ok = proposal(ProposalState::Accepted { closed_at: 1 });
+            let h = receipt(&ok);
+            store.put_mandate(&mandate(&ok, h, [7u8; 32], 1)).unwrap();
+            let mm = proposal(ProposalState::Accepted { closed_at: 1 });
+            receipt(&mm);
+            store
+                .put_mandate(&mandate(&mm, [2u8; 32], [7u8; 32], 1))
+                .unwrap();
+            let forced = proposal(ProposalState::ForceClosed {
+                outcome: ProposalOutcome::Accepted,
+                closed_at: 1,
+                reason: "f".into(),
+            });
+            store
+                .put_mandate(&mandate(&forced, [3u8; 32], [7u8; 32], 1))
+                .unwrap();
+            store
+                .put_mandate(&mandate("p-gone", [4u8; 32], [7u8; 32], 1))
+                .unwrap();
+
+            let rows = store.mandate_authority_inventory(&state).unwrap();
+            let standing = |p: &str| {
+                rows.iter()
+                    .find(|r| r.identity.proposal_id == p)
+                    .unwrap()
+                    .standing
+            };
+            assert_eq!(standing(&orphan), MandateStanding::Orphan);
+            assert_eq!(standing(&ok), MandateStanding::Consistent);
+            assert_eq!(standing(&mm), MandateStanding::HashMismatch);
+            assert_eq!(standing(&forced), MandateStanding::AcceptedUnverified);
+            assert_eq!(standing("p-gone"), MandateStanding::ProposalMissing);
+            assert_eq!(rows.len(), 5);
+            assert_eq!(
+                store.mandate_authority_inventory(&state).unwrap(),
+                rows,
+                "read-only"
+            );
+        }
     }
 }

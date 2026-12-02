@@ -76,6 +76,8 @@ async fn make_three_member_actor(
     )
     .await?;
 
+    // The tally fixture has no evidence backend.
+    actor.declare_evidence_not_provisioned();
     let domain_id = GovernanceDomainId::new("delegation-test-domain");
     actor
         .submit(GovernanceCommand::CreateDomain {

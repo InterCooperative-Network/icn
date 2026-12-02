@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use icn_governance::{
-    Delegation, DelegationId, DelegationScope, MembershipSource, ProposalPayload, ProposalState,
-    VoteChoice,
+    Delegation, DelegationId, DelegationScope, GovernanceError, MembershipSource, ProposalPayload,
+    ProposalState, VoteChoice,
 };
 
 use crate::context::RpcContext;
@@ -611,7 +611,21 @@ pub async fn handle_governance_proposal_open(
             let result = serde_json::json!({ "success": true });
             RpcResponse::success(id, result)
         }
-        Err(e) => RpcResponse::internal_error(id, e),
+        Err(e) => open_refusal_response(id, e),
+    }
+}
+
+/// Map a `governance.proposal.open` failure: a period beyond what governance
+/// state can represent is a client error (refused before any transition);
+/// anything else stays an opaque internal error.
+fn open_refusal_response(id: u64, e: anyhow::Error) -> RpcResponse {
+    match e.downcast_ref::<GovernanceError>() {
+        Some(GovernanceError::UnrepresentableDeadline(_)) => RpcResponse::error(
+            id,
+            INVALID_PARAMS,
+            "voting period is not representable".to_string(),
+        ),
+        _ => RpcResponse::internal_error(id, e),
     }
 }
 
@@ -692,7 +706,38 @@ pub async fn handle_governance_vote_cast(
             let result = serde_json::json!({ "success": true });
             RpcResponse::success(id, result)
         }
-        Err(e) => RpcResponse::internal_error(id, e),
+        Err(e) => vote_refusal_response(id, e),
+    }
+}
+
+/// The RPC response for a refused `governance.vote.cast`.
+///
+/// The governance actor's typed admission refusals get specific codes with a
+/// fixed message; anything else stays an opaque internal error.
+fn vote_refusal_response(id: u64, e: anyhow::Error) -> RpcResponse {
+    // Aliased from the module-level import: the meaning-firewall ratchet caps
+    // this crate's governance-crate import lines (see icn-core meaning_firewall).
+    use self::GovernanceError as G;
+    match e.downcast_ref::<G>() {
+        Some(G::ProposalNotFound(_)) => {
+            RpcResponse::error(id, NOT_FOUND, "Proposal not found".to_string())
+        }
+        Some(G::ProposalNotOpen(_)) => RpcResponse::error(
+            id,
+            crate::error_codes::CONFLICT,
+            "Proposal is not open for voting".to_string(),
+        ),
+        Some(G::VotingPeriodEnded(_)) => RpcResponse::error(
+            id,
+            crate::error_codes::CONFLICT,
+            "Voting period has ended".to_string(),
+        ),
+        Some(G::NotAMember(_)) => RpcResponse::error(
+            id,
+            PERMISSION_DENIED,
+            "Caller is not an eligible voter in this proposal's domain".to_string(),
+        ),
+        _ => RpcResponse::internal_error(id, e),
     }
 }
 
@@ -736,7 +781,27 @@ pub async fn handle_governance_proposal_close(
             let result = serde_json::json!({ "success": true });
             RpcResponse::success(id, result)
         }
-        Err(e) => RpcResponse::internal_error(id, e),
+        Err(e) => close_refusal_response(id, e),
+    }
+}
+
+/// The RPC response for a refused `governance.proposal.close`.
+///
+/// A close refused because this node's governance evidence path is unavailable
+/// is `SERVICE_UNAVAILABLE` with a fixed message (the internal cause is not
+/// client-facing); anything else stays an opaque internal error.
+fn close_refusal_response(id: u64, e: anyhow::Error) -> RpcResponse {
+    // Aliased from the module-level import (see `vote_refusal_response`).
+    use self::GovernanceError as G;
+    match e.downcast_ref::<G>() {
+        Some(G::EvidenceUnavailable { reason, .. }) => RpcResponse::error_with_data(
+            id,
+            crate::error_codes::SERVICE_UNAVAILABLE,
+            "Governance decision evidence is unavailable on this node; the proposal was not closed"
+                .to_string(),
+            serde_json::json!({ "reason": reason.as_str() }),
+        ),
+        _ => RpcResponse::internal_error(id, e),
     }
 }
 
@@ -1069,6 +1134,10 @@ mod delegation_auth_tests {
     #[derive(Clone, Default)]
     struct RecordingGovernance {
         delegations: Arc<Mutex<Vec<Delegation>>>,
+        /// Scripted outcome of the next `cast_vote`: `Some(e)` refuses with `e`.
+        vote_refusal: Arc<Mutex<Option<anyhow::Error>>>,
+        /// Scripted outcome of the next `close_proposal`: `Some(e)` refuses with `e`.
+        close_refusal: Arc<Mutex<Option<anyhow::Error>>>,
     }
 
     #[async_trait::async_trait]
@@ -1200,13 +1269,19 @@ mod delegation_auth_tests {
             _choice: icn_governance::VoteChoice,
             _comment: Option<String>,
         ) -> anyhow::Result<()> {
-            unimplemented!()
+            match self.vote_refusal.lock().unwrap().take() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
         async fn close_proposal(
             &self,
             _proposal_id: icn_governance::ProposalId,
         ) -> anyhow::Result<()> {
-            unimplemented!()
+            match self.close_refusal.lock().unwrap().take() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
         async fn update_domain_membership(
             &self,
@@ -1273,6 +1348,124 @@ mod delegation_auth_tests {
 
     fn new_did() -> icn_identity::Did {
         KeyPair::generate().unwrap().did().clone()
+    }
+
+    #[test]
+    fn open_maps_an_unrepresentable_period_to_invalid_params() {
+        let r = open_refusal_response(
+            7,
+            GovernanceError::UnrepresentableDeadline("p".into()).into(),
+        );
+        assert_eq!(r.error.as_ref().map(|e| e.code), Some(INVALID_PARAMS));
+        let other = open_refusal_response(7, anyhow::anyhow!("boom"));
+        assert_ne!(other.error.as_ref().map(|e| e.code), Some(INVALID_PARAMS));
+    }
+
+    /// Typed vote refusals from the governance actor surface as specific RPC
+    /// error codes; anything else stays an opaque internal error.
+    #[tokio::test]
+    async fn vote_cast_maps_typed_refusals_to_specific_codes() {
+        use super::GovernanceError as G;
+        let ctx = RpcContext::new(new_did(), None, vec![]);
+        let params = serde_json::json!({ "proposal_id": "p", "choice": "for" });
+        let cases: Vec<(anyhow::Error, i32)> = vec![
+            (G::ProposalNotFound("p".into()).into(), NOT_FOUND),
+            (
+                G::ProposalNotOpen("p".into()).into(),
+                crate::error_codes::CONFLICT,
+            ),
+            (
+                G::VotingPeriodEnded("p".into()).into(),
+                crate::error_codes::CONFLICT,
+            ),
+            (G::NotAMember("d".into()).into(), PERMISSION_DENIED),
+            (
+                G::AlreadyVoted("x".into()).into(),
+                crate::error_codes::INTERNAL_ERROR,
+            ),
+            (
+                anyhow::anyhow!("store failure"),
+                crate::error_codes::INTERNAL_ERROR,
+            ),
+        ];
+        for (refusal, want) in cases {
+            let gov = RecordingGovernance::default();
+            *gov.vote_refusal.lock().unwrap() = Some(refusal);
+            let state = test_state(gov);
+            let resp = handle_governance_vote_cast(1, &params, &state, Some(&ctx)).await;
+            let err = resp
+                .error
+                .as_ref()
+                .expect("refusal must be an error response");
+            assert_eq!(err.code, want, "message: {}", err.message);
+        }
+        // Control: an accepted vote is a success.
+        let state = test_state(RecordingGovernance::default());
+        let resp = handle_governance_vote_cast(1, &params, &state, Some(&ctx)).await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+    }
+
+    #[tokio::test]
+    async fn close_maps_evidence_unavailable_to_service_unavailable_only() {
+        use super::GovernanceError as G;
+        let ctx = RpcContext::new(new_did(), None, vec![]);
+        let params = serde_json::json!({ "proposal_id": "p" });
+        let cases: Vec<(anyhow::Error, i32, Option<&str>)> = vec![
+            (
+                anyhow::Error::from(G::EvidenceUnavailable {
+                    reason: icn_governance::error::EvidenceUnavailableReason::Pending,
+                    detail: "gateway_store flock".into(),
+                })
+                .context("close"),
+                crate::error_codes::SERVICE_UNAVAILABLE,
+                Some("pending"),
+            ),
+            (
+                anyhow::Error::from(G::EvidenceUnavailable {
+                    reason: icn_governance::error::EvidenceUnavailableReason::Failed,
+                    detail: "gateway_store flock".into(),
+                })
+                .context("close"),
+                crate::error_codes::SERVICE_UNAVAILABLE,
+                Some("failed"),
+            ),
+            (
+                G::ProposalNotFound("p".into()).into(),
+                crate::error_codes::INTERNAL_ERROR,
+                None,
+            ),
+            (
+                anyhow::anyhow!("store failure"),
+                crate::error_codes::INTERNAL_ERROR,
+                None,
+            ),
+        ];
+        for (refusal, want, wire_reason) in cases {
+            let gov = RecordingGovernance::default();
+            *gov.close_refusal.lock().unwrap() = Some(refusal);
+            let state = test_state(gov);
+            let resp = handle_governance_proposal_close(1, &params, &state, Some(&ctx)).await;
+            let err = resp
+                .error
+                .as_ref()
+                .expect("refusal must be an error response");
+            assert_eq!(err.code, want, "message: {}", err.message);
+            assert!(
+                !err.message.contains("flock"),
+                "internal cause leaked: {}",
+                err.message
+            );
+            let encoded = serde_json::to_value(&resp).unwrap();
+            if let Some(wire_reason) = wire_reason {
+                assert_eq!(encoded["error"]["data"]["reason"], wire_reason);
+            } else {
+                assert!(encoded["error"].get("data").is_none(), "{encoded}");
+            }
+        }
+        // Control: an accepted close is a success.
+        let state = test_state(RecordingGovernance::default());
+        let resp = handle_governance_proposal_close(1, &params, &state, Some(&ctx)).await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
     }
 
     #[tokio::test]

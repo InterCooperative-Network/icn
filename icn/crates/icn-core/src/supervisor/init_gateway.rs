@@ -31,14 +31,9 @@ pub struct GatewayHandles {
     /// Governance handle for governance operations
     pub governance: Option<icn_gateway::governance_mgr::GovernanceHandle>,
     /// Concrete actor-backed governance handle (parallel to the trait-object
-    /// `governance` handle above). Needed so the gateway can install its
-    /// receipt_store on the actor via `install_receipt_store`, closing the
-    /// actor-path parity gap for force-close accept and deadline auto-close
-    /// (which would otherwise emit no `InstitutionalEffectRecord`).
-    ///
-    /// The trait-object `governance` alias (`Arc<dyn GovernanceOps>`) does
-    /// not expose the setter because doing so would pull
-    /// `GovernanceReceiptBackend` (app-layer) into the kernel trait.
+    /// `governance` handle above), for the gateway's decision-commitment
+    /// reads. A gateway given this handle refuses to start without
+    /// `shared_store`.
     pub governance_actor_handle: Option<icn_governance_actor::GovernanceHandle>,
     /// Treasury handle for treasury operations
     pub treasury: Option<icn_gateway::TreasuryHandle>,
@@ -71,11 +66,13 @@ pub struct GatewayHandles {
     pub federation_service: Option<Arc<dyn icn_kernel_api::FederationService>>,
     /// Settlement engine for compute audit queries (task_id → settled status).
     pub settlement_engine: Option<Arc<dyn icn_kernel_api::services::SettlementQueryService>>,
-    /// Deferred dispatch-evidence sink: the gateway calls
-    /// `install_backend(receipt_store)` on this once it opens its
-    /// `ReceiptStore`, activating durable actor-path dispatch evidence.
-    pub dispatch_evidence_sink_installer:
-        Option<Arc<icn_governance_actor::DeferredDispatchEvidenceSink>>,
+    /// The daemon's single open of `<data_dir>/gateway_store` (database and
+    /// receipt store). The gateway uses it instead of opening the path.
+    pub shared_store: Option<icn_gateway::shared_store::SharedGatewayStore>,
+    /// Proof that governance evidence initialization completed. Required
+    /// whenever `governance_actor_handle` is set; the gateway refuses to start
+    /// without it.
+    pub governance_evidence: Option<super::init_governance_evidence::GovernanceEvidenceSettled>,
     /// Runtime-owned execution-record store the decision executor writes to.
     /// Shared into the gateway receipt-chain read API so audit reads see real
     /// execution records instead of an empty temp-store fallback (Gap C).
@@ -86,10 +83,6 @@ pub struct GatewayHandles {
     /// authenticated surface is rejected on the other. Its presence is what
     /// lets the gateway assemble the institutional authority profile.
     pub revocation_store: Option<Arc<dyn icn_store::Store>>,
-    /// Execution-record retention cleanup deferred to run after the gateway's
-    /// dispatch-evidence backfill (Issue #1987 follow-up), so pruning cannot
-    /// delete a terminal record whose evidence the backfill still needs to heal.
-    pub post_backfill_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Spawn the Gateway API server if enabled
@@ -97,16 +90,25 @@ pub struct GatewayHandles {
 /// The gateway runs in a dedicated thread with its own tokio runtime
 /// because actix-web has specific runtime requirements.
 ///
-/// Returns true only after the gateway has initialized and bound its socket;
-/// returns false if disabled or if startup fails before readiness.
+/// Returns [`GatewayStartup::Ready`] only after the gateway has initialized and
+/// bound its socket; [`GatewayStartup::Disabled`] when configured off; and
+/// [`GatewayStartup::Failed`] with the cause otherwise.
 pub async fn spawn_gateway(
     config: &GatewayConfig,
     data_dir: PathBuf,
     handles: GatewayHandles,
-) -> bool {
+) -> GatewayStartup {
     if !config.enabled {
         debug!("Gateway API disabled in configuration");
-        return false;
+        return GatewayStartup::Disabled;
+    }
+
+    // Ingress ordering: with a governance actor, the gateway starts only after
+    // governance evidence initialization has completed and settled readiness.
+    if handles.governance_actor_handle.is_some() && handles.governance_evidence.is_none() {
+        warn!("Gateway not started: governance evidence initialization has not settled");
+        icn_obs::metrics::supervisor::error_inc("gateway_governance_evidence_unsettled");
+        return GatewayStartup::Failed(GatewayStartupFailure::GovernanceEvidenceNotSettled);
     }
 
     info!(
@@ -119,7 +121,9 @@ pub async fn spawn_gateway(
         Err(e) => {
             warn!("Failed to parse gateway bind address: {}", e);
             icn_obs::metrics::supervisor::error_inc("gateway_bind_addr_invalid");
-            return false;
+            return GatewayStartup::Failed(GatewayStartupFailure::InvalidConfiguration(format!(
+                "bind address: {e}"
+            )));
         }
     };
 
@@ -129,7 +133,7 @@ pub async fn spawn_gateway(
         warn!("Set jwt_secret in config or ICN_GATEWAY_JWT_SECRET environment variable");
         icn_obs::metrics::supervisor::error_inc("gateway_jwt_secret_missing");
         icn_obs::metrics::supervisor::actor_active_set("gateway", false);
-        return false;
+        return GatewayStartup::Failed(GatewayStartupFailure::MissingCredentials);
     }
 
     // Validate security-sensitive policy before creating a thread. The server
@@ -146,7 +150,9 @@ pub async fn spawn_gateway(
             );
             icn_obs::metrics::supervisor::error_inc("gateway_token_lifetime_invalid");
             icn_obs::metrics::supervisor::actor_active_set("gateway", false);
-            return false;
+            return GatewayStartup::Failed(GatewayStartupFailure::InvalidConfiguration(format!(
+                "token_expiry_hours: {error}"
+            )));
         }
     };
 
@@ -186,10 +192,9 @@ pub async fn spawn_gateway(
     let charter_accepted_hook = handles.charter_accepted_hook;
     let federation_service_handle = handles.federation_service;
     let settlement_engine_handle = handles.settlement_engine;
-    let dispatch_evidence_sink_installer = handles.dispatch_evidence_sink_installer;
+    let shared_store = handles.shared_store;
     let execution_query_store = handles.execution_query_store;
     let revocation_store = handles.revocation_store;
-    let post_backfill_cleanup = handles.post_backfill_cleanup;
     let default_trust_score = config.default_trust_score;
     // Dev/demo posture (issue #2075): carried by config (set for the loopback
     // `--insecure-gateway-no-jwt` hatch) instead of an env var, so it does not
@@ -201,12 +206,16 @@ pub async fn spawn_gateway(
     // the actor active.
     let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
     let (activation_tx, activation_rx) = tokio::sync::oneshot::channel();
+    // The thread's own startup error, if it exits before readiness. Sent after
+    // the startup sender is dropped, so it is awaited only on that path.
+    let (failure_tx, failure_rx) = tokio::sync::oneshot::channel::<GatewayStartupFailure>();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Runtime::new() {
             Ok(runtime) => runtime,
             Err(error) => {
                 warn!("Failed to create gateway async runtime: {}", error);
                 icn_obs::metrics::supervisor::error_inc("gateway_server");
+                let _ = failure_tx.send(GatewayStartupFailure::RuntimeInit(error.to_string()));
                 return;
             }
         };
@@ -306,8 +315,8 @@ pub async fn spawn_gateway(
                 gateway_server = gateway_server.with_settlement_engine(engine);
             }
 
-            if let Some(installer) = dispatch_evidence_sink_installer {
-                gateway_server = gateway_server.with_dispatch_evidence_sink_installer(installer);
+            if let Some(store) = shared_store {
+                gateway_server = gateway_server.with_shared_store(store);
             }
 
             if let Some(store) = execution_query_store {
@@ -328,10 +337,6 @@ pub async fn spawn_gateway(
             }
             gateway_server = gateway_server.with_token_lifetime(token_lifetime);
 
-            if let Some(cleanup) = post_backfill_cleanup {
-                gateway_server = gateway_server.with_post_backfill_cleanup(cleanup);
-            }
-
             let result = gateway_server
                 .run_with_startup_signal(startup_tx, activation_rx)
                 .await;
@@ -339,6 +344,9 @@ pub async fn spawn_gateway(
             if let Err(e) = result {
                 warn!("Gateway server error: {}", e);
                 icn_obs::metrics::supervisor::error_inc("gateway_server");
+                let _ = failure_tx.send(GatewayStartupFailure::ExitedBeforeReadiness(Some(
+                    e.to_string(),
+                )));
             }
         });
     });
@@ -351,10 +359,10 @@ pub async fn spawn_gateway(
                 icn_obs::metrics::supervisor::error_inc("gateway_activation_ack");
                 icn_obs::metrics::supervisor::actor_active_set("gateway", false);
                 warn!("Gateway exited before supervisor acknowledged activation");
-                false
+                GatewayStartup::Failed(GatewayStartupFailure::ExitedBeforeActivation)
             } else {
                 info!("Gateway API ready on {}", gateway_addr);
-                true
+                GatewayStartup::Ready
             }
         }
         Err(error) => {
@@ -364,9 +372,47 @@ pub async fn spawn_gateway(
                 "Gateway startup thread exited without reporting readiness: {}",
                 error
             );
-            false
+            // The thread is exiting; it either reports its cause or drops the
+            // sender (e.g. on panic), so this wait is bounded.
+            GatewayStartup::Failed(
+                failure_rx
+                    .await
+                    .unwrap_or(GatewayStartupFailure::ExitedBeforeReadiness(None)),
+            )
         }
     }
+}
+
+/// How gateway startup ended, as the supervisor acts on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayStartup {
+    /// Initialized and bound.
+    Ready,
+    /// Disabled by configuration: gateway-less operation.
+    Disabled,
+    /// Configured, but did not reach readiness.
+    Failed(GatewayStartupFailure),
+}
+
+/// Why a configured gateway did not reach readiness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayStartupFailure {
+    /// A configured value is invalid (bind address, token policy).
+    InvalidConfiguration(String),
+    /// Enabled without the required JWT secret.
+    MissingCredentials,
+    /// A governance actor is present but governance evidence initialization
+    /// has not settled (no [`GovernanceEvidenceSettled`] was provided).
+    ///
+    /// [`GovernanceEvidenceSettled`]: super::init_governance_evidence::GovernanceEvidenceSettled
+    GovernanceEvidenceNotSettled,
+    /// The gateway's async runtime could not be created.
+    RuntimeInit(String),
+    /// The server exited before readiness (storage initialization, bind, or
+    /// another startup error; the server's error text when it reported one).
+    ExitedBeforeReadiness(Option<String>),
+    /// The server became ready but exited before the supervisor acknowledged it.
+    ExitedBeforeActivation,
 }
 
 #[cfg(test)]
@@ -384,12 +430,15 @@ mod tests {
         let data_dir = tempfile::tempdir().expect("temporary gateway data directory");
 
         assert!(
-            !spawn_gateway(
-                &config,
-                data_dir.path().to_path_buf(),
-                GatewayHandles::default()
-            )
-            .await,
+            matches!(
+                spawn_gateway(
+                    &config,
+                    data_dir.path().to_path_buf(),
+                    GatewayHandles::default()
+                )
+                .await,
+                GatewayStartup::Failed(GatewayStartupFailure::InvalidConfiguration(_))
+            ),
             "invalid authority policy must not report a ready gateway actor"
         );
     }

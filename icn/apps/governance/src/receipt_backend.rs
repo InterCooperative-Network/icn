@@ -456,6 +456,23 @@ pub trait GovernanceReceiptBackend: Send + Sync {
         proposal_id: &str,
     ) -> Result<Option<GovernanceDecisionReceipt>, String>;
 
+    /// Every governance decision receipt stored for `proposal_id`, strictly.
+    ///
+    /// [`Self::get_governance_by_proposal`] returns one receipt and hides
+    /// whether others exist, so it cannot tell a single decision from two
+    /// contradictory ones. Decision-commitment verification
+    /// ([`crate::decision_commitment`]) needs the whole set. An index entry
+    /// whose receipt cannot be read is an error here, never a skipped row.
+    ///
+    /// The default refuses: a backend that cannot enumerate receipts cannot
+    /// supply commitment evidence, and a commitment check over it fails closed.
+    fn list_governance_by_proposal(
+        &self,
+        _proposal_id: &str,
+    ) -> Result<Vec<GovernanceDecisionReceipt>, String> {
+        Err("list_governance_by_proposal is not supported by this receipt backend".to_string())
+    }
+
     /// Persist an allocation receipt linked to a governance decision.
     ///
     /// Called by the governance manager when a budget/treasury proposal
@@ -625,36 +642,25 @@ pub trait GovernanceReceiptBackend: Send + Sync {
     /// where grants are durable but the mandate is not (orphan grants)
     /// or vice versa.
     ///
-    /// **Default impl:** sequential per-grant `put_authority_grant` +
-    /// read-after-write verification, then `put_mandate`. If any grant's
-    /// round-trip fails (e.g. the backend inherits the no-op default
-    /// for either put or get), the method returns an error whose string
-    /// begins with the sentinel `grant_durability_not_supported` so the
-    /// seam can recognize the case and fall back to a pending-grants
-    /// mandate instead of leaving orphan grants. The default is **not
-    /// atomic** across the full set of writes: if `put_authority_grant`
-    /// has already written earlier grants and `put_mandate` then fails,
-    /// the earlier grants are durable orphans. Backends that need true
-    /// atomicity (the gateway sled-backed
-    /// [`ReceiptStore`](icn_gateway::receipt_store::ReceiptStore))
-    /// **must override** this method with a real transaction.
+    /// **Default impl:** a non-empty grant set is refused before any write.
+    /// Only an overriding backend with an atomic batch implementation may
+    /// persist grants with a mandate. The sentinel lets the acceptance seam
+    /// record a pending-grants mandate instead of making partial authority.
+    /// An empty grant set uses `put_mandate`.
     ///
-    /// Callers must not assume per-grant writes landed individually when
-    /// this method returns an error — the seam handles that invariant by
-    /// recording a pending-grants mandate on the sentinel error.
+    /// The sled-backed gateway receipt store supplies the production
+    /// transaction. Test backends that model committed grants also override
+    /// this method with an all-or-nothing implementation.
     fn put_mandate_with_grants(
         &self,
         mandate: &Mandate,
         grants: &[AuthorityGrant],
     ) -> Result<(), String> {
-        for grant in grants {
-            self.put_authority_grant(grant)?;
-            if self.get_authority_grant(&grant.id)?.is_none() {
-                return Err(format!(
-                    "grant_durability_not_supported: backend did not round-trip grant {}",
-                    grant.id
-                ));
-            }
+        if !grants.is_empty() {
+            return Err(
+                "grant_durability_not_supported: backend has no atomic mandate/grant writer"
+                    .to_string(),
+            );
         }
         self.put_mandate(mandate)
     }
@@ -669,32 +675,28 @@ pub trait GovernanceReceiptBackend: Send + Sync {
     /// authority. It is **distinct from** downstream evidence records
     /// ([`InstitutionalEffectRecord`], [`EffectDispatchEvidence`]).
     ///
-    /// Append-only; implementations treat a same-[`AuthorityGrantId`]
-    /// re-write as idempotent. Default impl is a no-op so downstream
-    /// backends can opt in without breaking.
+    /// The grant definition is write-once for each [`AuthorityGrantId`].
+    /// Creation, replay and revocation are distinct operations. A replay
+    /// whose immutable definition matches the stored grant leaves the
+    /// persisted grant unchanged, whatever `revoked_at` the incoming record
+    /// carries: replay never applies, moves or clears a revocation. Only
+    /// [`Self::revoke_authority_grant`] changes revocation. A conflicting
+    /// immutable definition is refused.
+    /// Exact definition retries preserve any later revocation. The default
+    /// direct put is a no-op for backends without grant storage.
     ///
-    /// **Seam contract:** because the defaulted no-op returns `Ok(())`
-    /// without actually storing anything, the ADR-0014 mandate seam in
-    /// [`crate::grant_minting::mint_and_persist_for_accepted`] verifies
-    /// each write with a follow-up [`Self::get_authority_grant`] call.
-    /// Backends that opt into grant storage **must override both**
-    /// `put_authority_grant` and `get_authority_grant` so the
-    /// read-after-write check round-trips; otherwise the seam treats
-    /// the grant as unpersisted and the mandate falls back to
-    /// pending-grants semantics rather than referencing a grant ID that
-    /// cannot be retrieved.
+    /// A backend that records accepted grants must override
+    /// [`Self::put_mandate_with_grants`] with an atomic batch writer. It
+    /// must also implement direct put and get if those operations are used.
+    /// Implementing only direct put/get does not enable accepted-grant
+    /// minting: the default batch refuses every nonempty grant set before
+    /// any write, and the acceptance seam records a pending-grants mandate.
     ///
-    /// **Override status:** The in-memory test backend and the
-    /// production sled-backed
-    /// [`ReceiptStore`](icn_gateway::receipt_store::ReceiptStore) both
-    /// override. The sled override uses a single transaction covering
-    /// the grant primary record and (when `granted_by` is set) the
-    /// decision-hash secondary index, so on-disk index skew cannot
-    /// happen. The default no-op here is only reached by backends that
-    /// have not opted in to grant storage; the acceptance seam's
-    /// read-after-write check and the
-    /// [`Self::put_mandate_with_grants`] sentinel ensure a non-durable
-    /// grant never ends up referenced by a strict mandate.
+    /// The production sled-backed
+    /// [`ReceiptStore`](icn_gateway::receipt_store::ReceiptStore) implements
+    /// the atomic batch and direct methods. Its grant primary and indexes
+    /// are written in one transaction. Test backends that model committed
+    /// grants must provide equivalent conflict refusal and atomic batches.
     fn put_authority_grant(&self, _grant: &AuthorityGrant) -> Result<(), String> {
         Ok(())
     }
@@ -763,10 +765,10 @@ pub trait GovernanceReceiptBackend: Send + Sync {
     /// primary record.
     ///
     /// **Seam contract:**
-    /// - First-write-wins: a grant already carrying `revoked_at: Some(_)`
-    ///   is a no-op; the recorded timestamp never moves. This keeps
-    ///   double-revocation safe and prevents a later proposal from
-    ///   silently rewriting the original revocation time.
+    /// - Monotonic minimum: the earliest legitimate effective timestamp
+    ///   wins. An earlier revocation tightens the termination; a later or
+    ///   equal retry does not move it forward. Definition retries never
+    ///   clear or replace a recorded revocation.
     /// - Missing grants are an error (`grant_not_found: …`). The
     ///   acceptance seam logs and continues rather than aborting the
     ///   entire decision.

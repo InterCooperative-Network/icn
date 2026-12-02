@@ -81,6 +81,7 @@ use icn_governance_actor::http::models::{
         icn_governance_actor::http::handlers::get_my_action_cards,
         icn_governance_actor::http::handlers::get_my_pending_publish_summary,
         icn_governance_actor::http::handlers::get_action_item_completion_receipt,
+        icn_governance_actor::http::handlers::close_proposal,
     ),
     modifiers(&SecurityAddon),
     info(

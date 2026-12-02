@@ -27,6 +27,8 @@ pub struct RpcResponse {
 pub struct RpcError {
     pub code: i32,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 /// Network peer information
@@ -384,7 +386,25 @@ impl RpcResponse {
         RpcResponse {
             jsonrpc: "2.0".to_string(),
             result: None,
-            error: Some(RpcError { code, message }),
+            error: Some(RpcError {
+                code,
+                message,
+                data: None,
+            }),
+            id,
+        }
+    }
+
+    /// Create an error response with additive machine-readable error data.
+    pub fn error_with_data(id: u64, code: i32, message: String, data: serde_json::Value) -> Self {
+        RpcResponse {
+            jsonrpc: "2.0".to_string(),
+            result: None,
+            error: Some(RpcError {
+                code,
+                message,
+                data: Some(data),
+            }),
             id,
         }
     }
