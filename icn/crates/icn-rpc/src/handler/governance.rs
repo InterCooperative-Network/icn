@@ -1124,6 +1124,7 @@ pub async fn handle_governance_delegation_revoke(
 #[cfg(test)]
 mod delegation_auth_tests {
     use super::*;
+    use crate::error_codes::SERVICE_UNAVAILABLE;
     use icn_identity::KeyPair;
     use std::net::SocketAddr;
     use std::sync::Mutex;
@@ -1195,8 +1196,10 @@ mod delegation_auth_tests {
         }
 
         // ---- unused methods (never reached by delegation handlers) ----
+        /// Domain enumeration is unreadable in this mock (an injected read
+        /// failure), so the blanket-delegation gate's failure path is testable.
         async fn list_domains(&self) -> anyhow::Result<Vec<icn_governance::GovernanceDomain>> {
-            unimplemented!()
+            anyhow::bail!("injected governance domain read failure")
         }
         async fn list_domains_paginated(
             &self,
@@ -1215,11 +1218,13 @@ mod delegation_auth_tests {
         async fn list_proposals(&self) -> anyhow::Result<Vec<icn_governance::Proposal>> {
             unimplemented!()
         }
+        /// Proposal reads fail in this mock (an injected read failure), so the
+        /// proposal-scoped delegation gate's failure path is testable.
         async fn get_proposal(
             &self,
             _id: &icn_governance::ProposalId,
         ) -> anyhow::Result<Option<icn_governance::Proposal>> {
-            unimplemented!()
+            anyhow::bail!("injected governance proposal read failure")
         }
         async fn create_domain(
             &self,
@@ -1536,6 +1541,51 @@ mod delegation_auth_tests {
         let err = resp.error.expect("suspended caller must be rejected");
         assert_eq!(err.code, PERMISSION_DENIED);
         assert!(gov.delegations.lock().unwrap().is_empty());
+    }
+
+    /// A server whose suspension checker never reports a suspension.
+    fn state_with_never_suspended_checker(gov: RecordingGovernance) -> Arc<RpcServer> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut server = RpcServer::new(
+            addr,
+            std::sync::Arc::new(icn_identity::KeyPair::generate().unwrap()),
+        );
+        server.set_governance_handle(gov);
+        server.set_suspension_checker(Arc::new(|_did, _domain_id| Box::pin(async { false })));
+        Arc::new(server)
+    }
+
+    /// Create a delegation with `scope` against a governance handle whose
+    /// domain and proposal reads fail.
+    async fn create_with_unreadable_governance(scope: &str) -> (Option<i32>, usize) {
+        let gov = RecordingGovernance::default();
+        let state = state_with_never_suspended_checker(gov.clone());
+        let ctx = RpcContext::new(new_did(), None, vec![]);
+        let params = serde_json::json!({ "delegate": new_did().to_string(), "scope": scope });
+        let resp = handle_governance_delegation_create(1, &params, &state, Some(&ctx)).await;
+        let stored = gov.delegations.lock().unwrap().len();
+        (resp.error.map(|e| e.code), stored)
+    }
+
+    /// Blanket scope: the domains the delegator belongs to cannot be
+    /// enumerated, so their standing is unknown. Refused as unavailable,
+    /// nothing stored.
+    #[tokio::test]
+    async fn create_blanket_refused_as_unavailable_when_domains_unreadable() {
+        assert_eq!(
+            create_with_unreadable_governance("blanket").await,
+            (Some(SERVICE_UNAVAILABLE), 0)
+        );
+    }
+
+    /// Proposal scope: the proposal's domain cannot be read, so the
+    /// delegator's standing is unknown. Refused as unavailable, nothing stored.
+    #[tokio::test]
+    async fn create_proposal_scope_refused_as_unavailable_when_proposal_unreadable() {
+        assert_eq!(
+            create_with_unreadable_governance("proposal:p-1").await,
+            (Some(SERVICE_UNAVAILABLE), 0)
+        );
     }
 
     #[tokio::test]
