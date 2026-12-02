@@ -10877,5 +10877,210 @@ mod tests {
             assert_eq!(status, 200);
             assert!(!matches!(state, ProposalState::Open { .. }), "{state:?}");
         }
+
+        /// A TrustThreshold close whose membership resolver fails cannot know
+        /// who is suspended, so it cannot know whose weight may flow through a
+        /// delegation. It is refused (503) and the proposal stays open.
+        #[tokio::test]
+        async fn trust_threshold_close_refused_with_503_when_membership_resolution_fails() {
+            let alice = new_did();
+            let mgr = manager_with_domain(MembershipSource::TrustThreshold(0.3)).await;
+            let id = open_proposal_for(&mgr, &alice).await;
+            mgr.cast_vote(id.clone(), alice.clone(), VoteChoice::For, None)
+                .await
+                .unwrap();
+            let resolver: Arc<dyn MembershipResolver> = Arc::new(FakeMembershipResolver {
+                outcome: Err("trust graph unavailable".to_string()),
+            });
+            // Every standing the checker could be asked about is known: the
+            // refusal comes from the unresolvable member set alone.
+            let ctx = gate_ctx(
+                mgr.clone(),
+                checker_for(new_did(), SuspensionStanding::NotSuspended),
+                Some(resolver),
+            );
+            let status = post_as(
+                ctx,
+                &alice,
+                format!("/proposals/{}/close", id.0),
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(status, 503);
+            let state = state_of(&mgr, &id).await;
+            assert!(matches!(state, ProposalState::Open { .. }), "{state:?}");
+        }
+
+        // ------------------------------- proposal-scoped delegation lookup
+
+        /// A store that fails the next read of a proposal record once armed:
+        /// a transient read failure the next reader does not see.
+        struct ProposalReadFailsOnce {
+            inner: icn_store::SledStore,
+            armed: std::sync::atomic::AtomicBool,
+        }
+
+        impl icn_store::Store for ProposalReadFailsOnce {
+            fn get(&self, key: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+                // Proposal records live under `gov:proposal:` (state_store.rs).
+                if key.starts_with(b"gov:proposal:")
+                    && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    anyhow::bail!("injected proposal read failure");
+                }
+                self.inner.get(key)
+            }
+            fn put(&self, key: &[u8], value: &[u8]) -> anyhow::Result<()> {
+                self.inner.put(key, value)
+            }
+            fn delete(&self, key: &[u8]) -> anyhow::Result<()> {
+                self.inner.delete(key)
+            }
+            fn delete_atomic(&self, keys: &[Vec<u8>]) -> anyhow::Result<()> {
+                self.inner.delete_atomic(keys)
+            }
+            fn compare_and_put(
+                &self,
+                key: &[u8],
+                expected: Option<&[u8]>,
+                new: &[u8],
+            ) -> anyhow::Result<icn_store::CompareAndPut> {
+                self.inner.compare_and_put(key, expected, new)
+            }
+            fn compare_and_write(
+                &self,
+                expect: &[icn_store::Expectation<'_>],
+                writes: &[icn_store::Mutation<'_>],
+            ) -> anyhow::Result<icn_store::CompareAndWrite> {
+                self.inner.compare_and_write(expect, writes)
+            }
+            fn scan(&self, prefix: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+                self.inner.scan(prefix)
+            }
+            fn get_replica_metadata(
+                &self,
+                h: &icn_store::ContentHash,
+            ) -> anyhow::Result<Option<icn_store::ReplicaMetadata>> {
+                self.inner.get_replica_metadata(h)
+            }
+            fn put_replica_metadata(&self, m: &icn_store::ReplicaMetadata) -> anyhow::Result<()> {
+                self.inner.put_replica_metadata(m)
+            }
+            fn list_replica_hashes(&self) -> anyhow::Result<Vec<icn_store::ContentHash>> {
+                self.inner.list_replica_hashes()
+            }
+        }
+
+        /// Create a proposal-scoped delegation from `alice` (whose standing
+        /// is `answer`) over an actor-backed manager. `fail_lookup` makes the
+        /// gate's proposal read fail once; `known_proposal = false` names a
+        /// proposal that does not exist. Returns status and alice's
+        /// delegation count.
+        async fn proposal_delegate_with(
+            answer: SuspensionStanding,
+            fail_lookup: bool,
+            known_proposal: bool,
+        ) -> (u16, usize) {
+            use crate::actor::GovernanceActor;
+            use icn_gossip::{AccessControl, GossipActor, Topic};
+            use icn_governance::GovernanceOps;
+
+            let alice = new_did();
+            let bob = new_did();
+            let store = Arc::new(ProposalReadFailsOnce {
+                inner: icn_store::SledStore::temporary().unwrap(),
+                armed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let node = new_did();
+            let gossip = GossipActor::spawn(node.clone(), None);
+            gossip.write().await.create_topic(Topic::new(
+                "governance:proposal".into(),
+                AccessControl::Public,
+            ));
+            let handle = GovernanceActor::spawn(
+                node,
+                store.clone(),
+                gossip,
+                Arc::new(icn_governance::StaticMembershipResolver::new()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let mgr = Arc::new(GovernanceManager::with_handle(
+                Arc::new(handle) as Arc<dyn GovernanceOps + Send + Sync>
+            ));
+            mgr.create_domain(
+                GovernanceDomainId(DOMAIN.to_string()),
+                "Standing Gate Coop".to_string(),
+                "cooperative_default".to_string(),
+                GovernanceParams::new(0, 0, 86_400),
+                MembershipConfig::static_list(vec![alice.clone(), bob.clone()]),
+            )
+            .await
+            .unwrap();
+            let id = if known_proposal {
+                open_proposal_for(&mgr, &alice).await
+            } else {
+                ProposalId("no-such-proposal".to_string())
+            };
+            if fail_lookup {
+                store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let ctx = gate_ctx(mgr.clone(), checker_for(alice.clone(), answer), None);
+            let status = post_as(
+                ctx,
+                &alice,
+                "/delegations".to_string(),
+                serde_json::json!({
+                    "delegate": bob.to_string(),
+                    "scope": format!("proposal:{}", id.0),
+                }),
+            )
+            .await;
+            (
+                status,
+                mgr.get_delegations_from(&alice).await.unwrap().len(),
+            )
+        }
+
+        /// A failed proposal lookup leaves the delegator's domain, and so
+        /// their standing, unknown: refused (503), nothing written.
+        #[tokio::test]
+        async fn proposal_delegation_refused_with_503_when_proposal_lookup_fails() {
+            assert_eq!(
+                proposal_delegate_with(SuspensionStanding::Suspended, true, true).await,
+                (503, 0)
+            );
+            assert_eq!(
+                proposal_delegate_with(SuspensionStanding::NotSuspended, true, true).await,
+                (503, 0)
+            );
+        }
+
+        /// Control: with a readable proposal the gate resolves the domain and
+        /// refuses a suspended delegator (403) or admits an active one (201).
+        #[tokio::test]
+        async fn proposal_delegation_gated_when_proposal_lookup_succeeds() {
+            assert_eq!(
+                proposal_delegate_with(SuspensionStanding::Suspended, false, true).await,
+                (403, 0)
+            );
+            assert_eq!(
+                proposal_delegate_with(SuspensionStanding::NotSuspended, false, true).await,
+                (201, 1)
+            );
+        }
+
+        /// A proposal the store genuinely does not hold (Ok(None)) keeps its
+        /// established meaning: no domain to gate against, so the request
+        /// passes the gate and the manager decides (it accepts the row).
+        #[tokio::test]
+        async fn proposal_delegation_for_unknown_proposal_keeps_its_meaning() {
+            assert_eq!(
+                proposal_delegate_with(SuspensionStanding::Suspended, false, false).await,
+                (201, 1)
+            );
+        }
     }
 }
