@@ -376,3 +376,48 @@ async fn control_target_domain_accepts_its_own_steward() {
         "D2's own steward must be able to propose a removal; body={body}"
     );
 }
+
+/// An own-domain steward record that is Active but whose term has ended (so it
+/// cannot attest) confers no standing, even in its own domain.
+#[actix_web::test]
+async fn own_domain_steward_with_ended_term_has_no_standing() {
+    let commons = Arc::new(CommonsManager::new());
+    charter_both(&commons).await;
+    let bundle = IdentityBundle::generate().expect("bundle");
+    let proposer = bundle.did().clone();
+    enroll_member_of(&commons, &proposer, &[D1, D2]).await;
+    let record = commons
+        .register_steward(
+            &proposer,
+            &proposer,
+            0, // a zero-day term ends at registration
+            100,
+            format!("test-appoint-{proposer}"),
+            Some(D1.to_string()),
+            vec![],
+        )
+        .await
+        .expect("register_steward");
+    assert!(record.is_active(), "the record stays Active");
+    assert!(!record.can_attest(), "an ended term cannot attest");
+    let candidate = IdentityBundle::generate().expect("candidate").did().clone();
+    enroll_member_of(&commons, &candidate, &[D1]).await;
+    let app = build_app(commons, &proposer).await;
+    let token = get_jwt(&app, &proposer.to_string(), &bundle).await;
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/v1/gov/proposals/sdis/appoint-steward")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .set_json(appoint_body(D1, &candidate))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status().as_u16();
+    let body = String::from_utf8_lossy(&test::read_body(resp).await).into_owned();
+    assert_steward_standing_refusal(
+        status,
+        &body,
+        "a steward whose term has ended has no standing even in its own domain",
+    );
+}
