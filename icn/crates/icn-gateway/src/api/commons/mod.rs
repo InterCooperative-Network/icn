@@ -643,6 +643,79 @@ mod tests {
     use crate::auth::TokenClaims;
     use actix_web::{test, App, HttpMessage};
 
+    /// SECURITY: the dev standing bootstrap may be mounted only with the
+    /// explicit opt-in AND an explicit test/rehearsal posture AND a loopback
+    /// bind — never on a routable or all-interfaces listener.
+    // `actix_web::test` is imported here, so this sync test names the
+    // built-in attribute explicitly.
+    #[::core::prelude::v1::test]
+    fn dev_bootstrap_standing_requires_optin_posture_and_loopback() {
+        let loopback_v4: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let loopback_v6: std::net::SocketAddr = "[::1]:8080".parse().unwrap();
+        let all_v4: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let all_v6: std::net::SocketAddr = "[::]:8080".parse().unwrap();
+        let lan: std::net::SocketAddr = "192.168.1.20:8080".parse().unwrap();
+        let routable: std::net::SocketAddr = "10.0.0.5:8080".parse().unwrap();
+        let mapped: std::net::SocketAddr = "[::ffff:10.0.0.5]:8080".parse().unwrap();
+
+        // opt-in + explicit dev posture + loopback => mountable
+        for bind in [&loopback_v4, &loopback_v6] {
+            assert!(dev_bootstrap_standing_mountable(Some("true"), Some("test"), bind));
+            assert!(dev_bootstrap_standing_mountable(Some("TRUE"), Some(" Rehearsal "), bind));
+        }
+
+        // opt-in + posture but NOT loopback => never mounted
+        for bind in [&all_v4, &all_v6, &lan, &routable, &mapped] {
+            assert!(
+                !dev_bootstrap_standing_mountable(Some("true"), Some("test"), bind),
+                "{bind}"
+            );
+            assert!(
+                !dev_bootstrap_standing_mountable(Some("true"), Some("rehearsal"), bind),
+                "{bind}"
+            );
+        }
+
+        // loopback alone never suffices
+        for (opt_in, posture) in [
+            (None, None),
+            (None, Some("test")),
+            (Some("false"), Some("test")),
+            (Some("true"), None),
+            (Some("true"), Some("")),
+            (Some("true"), Some("bootstrap")),
+            (Some("true"), Some("production")),
+        ] {
+            assert!(
+                !dev_bootstrap_standing_mountable(opt_in, posture, &loopback_v4),
+                "opt_in={opt_in:?} posture={posture:?}"
+            );
+        }
+    }
+
+    /// `configure` never registers the dev route; only `configure_dev_routes(true)` does.
+    #[actix_web::test]
+    async fn dev_bootstrap_route_absent_from_default_configure() {
+        let commons_manager = Arc::new(CommonsManager::new());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(commons_manager.clone()))
+                .service(
+                    web::scope("/v1/commons")
+                        .configure(configure)
+                        .configure(configure_dev_routes(false)),
+                ),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri("/v1/commons/dev/bootstrap-standing")
+            .set_json(serde_json::json!({ "jurisdiction_id": "x" }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
+    }
+
+
     #[actix_web::test]
     async fn test_get_holder_not_found() {
         let commons_manager = Arc::new(CommonsManager::new());
