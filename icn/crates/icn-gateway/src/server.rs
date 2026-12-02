@@ -1824,12 +1824,7 @@ impl GatewayServer {
         // Steward standing gate: SDIS proposal types (AppointSteward, RemoveSteward)
         // may only be submitted by active stewards. Wired here so commons remains
         // the sole source of truth for institutional authority.
-        let commons_mgr_for_steward = commons_manager.clone();
-        let steward_checker: icn_governance_actor::http::configure::StewardStandingChecker =
-            std::sync::Arc::new(move |did| {
-                let commons = commons_mgr_for_steward.clone();
-                Box::pin(async move { commons.is_active_steward(&did).await.unwrap_or(false) })
-            });
+        let steward_checker = steward_standing_checker(commons_manager.clone());
 
         // Suspension gate: voters with MemberStatus::Suspended (set by an accepted
         // FreezeMember proposal) are blocked from casting votes. Wired here so the
@@ -2716,6 +2711,18 @@ fn get_static_dir() -> PathBuf {
 
     // Fallback to current directory
     PathBuf::from("static")
+}
+
+/// The production steward standing gate for SDIS proposals (AppointSteward,
+/// RemoveSteward), backed by commons as the sole source of institutional
+/// authority. Public so integration tests exercise this exact wiring.
+pub fn steward_standing_checker(
+    commons: Arc<CommonsManager>,
+) -> icn_governance_actor::http::configure::StewardStandingChecker {
+    Arc::new(move |did| {
+        let commons = commons.clone();
+        Box::pin(async move { commons.is_active_steward(&did).await.unwrap_or(false) })
+    })
 }
 
 #[cfg(test)]
