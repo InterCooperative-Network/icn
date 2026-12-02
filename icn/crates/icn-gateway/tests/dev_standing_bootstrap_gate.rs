@@ -12,7 +12,8 @@
 //! 1. The endpoint is **disabled by default** (no env) → 403.
 //! 2. It is **refused in Production posture** even with the opt-in flag set → 403.
 //! 3. It is **available only** when `ICN_ENABLE_ADMIN_ENDPOINTS=true` AND posture
-//!    is non-Production → 200, and the caller then holds `Member` standing.
+//!    is explicitly `test` or `rehearsal` → 200, and the caller then holds
+//!    `Member` standing.
 //! 4. A governed proposal is **rejected before** the bootstrap → 403.
 //! 5. The same governed proposal **succeeds after** the bootstrap → 201.
 //! 6. A *different* authenticated, domain-listed DID that did NOT bootstrap is
