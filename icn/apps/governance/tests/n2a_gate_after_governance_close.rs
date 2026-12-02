@@ -67,6 +67,10 @@ async fn produce(choice: VoteChoice) -> ClosedDecision {
         )
         .await
         .expect("spawn actor");
+        // Startup order the supervisor owns: recovery runs before terminal
+        // commands are accepted (evidence readiness, #2977). Without it the
+        // close below is refused as "still initializing".
+        let _ = handle.recover_incomplete_closes().await;
         let manager = GovernanceManager::with_handle(
             Arc::new(handle.clone()) as Arc<dyn GovernanceOps + Send + Sync>
         );
