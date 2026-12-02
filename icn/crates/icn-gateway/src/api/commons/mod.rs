@@ -390,7 +390,7 @@ pub struct DevBootstrapStandingRequest {
     pub jurisdiction_id: String,
 }
 
-/// Returns `true` only when BOTH dev gates are satisfied:
+/// Returns `true` only when BOTH request-time dev gates are satisfied:
 /// 1. `ICN_ENABLE_ADMIN_ENDPOINTS=true` (same explicit opt-in as the SDIS
 ///    `approve_ceremony` / `approve_recovery` admin endpoints), AND
 /// 2. the governance build posture is EXPLICITLY `test` or `rehearsal`
@@ -400,13 +400,46 @@ pub struct DevBootstrapStandingRequest {
 /// empty, unrecognized, `bootstrap` or `production` posture keeps it
 /// unavailable even if the opt-in flag is set by mistake: an unset posture is
 /// not a development posture.
+///
+/// This is the handler's own check. The route is additionally never mounted
+/// off a loopback bind; see [`dev_bootstrap_standing_mountable`].
 fn demo_standing_bootstrap_enabled() -> bool {
-    let admin_enabled = std::env::var("ICN_ENABLE_ADMIN_ENDPOINTS")
-        .unwrap_or_else(|_| "false".to_string())
-        .to_lowercase()
-        == "true";
-    admin_enabled
+    admin_endpoints_opt_in(std::env::var("ICN_ENABLE_ADMIN_ENDPOINTS").ok().as_deref())
         && explicit_dev_posture(std::env::var("ICN_GOVERNANCE_BUILD_MODE").ok().as_deref())
+}
+
+/// Whether the RAW `ICN_ENABLE_ADMIN_ENDPOINTS` value is the explicit opt-in.
+fn admin_endpoints_opt_in(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.to_lowercase() == "true")
+}
+
+/// Whether the dev standing bootstrap route may be MOUNTED at all.
+///
+/// Safe by construction, like the SDIS admin/dev endpoints
+/// (`admin_endpoints_allowed` in `server.rs`): it requires the explicit
+/// opt-in (`ICN_ENABLE_ADMIN_ENDPOINTS`) AND an explicit `test`/`rehearsal`
+/// posture (`ICN_GOVERNANCE_BUILD_MODE`) AND a loopback bind. Off loopback the
+/// route is not registered, so a dev posture mistakenly set on a routable or
+/// all-interfaces listener can never expose it. The inputs are the raw
+/// environment values: this gate is deliberately not settable from a config
+/// file. Kept as a pure function so the invariant is unit-tested directly.
+pub fn dev_bootstrap_standing_mountable(
+    admin_opt_in: Option<&str>,
+    posture: Option<&str>,
+    bind_addr: &std::net::SocketAddr,
+) -> bool {
+    admin_endpoints_opt_in(admin_opt_in)
+        && explicit_dev_posture(posture)
+        && bind_addr.ip().is_loopback()
+}
+
+/// [`dev_bootstrap_standing_mountable`] over the process environment.
+pub fn dev_bootstrap_standing_mountable_from_env(bind_addr: &std::net::SocketAddr) -> bool {
+    dev_bootstrap_standing_mountable(
+        std::env::var("ICN_ENABLE_ADMIN_ENDPOINTS").ok().as_deref(),
+        std::env::var("ICN_GOVERNANCE_BUILD_MODE").ok().as_deref(),
+        bind_addr,
+    )
 }
 
 /// Whether the RAW `ICN_GOVERNANCE_BUILD_MODE` value names an explicit
@@ -431,10 +464,12 @@ fn explicit_dev_posture(raw: Option<&str>) -> bool {
 /// gateway gates on Member standing via `member_checker`.
 ///
 /// This deliberately bypasses the multi-steward SDIS proof-of-personhood
-/// ceremony and is therefore **double dev-gated** (see
-/// [`demo_standing_bootstrap_enabled`]): it returns `403 Forbidden` unless
-/// `ICN_ENABLE_ADMIN_ENDPOINTS=true` AND the posture is explicitly `test` or
-/// `rehearsal`.
+/// ceremony and is therefore dev-gated twice. It is mounted only on a loopback
+/// bind with the opt-in and an explicit dev posture
+/// ([`dev_bootstrap_standing_mountable`], via [`configure_dev_routes`]); it is
+/// not part of [`configure`]. Once mounted it still returns `403 Forbidden`
+/// unless `ICN_ENABLE_ADMIN_ENDPOINTS=true` AND the posture is explicitly
+/// `test` or `rehearsal` at request time ([`demo_standing_bootstrap_enabled`]).
 ///
 /// Safety: it grants standing for the caller's own DID only — never an
 /// arbitrary DID — and removes no membership/SDIS/governance check. It adds a
@@ -631,10 +666,21 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(join_jurisdiction)
         .service(update_affiliation)
         .service(leave_jurisdiction)
-        // Dev/demo-only; refuses unless ICN_ENABLE_ADMIN_ENDPOINTS=true and
-        // non-Production posture (see dev_bootstrap_standing).
-        .service(dev_bootstrap_standing)
         .service(web::scope("/anchor").configure(anchor::configure));
+}
+
+/// Configure the dev/demo-only commons routes (currently only
+/// `POST /dev/bootstrap-standing`).
+///
+/// Registers nothing unless `mount` is true. The caller passes the result of
+/// [`dev_bootstrap_standing_mountable`] (or its `_from_env` form) for the
+/// gateway's bind address, so off a loopback bind the route does not exist.
+pub fn configure_dev_routes(mount: bool) -> impl Fn(&mut web::ServiceConfig) + Clone {
+    move |cfg: &mut web::ServiceConfig| {
+        if mount {
+            cfg.service(dev_bootstrap_standing);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -660,8 +706,16 @@ mod tests {
 
         // opt-in + explicit dev posture + loopback => mountable
         for bind in [&loopback_v4, &loopback_v6] {
-            assert!(dev_bootstrap_standing_mountable(Some("true"), Some("test"), bind));
-            assert!(dev_bootstrap_standing_mountable(Some("TRUE"), Some(" Rehearsal "), bind));
+            assert!(dev_bootstrap_standing_mountable(
+                Some("true"),
+                Some("test"),
+                bind
+            ));
+            assert!(dev_bootstrap_standing_mountable(
+                Some("TRUE"),
+                Some(" Rehearsal "),
+                bind
+            ));
         }
 
         // opt-in + posture but NOT loopback => never mounted
@@ -714,7 +768,6 @@ mod tests {
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
     }
-
 
     #[actix_web::test]
     async fn test_get_holder_not_found() {

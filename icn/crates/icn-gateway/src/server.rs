@@ -930,6 +930,26 @@ impl GatewayServer {
             .unwrap_or(false);
         let mount_admin_recovery = admin_endpoints_allowed(admin_opt_in, &self.bind_addr);
 
+        // Dev standing bootstrap (`POST /v1/commons/dev/bootstrap-standing`):
+        // mounted only with the opt-in AND an explicit test/rehearsal posture
+        // AND a loopback bind. Off loopback the route is not registered.
+        let mount_dev_bootstrap_standing =
+            api::commons::dev_bootstrap_standing_mountable_from_env(&self.bind_addr);
+        // The same env gates evaluated as if on loopback: whether the operator
+        // asked for the route at all (used only to warn that it stays unmounted).
+        let dev_bootstrap_requested = api::commons::dev_bootstrap_standing_mountable_from_env(
+            &SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        if dev_bootstrap_requested && !mount_dev_bootstrap_standing {
+            warn!(
+                "ICN_ENABLE_ADMIN_ENDPOINTS and a dev governance posture are set but the \
+                 gateway is bound to non-loopback {} — the dev standing bootstrap \
+                 (/v1/commons/dev/bootstrap-standing) stays UNMOUNTED (fail-closed). Bind to \
+                 loopback for local dev.",
+                self.bind_addr
+            );
+        }
+
         // Self-serve SDIS enrollment: absent unless the operator explicitly
         // declares an isolated rehearsal deployment. See
         // `self_serve_enrollment_allowed` for why this gate is not bind-keyed.
@@ -2515,6 +2535,9 @@ impl GatewayServer {
                         .service(
                             web::scope("/commons")
                                 .configure(api::commons::configure)
+                                .configure(api::commons::configure_dev_routes(
+                                    mount_dev_bootstrap_standing,
+                                ))
                                 .wrap(middleware::from_fn(
                                     crate::rate_limit::trust_rate_limit_middleware,
                                 ))
