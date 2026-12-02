@@ -1740,7 +1740,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Governance evidence is initializing or failed to initialize */
+            /** @description The close was not carried out: governance evidence is initializing or failed to initialize (body carries `reason`), or the suspension standing of a domain member could not be established, including when the domain's members could not be resolved (body carries `error` only; `reason` is absent) */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -43,7 +43,9 @@ fn dummy_steward_checker() -> StewardStandingChecker {
 }
 
 fn dummy_suspension_checker() -> SuspensionChecker {
-    Arc::new(|_did, _domain| Box::pin(async { false }))
+    Arc::new(|_did, _domain| {
+        Box::pin(async { icn_governance_actor::http::configure::SuspensionStanding::NotSuspended })
+    })
 }
 
 fn dummy_membership_resolver() -> Arc<dyn MembershipResolver> {
