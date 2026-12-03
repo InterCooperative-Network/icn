@@ -10,7 +10,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ICN_ROOT="$(cd "$SCRIPT_DIR/../../icn" && pwd)"
 DATA_DIR="${1:-/tmp/icn-demo}"
-BIND="0.0.0.0:8080"
+# Loopback bind: the dev standing bootstrap (POST /v1/commons/dev/bootstrap-standing,
+# used by demo-governance.py) is mounted only when the gateway is bound to a
+# loopback address. On a non-loopback bind that route stays unmounted (404).
+BIND="127.0.0.1:8080"
 JWT_SECRET="demo-secret-key-for-testing-only-32bytes"
 
 echo "=== ICN Governance Demo ==="
@@ -47,11 +50,11 @@ if [ ! -f "$DATA_DIR/identity.age" ]; then
 fi
 
 echo "[4/4] Starting gateway on port 8080..."
-# NOTE (issue #2075): this demo binds the gateway to all interfaces ($BIND, default
-# 0.0.0.0). Self-asserted /auth/verify coop issuance is gated on a loopback bind, so
-# do NOT set ICN_DEV_MODE here — it would not enable self-serve on 0.0.0.0 anyway
-# (fail-closed by design), and must never be combined with an all-interfaces bind.
-# For a local self-serve demo, bind loopback (127.0.0.1) and set ICN_DEV_MODE=1.
+# NOTE (issue #2075): this demo binds the gateway to $BIND (127.0.0.1:8080).
+# ICN_DEV_MODE is still not set here: it is a separate, explicit opt-in for
+# self-asserted /auth/verify coop issuance, and it must never be combined with a
+# non-loopback bind (it is fail-closed off loopback). Set ICN_DEV_MODE=1 yourself
+# only for a local self-serve demo on the default loopback bind.
 ICN_KEYSTORE_PASSPHRASE=demo \
 ICN_GATEWAY_JWT_SECRET="$JWT_SECRET" \
 nohup "$ICND" \
