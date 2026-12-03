@@ -1,7 +1,8 @@
 //! Steward API endpoints
 //!
 //! Provides REST API for steward management:
-//! - Steward registration and lookup
+//! - Steward lookup (registration only via an accepted AppointSteward decision;
+//!   `POST /v1/steward` refuses)
 //! - Status management (suspend, reinstate, retire, revoke)
 //! - Attestation tracking
 //! - Bond management
@@ -24,6 +25,10 @@ use icn_identity::{Did, JurisdictionId};
 
 pub use crate::models::{StewardDetailResponse, StewardSummaryResponse};
 
+// Retained for API-schema compatibility only: `POST /v1/steward` no longer
+// creates steward records and does not read this body (see
+// `register_steward`). The doc comment below feeds the generated OpenAPI
+// schema, so it is left unchanged.
 /// Register steward request
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct RegisterStewardRequest {
@@ -68,65 +73,34 @@ pub struct BondOperationRequest {
 // Steward CRUD Endpoints
 // ============================================================================
 
-/// POST /v1/steward - Register as a steward
+/// POST /v1/steward - Retired: steward office is not created from caller assertions.
+///
+/// Steward office is conferred only by an ACCEPTED `AppointSteward` governance
+/// decision. Its single dispatch owner is the governed path
+/// (`SdisServiceImpl::appoint_steward` → `CommonsHandle::register_steward`),
+/// which binds the record to the decided candidate and domain.
+///
+/// This route used to call `register_steward` with a caller-chosen
+/// `steward_did` and a caller-supplied `governance_approval` string that was
+/// never verified against any decision, so any Strong holder could make itself
+/// (or any other DID) an active steward and pass `steward_checker`. Verifying a
+/// binding here instead would add a second dispatch path for an acceptance the
+/// governed dispatch already owns, so the route refuses every request.
+///
+/// The route stays mounted, so existing clients (e.g. `icnctl steward
+/// register`) get a clear 403 rather than a 404/405. The body is not read.
 #[post("")]
-pub async fn register_steward(
-    http_req: HttpRequest,
-    body: web::Json<RegisterStewardRequest>,
-    commons_manager: web::Data<Arc<CommonsManager>>,
-) -> Result<HttpResponse> {
-    // Require authentication
-    let claims = get_claims(&http_req)
+pub async fn register_steward(http_req: HttpRequest) -> Result<HttpResponse> {
+    // Authentication still precedes authorization, as on every other route.
+    let _claims = get_claims(&http_req)
         .ok_or_else(|| GatewayError::AuthenticationFailed("Authentication required".to_string()))?;
 
-    let holder_did = claims
-        .sub
-        .parse::<Did>()
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid DID in token: {e}")))?;
-
-    // Use provided steward_did or default to holder_did
-    let steward_did = if let Some(ref did_str) = body.steward_did {
-        did_str
-            .parse::<Did>()
-            .map_err(|e| GatewayError::BadRequest(format!("Invalid steward DID: {e}")))?
-    } else {
-        holder_did.clone()
-    };
-
-    // Validate term duration
-    if body.term_duration_days < 30 {
-        return Err(GatewayError::BadRequest(
-            "Term duration must be at least 30 days".to_string(),
-        ));
-    }
-    if body.term_duration_days > 730 {
-        return Err(GatewayError::BadRequest(
-            "Term duration cannot exceed 730 days (2 years)".to_string(),
-        ));
-    }
-
-    // Validate bond amount
-    if body.bond_amount < 100 {
-        return Err(GatewayError::BadRequest(
-            "Minimum bond amount is 100 credits".to_string(),
-        ));
-    }
-
-    // Register steward
-    let steward = commons_manager
-        .register_steward(
-            &holder_did,
-            &steward_did,
-            body.term_duration_days,
-            body.bond_amount,
-            body.governance_approval.clone(),
-            body.jurisdiction.clone(),
-            body.specializations.clone(),
-        )
-        .await
-        .map_err(|e| GatewayError::BadRequest(format!("Registration failed: {e}")))?;
-
-    Ok(HttpResponse::Created().json(steward_to_detail(&steward)))
+    Err(GatewayError::Forbidden(
+        "Direct steward registration is not supported: steward office is conferred only by \
+         an accepted AppointSteward governance decision (POST \
+         /v1/gov/proposals/sdis/appoint-steward), whose dispatch registers the steward"
+            .to_string(),
+    ))
 }
 
 /// GET /v1/steward/{id} - Get steward by ID
