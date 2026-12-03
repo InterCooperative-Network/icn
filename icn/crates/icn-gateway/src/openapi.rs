@@ -332,6 +332,22 @@ mod tests {
             "close_proposal 503 must still admit the evidence-unavailable body carrying \
              `reason`; documented variants' required fields: {required:?}"
         );
+
+        // `oneOf` requires exactly one match. A `reason`-less variant that
+        // admits extra properties would also match the evidence body, so a
+        // validating client would reject every evidence refusal.
+        if variants.len() > 1 {
+            for variant in &variants {
+                if !required_fields(variant).contains(&"reason") {
+                    assert_eq!(
+                        variant["additionalProperties"],
+                        serde_json::Value::Bool(false),
+                        "the reason-less 503 variant must forbid additional properties, or the \
+                         evidence body matches more than one oneOf variant: {variant}"
+                    );
+                }
+            }
+        }
     }
 
     /// The federation topology route is served by the gateway (server.rs wires
