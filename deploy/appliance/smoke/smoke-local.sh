@@ -596,6 +596,32 @@ if [ "$DEMO" = 1 ]; then
         run_in_vm "curl -s -o /dev/null -w '%{http_code}' -m 10 -X $m -H 'Authorization: Bearer $j' -H 'Content-Type: application/json' $bodyarg 'http://127.0.0.1:8080$p'" 2>/dev/null
     }
     px_code() { curl -s -o /dev/null -w '%{http_code}' -m 10 "$@"; }
+    # "<code> nginx" when nginx itself produced the response (its error page body
+    # carries <center>nginx</center>), "<code> upstream" otherwise. A 400 from the
+    # gateway must not satisfy a raw-URI guard assertion. (The Server header cannot
+    # tell them apart: nginx replaces the upstream's Server header with its own.)
+    px_nginx400() {
+        local f="$WORK_DIR/px-body" c
+        c="$(curl -s -o "$f" -w '%{http_code}' -m 10 "$@")"
+        if grep -q '<center>nginx' "$f" 2>/dev/null; then echo "$c nginx"; else echo "$c upstream"; fi
+    }
+    # Hand-written HTTP/1.1 request to the proxy (lets a raw '#' through); same
+    # "<code> nginx|upstream" output. Sends only an Authorization-free request.
+    raw_req() { # method target
+        python3 -I -c '
+import socket, sys
+port, m, t = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+b = b"{}" if m in ("POST", "PUT") else b""
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+s.sendall(("%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (m, t, len(b))).encode() + b)
+d = b""
+while True:
+    x = s.recv(65536)
+    if not x: break
+    d += x
+code = d.split(b"\r\n", 1)[0].split(b" ")[1].decode() if d else "000"
+print(code, "nginx" if b"<center>nginx" in d else "upstream")' "$PROXY_FWD_PORT" "$1" "$2" 2>/dev/null || echo "000 error"
+    }
 
     # Same-origin: the browser loads the shell from the proxy origin and calls
     # the API on that origin; it still sends Origin on POST. The gateway's dev
@@ -628,8 +654,16 @@ if [ "$DEMO" = 1 ]; then
                  "/v1/gov/domains/$DEMO_DOMAIN/.." "/v1/gov/domains/$DEMO_DOMAIN/." \
                  "/v1/gov/domains/$DEMO_DOMAIN/..?q=1" "/v1/gov/domains/$DEMO_DOMAIN/.?q=1" \
                  "/v1/gov/domains/$DEMO_DOMAIN/action-items/x/status/..?" "/v1/gov/..?"; do
-        C="$(px_code --path-as-is -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH$trick")"
-        [ "$C" = "400" ] || { err "[demo] SECURITY: proxy raw-URI $trick got HTTP $C (expected 400)"; exit 16; }
+        C="$(px_nginx400 --path-as-is -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH$trick")"
+        [ "$C" = "400 nginx" ] || { err "[demo] SECURITY: proxy raw-URI $trick got '$C' (expected nginx's own 400)"; exit 16; }
+    done
+    # A raw '#' in the request-target (curl and browsers never send one): hand-written
+    # request lines, so a dot-segment ending at '#' is exercised too.
+    for raw in "PUT /v1/gov/domains/$DEMO_DOMAIN/..#" "GET /v1/gov/domains/$DEMO_DOMAIN/.#x" \
+               "POST /v1/gov/domains/$DEMO_DOMAIN/..#frag" "GET /v1/gov/domains/$DEMO_DOMAIN#x"; do
+        set -- $raw
+        C="$(raw_req "$1" "$2")"
+        [ "$C" = "400 nginx" ] || { err "[demo] SECURITY: raw request '$raw' got '$C' (expected nginx's own 400)"; exit 16; }
     done
     # /v1/health is GET (and HEAD) only.
     C="$(px_code -X POST -H 'Content-Type: application/json' -d '{}' "$PXH/v1/health")"
