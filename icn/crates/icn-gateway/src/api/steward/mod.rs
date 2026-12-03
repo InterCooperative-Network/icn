@@ -236,10 +236,13 @@ pub async fn update_steward_status(
                 .map_err(|e| GatewayError::InternalError(e.to_string()))?;
         }
         "reinstate" | "active" => {
-            commons_manager
-                .reinstate_steward(&steward_id)
-                .await
-                .map_err(|e| GatewayError::InternalError(e.to_string()))?;
+            // Authority-increasing: reinstating a suspended steward is an
+            // institutional decision (governed SDIS `ReinstateSteward`). An
+            // officeholder's delegated authority covers reducing actions only.
+            return Err(GatewayError::Forbidden(
+                "reinstating a steward requires an accepted ReinstateSteward governance decision"
+                    .to_string(),
+            ));
         }
         "retire" | "retired" => {
             commons_manager
@@ -330,69 +333,18 @@ pub async fn retire_steward(
     })))
 }
 
-/// POST /v1/steward/{id}/extend-term - Extend steward term
+/// POST /v1/steward/{id}/extend-term - Retired: term extension is decided by governed reconfirmation
 #[post("/{steward_id}/extend-term")]
-pub async fn extend_steward_term(
-    http_req: HttpRequest,
-    path: web::Path<String>,
-    body: web::Json<ExtendTermRequest>,
-    commons_manager: web::Data<Arc<CommonsManager>>,
-) -> Result<HttpResponse> {
-    let claims = get_claims(&http_req)
+pub async fn extend_steward_term(http_req: HttpRequest) -> Result<HttpResponse> {
+    // Retired: extending a term is authority-increasing and is decided by
+    // governed reconfirmation (SDIS `ReconfirmSteward`), not by an officeholder's
+    // HTTP call. Authentication still precedes authorization; the body is not read.
+    let _claims = get_claims(&http_req)
         .ok_or_else(|| GatewayError::AuthenticationFailed("Authentication required".to_string()))?;
-
-    let caller_did: Did = claims
-        .sub
-        .parse()
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid DID in token: {e}")))?;
-
-    let steward_id = path.into_inner();
-
-    // Verify steward exists and resolve jurisdiction for authority check
-    let steward = commons_manager
-        .get_steward(&steward_id)
-        .await
-        .map_err(|e| GatewayError::InternalError(e.to_string()))?
-        .ok_or_else(|| GatewayError::NotFound("Steward not found".to_string()))?;
-
-    let jurisdiction_id = steward
-        .jurisdiction
-        .as_ref()
-        .map(|j| JurisdictionId(j.clone()))
-        .ok_or_else(|| {
-            GatewayError::BadRequest(
-                "Steward has no jurisdiction; cannot determine authority scope".to_string(),
-            )
-        })?;
-
-    require_office_in_jurisdiction(&commons_manager, &caller_did, &jurisdiction_id).await?;
-
-    // Calculate new term end
-    let additional_secs = body.additional_days * 24 * 60 * 60;
-    let new_term_end = steward.term_end + additional_secs;
-
-    // Validate (max 2 years from now)
-    let now = icn_time::current_timestamp_secs();
-    let max_term = now + (730 * 24 * 60 * 60);
-    if new_term_end > max_term {
-        return Err(GatewayError::BadRequest(
-            "Term cannot extend more than 2 years from now".to_string(),
-        ));
-    }
-
-    commons_manager
-        .extend_steward_term(&steward_id, new_term_end)
-        .await
-        .map_err(|e| GatewayError::InternalError(e.to_string()))?;
-
-    // Return updated steward
-    let updated = commons_manager
-        .get_steward(&steward_id)
-        .await
-        .map_err(|e| GatewayError::InternalError(e.to_string()))?
-        .ok_or_else(|| GatewayError::NotFound("Steward not found".to_string()))?;
-
-    Ok(HttpResponse::Ok().json(steward_to_detail(&updated)))
+    Err(GatewayError::Forbidden(
+        "extending a steward term requires an accepted ReconfirmSteward governance decision"
+            .to_string(),
+    ))
 }
 
 // ============================================================================
