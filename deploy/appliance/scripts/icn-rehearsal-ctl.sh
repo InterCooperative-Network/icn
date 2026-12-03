@@ -32,7 +32,7 @@ CONF="${XDG_CONFIG_HOME:-$HOME/.config}/icn-rehearsal/ctl.env"
 
 [ -n "${REHEARSAL_SSH:-}" ] || { echo "REHEARSAL_SSH not set (e.g. icnops@rehearsal-vm); set it in the environment or $CONF" >&2; exit 2; }
 
-UNITS="icnd icn-member-shell icn-demo-session nginx"
+UNITS="icnd icn-member-shell nginx"
 run(){ ssh -o BatchMode=yes -o ConnectTimeout=6 "$REHEARSAL_SSH" "$@"; }
 
 cmd="${1:-status}"
@@ -60,7 +60,7 @@ case "$cmd" in
     # sudo command, so an unconstrained argument would be a command-injection
     # vector on the VM. Reject anything not in the allowlist.
     case "$unit" in
-      icnd|icn-member-shell|icn-demo-session|nginx|qemu-guest-agent|icn-appliance-firstboot) : ;;
+      icnd|icn-member-shell|nginx|qemu-guest-agent|icn-appliance-firstboot) : ;;
       *) echo "unknown unit '$unit' (allowed: $UNITS icn-appliance-firstboot)" >&2; exit 2 ;;
     esac
     run "sudo journalctl -u $unit -n 100 --no-pager"

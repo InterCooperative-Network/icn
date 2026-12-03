@@ -25,8 +25,8 @@
 #      process running as the icn service account can read it and exercise gateway
 #      signing authority). That is the gateway issuing a JWT for itself to its
 #      local operator — it does NOT use the public self-asserted /auth/verify
-#      path, which stays fail-closed on the demo's routable 0.0.0.0 bind (issue
-#      #2075). No credential is baked into the image; the secret is generated
+#      path (issue #2075), which the in-VM proxy exposes for key-based sign-in
+#      only. No credential is baked into the image; the secret is generated
 #      per-VM at first boot and is never printed.
 #      TWO least-privilege credentials are minted (issue #2396 hardening):
 #        - a SETUP JWT (never printed) that provisions the demo loop, and
@@ -314,7 +314,7 @@ print(json.dumps({"did": sys.argv[1], "jwt": sys.argv[2], "role": sys.argv[3],
 
 ===================== ICN REHEARSAL NODE — $SESSION_ROLE session =====================
  Gateway (in-VM):    $GW
- Member shell:       http://localhost:8090/member-shell/$SHELL_SUFFIX
+ Member shell:       http://localhost:18080/member-shell/$SHELL_SUFFIX  (in-VM proxy via hostfwd/tunnel)
  Operator DID:       $DID
  Domain:             $DOMAIN   (fictional StaticList rehearsal domain)
  Bound label:        $REHEARSAL_LABEL  ->  the operator DID
@@ -386,10 +386,10 @@ fi
 cat <<EOF
 
 ============================ ICN DEMO SEEDED =============================
- Gateway (in-VM):    $GW   (host: whatever you hostfwd'd 8080 to)
- Member shell:       http://localhost:8090/member-shell/        (live-local)
-                     http://localhost:8090/member-shell/?mode=demo (fixtures)
-                     (replace 8090 with your hostfwd port if different)
+ Gateway (in-VM):    $GW   (loopback only; the host reaches the restricted proxy)
+ Member shell:       http://localhost:18080/member-shell/        (live-local)
+                     http://localhost:18080/member-shell/?mode=demo (fixtures)
+                     (18080 = host port forwarded to the VM proxy :8088)
  Operator DID:       $DID
  Domain:             $DOMAIN
  Open action item:   $ITEM_ID

@@ -2,10 +2,10 @@
  *
  * Read-only: this page NEVER handles a credential. It calls two unauthenticated,
  * non-secret endpoints on its own origin:
- *   GET /v1/dev/demo/status  — sanitized counts (gateway health, workspace
- *                              generation, rows/receipts totals)
+ *   GET /v1/health           — gateway health (the restricted proxy forwards it)
  *   GET /build-info.json     — build provenance staged into the image
- * Session minting happens only inside the member shell's launcher flow.
+ * Sessions are minted only by the operator inside the VM
+ * (`sudo icn-demo-session-link`); no browser request can mint one.
  */
 (function () {
   "use strict";
@@ -29,41 +29,16 @@
     chip.textContent = text;
   }
 
-  function describeWorkspace(status) {
-    var ws = status && status.workspace;
-    if (!ws) {
-      return "Rehearsal workspace: not reported (it may not be initialized yet — starting a rehearsal initializes it).";
-    }
-    if (ws.initialized === false) {
-      return "Rehearsal workspace: not initialized yet. “Start a new rehearsal” will initialize it.";
-    }
-    var parts = [];
-    if (ws.generation !== null && ws.generation !== undefined) {
-      parts.push("generation " + ws.generation);
-    }
-    if (typeof ws.rows_total === "number") {
-      parts.push(ws.rows_total + " item" + (ws.rows_total === 1 ? "" : "s"));
-    }
-    var by = ws.rows_by_status || {};
-    var buckets = Object.keys(by).sort().map(function (k) { return by[k] + " " + k; });
-    if (buckets.length) { parts.push("(" + buckets.join(", ") + ")"); }
-    var receipts = status.receipts && typeof status.receipts.total === "number"
-      ? status.receipts.total + " process receipt" + (status.receipts.total === 1 ? "" : "s")
-      : null;
-    var line = "Rehearsal workspace: " + (parts.length ? parts.join(", ") : "initialized");
-    if (receipts) { line += " · " + receipts; }
-    return line + ".";
-  }
-
   function loadStatus() {
     setChip("neutral", "⏳ Checking services…");
     byId("status-error").hidden = true;
     byId("status-retry").hidden = true;
-    fetchJson("/v1/dev/demo/status", 20000).then(function (status) {
+    fetchJson("/v1/health", 20000).then(function (status) {
       byId("diag-status").textContent = JSON.stringify(status, null, 2);
-      if (status.gateway_health === "ok") {
+      if (status.status === "ok") {
         setChip("ok", "✓ Services available");
-        byId("workspace-line").textContent = describeWorkspace(status);
+        byId("workspace-line").textContent =
+          "Workspace counts are an operator view: sudo icn-demo-status on the VM.";
       } else {
         setChip("warn", "✗ Gateway unavailable");
         byId("workspace-line").textContent = "";

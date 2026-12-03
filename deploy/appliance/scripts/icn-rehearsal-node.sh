@@ -59,7 +59,8 @@
 #   - does not create the cloud-init seed by itself
 #   - does not add a runtime mode or alter icnd flags
 #   - does not store or print credentials
-#   - does not bypass the demo-session loopback/dev-gate boundary
+#   - does not mint sessions remotely (sessions come only from
+#     `sudo icn-demo-session-link` run inside the VM)
 #
 # Honest non-claims: single-node, fictional fixture institution, dev gates,
 # test posture — NOT production, NOT a pilot, NOT federation.
@@ -174,9 +175,9 @@ dry_run() {
   log ""
   log "open-running-node would run:"
   log "  bash ${SCRIPT_DIR}/open-proxmox-demo.sh"
-  log "  (SSH-tunnels gateway/shell/session ports 18080/18090/18091 to an"
-  log "   already-running DEMO-profile node instance and opens the member"
-  log "   shell with the no-paste 'Start local demo' launcher)"
+  log "  (SSH-tunnels the restricted proxy port 18080 -> VM :8088 of an"
+  log "   already-running DEMO-profile node instance, runs"
+  log "   'sudo icn-demo-session-link' over SSH, and opens the member shell)"
   log "  requires: ICN_DEMO_VM_IP + ICN_DEMO_SSH_KEY (direct)"
   log "        or: ICN_DEMO_VM_IP + ICN_DEMO_JUMP + ICN_DEMO_REMOTE_KEY (jump)"
   log "  network:  isolation is OPERATOR-PROVIDED (tunnels do not seal the"
