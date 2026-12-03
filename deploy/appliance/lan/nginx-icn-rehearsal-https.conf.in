@@ -5,6 +5,13 @@
 # operator-supplied (internal CA) and installed by the build at
 # /etc/icn/tls/rehearsal.{crt,key}.
 
+# Raw-URI guard for the restricted LAN surface (http-level; this file is included inside http{}).
+map $request_uri $icn_bad_uri {
+    default 0;
+    "~*%2f|%5c|%2e|%00|%25" 1;
+    "~//|/\./|/\.\./|/\.$|/\.\.$" 1;
+}
+
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -29,19 +36,14 @@ server {
         return 302 /rehearsal-landing/;
     }
 
-    # DEV/DEMO session + status endpoint: loopback-only service; this proxy is
-    # the single LAN path to it. Its own server-side origin allowlist and
-    # non-production dev gates still apply.
-    location /v1/dev/demo/ {
-        proxy_pass http://127.0.0.1:8091;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-    }
 
-    # Gateway API (JWT-authenticated; uniform 401 pre-lookup without a valid
-    # credential — ADR-0015).
-    location /v1/ {
-        proxy_pass http://127.0.0.1:8080;
+    # RESTRICTED LAN SURFACE.
+    # Only the member-shell surface WITHOUT dev authority reaches the gateway. No /v1/dev/* (the demo-session sidecar
+    # mints a dev JWT for a remote browser = remote-triggered bootstrap), no /v1/commons/* (bootstrap-standing), no
+    # dashboard/pilot-ui/admin/metrics surfaces, no WebSocket. Raw-URI tricks are refused before any matching.
+    if ($icn_bad_uri) { return 400; }
+
+    # Header assertions for every proxied location below (inherited: no location sets its own).
         proxy_http_version 1.1;
         # ASSERT the operator's authority, do not RELAY the caller's. This server is
         # `default_server`, so it answers for any Host; `$host` would forward a
@@ -60,7 +62,19 @@ server {
         # prepended. Omitting this line forwards a caller-supplied header verbatim and
         # launders it through the trust gate (#2567).
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    }
+
+    location ^~ /v1/dev/         { return 404; }
+    location ^~ /v1/commons/     { return 404; }
+    location ^~ /v1/ws           { return 404; }
+    location ^~ /v1/metrics      { return 404; }
+    location ^~ /v1/logs         { return 404; }
+    location ^~ /v1/sdis/        { return 404; }
+
+    location = /v1/health         { proxy_pass http://127.0.0.1:8080; }
+    location = /v1/auth/challenge { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
+    location = /v1/auth/verify    { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
+    location ^~ /v1/gov/          { limit_except GET POST { deny all; } proxy_pass http://127.0.0.1:8080; }
+    location ^~ /v1/              { return 404; }   # every other API path: not part of the LAN surface
 
     # Static: rehearsal landing + member shell + fixture pack.
     location / {

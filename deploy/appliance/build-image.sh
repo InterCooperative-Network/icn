@@ -502,13 +502,16 @@ fi
 
 # ---------- LAN profile (ICN_APPLIANCE_LAN_PROFILE=1; DEMO profile required) ----
 # Single-origin LAN serving: nginx inside the VM terminates ONE browser origin
-# (ICN_APPLIANCE_LAN_ORIGIN) and forwards /v1/dev/demo/* to the loopback-only
-# session endpoint (:8091, bind unchanged) and /v1/* to the gateway (:8080),
-# while serving the landing page + member shell as static files — so every
-# browser fetch is same-origin. The gateway CORS allowlist and the session
-# endpoint's origin allowlist each gain EXACTLY this one origin via rendered
-# drop-ins. Off by default; with the flag unset the image is byte-identical to
-# a plain demo build. See deploy/appliance/lan/README.md.
+# (ICN_APPLIANCE_LAN_ORIGIN) and forwards ONLY a restricted API surface to the
+# loopback gateway (:8080): /v1/health, POST /v1/auth/{challenge,verify} and
+# GET|POST /v1/gov/*. Every other /v1 path (including /v1/dev/*, /v1/commons/*,
+# /v1/ws, /v1/metrics, /v1/logs, /v1/sdis/*) returns 404 and raw-URI tricks
+# return 400; the demo-session endpoint (:8091) is not proxied at all. The
+# landing page + member shell are served as static files, so every browser
+# fetch is same-origin. The gateway CORS allowlist and the session endpoint's
+# origin allowlist each gain EXACTLY this one origin via rendered drop-ins. Off
+# by default; with the flag unset the image is byte-identical to a plain demo
+# build. See deploy/appliance/lan/README.md.
 LAN_PROFILE="${ICN_APPLIANCE_LAN_PROFILE:-0}"
 LAN_STAGE=""
 if [ "$LAN_PROFILE" = "1" ]; then

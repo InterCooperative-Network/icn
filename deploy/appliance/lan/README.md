@@ -9,13 +9,25 @@ browser origin.
 ## What it installs (at image build time)
 
 - **nginx** inside the VM, terminating one origin (`ICN_APPLIANCE_LAN_ORIGIN`,
-  e.g. `https://rehearsal.example.internal`) and forwarding:
-  - `/v1/dev/demo/*` → `127.0.0.1:8091` — the demo-session endpoint **keeps its
-    deliberate loopback-only bind**; the proxy is the only LAN path to it
-  - `/v1/*` → `127.0.0.1:8080` — the gateway (JWT auth unchanged)
+  e.g. `https://rehearsal.example.internal`) and exposing a **restricted** API
+  surface to `127.0.0.1:8080` (the gateway; JWT auth unchanged):
+  - `/v1/health`
+  - `POST /v1/auth/challenge`, `POST /v1/auth/verify` (other methods 403)
+  - `GET|POST /v1/gov/*` (other methods 403)
+  - every other `/v1/*` path returns **404**, including `/v1/dev/*` (the
+    demo-session endpoint), `/v1/commons/*` (the dev standing bootstrap),
+    `/v1/ws`, `/v1/metrics`, `/v1/logs` and `/v1/sdis/*`
+  - encoded or dot-segment request URIs (`%2f`, `%5c`, `%2e`, `%00`, `%25`,
+    `//`, `/./`, `/../`) return **400** before any location matching
   - everything else → `/usr/share/icn/static/web` served as static files
     (the rehearsal landing page and the member shell), so every browser fetch
     is **same-origin**
+
+  The demo-session endpoint (`127.0.0.1:8091`) is **not** proxied: a browser
+  on the LAN cannot trigger a seed or mint a DEV/DEMO session (that would be
+  remote bootstrap). LAN login uses key-based `auth/challenge` +
+  `auth/verify`. The landing page's `/v1/dev/demo/status` panel and the member
+  shell's "Start local demo" button therefore do not work over the LAN.
 - a rendered icnd drop-in (`30-lan-origin.conf`) whose `ICN_CORS_ORIGINS` is
   the demo profile's loopback set **plus exactly this one origin**
 - a rendered demo-session drop-in setting
@@ -74,10 +86,11 @@ LAN-reachable HTTP surface:
   `0.0.0.0:8090`). nginx serves the same static tree directly, so this server
   is not on the LAN browser path at all — it stays for smoke parity only, and
   is rebound to loopback so it is not a second LAN listener.
-- **Session endpoint stays `127.0.0.1:8091`** — unchanged; nginx is the only
-  LAN path to it, and its server-side origin allowlist gains exactly the one
-  configured origin (validated to a strict `scheme://host[:port]` shape;
-  malformed values are dropped).
+- **Session endpoint stays `127.0.0.1:8091`** — unchanged, and nginx does not
+  proxy it, so it has no LAN path at all. Its server-side origin allowlist
+  still gains the configured origin (validated to a strict
+  `scheme://host[:port]` shape; malformed values are dropped), which is inert
+  while no proxy route reaches it.
 
 This is the CLAUDE.md "never enable a dev posture on a routable bind" rule
 applied to the LAN profile.
