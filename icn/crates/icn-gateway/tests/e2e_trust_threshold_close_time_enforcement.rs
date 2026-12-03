@@ -346,7 +346,11 @@ async fn test_live_trust_threshold_resolver_excludes_suspended_delegators() {
         let ctr = checker_calls_ref.clone();
         Box::pin(async move {
             ctr.fetch_add(1, Ordering::Relaxed);
-            s.read().await.contains(&(did.to_string(), domain_id))
+            if s.read().await.contains(&(did.to_string(), domain_id)) {
+                icn_governance_actor::http::configure::SuspensionStanding::Suspended
+            } else {
+                icn_governance_actor::http::configure::SuspensionStanding::NotSuspended
+            }
         })
     });
 
@@ -495,8 +499,11 @@ async fn test_trust_threshold_resolver_fail_open_when_no_members_qualify() {
     let trust_manager = Arc::new(trust_manager);
 
     // Suspension checker: nobody is suspended
-    let suspension_checker: SuspensionChecker =
-        Arc::new(|_did: Did, _domain_id: String| Box::pin(async move { false }));
+    let suspension_checker: SuspensionChecker = Arc::new(|_did: Did, _domain_id: String| {
+        Box::pin(
+            async move { icn_governance_actor::http::configure::SuspensionStanding::NotSuspended },
+        )
+    });
 
     let governance_manager = Arc::new(GovernanceManager::new());
     let domain_id_gov = GovernanceDomainId("failopen-threshold-domain".to_string());

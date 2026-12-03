@@ -115,6 +115,25 @@ impl CoopHandle {
             .map_err(|_| crate::CoopError::Governance("Reply failed".into()))?
     }
 
+    /// Read one member record of `coop_id` by key.
+    ///
+    /// Unlike [`Self::list_members`], an undecodable row belonging to a
+    /// different member does not make this read fail. A missing record is
+    /// `CoopError::MemberNotFound`.
+    pub async fn get_member(&self, coop_id: String, did: Did) -> Result<Member> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(CoopMessage::GetMember {
+                coop_id,
+                did,
+                reply,
+            })
+            .await
+            .map_err(|_| crate::CoopError::Governance("Actor disconnected".into()))?;
+        rx.await
+            .map_err(|_| crate::CoopError::Governance("Reply failed".into()))?
+    }
+
     pub async fn get_member_coops(&self, did: Did) -> Result<Vec<String>> {
         let (reply, rx) = oneshot::channel();
         self.tx

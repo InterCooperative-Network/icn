@@ -371,11 +371,30 @@ pub type MemberStandingChecker = Arc<
         + Sync,
 >;
 
-/// Async predicate: is `did` currently suspended in cooperative `domain_id`?
+/// The answer of a [`SuspensionChecker`]: whether `did`'s suspension standing
+/// in a cooperative could be established, and if so, what it is.
 ///
-/// Called by `cast_vote` before recording a vote. Returns `true` if the member
-/// holds `MemberStatus::Suspended` (set by an accepted `FreezeMember` proposal).
-/// A `true` result causes `403 Forbidden` — suspended members may not vote.
+/// `Unavailable` is distinct from `NotSuspended`: it means the authoritative
+/// standing could not be read (store error, undecodable record, actor gone).
+/// Every authority-dependent governance mutation treats it as a refusal
+/// (HTTP 503), never as permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspensionStanding {
+    /// Standing was established and the member is not suspended.
+    NotSuspended,
+    /// Standing was established and the member is suspended
+    /// (`MemberStatus::Suspended`, set by an accepted `FreezeMember`).
+    Suspended,
+    /// Standing could not be established.
+    Unavailable,
+}
+
+/// Async check: what is `did`'s suspension standing in cooperative `domain_id`?
+///
+/// Called by the proposal submit, open, vote, close and delegation-create
+/// handlers. `Suspended` causes `403 Forbidden` (at close, exclusion of that
+/// member's delegations); `Unavailable` causes `503 Service Unavailable` and
+/// no mutation.
 ///
 /// `None` disables the gate (useful in tests that do not wire a coop store).
 ///
@@ -383,7 +402,11 @@ pub type MemberStandingChecker = Arc<
 /// The governance app never imports `icn-coop` types — the closure is the
 /// only crossing point, preserving the kernel/app boundary.
 pub type SuspensionChecker = Arc<
-    dyn Fn(Did, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    dyn Fn(
+            Did,
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = SuspensionStanding> + Send>>
         + Send
         + Sync,
 >;
@@ -417,10 +440,11 @@ pub struct GovernanceContext<E> {
     /// Returns `true` if the caller is an active steward; `false` → 403 Forbidden.
     /// Steward standing is a strictly higher bar than Member standing.
     pub steward_checker: Option<StewardStandingChecker>,
-    /// Optional gate: if set, `cast_vote` calls this before recording the vote.
-    /// Returns `true` if the voter is suspended (`MemberStatus::Suspended`) in the
-    /// proposal's domain — i.e., a `FreezeMember` proposal was accepted for them.
-    /// A `true` result → 403 Forbidden. `None` disables the gate.
+    /// Optional gate: if set, the submit, open, vote, close and delegation-create
+    /// handlers consult this before mutating. `Suspended` (an accepted
+    /// `FreezeMember` for the caller) → 403 Forbidden; `Unavailable` (standing
+    /// could not be established) → 503 Service Unavailable. `None` disables
+    /// the gate.
     pub suspension_checker: Option<SuspensionChecker>,
     /// Optional resolver for enumerating eligible voters in `TrustThreshold` domains.
     ///
@@ -956,7 +980,7 @@ mod build_mode_tests {
     }
 
     fn dummy_suspension_checker() -> SuspensionChecker {
-        Arc::new(|_did, _domain| Box::pin(async { false }))
+        Arc::new(|_did, _domain| Box::pin(async { SuspensionStanding::NotSuspended }))
     }
 
     fn dummy_resolver() -> Arc<dyn MembershipResolver> {
