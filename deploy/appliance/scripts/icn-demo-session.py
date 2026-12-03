@@ -28,8 +28,9 @@
 #   * Binds 127.0.0.1 ONLY (loopback) — reachable solely through the operator's
 #     own SSH tunnel, never on the VLAN.
 #   * Double dev-gated: refuses unless ICN_ENABLE_ADMIN_ENDPOINTS=true AND the
-#     governance posture is non-Production (the same gates icn-demo-seed and
-#     the gateway's dev bootstrap require). Returns 403 otherwise.
+#     governance posture is EXPLICITLY test or rehearsal (the same gates the
+#     gateway's dev bootstrap requires; unset is not a dev posture). Returns 403
+#     otherwise.
 #   * Fixed command — no request data influences what is run; no injection.
 #   * CORS accepts only http loopback origins (localhost / 127.0.0.1, any
 #     port — the demo shell, however the operator tunnels it). Every
@@ -166,8 +167,8 @@ def safe_origin(origin):
 def demo_gated():
     """True only when both dev gates are on (mirrors icn-demo-seed / gateway)."""
     admin = os.environ.get("ICN_ENABLE_ADMIN_ENDPOINTS", "false").lower() == "true"
-    production = os.environ.get("ICN_GOVERNANCE_BUILD_MODE", "").lower() == "production"
-    return admin and not production
+    mode = os.environ.get("ICN_GOVERNANCE_BUILD_MODE", "").strip().lower()
+    return admin and mode in ("test", "rehearsal")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -238,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             log("refused: origin not an allowed loopback origin")
             return self._json(403, {"error": "origin not allowed"}, origin)
         if not demo_gated():
-            log("refused: dev gates off (ICN_ENABLE_ADMIN_ENDPOINTS / non-production)")
+            log("refused: dev gates off (ICN_ENABLE_ADMIN_ENDPOINTS / explicit test|rehearsal posture)")
             return self._json(403, {"error": "demo session disabled (not a DEV/DEMO posture)"}, origin)
         cmd, role = resolve_seed_cmd(body_bytes)
         if cmd is None:
@@ -289,7 +290,7 @@ def main():
     if not demo_gated():
         # Start anyway (so the unit stays up) but it will 403; log the posture.
         log("WARNING: starting without DEV/DEMO posture — endpoint will 403 until "
-            "ICN_ENABLE_ADMIN_ENDPOINTS=true and non-production governance mode")
+            "ICN_ENABLE_ADMIN_ENDPOINTS=true and ICN_GOVERNANCE_BUILD_MODE=test|rehearsal")
     httpd = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
     log("listening on http://%s:%d  (POST /v1/dev/demo/session, loopback only)" % (BIND_HOST, BIND_PORT))
     try:

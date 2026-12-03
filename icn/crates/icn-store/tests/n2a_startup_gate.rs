@@ -2022,3 +2022,234 @@ fn the_holder_by_did_descriptor_claims_only_the_index_prefix() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// icn-commons `commons/stewards/by_did/` — the steward-by-holder-DID index
+//
+// `CommonsStore::put_steward` files every steward twice: the primary record
+// under `commons/stewards/<hex StewardId>` and an index row under
+// `commons/stewards/by_did/<holder_did spelling>` whose value is that hex id.
+// The primary key is opaque hex and carries no spelling; the index key is the
+// prefix plus the spelling and nothing else.
+//
+// Before registration a single legitimate index row — written by the live
+// steward-registration path (`POST /v1/steward`, governed appointment) — made
+// the gate refuse as `UNCOVERED`, so a node holding any steward could not
+// restart. Two spellings of one principal name two steward records with
+// their own status, term, bond and attestation history, and choosing a
+// survivor is a decision about an office holder that no identity-layer rule
+// makes: the registration is `FailClosed`.
+// ---------------------------------------------------------------------------
+
+fn steward_by_did_key(spelling: &str) -> String {
+    format!("commons/stewards/by_did/{spelling}")
+}
+
+/// A hex steward id, the only value shape `put_steward` writes.
+fn steward_id_hex(seed: u8) -> String {
+    hex::encode([seed; 32])
+}
+
+/// One legitimate steward — primary record plus its index row — is covered and
+/// clear. RED before registration: the index row blocked as `UNCOVERED`.
+#[test]
+fn a_single_steward_by_did_row_is_covered_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = steward_id_hex(60);
+    make_store(
+        &commons_root(dir.path()),
+        &[
+            (format!("commons/stewards/{id}"), b"{}"),
+            (steward_by_did_key(&canonical(60)), id.as_bytes()),
+        ],
+    );
+
+    let receipt = enforce(dir.path(), now()).expect("one spelling, one steward, nothing to decide");
+    assert_eq!(receipt.verdict, Verdict::Clear);
+    assert!(
+        receipt
+            .stores
+            .iter()
+            .any(|s| s.path.ends_with("commons.sled")),
+        "the commons store is listed, not skipped"
+    );
+}
+
+/// Two spellings of one principal naming two different stewards refuses.
+#[test]
+fn an_alias_pair_of_steward_by_did_rows_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_spellings(61);
+    make_store(
+        &commons_root(dir.path()),
+        &[
+            (steward_by_did_key(&a), steward_id_hex(1).as_bytes()),
+            (steward_by_did_key(&b), steward_id_hex(2).as_bytes()),
+        ],
+    );
+
+    let receipt = expect_blocked(enforce(dir.path(), now()));
+    let blockers = blockers_for(&receipt, "commons.sled");
+    assert!(
+        matches!(&blockers[0], Blocker::Keyspace { keyspace, disposition, collision_groups, .. }
+            if keyspace == "icn-commons/steward_by_did"
+                && disposition == "FAIL-CLOSED"
+                && *collision_groups == 1),
+        "{blockers:?}"
+    );
+    assert_eq!(
+        rows_of(&commons_root(dir.path())).len(),
+        2,
+        "both rows survive the refusal untouched"
+    );
+}
+
+/// Two spellings pointing at *one* steward id still refuses: equal values do
+/// not make collapsing the spellings an authorized merge.
+#[test]
+fn an_alias_pair_pointing_at_one_steward_still_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_spellings(62);
+    let id = steward_id_hex(3);
+    make_store(
+        &commons_root(dir.path()),
+        &[
+            (steward_by_did_key(&a), id.as_bytes()),
+            (steward_by_did_key(&b), id.as_bytes()),
+        ],
+    );
+
+    let receipt = expect_blocked(enforce(dir.path(), now()));
+    let blockers = blockers_for(&receipt, "commons.sled");
+    assert!(
+        matches!(&blockers[0], Blocker::Keyspace { keyspace, disposition, .. }
+            if keyspace == "icn-commons/steward_by_did" && disposition == "FAIL-CLOSED"),
+        "{blockers:?}"
+    );
+}
+
+/// Two distinct principals are two stewards, not a collision.
+#[test]
+fn control_two_distinct_principals_hold_two_stewards_and_are_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    make_store(
+        &commons_root(dir.path()),
+        &[
+            (
+                steward_by_did_key(&canonical(63)),
+                steward_id_hex(4).as_bytes(),
+            ),
+            (
+                steward_by_did_key(&canonical(64)),
+                steward_id_hex(5).as_bytes(),
+            ),
+        ],
+    );
+
+    let receipt = enforce(dir.path(), now()).expect("two principals, two stewards, no collision");
+    assert_eq!(receipt.verdict, Verdict::Clear);
+}
+
+/// A suffix carrying the DID scheme but no decodable principal is unreadable
+/// evidence under the registered keyspace, not a principal-free row.
+#[test]
+fn a_malformed_steward_by_did_suffix_refuses_as_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    make_store(
+        &commons_root(dir.path()),
+        &[(
+            steward_by_did_key("did:icn:zzz!!!not-multibase"),
+            steward_id_hex(6).as_bytes(),
+        )],
+    );
+
+    let receipt = expect_blocked(enforce(dir.path(), now()));
+    let blockers = blockers_for(&receipt, "commons.sled");
+    assert!(
+        matches!(&blockers[0], Blocker::Keyspace { keyspace, rows_unreadable, .. }
+            if keyspace == "icn-commons/steward_by_did" && *rows_unreadable == 1),
+        "{blockers:?}"
+    );
+}
+
+/// `did_ends_key` states the writer's shape: a spelling with anything appended
+/// is a row `put_steward` never produces and cannot be read as a principal.
+#[test]
+fn a_steward_by_did_row_with_bytes_after_the_spelling_refuses_as_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    make_store(
+        &commons_root(dir.path()),
+        &[(
+            format!("{}:trailing", steward_by_did_key(&canonical(65))),
+            steward_id_hex(7).as_bytes(),
+        )],
+    );
+
+    let receipt = expect_blocked(enforce(dir.path(), now()));
+    let blockers = blockers_for(&receipt, "commons.sled");
+    assert!(
+        matches!(&blockers[0], Blocker::Keyspace { keyspace, rows_unreadable, .. }
+            if keyspace == "icn-commons/steward_by_did" && *rows_unreadable == 1),
+        "{blockers:?}"
+    );
+}
+
+/// A key under the steward parent that is neither the hex primary nor the
+/// registered index — e.g. a jurisdiction index nobody writes — is still
+/// refused as uncovered. Registration claims exactly one prefix.
+#[test]
+fn an_unregistered_steward_sibling_carrying_a_spelling_is_still_uncovered() {
+    let dir = tempfile::tempdir().unwrap();
+    make_store(
+        &commons_root(dir.path()),
+        &[
+            (
+                format!("commons/stewards/by_jurisdiction/{}", canonical(66)),
+                b"aa",
+            ),
+            // A legitimate index row alongside, so the refusal is not vacuous.
+            (
+                steward_by_did_key(&canonical(67)),
+                steward_id_hex(8).as_bytes(),
+            ),
+        ],
+    );
+
+    let receipt = expect_blocked(enforce(dir.path(), now()));
+    let blockers = blockers_for(&receipt, "commons.sled");
+    assert_eq!(blockers.len(), 1, "{blockers:?}");
+    assert!(
+        matches!(&blockers[0], Blocker::Uncovered { shape, rows }
+            if shape.contains("by_jurisdiction") && *rows == 1),
+        "an unregistered keyspace must still refuse: {blockers:?}"
+    );
+}
+
+/// The descriptor claims the index prefix and nothing lexically near it.
+#[test]
+fn the_steward_by_did_descriptor_claims_only_the_index_prefix() {
+    let d = icn_store::did_collision_scan::n2a_keyspaces()
+        .into_iter()
+        .find(|d| d.name == "icn-commons/steward_by_did")
+        .expect("the steward-by-DID index is registered");
+
+    assert_eq!(d.prefix, b"commons/stewards/by_did/");
+    assert_eq!(d.inventory_rows, &[64]);
+    assert!(
+        !d.disposition.is_automatable(),
+        "the disposition must stay fail-closed: no rule chooses a surviving steward"
+    );
+    assert!(d.did_ends_key, "the writer appends the spelling and stops");
+    assert!(!d.slash_ends_did);
+
+    for sibling in [
+        &b"commons/stewards/deadbeef"[..],
+        &b"commons/stewards/by_jurisdiction/x"[..],
+    ] {
+        assert!(
+            !sibling.starts_with(d.prefix),
+            "{} is inside the descriptor and must not be",
+            String::from_utf8_lossy(sibling)
+        );
+    }
+}
