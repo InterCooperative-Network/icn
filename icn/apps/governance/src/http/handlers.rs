@@ -1340,7 +1340,7 @@ pub async fn open_proposal<E: GovernanceEventEmitter + Clone + 'static>(
             initializing or failed to initialize (body carries `reason`), or the suspension \
             standing of a domain member could not be established, including when the domain's \
             members could not be resolved (body carries `error` only; `reason` is absent)",
-            body = GovernanceEvidenceUnavailableResponse)
+            body = CloseProposalUnavailableResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -4074,13 +4074,14 @@ pub async fn create_appoint_steward_proposal<E: GovernanceEventEmitter + Clone +
     val::validate_proposal_title(&req.title)?;
     val::validate_proposal_description(&req.description)?;
 
-    // Steward standing gate: only active stewards may propose steward appointments.
+    // Steward standing gate: only active stewards of the deciding domain may
+    // propose steward appointments in it.
     if let Some(ref checker) = ctx.steward_checker {
-        if !checker(proposer_did.clone()).await {
+        if !checker(proposer_did.clone(), req.domain_id.clone()).await {
             return Err(err_forbidden(format!(
-                "proposer {} is not an active steward; only stewards may propose \
-                 steward appointments",
-                proposer_did
+                "proposer {} is not an active steward of {}; only its stewards may \
+                 propose steward appointments",
+                proposer_did, req.domain_id
             )));
         }
     }
@@ -4157,13 +4158,14 @@ pub async fn create_remove_steward_proposal<E: GovernanceEventEmitter + Clone + 
     val::validate_proposal_title(&req.title)?;
     val::validate_proposal_description(&req.description)?;
 
-    // Steward standing gate: only active stewards may propose steward removals.
+    // Steward standing gate: only active stewards of the deciding domain may
+    // propose steward removals in it.
     if let Some(ref checker) = ctx.steward_checker {
-        if !checker(proposer_did.clone()).await {
+        if !checker(proposer_did.clone(), req.domain_id.clone()).await {
             return Err(err_forbidden(format!(
-                "proposer {} is not an active steward; only stewards may propose \
-                 steward removals",
-                proposer_did
+                "proposer {} is not an active steward of {}; only its stewards may \
+                 propose steward removals",
+                proposer_did, req.domain_id
             )));
         }
     }

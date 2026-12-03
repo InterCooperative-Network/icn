@@ -98,6 +98,31 @@ impl SdisService for SdisServiceImpl {
 
         let result = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
+                // Recovery re-dispatch: this decision's appointment is already
+                // in commons (crash after registration, before the terminal
+                // execution record). The proposal receipt id is the
+                // per-decision key the steward record persists as
+                // `governance_approval` (the same key SanctionSteward uses for
+                // idempotency). Only an exact match on this decision counts; a
+                // steward appointed by another decision falls through to
+                // `register_steward`, which refuses it. Nothing is written on
+                // this path, so a later suspension or revocation of the
+                // steward is preserved; the current status is deliberately not
+                // consulted (gating on it would report an applied appointment
+                // as failed and burn retries).
+                if !request.proposal_id.trim().is_empty() {
+                    if let Some(existing) = self.commons.get_steward_by_did(&steward_did).await? {
+                        // The governed path registers the steward as its own
+                        // holder, so a record held by anyone else was not
+                        // created by this appointment.
+                        if existing.governance_approval == request.proposal_id
+                            && existing.jurisdiction == jurisdiction
+                            && existing.holder_did == steward_did
+                        {
+                            return Ok((existing, true));
+                        }
+                    }
+                }
                 self.commons
                     .register_steward(
                         &steward_did,
@@ -109,17 +134,19 @@ impl SdisService for SdisServiceImpl {
                         vec![],
                     )
                     .await
+                    .map(|record| (record, false))
             })
         });
 
         match result {
-            Ok(record) => {
+            Ok((record, already_applied)) => {
                 let state_change_hash = Self::compute_appoint_hash(&request);
                 let steward_id = record.id().to_hex();
                 info!(
                     steward_did = %request.steward_did,
                     state_change_hash = %state_change_hash,
                     steward_id = %steward_id,
+                    already_applied,
                     "Steward appointed and registered in commons"
                 );
                 Ok(AppointStewardResult {

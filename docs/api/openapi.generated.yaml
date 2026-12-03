@@ -365,7 +365,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GovernanceEvidenceUnavailableResponse'
+                $ref: '#/components/schemas/CloseProposalUnavailableResponse'
       security:
       - bearer_auth: []
 components:
@@ -965,6 +965,15 @@ components:
           type: string
         status:
           type: string
+    CloseProposalUnavailableResponse:
+      oneOf:
+      - $ref: '#/components/schemas/GovernanceEvidenceUnavailableResponse'
+        description: Governance evidence is initializing or failed to initialize.
+      - $ref: '#/components/schemas/GovernanceStandingUnavailableResponse'
+        description: A domain member's suspension standing could not be established.
+      description: |-
+        HTTP 503 body of a refused proposal close: either the evidence-initialization
+        refusal (with `reason`) or the suspension-standing refusal (without).
     ComponentHealth:
       type: object
       description: Health status of an individual component
@@ -1367,6 +1376,18 @@ components:
         reason:
           $ref: '#/components/schemas/EvidenceUnavailableReason'
           description: Why the actor could not admit this terminal transition.
+    GovernanceStandingUnavailableResponse:
+      type: object
+      description: |-
+        HTTP 503 when a governance mutation is refused because the suspension
+        standing of a domain member could not be established. Carries no `reason`.
+      required:
+      - error
+      properties:
+        error:
+          type: string
+          description: Client-safe explanation.
+      additionalProperties: false
     HealthResponse:
       type: object
       description: Health check response

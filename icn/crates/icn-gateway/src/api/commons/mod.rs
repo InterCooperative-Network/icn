@@ -99,6 +99,9 @@ pub struct JoinJurisdictionRequest {
     pub jurisdiction_id: String,
 }
 
+// Retained for API-schema compatibility only: the PUT route refuses every
+// request and does not read this body (see `update_affiliation`). The doc comment below
+// feeds the generated OpenAPI schema, so it is left unchanged.
 /// Update affiliation status request
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UpdateAffiliationRequest {
@@ -299,43 +302,31 @@ pub async fn join_jurisdiction(
     Ok(HttpResponse::Created().json(AffiliationResponse::from(&affiliation)))
 }
 
-/// PUT /v1/commons/holder/{did}/affiliations/{jurisdiction} - Update affiliation status
+/// PUT /v1/commons/holder/{did}/affiliations/{jurisdiction} - Retired: membership
+/// standing is not set from caller requests.
+///
+/// `Member` status is authority-bearing: it is the governance proposer-standing
+/// gate and the member-rights gate (`require_membership_in_jurisdiction`). This
+/// route used to apply any caller-chosen status to any holder in any
+/// jurisdiction after authentication alone, so a holder could promote itself to
+/// `Member` or ban another member.
+///
+/// Standing changes come from the jurisdiction's institutional decisions
+/// (`FreezeMember` / `UnfreezeMember` effects today; there is no governed
+/// admission route yet). A holder applies with `POST .../affiliations`
+/// (lands at `Candidate`) and withdraws with `DELETE`. The route stays mounted
+/// so existing clients get a clear 403 rather than a 404/405. The body is not
+/// read.
 #[put("/holder/{did}/affiliations/{jurisdiction}")]
-pub async fn update_affiliation(
-    http_req: HttpRequest,
-    path: web::Path<(String, String)>,
-    body: web::Json<UpdateAffiliationRequest>,
-    commons_manager: web::Data<Arc<CommonsManager>>,
-) -> Result<HttpResponse> {
-    // This endpoint would typically be called by coop governance
+pub async fn update_affiliation(http_req: HttpRequest) -> Result<HttpResponse> {
+    // Authentication still precedes authorization, as on every other route.
     let _claims = get_claims(&http_req)
         .ok_or_else(|| GatewayError::AuthenticationFailed("Authentication required".to_string()))?;
-
-    let (did_str, jurisdiction_id) = path.into_inner();
-    let did = did_str
-        .parse::<Did>()
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid DID: {e}")))?;
-
-    let holder = commons_manager
-        .get_holder_by_did(&did)
-        .await?
-        .ok_or_else(|| GatewayError::NotFound("Holder not found".to_string()))?;
-
-    let holder_id = hex::encode(holder.id());
-    let jurisdiction = JurisdictionId::new(&jurisdiction_id);
-
-    let status = parse_membership_status(&body.status)
-        .ok_or_else(|| GatewayError::BadRequest("Invalid status".to_string()))?;
-
-    commons_manager
-        .update_affiliation_status(&holder_id, &jurisdiction, status)
-        .await?;
-
-    Ok(HttpResponse::Ok().json(serde_json::json!({
-        "status": "updated",
-        "jurisdiction_id": jurisdiction_id,
-        "new_status": body.status,
-    })))
+    Err(GatewayError::Forbidden(
+        "membership status is changed only by the jurisdiction's institutional decisions; \
+         apply with POST /v1/commons/holder/{did}/affiliations and withdraw with DELETE"
+            .to_string(),
+    ))
 }
 
 /// DELETE /v1/commons/holder/{did}/affiliations/{jurisdiction} - Leave jurisdiction
@@ -393,20 +384,34 @@ pub struct DevBootstrapStandingRequest {
 /// Returns `true` only when BOTH dev gates are satisfied:
 /// 1. `ICN_ENABLE_ADMIN_ENDPOINTS=true` (same explicit opt-in as the SDIS
 ///    `approve_ceremony` / `approve_recovery` admin endpoints), AND
-/// 2. the governance build posture is NOT `Production`
-///    (`ICN_GOVERNANCE_BUILD_MODE=production`).
+/// 2. the governance build posture is EXPLICITLY `test` or `rehearsal`
+///    (`ICN_GOVERNANCE_BUILD_MODE`).
 ///
-/// Default (no env set) is `false` → the endpoint is unavailable. The posture
-/// gate makes it impossible to enable in production even if the opt-in flag is
-/// set by mistake.
+/// Default (no env set) is `false` → the endpoint is unavailable. An unset,
+/// empty, unrecognized, `bootstrap` or `production` posture keeps it
+/// unavailable even if the opt-in flag is set by mistake: an unset posture is
+/// not a development posture.
 fn demo_standing_bootstrap_enabled() -> bool {
     let admin_enabled = std::env::var("ICN_ENABLE_ADMIN_ENDPOINTS")
         .unwrap_or_else(|_| "false".to_string())
         .to_lowercase()
         == "true";
-    let is_production = icn_governance_actor::http::GovernanceContextBuildMode::from_env()
-        == icn_governance_actor::http::GovernanceContextBuildMode::Production;
-    admin_enabled && !is_production
+    admin_enabled
+        && explicit_dev_posture(std::env::var("ICN_GOVERNANCE_BUILD_MODE").ok().as_deref())
+}
+
+/// Whether the RAW `ICN_GOVERNANCE_BUILD_MODE` value names an explicit
+/// non-operational posture (`test` or `rehearsal`).
+///
+/// Fail-closed: unset, empty, unrecognized, `bootstrap` and `production` are
+/// not development postures. `GovernanceContextBuildMode::parse` cannot be used
+/// here, because it maps unset and unrecognized values to `Bootstrap` and so
+/// loses the distinction between "explicitly chosen" and "defaulted".
+fn explicit_dev_posture(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("test") | Some("rehearsal")
+    )
 }
 
 /// POST /v1/commons/dev/bootstrap-standing — DEV/DEMO-ONLY.
@@ -419,7 +424,8 @@ fn demo_standing_bootstrap_enabled() -> bool {
 /// This deliberately bypasses the multi-steward SDIS proof-of-personhood
 /// ceremony and is therefore **double dev-gated** (see
 /// [`demo_standing_bootstrap_enabled`]): it returns `403 Forbidden` unless
-/// `ICN_ENABLE_ADMIN_ENDPOINTS=true` AND the posture is non-`Production`.
+/// `ICN_ENABLE_ADMIN_ENDPOINTS=true` AND the posture is explicitly `test` or
+/// `rehearsal`.
 ///
 /// Safety: it grants standing for the caller's own DID only — never an
 /// arbitrary DID — and removes no membership/SDIS/governance check. It adds a
@@ -436,7 +442,7 @@ pub async fn dev_bootstrap_standing(
     if !demo_standing_bootstrap_enabled() {
         return Err(GatewayError::Forbidden(
             "Demo standing bootstrap is disabled (requires ICN_ENABLE_ADMIN_ENDPOINTS=true and \
-             non-production posture)"
+             ICN_GOVERNANCE_BUILD_MODE explicitly test or rehearsal)"
                 .to_string(),
         ));
     }
@@ -585,22 +591,6 @@ pub async fn dev_bootstrap_standing(
         "holder_id": holder_id,
         "note": "dev/demo-only; not a production enrollment path",
     })))
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-fn parse_membership_status(s: &str) -> Option<MembershipStatus> {
-    match s.to_lowercase().as_str() {
-        "candidate" => Some(MembershipStatus::Candidate),
-        "provisional" => Some(MembershipStatus::Provisional),
-        "member" => Some(MembershipStatus::Member),
-        "suspended" => Some(MembershipStatus::Suspended),
-        "exited" => Some(MembershipStatus::Exited),
-        "banned" => Some(MembershipStatus::Banned),
-        _ => None,
-    }
 }
 
 // ============================================================================
