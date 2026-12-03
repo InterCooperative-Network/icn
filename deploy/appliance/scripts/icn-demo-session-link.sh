@@ -9,7 +9,12 @@
 #     sudo icn-demo-session-link                          # member session
 #     sudo icn-demo-session-link --role organizer         # organizer session
 #     sudo icn-demo-session-link --role organizer --fresh # start a NEW rehearsal
+#     sudo icn-demo-session-link --example                # member walkthrough: also
+#                                                         # creates one example action
+#                                                         # item assigned to you
 #     sudo icn-demo-session-link [...] --port 18080       # host port of the proxy
+#                                                         # (demo images; LAN images
+#                                                         # use their recorded origin)
 #     sudo icn-demo-session-link [...] --json             # machine-readable
 #
 # This replaces the former browser launcher (POST /v1/dev/demo/session on a
@@ -37,20 +42,24 @@ fatal() { printf '[icn-demo-session-link] ERROR: %s\n' "$*" >&2; exit 1; }
 
 ROLE="member"
 FRESH=0
+EXAMPLE=0
 JSON_OUT=0
 PORT="18080"
 SEED="${ICN_DEMO_SEED_BIN:-/usr/local/sbin/icn-demo-seed}"
+# LAN-profile images record their single browser origin here (build-image.sh).
+LAN_ENV="${ICN_LAN_PROFILE_ENV:-/etc/icn/lan-profile.env}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --role) shift; ROLE="${1:-}"; [ $# -gt 0 ] && shift ;;
     --role=*) ROLE="${1#--role=}"; shift ;;
     --fresh) FRESH=1; shift ;;
+    --example) EXAMPLE=1; shift ;;
     --json) JSON_OUT=1; shift ;;
     --port) shift; PORT="${1:-}"; [ $# -gt 0 ] && shift ;;
     --port=*) PORT="${1#--port=}"; shift ;;
     -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) fatal "unknown argument: $1 (usage: icn-demo-session-link [--role member|organizer] [--fresh] [--port N] [--json])" ;;
+    *) fatal "unknown argument: $1 (usage: icn-demo-session-link [--role member|organizer] [--fresh] [--example] [--port N] [--json])" ;;
   esac
 done
 
@@ -60,6 +69,9 @@ case "$ROLE" in
 esac
 if [ "$FRESH" = 1 ] && [ "$ROLE" != "organizer" ]; then
   fatal "--fresh requires --role organizer (reset is an organizer act)"
+fi
+if [ "$EXAMPLE" = 1 ] && [ "$ROLE" != "member" ]; then
+  fatal "--example is a member walkthrough (it creates an action item assigned to you); do not combine it with --role organizer"
 fi
 if ! [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   fatal "--port must be a TCP port number (got '$PORT')"
@@ -79,16 +91,37 @@ case " $ICND_ENV " in
   *) fatal "icnd's ICN_GOVERNANCE_BUILD_MODE is not test or rehearsal; refusing" ;;
 esac
 
-SEED_ARGS=(--session "$ROLE")
-[ "$FRESH" = 1 ] && SEED_ARGS+=(--fresh)
-SEED_ARGS+=(--json)
+# Link origin. A LAN-profile image serves ONE configured origin (and no
+# localhost:18080 listener), so use it; a demo image keeps the loopback
+# default (the operator's hostfwd/tunnel to the proxy). The file is parsed, never
+# sourced, and the value must be a strict scheme://host[:port] origin, the same
+# shape build-image.sh validated; anything else is refused (fail-closed).
+LINK_ORIGIN="http://localhost:${PORT}"
+if [ -f "$LAN_ENV" ]; then
+  LAN_ORIGIN="$(sed -n 's/^ICN_LAN_ORIGIN=//p' "$LAN_ENV" | tail -n 1)"
+  [[ "$LAN_ORIGIN" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] \
+    || fatal "$LAN_ENV exists but ICN_LAN_ORIGIN is missing or not an origin ('$LAN_ORIGIN')"
+  LINK_ORIGIN="$LAN_ORIGIN"
+fi
+
+# --example: the member-only walkthrough. The FIXED legacy seed creates one open
+# example action item assigned to the operator DID and mints the narrow member
+# credential (governance:read + action-item completion). Without it, a member
+# session on a fresh VM has no card until an organizer confirms one.
+if [ "$EXAMPLE" = 1 ]; then
+  SEED_ARGS=(--json)
+else
+  SEED_ARGS=(--session "$ROLE")
+  [ "$FRESH" = 1 ] && SEED_ARGS+=(--fresh)
+  SEED_ARGS+=(--json)
+fi
 
 SEED_OUT="$("$SEED" "${SEED_ARGS[@]}")" || fatal "icn-demo-seed ${SEED_ARGS[*]} failed (see its messages above)"
 
 # Parse with python3 (no jq on the image). The credential goes to stdout only.
 PARSE_PY="$(cat <<'PYEOF'
 import json, sys
-role, port, json_out = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+role, origin, json_out = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 try:
     seed = json.loads(sys.stdin.read())
 except Exception:
@@ -100,17 +133,22 @@ jwt = str(seed.get("jwt") or "")
 if not jwt:
     sys.stderr.write("[icn-demo-session-link] ERROR: seed returned no session credential\n"); sys.exit(1)
 query = "mode=live&demo=launcher" + ("&surface=organizer" if role == "organizer" else "")
-url = "http://localhost:%s/member-shell/?%s" % (port, query)
+url = "%s/member-shell/?%s" % (origin, query)
 if json_out:
-    print(json.dumps({"role": role, "url": url, "jwt": jwt,
-                      "domain": seed.get("domain", ""), "standing_note": note}))
+    out = {"role": role, "url": url, "jwt": jwt,
+           "domain": seed.get("domain", ""), "standing_note": note}
+    if seed.get("item_id"):
+        out["item_id"] = seed["item_id"]
+    print(json.dumps(out))
 else:
     print("ICN DEV/DEMO %s session — fictional data, local dev node, not production." % role)
-    print("1. On the machine whose 127.0.0.1:%s reaches this VM's proxy, open:" % port)
+    print("1. Open (for a demo image: on the machine whose forward reaches this VM's proxy):")
     print("     " + url)
     print("2. Paste this session credential into the page's credential field:")
     print("     " + jwt)
+    if seed.get("item_id"):
+        print("Example action item assigned to you: %s" % seed["item_id"])
     print("The credential is short-lived and role-scoped. It is not in the link on purpose.")
 PYEOF
 )"
-python3 -I -c "$PARSE_PY" "$ROLE" "$PORT" "$JSON_OUT" <<<"$SEED_OUT"
+python3 -I -c "$PARSE_PY" "$ROLE" "$LINK_ORIGIN" "$JSON_OUT" <<<"$SEED_OUT"

@@ -107,7 +107,8 @@ http://localhost:18080/member-shell/?mode=live&demo=launcher
 
 Sessions are started inside the VM, never from the browser. In a second
 terminal, run the session command the launcher printed (it ends in
-`sudo icn-demo-session-link`). Paste the short-lived credential it prints into
+`sudo icn-demo-session-link --example`, which also creates the example action
+item you will complete). Paste the short-lived credential it prints into
 the page and connect:
 
 ```text

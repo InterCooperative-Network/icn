@@ -254,7 +254,7 @@ if [ "$TUNNEL_UP" -ne 1 ]; then
 fi
 
 URL="http://localhost:${PROXY_PORT}/member-shell/?mode=live&demo=launcher"
-SESSION_CMD="ssh -i $KEY -p $SSH_PORT -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no ${SSH_USER}@127.0.0.1 sudo icn-demo-session-link"
+SESSION_CMD="ssh -i $KEY -p $SSH_PORT -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no ${SSH_USER}@127.0.0.1 sudo icn-demo-session-link --example"
 
 cat <<EOF_READY
 

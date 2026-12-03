@@ -65,7 +65,8 @@ The gateway address is already filled in with the page's own address.
 
 Sessions are started by an operator inside the VM, never from the browser. In a
 second terminal, run the session command the launcher printed (it ends in
-`sudo icn-demo-session-link`). It prints the same link and, separately, a
+`sudo icn-demo-session-link --example`, which also creates the example action
+item). It prints the same link and, separately, a
 short-lived session credential. Paste the credential into the page's
 credential field and connect. The credential is never put in the link.
 

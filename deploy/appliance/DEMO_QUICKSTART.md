@@ -117,7 +117,8 @@ qemu-system-x86_64 -machine accel=kvm:tcg -m 2048 -smp 2 -display none \
 Then mint a session (this seeds the node):
 
 ```bash
-ssh -p 2222 debian@127.0.0.1 sudo icn-demo-session-link            # member
+ssh -p 2222 debian@127.0.0.1 sudo icn-demo-session-link --example  # member + one example card
+ssh -p 2222 debian@127.0.0.1 sudo icn-demo-session-link            # member (cards come from the organizer)
 ssh -p 2222 debian@127.0.0.1 sudo icn-demo-session-link --role organizer
 ```
 
@@ -183,10 +184,11 @@ Workspace counts: `sudo icn-demo-status` in the VM.
 
 ## The demo script (5 steps)
 
-> These five steps are the member action-item loop.
+> These five steps are the member action-item loop. They need no organizer:
+> `--example` creates the one example action item assigned to you.
 
 1. **Inspect standing** — open the link printed by
-   `sudo icn-demo-session-link` (the gateway field is pre-filled with the page
+   `sudo icn-demo-session-link --example` (the gateway field is pre-filled with the page
    origin, `http://localhost:18080`) and paste the session credential it
    printed. The standing pane shows the operator's domain membership in the
    fictional NYCN institution.
@@ -215,8 +217,8 @@ Workspace counts: `sudo icn-demo-status` in the VM.
   whole-disk reset, nothing persists.
 - In-place: `ssh -p 2222 debian@127.0.0.1 sudo icn-demo-reset` destroys
   node state and re-runs firstboot.
-- Reseed: rerun `sudo icn-demo-session-link` (add `--role organizer --fresh`
-  for a new rehearsal generation), open the printed link and paste the new
+- Reseed: rerun `sudo icn-demo-session-link --example` for the member walkthrough
+  (or `--role organizer --fresh` for a new rehearsal generation), open the printed link and paste the new
   credential. `sudo icn-demo-seed` also reseeds directly. Both print a local
   DEV credential — keep it out of docs, screenshots, terminal transcripts, and
   PRs.

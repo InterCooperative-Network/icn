@@ -158,7 +158,8 @@ blocked.
 
 Sessions are started by a local operator action inside the VM; no browser
 request can start one. In a second terminal, run the session command the
-launcher printed (an `ssh ... sudo icn-demo-session-link` line). It prints the
+launcher printed (an `ssh ... sudo icn-demo-session-link --example` line; `--example`
+also creates the one example action item the member completes). It prints the
 link and, separately, a short-lived session credential. Paste the credential
 into the page's credential field and connect. The credential never goes in the
 link. For the organizer rehearsal add `--role organizer` (a new run:
