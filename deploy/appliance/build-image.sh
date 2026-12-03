@@ -630,8 +630,6 @@ if [ "$LAN_PROFILE" = "1" ]; then
         --run-command "ln -sf ../sites-available/icn-rehearsal.conf /etc/nginx/sites-enabled/icn-rehearsal.conf && rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-enabled/icn-demo"
         --copy-in "$LAN_STAGE/icnd-dropin/30-lan-origin.conf:/etc/systemd/system/icnd.service.d"
         --write "/etc/icn/lan-profile.env:ICN_LAN_ORIGIN=$LAN_ORIGIN"
-        --run-command "nginx -t"
-        --run-command "systemctl enable nginx"
     )
     if [ "$LAN_SCHEME" = "https" ]; then
         VIRT_CUSTOMIZE_ARGS+=(
@@ -641,6 +639,14 @@ if [ "$LAN_PROFILE" = "1" ]; then
             --run-command "chown root:root /etc/icn/tls/rehearsal.key && chmod 600 /etc/icn/tls/rehearsal.key"
         )
     fi
+    # Validate only once everything the enabled site references is installed:
+    # virt-customize runs these in command-line order, and `nginx -t` opens the
+    # files a config names (the https site's certificate and key). Runs for both
+    # http and https LAN builds.
+    VIRT_CUSTOMIZE_ARGS+=(
+        --run-command "nginx -t"
+        --run-command "systemctl enable nginx"
+    )
 fi
 
 # Remove the build-time mirror pins (see ICN_APPLIANCE_BUILD_DNS above) so the
