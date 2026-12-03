@@ -26,7 +26,9 @@ version: '3.8'
 #     docker compose up -d
 #
 # Use this host's LAN address, not localhost. The value is validated at use time
-# (absolute http/https origin, no userinfo, path, query, or fragment).
+# (absolute http/https origin, no userinfo, path, query, or fragment). The gateway ports
+# are published on the host's 127.0.0.1 only (see below), so a phone reaches that origin
+# only through an operator-run restricted proxy on the LAN address.
 #
 # Invite links are deliberately NOT configured here. `POST /v1/invites` returns an
 # `invite_url` of the form `{ICN_INVITE_BASE_URL}/join?code=...`, which is a human-facing
@@ -35,6 +37,20 @@ version: '3.8'
 # honest origin to name, and inventing one would advertise a route nothing here serves.
 # Setting GATEWAY_BASE_URL above cannot affect invite links: the two authorities are
 # separate variables (see crates/icn-gateway/src/api/invites.rs).
+
+# Dev standing bootstrap: NOT available on this devnet
+#
+# POST /v1/commons/dev/bootstrap-standing is mounted only when the gateway's bind is
+# loopback (plus ICN_ENABLE_ADMIN_ENDPOINTS=true and ICN_GOVERNANCE_BUILD_MODE=test or
+# rehearsal). Inside each container the gateway binds 0.0.0.0 (entrypoint.sh), because
+# Docker can only publish a non-loopback listener, so the route can never mount here and
+# the gate env is deliberately not set. Run the bootstrap-dependent demos against a
+# loopback-bound local node instead (demo/scripts/start-demo.sh).
+#
+# Host publishing: gateway (8080-8082), metrics (9100-9102), Prometheus (9090) and
+# Grafana (3000) are published on the host's 127.0.0.1 only. P2P (9000-9002) stays on
+# all interfaces. To reach the UI from another host, put a restricted proxy in front of
+# the loopback publish; do not widen these.
 
 services:
   node-a:
@@ -54,16 +70,15 @@ services:
       - ICN_METRICS_PORT=9100
       - ICN_BOOTSTRAP_PEERS=
       - ICN_KEYSTORE_PASSPHRASE=devnet-insecure
-      # Dev-gated demo endpoints (POST /v1/commons/dev/bootstrap-standing).
-      # Local devnet only — these gates must never be set in production.
-      - ICN_ENABLE_ADMIN_ENDPOINTS=true
-      - ICN_GOVERNANCE_BUILD_MODE=test
+      # No dev-bootstrap gate env (ICN_ENABLE_ADMIN_ENDPOINTS /
+      # ICN_GOVERNANCE_BUILD_MODE) on purpose: see "Dev standing bootstrap" in the
+      # header note. The gateway binds 0.0.0.0 in-container, so the route can never mount.
       - ICN_GENESIS_FILE=/devnet/genesis.json
       - RUST_LOG=info,icn_core=debug,icn_gossip=debug,icn_net=debug
     ports:
-      - "8080:8080"   # Gateway
+      - "127.0.0.1:8080:8080"   # Gateway (host loopback only)
       - "9000:9000"   # P2P
-      - "9100:9100"   # Prometheus metrics
+      - "127.0.0.1:9100:9100"   # Prometheus metrics (host loopback only)
     volumes:
       - node-a-data:/data/node-a
       - ./entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
@@ -95,16 +110,15 @@ services:
       - ICN_METRICS_PORT=9100
       - ICN_BOOTSTRAP_PEERS=icn://node-a:9000
       - ICN_KEYSTORE_PASSPHRASE=devnet-insecure
-      # Dev-gated demo endpoints (POST /v1/commons/dev/bootstrap-standing).
-      # Local devnet only — these gates must never be set in production.
-      - ICN_ENABLE_ADMIN_ENDPOINTS=true
-      - ICN_GOVERNANCE_BUILD_MODE=test
+      # No dev-bootstrap gate env (ICN_ENABLE_ADMIN_ENDPOINTS /
+      # ICN_GOVERNANCE_BUILD_MODE) on purpose: see "Dev standing bootstrap" in the
+      # header note. The gateway binds 0.0.0.0 in-container, so the route can never mount.
       - ICN_GENESIS_FILE=/devnet/genesis.json
       - RUST_LOG=info,icn_core=debug,icn_gossip=debug,icn_net=debug
     ports:
-      - "8081:8080"   # Gateway (external 8081 → internal 8080)
+      - "127.0.0.1:8081:8080"   # Gateway (external 8081 → internal 8080; host loopback only)
       - "9001:9000"   # P2P
-      - "9101:9100"   # Prometheus metrics
+      - "127.0.0.1:9101:9100"   # Prometheus metrics (host loopback only)
     volumes:
       - node-b-data:/data/node-b
       - ./entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
@@ -139,16 +153,15 @@ services:
       - ICN_METRICS_PORT=9100
       - ICN_BOOTSTRAP_PEERS=icn://node-a:9000,icn://node-b:9000
       - ICN_KEYSTORE_PASSPHRASE=devnet-insecure
-      # Dev-gated demo endpoints (POST /v1/commons/dev/bootstrap-standing).
-      # Local devnet only — these gates must never be set in production.
-      - ICN_ENABLE_ADMIN_ENDPOINTS=true
-      - ICN_GOVERNANCE_BUILD_MODE=test
+      # No dev-bootstrap gate env (ICN_ENABLE_ADMIN_ENDPOINTS /
+      # ICN_GOVERNANCE_BUILD_MODE) on purpose: see "Dev standing bootstrap" in the
+      # header note. The gateway binds 0.0.0.0 in-container, so the route can never mount.
       - ICN_GENESIS_FILE=/devnet/genesis.json
       - RUST_LOG=info,icn_core=debug,icn_gossip=debug,icn_net=debug
     ports:
-      - "8082:8080"   # Gateway (external 8082 → internal 8080)
+      - "127.0.0.1:8082:8080"   # Gateway (external 8082 → internal 8080; host loopback only)
       - "9002:9000"   # P2P
-      - "9102:9100"   # Prometheus metrics
+      - "127.0.0.1:9102:9100"   # Prometheus metrics (host loopback only)
     volumes:
       - node-c-data:/data/node-c
       - ./entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
@@ -177,7 +190,7 @@ services:
       - '--storage.tsdb.path=/prometheus'
       - '--web.enable-lifecycle'
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -201,7 +214,7 @@ services:
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
