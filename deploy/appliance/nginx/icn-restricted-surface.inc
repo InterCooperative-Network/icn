@@ -14,7 +14,9 @@
 # Only the member-shell surface WITHOUT dev authority reaches the gateway. No
 # /v1/dev/* (a browser-reachable session mint = remote-triggered bootstrap), no
 # /v1/commons/* (bootstrap-standing), no dashboard/pilot-ui/admin/metrics
-# surfaces, no WebSocket. Raw-URI tricks are refused before any matching.
+# surfaces, no WebSocket. The raw-URI guard below runs before any location is
+# selected; exactly what it refuses (path AND query, fail-closed) is listed in
+# icn-restricted-map.conf.
 if ($icn_bad_uri) { return 400; }
 
 proxy_http_version 1.1;
@@ -36,7 +38,7 @@ location ^~ /v1/metrics      { return 404; }
 location ^~ /v1/logs         { return 404; }
 location ^~ /v1/sdis/        { return 404; }
 
-location = /v1/health         { proxy_pass http://127.0.0.1:8080; }
+location = /v1/health         { limit_except GET { deny all; } proxy_pass http://127.0.0.1:8080; }   # GET (and HEAD) only
 location = /v1/auth/challenge { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
 location = /v1/auth/verify    { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
 # PUT allowances: exactly two member-shell
@@ -46,7 +48,8 @@ location = /v1/auth/verify    { limit_except POST { deny all; } proxy_pass http:
 # evaluation). The ^~ deny prefixes above (/v1/dev/, /v1/commons/, ...) still win
 # for their paths, and none overlaps /v1/gov/. Regexes match the decoded,
 # normalized $uri; the $icn_bad_uri guard (server level, before any location)
-# has already returned 400 for %2f/%5c/%2e/%00/%25, `//` and dot-segments. `\z`
+# has already returned 400 for %2f/%5c/%2e/%00/%25, `//`, and any whole `.`/`..`
+# path segment (including one directly before `?`). `\z`
 # (absolute end) rather than `$`, so a decoded trailing newline cannot satisfy
 # the anchor; such a URI falls through to the generic block (PUT -> 403).
 #
