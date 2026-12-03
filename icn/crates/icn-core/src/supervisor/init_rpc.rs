@@ -14,7 +14,7 @@ use icn_ccl::ContractRuntime;
 use icn_compute::ComputeHandle;
 use icn_coop::{CoopHandle, MemberStatus};
 use icn_gossip::GossipActor;
-use icn_identity::IdentityBundle;
+use icn_identity::{Did, IdentityBundle};
 use icn_kernel_api::authz::PolicyOracle;
 use icn_kernel_api::services::TrustService;
 use icn_net::NetworkHandle;
@@ -22,6 +22,70 @@ use icn_rpc::RpcServer;
 
 use super::actors::{DisputeManagerHandle, LedgerHandle};
 use icn_governance_actor::GovernanceHandle;
+
+/// One COOP member row, reduced to what the RPC suspension gate reads.
+#[derive(Debug, Clone)]
+struct SuspensionRow {
+    did: Did,
+    coop_id: String,
+    suspended: bool,
+}
+
+/// The RPC suspension checker, backed by the COOP actor's member rows.
+fn coop_suspension_checker(handle: CoopHandle) -> icn_rpc::server::SuspensionChecker {
+    Arc::new(move |did, domain_id| {
+        let handle = handle.clone();
+        Box::pin(async move {
+            let rows = handle.list_members(domain_id.clone()).await.map(|members| {
+                members
+                    .into_iter()
+                    .map(|member| SuspensionRow {
+                        suspended: member.status == MemberStatus::Suspended,
+                        did: member.did,
+                        coop_id: member.coop_id,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            standing_from_rows(rows, &did, &domain_id)
+        })
+    })
+}
+
+/// Suspension standing of `did` in `coop_id`, from a member-list read.
+///
+/// Rows are keyed by DID spelling and one principal has several spellings, so
+/// rows are compared by `Did` equality. The COOP list scan prefix
+/// `member:{coop}:` also matches a coop whose id extends `{coop}` with a
+/// colon, so rows are also filtered on `coop_id`. A failed read (actor gone,
+/// store error, any undecodable row) is `Unavailable`, never "not suspended".
+fn standing_from_rows<E: std::fmt::Display>(
+    rows: Result<Vec<SuspensionRow>, E>,
+    did: &Did,
+    coop_id: &str,
+) -> icn_rpc::server::SuspensionStanding {
+    use icn_rpc::server::SuspensionStanding;
+    match rows {
+        Ok(rows) => {
+            if rows
+                .iter()
+                .any(|row| row.coop_id == coop_id && row.did == *did && row.suspended)
+            {
+                SuspensionStanding::Suspended
+            } else {
+                SuspensionStanding::NotSuspended
+            }
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                %did,
+                coop_id,
+                "RPC suspension standing could not be established"
+            );
+            SuspensionStanding::Unavailable
+        }
+    }
+}
 
 /// Dependencies for RPC server initialization
 pub struct RpcDeps {
@@ -179,21 +243,7 @@ pub fn spawn_rpc_server(
     rpc_server.set_gossip_handle(deps.gossip_handle);
     rpc_server.set_governance_handle(deps.governance_handle);
 
-    let coop_handle_for_suspension = deps.coop_handle;
-    rpc_server.set_suspension_checker(Arc::new(move |did, domain_id| {
-        let handle = coop_handle_for_suspension.clone();
-        Box::pin(async move {
-            handle
-                .list_members(domain_id)
-                .await
-                .map(|members| {
-                    members
-                        .iter()
-                        .any(|member| member.did == did && member.status == MemberStatus::Suspended)
-                })
-                .unwrap_or(false)
-        })
-    }));
+    rpc_server.set_suspension_checker(coop_suspension_checker(deps.coop_handle));
 
     // Clone compute handle for gateway before giving to RPC
     let compute_handle_for_gateway = deps.compute_handle.clone();
@@ -334,4 +384,92 @@ pub fn spawn_gateway_server(config: GatewayConfig, deps: GatewayDeps) -> JoinHan
     tokio::task::spawn_blocking(move || {
         let _ = join_handle.join();
     })
+}
+
+#[cfg(test)]
+mod suspension_checker_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use icn_identity::KeyPair;
+    use icn_rpc::server::SuspensionStanding;
+    const COOP: &str = "rpc-gate-coop";
+
+    fn new_did() -> Did {
+        KeyPair::generate().unwrap().did().clone()
+    }
+
+    fn row(did: &Did, coop_id: &str, suspended: bool) -> SuspensionRow {
+        SuspensionRow {
+            did: did.clone(),
+            coop_id: coop_id.to_string(),
+            suspended,
+        }
+    }
+
+    /// The same principal in another spelling (base16 multibase).
+    fn base16_alias(did: &Did) -> Did {
+        let bytes = did.identifier_bytes().unwrap();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let alias: Did = format!("did:icn:f{hex}").parse().unwrap();
+        assert_ne!(alias.as_str(), did.as_str(), "CONTROL: different string");
+        assert_eq!(&alias, did, "CONTROL: same principal");
+        alias
+    }
+
+    fn decide(rows: Result<Vec<SuspensionRow>, &str>, did: &Did) -> SuspensionStanding {
+        standing_from_rows(rows, did, COOP)
+    }
+
+    #[test]
+    fn suspended_member_reads_suspended() {
+        let did = new_did();
+        let a = decide(Ok(vec![row(&did, COOP, true)]), &did);
+        assert_eq!(a, SuspensionStanding::Suspended);
+    }
+
+    #[test]
+    fn active_member_reads_not_suspended() {
+        let did = new_did();
+        let a = decide(Ok(vec![row(&did, COOP, false)]), &did);
+        assert_eq!(a, SuspensionStanding::NotSuspended);
+    }
+
+    /// A suspended member queried under another spelling of the same DID is
+    /// still suspended (Did equality, not string equality).
+    #[test]
+    fn suspended_member_reads_suspended_under_alias_spelling() {
+        let did = new_did();
+        let a = decide(Ok(vec![row(&did, COOP, true)]), &base16_alias(&did));
+        assert_eq!(a, SuspensionStanding::Suspended);
+    }
+
+    /// A failed member-list read (store error, or one undecodable row, which
+    /// fails the whole COOP list) is not "not suspended".
+    #[test]
+    fn failed_member_list_reads_unavailable() {
+        let a = decide(Err("member list could not be decoded"), &new_did());
+        assert_eq!(a, SuspensionStanding::Unavailable);
+    }
+
+    /// The COOP list for `{coop}` also returns rows of coop `{coop}:sub`
+    /// (shared key prefix `member:{coop}:`); a suspension there is not a
+    /// suspension in `{coop}`.
+    #[test]
+    fn suspension_in_colon_extended_coop_does_not_count() {
+        let did = new_did();
+        let a = decide(Ok(vec![row(&did, &format!("{COOP}:sub"), true)]), &did);
+        assert_eq!(a, SuspensionStanding::NotSuspended);
+    }
+
+    /// End to end through a real COOP handle whose actor is gone: the read
+    /// fails, and the checker must not answer "not suspended".
+    #[tokio::test]
+    async fn checker_reads_unavailable_when_coop_actor_is_gone() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let checker = coop_suspension_checker(CoopHandle::new(tx));
+        let a = checker(new_did(), COOP.to_string()).await;
+        assert_eq!(a, SuspensionStanding::Unavailable);
+    }
 }
