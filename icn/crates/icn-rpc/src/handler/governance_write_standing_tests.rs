@@ -716,3 +716,51 @@ async fn a_server_with_governance_but_no_suspension_checker_refuses_to_run() {
     let outcome = tokio::time::timeout(std::time::Duration::from_millis(300), served.run()).await;
     assert!(outcome.is_err(), "a complete wiring keeps serving");
 }
+
+// ------------------------------------------------- TrustThreshold resolution
+
+struct FixedMembers(Result<Vec<Did>, String>);
+
+impl icn_governance::MembershipResolver for FixedMembers {
+    fn resolve_members(
+        &self,
+        _domain: &icn_governance::GovernanceDomain,
+    ) -> anyhow::Result<Vec<Did>> {
+        self.0.clone().map_err(anyhow::Error::msg)
+    }
+}
+
+fn trust_threshold_server(
+    resolved: Result<Vec<Did>, String>,
+    facts: Vec<(Did, &'static str, SuspensionStanding)>,
+) -> (StandingGov, Arc<RpcServer>, Did, String) {
+    let alice = new_did();
+    let gov = StandingGov::default();
+    gov.add_domain(COOP, icn_governance::MembershipSource::TrustThreshold(0.3));
+    let proposal = gov.add_proposal(COOP, &alice);
+    let mut server = bare_server(&gov, Some(checker(facts, Arc::default())));
+    server.set_membership_resolver(Arc::new(FixedMembers(resolved)));
+    (gov, Arc::new(server), alice, proposal)
+}
+
+#[tokio::test]
+async fn trust_threshold_close_excludes_a_resolved_suspended_member() {
+    let bob = new_did();
+    let (gov, state, alice, proposal) = trust_threshold_server(
+        Ok(vec![new_did(), bob.clone()]),
+        vec![(bob.clone(), COOP, SuspensionStanding::Suspended)],
+    );
+    assert_eq!(code(&close(&state, &alice, &proposal).await), None);
+    assert_eq!(
+        gov.closes.lock().unwrap().clone(),
+        vec![Some(HashSet::from([bob]))]
+    );
+}
+
+#[tokio::test]
+async fn trust_threshold_close_refused_as_unavailable_when_members_cannot_be_resolved() {
+    let (gov, state, alice, proposal) =
+        trust_threshold_server(Err("trust graph unavailable".to_string()), vec![]);
+    let resp = close(&state, &alice, &proposal).await;
+    assert_eq!((code(&resp), gov.writes()), (Some(SERVICE_UNAVAILABLE), 0));
+}

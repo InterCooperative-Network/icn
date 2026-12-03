@@ -24,7 +24,6 @@ use icn_identity::Did;
 
 use super::configure::{
     DispatchEvidenceSpec, GovernanceContext, GovernanceContextBuildMode, GovernanceEffect,
-    SuspensionStanding,
 };
 use super::models::*;
 use super::validation as val;
@@ -64,6 +63,35 @@ fn err_standing_unavailable(did: &Did, domain_id: &str) -> ApiError {
         "suspension standing of {did} in domain {domain_id} could not be established; \
          the request was not carried out"
     ))
+}
+
+/// The HTTP refusal for a write refused by the shared suspension rule
+/// (`icn_governance::suspension`): 403 when `role` is suspended, 503 when a
+/// standing or a member set could not be established.
+fn standing_refusal_to_api(
+    refusal: icn_governance::StandingRefusal,
+    role: &str,
+    action: &str,
+) -> ApiError {
+    use icn_governance::suspension::MembersUnavailable;
+    use icn_governance::StandingRefusal as R;
+    match refusal {
+        R::Suspended { did, domain_id } => err_forbidden(format!(
+            "{role} {did} is suspended in domain {domain_id}; \
+             suspended members may not {action}"
+        )),
+        R::StandingUnavailable { did, domain_id } => err_standing_unavailable(&did, &domain_id),
+        R::MembersUnavailable { domain_id, cause } => {
+            let why = match cause {
+                MembersUnavailable::NoResolver => "no membership resolver is wired",
+                MembersUnavailable::ResolutionFailed(_) => "domain members could not be resolved",
+            };
+            ApiError::ServiceUnavailable(format!(
+                "suspension standing of the members of domain {domain_id} could not be \
+                 established ({why}); the request was not carried out"
+            ))
+        }
+    }
 }
 
 fn err_internal(msg: impl Into<String>) -> ApiError {
@@ -907,19 +935,9 @@ pub async fn create_proposal<E: GovernanceEventEmitter + Clone + 'static>(
     // governance actions until unfrozen.
     // Standing that cannot be established refuses (503) rather than admits.
     if let Some(ref checker) = ctx.suspension_checker {
-        match checker(proposer_did.clone(), req.domain_id.clone()).await {
-            SuspensionStanding::NotSuspended => {}
-            SuspensionStanding::Suspended => {
-                return Err(err_forbidden(format!(
-                    "proposer {} is suspended in domain {}; \
-                     suspended members may not submit proposals",
-                    proposer_did, req.domain_id
-                )));
-            }
-            SuspensionStanding::Unavailable => {
-                return Err(err_standing_unavailable(&proposer_did, &req.domain_id));
-            }
-        }
+        let answer = checker(proposer_did.clone(), req.domain_id.clone()).await;
+        icn_governance::suspension::actor_may_write(answer, &proposer_did, &req.domain_id)
+            .map_err(|r| standing_refusal_to_api(r, "proposer", "submit proposals"))?;
     }
 
     let payload = match &req.payload {
@@ -1259,22 +1277,9 @@ pub async fn open_proposal<E: GovernanceEventEmitter + Clone + 'static>(
     // controlling vote timing even on proposals they authored before suspension.
     // Standing that cannot be established refuses (503) rather than admits.
     if let Some(ref checker) = ctx.suspension_checker {
-        match checker(requester_did.clone(), proposal.domain_id.0.clone()).await {
-            SuspensionStanding::NotSuspended => {}
-            SuspensionStanding::Suspended => {
-                return Err(err_forbidden(format!(
-                    "requester {} is suspended in domain {}; \
-                     suspended members may not open proposals",
-                    requester_did, proposal.domain_id.0
-                )));
-            }
-            SuspensionStanding::Unavailable => {
-                return Err(err_standing_unavailable(
-                    &requester_did,
-                    &proposal.domain_id.0,
-                ));
-            }
-        }
+        let answer = checker(requester_did.clone(), proposal.domain_id.0.clone()).await;
+        icn_governance::suspension::actor_may_write(answer, &requester_did, &proposal.domain_id.0)
+            .map_err(|r| standing_refusal_to_api(r, "requester", "open proposals"))?;
     }
 
     let voting_period_seconds = if let Some(period) = req.voting_period_seconds {
@@ -1410,94 +1415,33 @@ pub async fn close_proposal<E: GovernanceEventEmitter + Clone + 'static>(
             None
         };
 
-    // Suspension-based delegation exclusion: if a suspension_checker is configured,
-    // identify suspended members across all domain members (not just voters) so their
-    // vote weight cannot flow via pre-existing delegations at close time. This closes
-    // the indirect-influence loophole: a suspended member cannot proxy their governance
-    // weight through a delegate they appointed before being frozen.
-    //
-    // Only StaticList membership domains can enumerate members here; TrustThreshold
-    // domains go through `membership_resolver` below.
-    //
-    // If any member's standing cannot be established, the close is refused
-    // (503): tallying without knowing who is suspended could let a suspended
-    // member's weight flow through a delegation.
-    let excluded_delegators: Option<std::collections::HashSet<Did>> = if let Some(ref checker) =
-        ctx.suspension_checker
-    {
-        match &domain.config.membership.source {
-            icn_governance::MembershipSource::StaticList(members) => {
-                let domain_id = proposal.domain_id.0.clone();
-                let mut excluded = std::collections::HashSet::new();
-                for member in members {
-                    match checker(member.clone(), domain_id.clone()).await {
-                        SuspensionStanding::NotSuspended => {}
-                        SuspensionStanding::Suspended => {
-                            excluded.insert(member.clone());
-                        }
-                        SuspensionStanding::Unavailable => {
-                            return Err(err_standing_unavailable(member, &domain_id));
-                        }
-                    }
-                }
-                if excluded.is_empty() {
-                    None
-                } else {
-                    Some(excluded)
-                }
-            }
-            icn_governance::MembershipSource::TrustThreshold(_) => {
-                // TrustThreshold domains cannot enumerate members from the
-                // MembershipSource directly. If a resolver is wired into the
-                // context, ask it for the current eligible set and check each
-                // member against the suspension gate. If the resolver fails,
-                // the member set (and so who is suspended) is unknown: the
-                // close is refused (503) rather than tallied without
-                // exclusions.
-                if let Some(ref resolver) = ctx.membership_resolver {
-                    match resolver.resolve_members(&domain) {
-                        Ok(members) => {
-                            let domain_id = proposal.domain_id.0.clone();
-                            let mut excluded = std::collections::HashSet::new();
-                            for member in &members {
-                                match checker(member.clone(), domain_id.clone()).await {
-                                    SuspensionStanding::NotSuspended => {}
-                                    SuspensionStanding::Suspended => {
-                                        excluded.insert(member.clone());
-                                    }
-                                    SuspensionStanding::Unavailable => {
-                                        return Err(err_standing_unavailable(member, &domain_id));
-                                    }
-                                }
-                            }
-                            if excluded.is_empty() {
-                                None
-                            } else {
-                                Some(excluded)
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                domain_id = %proposal.domain_id.0,
-                                "close refused: domain members could not be resolved for the suspension gate"
-                            );
-                            return Err(ApiError::ServiceUnavailable(format!(
-                                "suspension standing of the members of domain {} could not be \
-                                 established (domain members could not be resolved); \
-                                 the request was not carried out",
-                                proposal.domain_id.0
-                            )));
-                        }
-                    }
-                } else {
-                    None
-                }
-            }
-        }
-    } else {
-        None
-    };
+    // Suspension-based delegation exclusion (the shared rule in
+    // `icn_governance::suspension`, which the JSON-RPC close also applies):
+    // every member suspended in the domain is excluded from delegation
+    // expansion, so a suspended member cannot proxy their weight through a
+    // delegate appointed before the freeze. The closer's own standing is not
+    // the gate. The close is refused (503) when the exclusions cannot be
+    // known: a member's standing is unavailable, or a TrustThreshold domain's
+    // members cannot be resolved (resolver failure, or no resolver wired).
+    let excluded_delegators: Option<std::collections::HashSet<Did>> =
+        if let Some(ref checker) = ctx.suspension_checker {
+            icn_governance::suspension::close_delegation_exclusions(
+                &domain,
+                ctx.membership_resolver.as_deref(),
+                |did, domain_id| checker(did, domain_id),
+            )
+            .await
+            .map_err(|refusal| {
+                tracing::warn!(
+                    %refusal,
+                    domain_id = %proposal.domain_id.0,
+                    "close refused: suspension exclusions could not be established"
+                );
+                standing_refusal_to_api(refusal, "member", "close proposals")
+            })?
+        } else {
+            None
+        };
 
     ctx.manager
         .close_proposal_with_suspension(
@@ -1957,19 +1901,9 @@ pub async fn cast_vote<E: GovernanceEventEmitter + Clone + 'static>(
     // A suspended member may not influence governance decisions until unfrozen.
     // Standing that cannot be established refuses (503) rather than admits.
     if let Some(ref checker) = ctx.suspension_checker {
-        match checker(voter_did.clone(), proposal.domain_id.0.clone()).await {
-            SuspensionStanding::NotSuspended => {}
-            SuspensionStanding::Suspended => {
-                return Err(err_forbidden(format!(
-                    "voter {} is suspended in domain {}; \
-                     suspended members may not cast votes",
-                    voter_did, proposal.domain_id.0
-                )));
-            }
-            SuspensionStanding::Unavailable => {
-                return Err(err_standing_unavailable(&voter_did, &proposal.domain_id.0));
-            }
-        }
+        let answer = checker(voter_did.clone(), proposal.domain_id.0.clone()).await;
+        icn_governance::suspension::actor_may_write(answer, &voter_did, &proposal.domain_id.0)
+            .map_err(|r| standing_refusal_to_api(r, "voter", "cast votes"))?;
     }
 
     ctx.manager
@@ -2674,37 +2608,23 @@ pub async fn create_delegation<E: GovernanceEventEmitter + Clone + 'static>(
                         .contains_static(&delegator_did)
                     {
                         let domain_id = domain.id.0.clone();
-                        match checker(delegator_did.clone(), domain_id.clone()).await {
-                            SuspensionStanding::NotSuspended => {}
-                            SuspensionStanding::Suspended => {
-                                return Err(err_forbidden(format!(
-                                    "delegator {} is suspended in domain {}; \
-                                     suspended members may not create blanket delegations",
-                                    delegator_did, domain_id
-                                )));
-                            }
-                            SuspensionStanding::Unavailable => {
-                                return Err(err_standing_unavailable(&delegator_did, &domain_id));
-                            }
-                        }
+                        let answer = checker(delegator_did.clone(), domain_id.clone()).await;
+                        icn_governance::suspension::actor_may_write(
+                            answer,
+                            &delegator_did,
+                            &domain_id,
+                        )
+                        .map_err(|r| {
+                            standing_refusal_to_api(r, "delegator", "create blanket delegations")
+                        })?;
                     }
                 }
             }
             DelegationScope::Domain(d) => {
                 let domain_id = d.0.clone();
-                match checker(delegator_did.clone(), domain_id.clone()).await {
-                    SuspensionStanding::NotSuspended => {}
-                    SuspensionStanding::Suspended => {
-                        return Err(err_forbidden(format!(
-                            "delegator {} is suspended in domain {}; \
-                             suspended members may not create delegations",
-                            delegator_did, domain_id
-                        )));
-                    }
-                    SuspensionStanding::Unavailable => {
-                        return Err(err_standing_unavailable(&delegator_did, &domain_id));
-                    }
-                }
+                let answer = checker(delegator_did.clone(), domain_id.clone()).await;
+                icn_governance::suspension::actor_may_write(answer, &delegator_did, &domain_id)
+                    .map_err(|r| standing_refusal_to_api(r, "delegator", "create delegations"))?;
             }
             DelegationScope::Proposal(p) => {
                 // A lookup error leaves the proposal's domain, and so the
@@ -2725,19 +2645,11 @@ pub async fn create_delegation<E: GovernanceEventEmitter + Clone + 'static>(
                     ))
                 })?;
                 if let Some(domain_id) = proposal.map(|prop| prop.domain_id.0.clone()) {
-                    match checker(delegator_did.clone(), domain_id.clone()).await {
-                        SuspensionStanding::NotSuspended => {}
-                        SuspensionStanding::Suspended => {
-                            return Err(err_forbidden(format!(
-                                "delegator {} is suspended in domain {}; \
-                                 suspended members may not create delegations",
-                                delegator_did, domain_id
-                            )));
-                        }
-                        SuspensionStanding::Unavailable => {
-                            return Err(err_standing_unavailable(&delegator_did, &domain_id));
-                        }
-                    }
+                    let answer = checker(delegator_did.clone(), domain_id.clone()).await;
+                    icn_governance::suspension::actor_may_write(answer, &delegator_did, &domain_id)
+                        .map_err(|r| {
+                            standing_refusal_to_api(r, "delegator", "create delegations")
+                        })?;
                 }
             }
         }
@@ -6615,7 +6527,7 @@ mod tests {
     use crate::events::NoopEventEmitter;
     use crate::http::configure::{
         GovernanceContext, GovernanceContextBuildMode, GovernanceEffect, ProposalAcceptedHook,
-        SuspensionChecker,
+        SuspensionChecker, SuspensionStanding,
     };
     use crate::manager::{GovernanceManager, InMemoryMilestoneEventLog};
 

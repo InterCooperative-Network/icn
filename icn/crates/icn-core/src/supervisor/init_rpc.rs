@@ -244,6 +244,10 @@ pub fn spawn_rpc_server(
     rpc_server.set_governance_handle(deps.governance_handle);
 
     rpc_server.set_suspension_checker(coop_suspension_checker(deps.coop_handle));
+    // Startup refusal rather than a silently unchecked governance surface.
+    rpc_server
+        .check_governance_wiring()
+        .context("RPC governance wiring is incomplete")?;
 
     // Clone compute handle for gateway before giving to RPC
     let compute_handle_for_gateway = deps.compute_handle.clone();

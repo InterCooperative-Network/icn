@@ -370,23 +370,15 @@ pub type MemberStandingChecker = Arc<
         + Sync,
 >;
 
-/// The answer of a [`SuspensionChecker`]: whether `did`'s suspension standing
-/// in a cooperative could be established, and if so, what it is.
+/// The answer of a [`SuspensionChecker`]. The type, and the rule every
+/// governance write applies to it, are shared with the JSON-RPC surface in
+/// [`icn_governance::suspension`], so the two surfaces cannot drift apart.
 ///
 /// `Unavailable` is distinct from `NotSuspended`: it means the authoritative
 /// standing could not be read (store error, undecodable record, actor gone).
 /// Every authority-dependent governance mutation treats it as a refusal
 /// (HTTP 503), never as permission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuspensionStanding {
-    /// Standing was established and the member is not suspended.
-    NotSuspended,
-    /// Standing was established and the member is suspended
-    /// (`MemberStatus::Suspended`, set by an accepted `FreezeMember`).
-    Suspended,
-    /// Standing could not be established.
-    Unavailable,
-}
+pub use icn_governance::SuspensionStanding;
 
 /// Async check: what is `did`'s suspension standing in cooperative `domain_id`?
 ///
@@ -453,8 +445,8 @@ pub struct GovernanceContext<E> {
     /// calls `resolve_members()` to obtain the current eligible set and checks each
     /// against `suspension_checker` to build `excluded_delegators`.
     ///
-    /// If `None`, `TrustThreshold` domains fall through with `excluded_delegators: None`
-    /// (fail-open — delegations from suspended members may still flow).
+    /// If `None` while a `suspension_checker` is wired, a `TrustThreshold` close
+    /// is refused (503): its members, and so who is suspended, are unknown.
     pub membership_resolver: Option<Arc<dyn MembershipResolver>>,
     /// Optional SDIS service for direct steward dispatch in test environments.
     ///
