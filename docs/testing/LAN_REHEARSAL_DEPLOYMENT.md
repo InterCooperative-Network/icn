@@ -23,18 +23,22 @@ flowchart LR
     subgraph VM["Dedicated appliance VM (Debian 13, onboot)"]
         N["nginx — the single origin"]
         N -->|"static"| S["/usr/share/icn/static/web<br/>rehearsal-landing + member-shell + fixtures"]
-        N -->|"/v1/*"| G["icnd gateway 127.0.0.1-visible bind :8080<br/>JWT auth, rehearsal build mode"]
-        N -->|"/v1/dev/demo/*"| D["icn-demo-session :8091<br/>LOOPBACK ONLY — fixed commands"]
-        D --> SEED["icn-demo-seed / icn-demo-status<br/>trusted-local mint, per-role scopes"]
+        N -->|"restricted /v1 surface only<br/>health, auth challenge/verify, GET+POST /v1/gov/*"| G["icnd gateway 127.0.0.1:8080<br/>JWT auth, rehearsal build mode"]
+        OP["operator shell on the VM<br/>sudo icn-demo-session-link"] --> SEED["icn-demo-seed<br/>trusted-local mint, per-role scopes"]
+        SEED -->|"loopback"| G
         G --> ST[("sled state<br/>/var/lib/icn<br/>durable receipts")]
     end
 ```
 
 - Every browser fetch is **same-origin**; the session credential is held in
   page memory only (never URL, cookie, or storage).
-- The session endpoint keeps its loopback bind; nginx is the only LAN path to
-  it, and its server-side origin allowlist carries exactly the one deployed
-  origin.
+- nginx forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}` and
+  `GET|POST /v1/gov/*` (the surface shared with the demo profile,
+  `deploy/appliance/nginx/icn-restricted-surface.inc`); every other `/v1` path
+  is 404, including `/v1/dev/*` and `/v1/commons/*`. There is no session
+  endpoint: a DEV/DEMO session is minted only by an operator running
+  `sudo icn-demo-session-link [--role organizer] [--fresh]` on the VM, which
+  prints the shell link and, separately, the credential to paste.
 - DNS: an A record for the origin host in the operator's **internal** zone.
   TLS: a leaf from the operator's **internal CA** (workstations must already
   trust its root). No public DNS, no tunnel, no port-forward.
@@ -92,8 +96,7 @@ Then add the internal DNS A record for the origin host → the VM's static IP.
 | Unit | Role | Restart |
 |---|---|---|
 | `icnd` | gateway + governance (rehearsal build mode) | on-failure; enabled |
-| `icn-member-shell` | loopback-era static server (kept for smoke parity) | always; enabled |
-| `icn-demo-session` | loopback session/status endpoint | on-failure; enabled |
+| `icn-member-shell` | loopback-bound static server (not on any browser path) | always; enabled |
 | `nginx` | the single LAN origin | Debian default; enabled |
 | `icn-appliance-firstboot` | oneshot secret/identity init | first boot only |
 | `qemu-guest-agent` | hypervisor integration | enabled |
@@ -108,7 +111,9 @@ process (see `REHEARSAL_RESET_AND_RECOVERY.md`).
 Use `deploy/appliance/scripts/icn-rehearsal-ctl.sh` from the operator machine
 (`REHEARSAL_SSH=icnops@<vm>`): `status`, `start|stop|restart`, `logs [unit]`,
 `verify`, `reset` (destructive, confirmed), `update` (prints the procedure).
-Logs: `journalctl -u icnd|icn-member-shell|icn-demo-session|nginx` on the VM.
+Logs: `journalctl -u icnd|icn-member-shell|nginx` on the VM. Sessions:
+`sudo icn-demo-session-link [--role organizer]` on the VM. Workspace counts:
+`sudo icn-demo-status` on the VM.
 
 ## Update / rollback
 
@@ -121,8 +126,8 @@ deliberately not offered.
 
 ## Reset / teardown / backup
 
-- Per-run reset: the landing page's **Start a new rehearsal** (workspace
-  generation reset; receipts remain).
+- Per-run reset: `sudo icn-demo-session-link --role organizer --fresh` on the
+  VM (workspace generation reset; receipts remain).
 - Full reset: `sudo icn-demo-reset` on the VM (wipes `/var/lib/icn`,
   regenerates secrets).
 - Teardown: `qm stop <vmid> && qm destroy <vmid>`, then remove the DNS record.
@@ -135,12 +140,14 @@ deliberately not offered.
 - The bearer session credential transits the LAN inside TLS when the origin is
   `https`; with a plain-`http` origin it is unencrypted on the LAN — the build
   warns, and `https` with an internal CA is the intended posture.
-- The gateway (8080), the member-shell static server (8090), and the session
-  endpoint (8091) are all **loopback-bound** in the LAN profile; nginx is the
-  only LAN-reachable HTTP surface. (This narrows the demo profile, which binds
-  the gateway/shell to `0.0.0.0`.)
+- The gateway (8080) and the member-shell static server (8090) are
+  **loopback-bound** (as in the demo profile); the LAN nginx site replaces the
+  demo proxy site, so nginx is the only LAN-reachable HTTP surface.
+- **Open:** only `GET|POST` reach `/v1/gov/*`, so the member's action-item
+  completion and the organizer's pending-publish edit (both `PUT`) are refused
+  (403) — the browser loop does not currently complete end-to-end, pending a
+  maintainer decision on the fixed allowlist.
 - nginx serves no CSP header yet (the static pages set none) — candidate
   follow-up, not a regression versus the witnessed loopback posture.
-- The status endpoint (`GET /v1/dev/demo/status`) is unauthenticated by design
-  and therefore returns **counts only** — never titles, DIDs, hashes, or
-  credentials.
+- There is no browser status endpoint; the landing page reads `/v1/health`
+  only, and workspace counts are an operator view (`sudo icn-demo-status`).

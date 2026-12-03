@@ -133,34 +133,54 @@ wait for icnd
    |
 wait for gateway health
    |
-wait for member shell
+wait for the VM's browser proxy
    |
-open local tunnels
+open one local tunnel (localhost:18080)
 ```
 
-When ready, it prints the browser URL.
+When ready, it prints the browser URL and the session command.
 
 ## Browser URL
 
 Default:
 
 ```text
-http://localhost:18090/member-shell/?mode=live&demo=launcher&gw=18080&session=18091
+http://localhost:18080/member-shell/?mode=live&demo=launcher
 ```
+
+The page and the API share this one address: a proxy inside the VM serves the
+page and forwards only health, key-based sign-in, and `GET`/`POST` on the
+governance API. Everything else is refused.
+
+## Get A Session
+
+Sessions are started by a local operator action inside the VM; no browser
+request can start one. In a second terminal, run the session command the
+launcher printed (an `ssh ... sudo icn-demo-session-link` line). It prints the
+link and, separately, a short-lived session credential. Paste the credential
+into the page's credential field and connect. The credential never goes in the
+link. For the organizer rehearsal add `--role organizer` (a new run:
+`--role organizer --fresh`).
 
 Expected browser path:
 
 ```text
 member shell loads
    |
-click Start local demo
+paste session credential
    |
 review action card
    |
-complete action
+complete action   <- refused today (HTTP 403), see below
    |
 receipt appears
 ```
+
+**Known open limitation.** Completing an action (and the organizer's edit of
+a pending item) uses `PUT`, which the VM's browser proxy does not forward
+(only `GET`/`POST` on the governance API). The browser flow therefore stops at
+the open action card today, pending a maintainer decision on the fixed
+allowlist.
 
 ## Health Check
 
@@ -192,24 +212,20 @@ is not modified.
 Default ports:
 
 - `22222` VM SSH
-- `18080` gateway
-- `18090` member shell
-- `18091` session service
+- `18080` browser page + API (the VM's proxy)
 
-Alternative ports (SSH, gateway, session only):
+Alternative SSH port:
 
 ```bash
 ICN_DEMO_SSH_PORT=32222 \
-ICN_DEMO_GW_PORT=28080 \
-ICN_DEMO_SESSION_PORT=28091 \
 ./setup-and-run.sh
 ```
 
-The member-shell port is **fixed at 18090** and cannot be changed: the demo image
-only allowlists the `localhost:18090` browser origin, so the shell must load from
-there or the session/gateway calls fail their origin checks. If `18090` is in use,
-free it (see Troubleshooting) rather than remapping it. The launcher prints the
-exact URL to open; it always uses `localhost:18090`.
+Port `18080` is **fixed** and cannot be changed: the demo image only allowlists
+the `localhost:18080` and `127.0.0.1:18080` browser origins, so the page must
+load from there or its API calls fail their origin checks. If `18080` is in
+use, free it rather than remapping it. The launcher prints the exact URL to
+open; it always uses `localhost:18080`.
 
 ## Troubleshooting
 

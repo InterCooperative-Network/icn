@@ -4,18 +4,26 @@ One VM. One browser. The core ICN loop, honestly labeled:
 
 **standing → action card → discharge → receipt → evidence/audit**
 
-> **Rehearsal Node loop (#2386):** the one-command launcher now opens the
+> **Rehearsal Node loop (#2386):** the one-command tunnel opens the
 > **organizer** surface (`?surface=organizer`). The assembled loop is *organizer
 > reviews → confirms one fictional item → the assigned member (a fresh
 > least-privilege session) completes it → steward verifies*
-> (`sudo icn-demo-verify --rehearsal`). See
-> [docs/demo/rehearsal-node-appliance-loop.md](../../docs/demo/rehearsal-node-appliance-loop.md).
-> The legacy member action-item loop below still works as the manual fallback.
+> (`sudo icn-demo-verify --rehearsal`). Every session is minted by an operator
+> inside the VM (`sudo icn-demo-session-link`); no browser request can mint one.
+> See [docs/demo/rehearsal-node-appliance-loop.md](../../docs/demo/rehearsal-node-appliance-loop.md).
+>
+> **Known open limitation:** the in-VM proxy forwards only `GET|POST` on
+> `/v1/gov/*`. The member's completion (`PUT .../action-items/{id}/status`) and
+> the organizer's pending-publish edit (`PUT`) are refused through it (403), so
+> the browser loop does **not** currently complete end-to-end. The scripted
+> smoke asserts that 403 and performs the completion inside the VM over
+> loopback. Pending a maintainer decision on the fixed allowlist.
 
 ## What this demonstrates
 
 - A real ICN node (`icnd`) booting on a disposable VM and serving its
-  JWT-authenticated HTTP gateway.
+  JWT-authenticated HTTP gateway on the VM's loopback, reached from the host
+  only through an in-VM restricted proxy (guest port 8088).
 - Member standing, pending action cards, action discharge, and a
   cryptographic completion receipt — rendered in the member-shell
   reference client, served by the same VM.
@@ -85,13 +93,15 @@ That boots the VM on a disposable overlay, seeds the demo, drives the whole
 loop headlessly, and prints PASS/FAIL. It is the same path your browser
 will take. The demo smoke also blocks guest-initiated outbound networking by
 default (QEMU user-net `restrict=on`; the loopback port forwards are
-unaffected) and proves it with an in-guest canary probe — set
+unaffected) and proves it with an in-guest canary probe. It also proves the
+restricted proxy surface (404/400/403 for everything outside it) — set
 `ICN_APPLIANCE_ALLOW_OUTBOUND=1` to permit outbound. This applies to the QEMU
 smoke only; an already-running Proxmox/cloud node's network isolation is
 operator-provided (see the runbook's "Network posture" section).
 
-**Manual (for the browser demo):** boot QEMU yourself with the demo ports
-forwarded. `restrict=on` matches the scripted smoke's default posture —
+**Manual (for the browser demo):** boot QEMU yourself with SSH and the
+restricted proxy forwarded (host `127.0.0.1:18080` → guest `:8088`; the
+gateway itself binds the VM's loopback and is never forwarded). `restrict=on` matches the scripted smoke's default posture —
 guest-initiated outbound is blocked while the loopback port forwards keep
 working. Drop `,restrict=on` only if you deliberately want guest outbound;
 note the manual path never runs the smoke's isolation canary either way, so
@@ -102,18 +112,23 @@ qemu-img create -f qcow2 -b "$IMAGE" -F qcow2 overlay.qcow2
 qemu-system-x86_64 -machine accel=kvm:tcg -m 2048 -smp 2 -display none \
   -drive if=virtio,format=qcow2,file=overlay.qcow2 \
   -drive if=virtio,format=raw,file=seed.iso,readonly=on \
-  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp:127.0.0.1:18090-:8090,restrict=on \
+  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:18080-:8088,restrict=on \
   -device virtio-net-pci,netdev=net0 -nographic
 ```
 
-Then seed it:
+Then mint a session (this seeds the node):
 
 ```bash
-ssh -p 2222 debian@127.0.0.1 sudo icn-demo-seed
+ssh -p 2222 debian@127.0.0.1 sudo icn-demo-session-link            # member
+ssh -p 2222 debian@127.0.0.1 sudo icn-demo-session-link --role organizer
 ```
 
-The seed prints the member-shell URLs, the open action item, and a dev
-session JWT (local VM only).
+It prints the member-shell link
+(`http://localhost:18080/member-shell/?mode=live&demo=launcher`, plus
+`&surface=organizer` for the organizer) and, separately, a short-lived,
+role-scoped session credential to paste into the page's credential field. The
+credential is never put in the link. `--fresh` (organizer only) starts a new
+rehearsal generation; `--json` gives machine-readable output.
 
 ## Rehearsal Node v0.1 wrapper
 
@@ -124,11 +139,10 @@ delegates to the commands documented here — same env vars, same safety
 boundaries, same non-claims. Runbook:
 [docs/demo/ICN_REHEARSAL_NODE_V0.1_RUNBOOK.md](../../docs/demo/ICN_REHEARSAL_NODE_V0.1_RUNBOOK.md).
 
-## One-command launcher (recommended for a live human demo)
+## One-command tunnel (recommended for a live human demo)
 
 If a node instance is already running (e.g. a Proxmox VM at `192.0.2.50` — use your node's real IP),
-open the whole demo with one command from your workstation — no JWT
-copy/paste, no gateway typing:
+open the demo with one command from your workstation — no gateway typing:
 
 ```bash
 # direct (this machine can SSH the node and has the demo key):
@@ -143,43 +157,49 @@ ICN_DEMO_VM_IP=192.0.2.50 ICN_DEMO_JUMP=user@dev-host \
   bash deploy/appliance/scripts/open-proxmox-demo.sh
 ```
 
-It opens the SSH tunnels (gateway→18080, shell→18090, demo-session→18091),
-then opens your browser to the **organizer** surface
-(`…/member-shell/?mode=live&surface=organizer&demo=launcher`). In the page, the
-gateway is pre-filled and a **Start organizer rehearsal** button appears — select
-it once to review and confirm one fictional item, then "Continue as the assigned
-member" (a fresh least-privilege session) to complete it. Nothing is copied or
-pasted; each credential lives only in the page's memory. Press Ctrl-C in the
+It opens ONE SSH tunnel (`127.0.0.1:18080` → the VM's restricted proxy
+`127.0.0.1:8088`), then opens your browser to the **organizer** surface
+(`…/member-shell/?mode=live&surface=organizer&demo=launcher`) and prints the
+operator commands. The page pre-fills the gateway with its own origin and asks
+for a credential: on the node (console or SSH) run
+`sudo icn-demo-session-link --role organizer` and paste the credential it
+prints. Review and confirm one fictional item, then run
+`sudo icn-demo-session-link` for a fresh least-privilege member session and
+"Continue as the assigned member". Each credential lives only in the page's
+memory. Host port 18080 is fixed (the gateway CORS allowlist pins
+`http://localhost:18080` and `http://127.0.0.1:18080`). Press Ctrl-C in the
 terminal to close the tunnel when you're done.
 
-This needs a demo-profile image (the `icn-demo-session` endpoint ships with
-`ICN_APPLIANCE_DEMO_PROFILE=1`). Everything below is the manual fallback.
+This needs a demo-profile image (`ICN_APPLIANCE_DEMO_PROFILE=1`, which installs
+the in-VM proxy and `icn-demo-session-link`). Everything below is the manual
+fallback.
 
 ## First URL to open (manual fallback)
 
-> http://localhost:18090/member-shell/
+> http://localhost:18080/  (landing page → `/rehearsal-landing/`)
 
-(Use `?mode=demo` for the self-labeled fixture mode that needs no JWT. The
-manual `?mode=live` paste flow below is the advanced/debug path.)
+The landing page lists the three operator commands and shows `/v1/health`
+status. The shell is at `http://localhost:18080/member-shell/` (use
+`?mode=demo` for the self-labeled fixture mode that needs no credential).
+Workspace counts: `sudo icn-demo-status` in the VM.
 
 ## The demo script (5 steps)
 
-> These five steps are the **manual fallback**. With the one-command launcher
-> above, standing and the action card load on a single **Start local demo**
-> click — no gateway typing and no JWT paste — so step 1's manual connect is
-> unnecessary. Drive the shell by hand with the steps below only when the
-> launcher is not usable.
+> These five steps are the member action-item loop. Step 3 does **not**
+> currently complete in the browser — see the known open limitation at the top.
 
-1. **Inspect standing** — open the shell in live mode, set the **Gateway
-   address** field to `http://localhost:18080` (the forwarded gateway —
-   the shell's default of `:8080` points at an unforwarded host port in
-   this setup), and paste the JWT from `icn-demo-seed`. The standing pane
-   shows the operator's domain membership in the fictional NYCN
-   institution.
+1. **Inspect standing** — open the link printed by
+   `sudo icn-demo-session-link` (the gateway field is pre-filled with the page
+   origin, `http://localhost:18080`) and paste the session credential it
+   printed. The standing pane shows the operator's domain membership in the
+   fictional NYCN institution.
 2. **Inspect the action card** — one open card: "Confirm Summit 2026 venue
    booking" (`action_item / complete`, fictional).
-3. **Discharge the action** — complete it in the shell (live-mode
-   mutation: `PUT .../status {"status":"completed"}` under the hood).
+3. **Discharge the action** — the shell's completion is
+   `PUT .../status {"status":"completed"}`, which the restricted proxy refuses
+   (403: only `GET|POST` on `/v1/gov/*`). **Known open limitation** pending a
+   maintainer decision on the allowlist; the scripted smoke performs this call
+   inside the VM over loopback instead. Steps 4–5 assume it was done.
 4. **View the receipt** — the shell fetches the completion receipt: item,
    domain, actor DID, transition, timestamp, and the 32-byte BLAKE3
    `record_hash` that binds them.
@@ -200,39 +220,41 @@ manual `?mode=live` paste flow below is the advanced/debug path.)
   whole-disk reset, nothing persists.
 - In-place: `ssh -p 2222 debian@127.0.0.1 sudo icn-demo-reset` destroys
   node state and re-runs firstboot.
-- Reseed — **launcher (recommended live path):** reload the launcher (rerun the
-  one-command launcher, or refresh the launcher URL) and click **Start local
-  demo** — the Start button only shows on a fresh page load, so a reset alone
-  won't restore it on an already-open tab. It seeds one fresh card with no JWT
-  to paste. **Manual / debug fallback:** `sudo icn-demo-seed` reseeds directly
-  but prints a local DEV credential — keep that credential out of docs,
-  screenshots, terminal transcripts, and PRs.
+- Reseed: rerun `sudo icn-demo-session-link` (add `--role organizer --fresh`
+  for a new rehearsal generation), open the printed link and paste the new
+  credential. `sudo icn-demo-seed` also reseeds directly. Both print a local
+  DEV credential — keep it out of docs, screenshots, terminal transcripts, and
+  PRs.
 
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Shell says "Technical detail: Failed to fetch" in live mode | CORS or wrong gateway port. The demo drop-in allows origins `localhost:8090/18090` and `127.0.0.1:8090/18090`. Open the shell via one of those exactly; the gateway must be the hostfwd'd 18080 (or in-VM 8080). |
-| Port already in use on the host | Another process holds 2222/18080/18090. Change the hostfwd host-side numbers. Changing the **shell** port is a manual-QEMU-only path: the gateway/session CORS allow-lists must then contain that exact origin (edit `/etc/systemd/system/icnd.service.d/20-demo-profile.conf` in the VM, `systemctl daemon-reload && systemctl restart icnd`). The one-command launcher does **not** support a shell-port override — it pins 18090, so free that port instead. |
+| Shell says "Technical detail: Failed to fetch" in live mode | CORS or wrong gateway address. The demo drop-in allows only `http://localhost:18080` and `http://127.0.0.1:18080`. Open the shell via one of those exactly; the gateway field must be the page's own origin (the proxy). |
+| Port already in use on the host | Another process holds 2222 or 18080. 2222 can move freely. 18080 is pinned by the gateway CORS allowlist: free it. Moving it is a manual-QEMU-only path (`ICN_APPLIANCE_PROXY_FWD_PORT` for the smoke, `--port N` for `icn-demo-session-link`) and needs that exact origin added to `ICN_CORS_ORIGINS` in `/etc/systemd/system/icnd.service.d/20-demo-profile.conf` in the VM, then `systemctl daemon-reload && systemctl restart icnd`. The one-command tunnel does not support an override. |
 | `icn-demo-seed` fails: "$ENV_FILE missing" | Firstboot has not completed. `journalctl -u icn-appliance-firstboot`. The icnd unit is gated on firstboot success by design. |
 | Passphrase/identity errors from icnctl | The VM's keystore passphrase lives in `/etc/icn/icnd.env` (mode 600, owned `icn:icn`). The demo scripts read it themselves — run them with `sudo`, don't export your own. |
 | QEMU: KVM permission denied | Your user lacks /dev/kvm access; the launch line falls back to TCG (slow but works). `usermod -aG kvm $USER` for speed. |
-| Stale state after re-running the demo | Each `icn-demo-seed` adds a new open card. Old JWTs die with `icn-demo-reset` (new per-instance secret). When in doubt: overlay reset. |
+| Stale state after re-running the demo | Each seed (`icn-demo-session-link` or `icn-demo-seed`) adds a new open card. Old session credentials die with `icn-demo-reset` (new per-instance secret). When in doubt: overlay reset. |
 | 13/13 rehearsal slow | It builds nothing (uses installed binaries) but runs a full governed lifecycle; a few minutes at 2 GB RAM is normal. |
-| "Start local demo" returns **403** | Read the JSON error — two distinct causes. `origin not allowed` = the page is not on an allowed shell origin (`http://localhost:18090` or `http://127.0.0.1:18090` — exactly those two loopback spellings on the fixed shell port; don't change it). `demo session disabled (not a DEV/DEMO posture)` = dev gates off; confirm a demo-profile image and check `journalctl -u icn-demo-session`. |
-| Session worked but gateway calls then fail | The session endpoint (18091) and the gateway (18080) are separate. Confirm `gateway→18080` is tunnelled and the page's gateway field reads `http://localhost:18080`; a non-18090 page origin also fails the gateway's own CORS. |
+| `icn-demo-session-link` refuses | It needs `sudo`, a demo-profile image, and icnd running with the DEV/DEMO posture (`ICN_ENABLE_ADMIN_ENDPOINTS=true` + `ICN_GOVERNANCE_BUILD_MODE=rehearsal`); it also fails if the standing bootstrap is degraded. Read its error, then `journalctl -u icnd`. |
+| Completing the action card fails with **403** | Expected: the restricted proxy allows only `GET|POST` on `/v1/gov/*` and completion is a `PUT`. Known open limitation (see top). Same for the organizer's pending-publish edit. |
+| `/v1/dev/...`, `/v1/commons/...`, `/v1/ws`, `/v1/metrics` return **404** | By design: the proxy forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}`, and `GET|POST /v1/gov/*`. Encoded or dot-segment URIs return 400. |
 | `icnd` won't start / sled lock held | A previous `icnd` did not exit cleanly and still holds the sled DB lock. In the VM: `systemctl restart icnd` (clears the stale process + lock). If it persists: `sudo icn-demo-reset` (destructive) or overlay reset. |
-| Live node unreachable — abandon the live demo | Fall back without a node: open `…/member-shell/?mode=demo` (self-labeled fixtures, no JWT, no node), or show recorded screenshots. Say plainly it is the fixture/recorded fallback, not a live run. |
+| Live node unreachable — abandon the live demo | Fall back without a node: open `…/member-shell/?mode=demo` (self-labeled fixtures, no credential, no node), or show recorded screenshots. Say plainly it is the fixture/recorded fallback, not a live run. |
 
 ## Honesty labels
 
 | Tier | Surfaces |
 |---|---|
-| **live-local** | node boot, `/v1/health`, standing, action cards, discharge, completion receipt, receipt binding check, 13/13 chain rehearsal — on this VM's own node |
+| **live-local** | node boot, `/v1/health`, standing, action cards, discharge (in-VM loopback only; refused through the proxy — see top), completion receipt, receipt binding check, 13/13 chain rehearsal — on this VM's own node |
 | **fixture-backed** | member-shell `?mode=demo` panes (self-labeled), NYCN institution package contents |
 | **design-only / absent** | production posture, signed/immutable image, federation, multi-org, pilots, attendance-receipt retrieval endpoint (known gap, `docs/dev/openapi-member-surface-gaps.md`) |
 
 ## See also
+
+The three July 2026 docs below are historical records of the earlier
+launcher/session-endpoint flow; use this page for the current procedure.
 
 - [`docs/demo/JULY_DEMO_HANDS_ON.md`](../../docs/demo/JULY_DEMO_HANDS_ON.md) — full click-by-click guide, presenter "what to say" script, and the complete failure-mode table.
 - [`docs/demo/JULY_DEMO_OPERATOR_CHECKLIST.md`](../../docs/demo/JULY_DEMO_OPERATOR_CHECKLIST.md) — the one-page checklist to keep open during a live run.

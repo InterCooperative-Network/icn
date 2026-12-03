@@ -31,7 +31,10 @@ current browser-facing member shell working today.
 7. Open the browser URL
       |
       v
-8. Click through to receipt
+8. Run the printed session command, paste the credential
+      |
+      v
+9. Standing and action card (completion: known limitation)
 ```
 
 ## What You Will See
@@ -41,9 +44,9 @@ current browser-facing member shell working today.
 | Your machine         |        | Local browser            |
 |                      |        |                          |
 |  QEMU starts VM      | -----> |  Member Shell opens      |
-|  icnd starts in VM   |        |  Start local demo button |
-|  Gateway becomes OK  |        |  Action card             |
-|  Shell is served     |        |  Receipt                 |
+|  icnd starts in VM   |        |  Paste session credential|
+|  Gateway becomes OK  |        |  Standing                |
+|  Shell is served     |        |  Action card             |
 +----------------------+        +--------------------------+
 ```
 
@@ -97,16 +100,24 @@ ready.
 When the launcher says the demo VM is ready, open:
 
 ```text
-http://localhost:18090/member-shell/?mode=live&demo=launcher&gw=18080&session=18091
+http://localhost:18080/member-shell/?mode=live&demo=launcher
 ```
 
-## Step 6: Click Through
+## Step 6: Get A Session And Click Through
 
-In the browser:
+Sessions are started inside the VM, never from the browser. In a second
+terminal, run the session command the launcher printed (it ends in
+`sudo icn-demo-session-link`). Paste the short-lived credential it prints into
+the page and connect:
 
 ```text
-Start local demo -> action card -> complete -> receipt
+paste credential -> standing -> action card
 ```
+
+Completing the action is **refused** in the browser today (HTTP 403): the VM's
+browser proxy forwards only `GET` and `POST` to the governance API, and
+completion uses `PUT`. This is a known, open limitation pending a maintainer
+decision, so the browser flow does not currently reach the receipt.
 
 ## Step 7: Stop
 
@@ -141,8 +152,8 @@ This package shows:
 - `icnd` starting inside the VM,
 - gateway health inside the VM,
 - the current member shell served from the VM,
-- a local browser demo flow,
-- a receipt at the end of the flow.
+- a local browser demo flow up to the open action card (completion and its
+  receipt are a known open limitation in the browser today).
 
 ## What This Does Not Claim
 

@@ -29,7 +29,12 @@ own SSH tunnels.
 - Completing that action produces a completion receipt (the canonical mutation
   is `PUT /v1/gov/domains/{domain_id}/action-items/{item_id}/status` with
   `{"status":"completed"}`; the receipt is fetched from
-  `GET .../completion-receipt`).
+  `GET .../completion-receipt`). **Known open limitation:** the in-VM proxy
+  (the only browser path) forwards only `GET|POST` on `/v1/gov/*`, so this
+  `PUT` — and the organizer's pending-publish edit, also a `PUT` — is refused
+  from the browser (403). The smoke performs the completion inside the VM over
+  loopback; the browser loop does not currently complete end-to-end, pending a
+  maintainer decision on the fixed allowlist.
 - The receipt can be re-fetched and consistency-checked
   (`sudo icn-demo-verify <item-id>`).
 - Since #2406–#2408: the full rehearsal **organizer→member** loop runs on the
@@ -38,7 +43,8 @@ own SSH tunnels.
   local action item through the ADR-0026 receipt ladder); a fresh member
   session completes it; `sudo icn-demo-verify --rehearsal` validates the
   loop, the receipt-ladder classes, and the value-withheld evidence export.
-  Witnessed on a fresh assembled image at `8c0fe926` on 2026-07-13 (see
+  Witnessed on a fresh assembled image at `8c0fe926` on 2026-07-13, before the
+  restricted-proxy rework (see
   [rehearsal-node-appliance-loop.md](rehearsal-node-appliance-loop.md)).
 - The deeper 13-of-13 governed receipt-chain rehearsal remains available
   through `sudo icn-demo-verify --chain`.
@@ -80,22 +86,26 @@ substrate — present it as the first application, not as the product.
 | Piece | Role |
 |---|---|
 | `deploy/appliance/build-image.sh` | Builds the QCOW2 appliance image; `ICN_APPLIANCE_DEMO_PROFILE=1` adds the DEMO profile. Run separately — the wrapper never builds. |
-| `deploy/appliance/smoke/smoke-local.sh --real --demo` | Boots a disposable QEMU overlay and drives the full loop headlessly over the same forwarded ports a browser would use. |
+| `deploy/appliance/smoke/smoke-local.sh --real --demo` | Boots a disposable QEMU overlay and drives the full loop headlessly through the same restricted proxy a browser uses (host `127.0.0.1:18080` → guest `:8088`), asserting the proxy's 404/400/403 surface; the completion `PUT` is asserted 403 there and performed in the VM over loopback. |
 | `deploy/appliance/scripts/icn-demo-seed.sh` | In-VM: mints a short-lived DEV/DEMO session JWT via **trusted local issuance** (signs with this VM's own per-instance gateway secret — see the auth-boundary note below), bootstraps the fixture institution. Legacy mode (no `--session`) additionally creates one action item and is not idempotent — use reset for a clean slate. Since #2408, `--session organizer\|member` mints a least-privilege role session with an idempotent workspace ensure and NO pre-seeded item (the organizer's confirm creates it). |
 | `deploy/appliance/scripts/icn-demo-verify.sh` | In-VM: per-item receipt consistency check; `--chain` runs the bundled 13-of-13 receipt-chain rehearsal. |
 | `deploy/appliance/scripts/icn-demo-reset.sh` | In-VM: marker-gated demo-state reset (does not reseed). |
-| `deploy/appliance/scripts/icn-demo-session.py` | In-VM loopback (`127.0.0.1:8091`) session endpoint behind a double dev-gate and an Origin allow-list; powers the shell's no-paste "Start local demo" button. |
-| `deploy/appliance/scripts/open-proxmox-demo.sh` | Workstation launcher: SSH-tunnels gateway/shell/session ports and opens the member shell — no JWT paste, no gateway typing. |
-| `web/member-shell/` | The browser surface the appliance serves (`:8090` in-VM): standing, action cards, the single completion mutation, receipt rendering, permanent honesty banner, i18n seam, automated accessibility harness. |
+| `deploy/appliance/scripts/icn-demo-session-link.sh` | In-VM, root, the ONLY session source: `sudo icn-demo-session-link [--role member\|organizer] [--fresh] [--port N] [--json]` checks the DEV/DEMO posture, runs the fixed `icn-demo-seed --session <role>`, and prints the member-shell link and, separately, the short-lived role-scoped credential to paste (never in the URL). |
+| `deploy/appliance/nginx/` | The in-VM restricted proxy (guest `:8088`): serves the landing page and member shell and forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}`, `GET\|POST /v1/gov/*`; shared with the LAN profile. |
+| `deploy/appliance/scripts/open-proxmox-demo.sh` | Workstation tunnel: one SSH tunnel `localhost:18080` → the VM proxy `:8088`; opens the member shell and prints the session-link commands — no gateway typing. |
+| `web/member-shell/` | The browser surface the appliance serves (through the in-VM proxy): standing, action cards, the single completion mutation, receipt rendering, permanent honesty banner, i18n seam, automated accessibility harness. |
 | `demo/nycn-dogfood/run.sh` | The workstation-native sibling of the same loop (deliberately on gateway `:8085`); useful for development without a VM. |
 | `scripts/local_receipt_chain_13of13_rehearsal.sh` | The strongest single proof artifact (governed proposal → vote → close → allocation, 13/13 audit, repo-safe evidence packet); bundled in-VM as `icn-demo-verify --chain`. |
 
 ## Auth boundary — trusted local issuance vs self-asserted (#2075)
 
-The demo profile binds the gateway to `0.0.0.0:8080` so a browser on the host
-reaches it through QEMU host-forwarding. On any non-loopback bind the public
-self-asserted `/auth/verify` path is **fail-closed** (issue #2075): a DID that
-proves only key ownership can never mint a JWT carrying an arbitrary `coop_id`.
+The demo profile binds the gateway to `127.0.0.1:8080`; a browser on the host
+reaches only the in-VM restricted proxy (guest `:8088`) through QEMU
+host-forwarding or an SSH tunnel, which forwards `POST /v1/auth/{challenge,verify}`
+for key-based sign-in only, and no `/v1/dev/*` or `/v1/commons/*` path. The
+seed does not use that public self-asserted `/auth/verify` path (issue #2075):
+a DID that proves only key ownership must never mint a JWT carrying an
+arbitrary `coop_id`.
 
 The seed therefore mints its session JWTs by **trusted local issuance**:
 `icnctl auth token --local-mint` signs a JWT in-process with the node's own
@@ -104,8 +114,8 @@ stored mode 0600 owned `icn:icn` — readable by the icn service account, not
 root-exclusive; any process running as `icn` can exercise gateway signing
 authority). That is the gateway issuing a JWT for itself to its local operator —
 categorically distinct from an untrusted remote self-asserting a coop over the
-network. It makes no network call, adds no endpoint, and leaves `/auth/verify`
-fail-closed. `institution bootstrap apply --local-mint` uses the same path. The
+network. It makes no network call, adds no endpoint, and does not touch
+`/auth/verify`. `institution bootstrap apply --local-mint` uses the same path. The
 secret never leaves the VM and is never baked into the image; a JWT minted with
 one VM's secret does not verify on any other node.
 
@@ -141,7 +151,7 @@ bash deploy/appliance/scripts/icn-rehearsal-node.sh smoke-image
 
 This boots a disposable local QEMU overlay (the image is never modified) and
 drives the demo loop headlessly: health → member shell → seed → standing →
-action card → complete → receipt.
+action card → complete (in-VM loopback; 403 at the proxy) → receipt.
 
 Cloud-init seed: one of two preconditions must hold, or the run fails before
 the VM boots (the wrapper preflights this):
@@ -175,22 +185,21 @@ ICN_DEMO_REMOTE_KEY=/home/user/.ssh/icn_demo_ed25519 \
 bash deploy/appliance/scripts/icn-rehearsal-node.sh open-running-node
 ```
 
-This tunnels the gateway (`18080`), member shell (`18090` — fixed: it is the
-browser Origin the gateway CORS and the session endpoint pin), and the
-loopback demo-session port (`18091`), then opens the shell at
-`?mode=live&surface=organizer&demo=launcher` (since #2408). The "Start
-organizer rehearsal" button mints a short-lived, least-privilege DEV/DEMO
-**organizer** session via the in-VM loopback endpoint — the credential lives
-in page memory only, never in a URL, never pasted. The organizer reviews the
-fictional pending-publish rows, approves, previews the digest-bound plan, and
-confirms — creating one real local action item and its ADR-0026 process
-receipts. The "Continue as the assigned member" link opens a FRESH
-least-privilege **member** session (never a token upgrade) that completes the
-item and shows the completion receipt. Full loop description:
+This opens one SSH tunnel, `localhost:18080` → the VM's restricted proxy
+`127.0.0.1:8088` (`18080` is fixed: it is the browser Origin the gateway CORS
+allowlist pins), then opens the shell at
+`?mode=live&surface=organizer&demo=launcher` and prints the session commands.
+On the node (console or SSH), `sudo icn-demo-session-link --role organizer`
+mints a short-lived, least-privilege DEV/DEMO **organizer** session and prints
+the credential to paste into the page — it lives in page memory only, never in
+a URL. The organizer reviews the fictional pending-publish rows, approves,
+previews the digest-bound plan, and confirms — creating one real local action
+item and its ADR-0026 process receipts. `sudo icn-demo-session-link` then mints
+a FRESH least-privilege **member** credential (never a token upgrade) for
+"Continue as the assigned member"; completing the item from the browser is
+currently refused at the proxy (the `PUT` limitation above). No browser
+request can mint a session. Full loop description:
 [rehearsal-node-appliance-loop.md](rehearsal-node-appliance-loop.md).
-Note: the session endpoint becomes ready a few seconds after `icnd` health —
-if the Start button falls back to the manual connect form right after boot,
-wait a moment and reload.
 
 ## Evidence path
 
@@ -229,7 +238,7 @@ them.
 the disposable VM with QEMU user-net `restrict=on` by default. Per the QEMU
 manual, the guest "will not be able to contact the host and no guest IP
 packets will be routed over the host to the outside," while explicitly set
-`hostfwd` rules (SSH, gateway, member shell) are unaffected. Two proofs back
+`hostfwd` rules (SSH and the restricted proxy) are unaffected. Two proofs back
 this:
 
 - *Static (runs everywhere, including offline CI):*
@@ -256,13 +265,15 @@ restricted boot misbehaves, rerun with `ICN_APPLIANCE_ALLOW_OUTBOUND=1` and file
 the finding.
 
 **Fast path B (`open-running-node`) — operator-provided, not enforced.** The
-launcher opens SSH tunnels to an already-running VM; it cannot and does not
-seal that VM's network. The demo profile binds its services beyond loopback
-inside the VM, so an already-running node on a bridged network is reachable
-from that network regardless of anything this wrapper does. The wrapper
-states this on every run and adds a bounded, warn-only exposure preflight: if
-the node's gateway port answers this workstation directly, it warns; if it
-does not, that is explicitly **not** proof of isolation. A real sealed-node
+launcher opens an SSH tunnel to an already-running VM; it cannot and does not
+seal that VM's network. The demo profile's gateway binds loopback, but its
+restricted proxy listens on guest `:8088` on all interfaces (QEMU user-net
+hostfwd needs that), so on a bridged network the restricted surface is
+reachable from that network regardless of anything this wrapper does — run
+demo nodes on an isolated network, or use the LAN profile. The wrapper states
+this on every run and adds a bounded, warn-only exposure preflight: if the
+node's gateway port answers this workstation directly, it warns; if it does
+not, that is explicitly **not** proof of isolation. A real sealed-node
 firewall profile does not exist yet; until it does, the no-outbound-by-default
 claim is scoped to the disposable local QEMU route only.
 
@@ -274,11 +285,11 @@ claim is scoped to the disposable local QEMU route only.
 | `demo/SELF_SERVE.md` Path 1 | `scripts/local_receipt_chain_13of13_rehearsal.sh` — the strongest single proof (live-local 13/13 + evidence packet) | Proof, not presentation |
 | `demo/SELF_SERVE.md` Path 2 | `demo/nycn-dogfood/run.sh` — same loop, workstation-native, gateway `:8085` | Developer story runner, no VM |
 | `deploy/devnet/` | Three-node Docker devnet | Multi-node gossip/convergence; explicitly not federation |
-| **Appliance DEV/DEMO profile (this runbook)** | Disposable VM + member shell + launcher + in-VM verify | **The Rehearsal Node v0.1 route** |
+| **Appliance DEV/DEMO profile (this runbook)** | Disposable VM + restricted proxy + member shell + operator session link + in-VM verify | **The Rehearsal Node v0.1 route** |
 
 Rehearsal Node v0.1 is specifically the appliance/member-shell route because
-it is the only path where a facilitator can walk the loop in a browser with no
-terminal after startup, on a node instance that is disposable-by-construction,
+it is the only path where a facilitator can walk the loop in a browser (after
+an operator mints each session in the VM), on a node instance that is disposable-by-construction,
 with per-VM secrets, honesty labels on the surface, and the deeper chain proof
 one command away inside the same VM.
 
@@ -300,6 +311,9 @@ one command away inside the same VM.
   `open-running-node` route stays operator-provided. #1727's
   shell-level demo-mode criteria (fixture loader as default, live mode as a
   labeled opt-in with a mutation warning) remain open.
+- Browser completion (`PUT .../status`) and the organizer's pending-publish
+  edit (`PUT`) are refused by the restricted proxy's `GET|POST` allowlist —
+  open, pending a maintainer decision.
 - Action cards derive from three of five source paths; `signal_rule` and
   `obligation_lifecycle` are reserved and not emitted.
 - v0.2 (a two-node local proof) is a separate follow-up issue, not this path.

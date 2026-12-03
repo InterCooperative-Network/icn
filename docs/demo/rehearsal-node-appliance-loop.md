@@ -5,18 +5,29 @@
 This is the assembled-appliance wiring of the Rehearsal Node organizer
 review→confirm loop (#2386). It connects, on a single isolated demo-profile VM,
 the browser organizer surface (`web/member-shell/?surface=organizer`, PR #2407)
-to the merged Rehearsal-mode runtime (PR #2406) so a person can run the whole
-loop with **no terminal and no credential paste**:
+to the merged Rehearsal-mode runtime (PR #2406). Since the loopback-only dev
+bootstrap rework (2026-12), every session is minted by a **local operator
+action inside the VM** — the earlier no-terminal, no-paste browser launcher and
+its session endpoint are gone:
 
 ```text
-one command  →  browser opens the organizer surface
-  →  Start organizer rehearsal  (a fresh least-privilege organizer session)
+one command  →  tunnel to the VM's restricted proxy; browser opens the organizer surface
+  →  in the VM: sudo icn-demo-session-link --role organizer [--fresh]
+       (prints the link + a short-lived organizer credential; paste it)
   →  review one fictional item · confirm the bound preview
   →  one real action item + ADR-0026 process receipts are created on THIS VM
-  →  Continue as the assigned member  (a FRESH least-privilege member session)
-  →  complete the action card  →  completion receipt
+  →  in the VM: sudo icn-demo-session-link   (a FRESH least-privilege member credential)
+  →  Continue as the assigned member · complete the action card  →  completion receipt
   →  steward verifies: sudo icn-demo-verify --rehearsal
 ```
+
+**Known open limitation.** The in-VM proxy (the only browser path) forwards
+only `GET|POST` on `/v1/gov/*`. The member's completion
+(`PUT .../action-items/{id}/status`) and the organizer's pending-publish edit
+(`PUT`) are refused through it (403), so the browser loop does **not**
+currently complete end-to-end; it stops at the assigned action card. The
+scripted smoke performs the completion inside the VM over loopback. Pending a
+maintainer decision on the fixed allowlist.
 
 Fictional data on an isolated node. **Not production, not a pilot, not live
 federation.** Receipts record process facts and grant no authority.
@@ -31,8 +42,8 @@ federation.** Receipts record process facts and grant no authority.
   passes); Production validation is unchanged; no runtime path keys on `== test`.
 - **Three credential shapes**, all minted by trusted local issuance
   (`icnctl --local-mint`, this VM's own instance-local gateway secret — never the
-  public self-asserted `/auth/verify` path, which stays fail-closed on the
-  routable `0.0.0.0` bind, #2075):
+  public self-asserted `/auth/verify` path, #2075, which the in-VM proxy exposes
+  for key-based sign-in only):
   - **internal setup** — `governance:read` + `governance:rehearsal:setup`
     (initializes the workspace + binds the fictional label). **Never returned to
     the browser or logged.**
@@ -42,11 +53,14 @@ federation.** Receipts record process facts and grant no authority.
     coop:admin.
   - **member browser** — `governance:read` + `governance:action-item:complete`
     (completion-only, #2400). No organizer or setup authority.
-- **Role sessions.** The loopback demo-session endpoint reads a **closed** role
-  intent (`{"role":"organizer"|"member"}`) and maps it to one of two **fixed**
-  `icn-demo-seed --session <role>` commands — no request bytes reach the command.
-  It returns **one** role's least-privilege session per request. A role
-  transition mints a **fresh** session; it never upgrades a token in the browser.
+- **Role sessions.** `sudo icn-demo-session-link [--role member|organizer]`,
+  run inside the VM, checks the DEV/DEMO posture and runs one of two **fixed**
+  `icn-demo-seed --session <role>` commands. It prints the member-shell link
+  and, separately, **one** role's least-privilege session credential to paste
+  (never in the URL). A role transition mints a **fresh** credential; it never
+  upgrades one in the browser. No browser request can mint a session: the gateway
+  binds `127.0.0.1:8080` and the in-VM proxy forwards no `/v1/dev/*` or
+  `/v1/commons/*` path.
 - **Deterministic setup.** The seed reuses the fictional NYCN package's
   `nycn-federation-gov` StaticList domain (whose sole member is the per-instance
   operator DID), initializes the rehearsal workspace once (idempotent — it never
@@ -57,10 +71,14 @@ federation.** Receipts record process facts and grant no authority.
 
 ## Run it
 
-One-command (from your workstation, tunnels + opens the organizer surface):
+One-command (from your workstation, tunnels `localhost:18080` to the VM proxy
+`:8088` and opens the organizer surface), then mint the sessions on the node:
 
 ```bash
 ICN_DEMO_VM_IP=<node-ip> bash deploy/appliance/scripts/open-proxmox-demo.sh
+# on the node (console or SSH):
+sudo icn-demo-session-link --role organizer   # paste the printed credential
+sudo icn-demo-session-link                    # member, after confirming
 ```
 
 Steward verification (in-VM, after the organizer session has run):
@@ -100,6 +118,10 @@ validate with **no DID and no credential**.
   restart-durability check (completion receipt survives reboot; re-seed
   restores the workspace). Walkthrough driver: PR #2409, merged as
   `7437e412`; evidence summary posted on #2386/#1746/#2398.
+  That witness predates the restricted-proxy rework: it used the since-removed
+  browser launcher and session endpoint, and the gateway bound `0.0.0.0` then.
+  Under the current posture the browser completion `PUT` is refused at the
+  proxy (known limitation above).
   The witness binds to `8c0fe926` — re-run `icn-rehearsal-node.sh smoke-image`
   for claims about any later commit (recurring automation is tracked in
   #2398).
