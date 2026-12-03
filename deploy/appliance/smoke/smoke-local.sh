@@ -535,7 +535,18 @@ if [ "$DEMO" = 1 ]; then
         || { err "[demo] /v1/health not reachable through the proxy"; exit 11; }
     [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$PXH/rehearsal-landing/")" = "200" ] \
         || { err "[demo] landing page not served through the proxy"; exit 11; }
-    log "[demo] proxy serves the member shell, landing page, fixture pack and /v1/health."
+    # The front door redirects must keep the browser on the forwarded origin
+    # (host 127.0.0.1:PROXY_FWD_PORT): nginx's default absolute redirects would
+    # name the guest port (:8088), which is not forwarded.
+    for spec in "/ /rehearsal-landing/" "/rehearsal-landing /rehearsal-landing/"; do
+        set -- $spec
+        LOC="$(curl -s -o /dev/null -D - -m 5 "$PXH$1" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')"
+        case "$LOC" in
+            "$2"|"$PXH$2") : ;;
+            *) err "[demo] redirect from $1 has Location '$LOC' (expected '$2' on the forwarded origin)"; exit 11 ;;
+        esac
+    done
+    log "[demo] proxy serves the member shell, landing page, fixture pack and /v1/health; front-door redirects keep the forwarded origin."
 
     # The gateway must be loopback-only in the VM, and no session endpoint may
     # listen at all (sessions come only from `sudo icn-demo-session-link`).
@@ -910,6 +921,24 @@ print(code, "nginx" if b"<center>nginx" in d else "upstream")' "$PROXY_FWD_PORT"
             || { err "[demo] session link page not served through the proxy"; exit 17; }
     done
     log "[demo] operator session links ok (credential not in URL; works through the proxy)."
+
+    # Member-only walkthrough (DEMO_QUICKSTART): `icn-demo-session-link --example`
+    # must leave the member an open card to complete, with no organizer step.
+    log "[demo] member-only walkthrough: sudo icn-demo-session-link --example --json..."
+    EX_JSON="$(run_in_vm "sudo icn-demo-session-link --example --json --port ${PROXY_FWD_PORT}" 2>/dev/null)" \
+        || { err "[demo] icn-demo-session-link --example failed in the VM"; exit 17; }
+    EX_JWT="$(jq -r '.jwt // empty' <<<"$EX_JSON")"
+    EX_ITEM="$(jq -r '.item_id // empty' <<<"$EX_JSON")"
+    EX_DOMAIN="$(jq -r '.domain // empty' <<<"$EX_JSON")"
+    [ -n "$EX_JWT" ] && [ -n "$EX_ITEM" ] && [ -n "$EX_DOMAIN" ] \
+        || { err "[demo] --example returned no credential/item_id/domain"; exit 17; }
+    N_EX="$(curl -sf -m 10 -H "Authorization: Bearer $EX_JWT" "$PXH/v1/gov/me/action-cards" \
+        | jq --arg id "$EX_ITEM" '[.cards[]? | select(.source_id==$id)] | length')"
+    [ "$N_EX" = "1" ] || { err "[demo] member-only walkthrough: expected 1 open card for $EX_ITEM, found $N_EX"; exit 17; }
+    C="$(px_code -X PUT -H "Authorization: Bearer $EX_JWT" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
+        "$PXH/v1/gov/domains/$EX_DOMAIN/action-items/$EX_ITEM/status")"
+    case "$C" in 2??) : ;; *) err "[demo] member-only walkthrough completion through the proxy got HTTP $C"; exit 17 ;; esac
+    log "[demo] member-only walkthrough ok: --example card visible and completed through the proxy."
 
     # ---------- outbound-isolation canary (restricted runs only) ----------
     if [ "$ALLOW_OUTBOUND" != "1" ]; then
