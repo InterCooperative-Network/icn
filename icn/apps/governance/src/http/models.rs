@@ -17,12 +17,34 @@ use icn_governance::{
 // ============================================================================
 
 /// HTTP 503 when an ordinary governance close is refused during evidence initialization.
-#[derive(ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct GovernanceEvidenceUnavailableResponse {
     /// Client-safe explanation.
     pub error: String,
     /// Why the actor could not admit this terminal transition.
     pub reason: EvidenceUnavailableReason,
+}
+
+/// HTTP 503 when a governance mutation is refused because the suspension
+/// standing of a domain member could not be established. Carries no `reason`.
+// Closed to extra fields (`additionalProperties: false`) so the evidence body
+// (`error` + `reason`) does not also match this variant of the close 503 `oneOf`.
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceStandingUnavailableResponse {
+    /// Client-safe explanation.
+    pub error: String,
+}
+
+/// HTTP 503 body of a refused proposal close: either the evidence-initialization
+/// refusal (with `reason`) or the suspension-standing refusal (without).
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum CloseProposalUnavailableResponse {
+    /// Governance evidence is initializing or failed to initialize.
+    EvidenceUnavailable(GovernanceEvidenceUnavailableResponse),
+    /// A domain member's suspension standing could not be established.
+    StandingUnavailable(GovernanceStandingUnavailableResponse),
 }
 
 /// Create a new governance domain

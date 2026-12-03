@@ -1335,7 +1335,7 @@ pub async fn open_proposal<E: GovernanceEventEmitter + Clone + 'static>(
             initializing or failed to initialize (body carries `reason`), or the suspension \
             standing of a domain member could not be established, including when the domain's \
             members could not be resolved (body carries `error` only; `reason` is absent)",
-            body = GovernanceEvidenceUnavailableResponse)
+            body = CloseProposalUnavailableResponse)
     ),
     security(("bearer_auth" = []))
 )]
