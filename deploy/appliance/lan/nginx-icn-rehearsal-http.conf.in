@@ -6,13 +6,12 @@
 # Plain HTTP is a deliberate, documented interim posture (the bearer session
 # travels unencrypted on the operator's own LAN segment); prefer the https
 # template with an operator-supplied internal-CA certificate.
-# Raw-URI guard for the restricted LAN surface (http-level; this file is included inside http{}).
-map $request_uri $icn_bad_uri {
-    default 0;
-    "~*%2f|%5c|%2e|%00|%25" 1;
-    "~//|/\./|/\.\./|/\.$|/\.\.$" 1;
-}
-
+#
+# The restricted API surface is NOT defined here: it is
+# the shared include /etc/nginx/icn/icn-restricted-surface.inc (source
+# deploy/appliance/nginx/), plus the http-level raw-URI map in
+# /etc/nginx/conf.d/icn-restricted-map.conf. The demo-profile site uses the same
+# pair, so the two surfaces cannot drift.
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -22,54 +21,14 @@ server {
 
     root /usr/share/icn/static/web;
 
-    # Landing page is the front door.
-    location = / {
-        return 302 /rehearsal-landing/;
-    }
+    # ASSERT the operator's authority, do not RELAY the caller's. This server is
+    # `default_server`, so it answers for any Host; `$host` would forward a
+    # caller-chosen value to a gateway that trusts loopback, laundering attacker
+    # authority through this proxy's trust (#2569 — the same class as #2567, one
+    # header over). The gateway no longer derives QR authority from any header
+    # (GATEWAY_BASE_URL, set in the icnd drop-in, is the sole source), so this is
+    # defence in depth.
+    proxy_set_header Host @LAN_HOST@;
 
-
-    # RESTRICTED LAN SURFACE.
-    # Only the member-shell surface WITHOUT dev authority reaches the gateway. No /v1/dev/* (the demo-session sidecar
-    # mints a dev JWT for a remote browser = remote-triggered bootstrap), no /v1/commons/* (bootstrap-standing), no
-    # dashboard/pilot-ui/admin/metrics surfaces, no WebSocket. Raw-URI tricks are refused before any matching.
-    if ($icn_bad_uri) { return 400; }
-
-    # Header assertions for every proxied location below (inherited: no location sets its own).
-        proxy_http_version 1.1;
-        # ASSERT the operator's authority, do not RELAY the caller's. This server is
-        # `default_server`, so it answers for any Host; `$host` would forward a
-        # caller-chosen value to a gateway that trusts loopback, laundering attacker
-        # authority through this proxy's trust (#2569 — the same class as #2567, one
-        # header over). The gateway no longer derives QR authority from any header
-        # (GATEWAY_BASE_URL, set in the icnd drop-in, is the sole source), so this is
-        # defence in depth.
-        proxy_set_header Host @LAN_HOST@;
-        # Assert the scheme from nginx's own connection state. Without it the gateway
-        # sees only the plaintext loopback hop, so anything reading forwarded proto
-        # concludes "http" even on the TLS variant of this template.
-        proxy_set_header X-Forwarded-Proto $scheme;
-        # The gateway trusts loopback to assert forwarding metadata, so this proxy MUST
-        # assert it. $proxy_add_x_forwarded_for appends the address nginx actually saw;
-        # the gateway reads the rightmost untrusted hop, discarding anything the caller
-        # prepended. Omitting this line forwards a caller-supplied header verbatim and
-        # launders it through the trust gate (#2567).
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-
-    location ^~ /v1/dev/         { return 404; }
-    location ^~ /v1/commons/     { return 404; }
-    location ^~ /v1/ws           { return 404; }
-    location ^~ /v1/metrics      { return 404; }
-    location ^~ /v1/logs         { return 404; }
-    location ^~ /v1/sdis/        { return 404; }
-
-    location = /v1/health         { proxy_pass http://127.0.0.1:8080; }
-    location = /v1/auth/challenge { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
-    location = /v1/auth/verify    { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
-    location ^~ /v1/gov/          { limit_except GET POST { deny all; } proxy_pass http://127.0.0.1:8080; }
-    location ^~ /v1/              { return 404; }   # every other API path: not part of the LAN surface
-
-    # Static: rehearsal landing + member shell + fixture pack.
-    location / {
-        try_files $uri $uri/ =404;
-    }
+    include /etc/nginx/icn/icn-restricted-surface.inc;
 }
