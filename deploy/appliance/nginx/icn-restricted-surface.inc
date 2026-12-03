@@ -48,8 +48,8 @@ location = /v1/auth/verify    { limit_except POST { deny all; } proxy_pass http:
 # evaluation). The ^~ deny prefixes above (/v1/dev/, /v1/commons/, ...) still win
 # for their paths, and none overlaps /v1/gov/. Regexes match the decoded,
 # normalized $uri; the $icn_bad_uri guard (server level, before any location)
-# has already returned 400 for %2f/%5c/%2e/%00/%25, `//`, and any whole `.`/`..`
-# path segment (including one directly before `?`). `\z`
+# has already returned 400 for %2f/%5c/%2e/%00/%25, `//`, a raw `#`, and any
+# whole `.`/`..` path segment (including one directly before `?`). `\z`
 # (absolute end) rather than `$`, so a decoded trailing newline cannot satisfy
 # the anchor; such a URI falls through to the generic block (PUT -> 403).
 #
