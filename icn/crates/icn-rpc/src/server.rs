@@ -63,9 +63,28 @@ use crate::types::{RpcRequest, RpcResponse};
 use icn_gossip::GossipActor;
 use std::sync::LazyLock;
 
-/// Async predicate used to deny governance actions by suspended members.
+/// Suspension standing of a principal in a governance domain, as read by the
+/// app-provided [`SuspensionChecker`].
+///
+/// `Unavailable` means standing could not be established (the read failed).
+/// It is never "not suspended": authority-dependent operations refuse it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspensionStanding {
+    /// The principal is not suspended in the domain.
+    NotSuspended,
+    /// The principal is suspended in the domain.
+    Suspended,
+    /// Standing could not be established.
+    Unavailable,
+}
+
+/// Async lookup used to deny governance actions by suspended members.
 pub type SuspensionChecker = Arc<
-    dyn Fn(Did, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    dyn Fn(
+            Did,
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = SuspensionStanding> + Send>>
         + Send
         + Sync,
 >;
