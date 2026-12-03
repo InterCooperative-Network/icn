@@ -1,14 +1,14 @@
-//! RPC and Gateway server initialization
+//! RPC server initialization
 //!
-//! Initializes the gRPC server for daemon communication and the REST/WebSocket
-//! gateway for cooperative applications.
+//! Initializes the RPC server for daemon communication. The REST/WebSocket
+//! gateway is constructed only by `init_gateway::spawn_gateway`, behind the
+//! governance-evidence ingress guard (ADR-0094 S4-a).
 
 use anyhow::Context;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use icn_ccl::ContractRuntime;
 use icn_compute::ComputeHandle;
@@ -234,104 +234,4 @@ pub fn spawn_rpc_server(
     info!("RPC server spawned on {}", rpc_addr);
 
     Ok(compute_handle_for_gateway)
-}
-
-/// Configuration for Gateway server
-pub struct GatewayConfig {
-    /// Gateway server address
-    pub addr: SocketAddr,
-    /// JWT secret for authentication
-    pub jwt_secret: Vec<u8>,
-    /// Data directory for persistent storage
-    pub data_dir: Option<std::path::PathBuf>,
-}
-
-impl GatewayConfig {
-    /// Create gateway config from daemon config
-    pub fn from_daemon_config(config: &crate::config::Config) -> Option<Self> {
-        if !config.gateway.enabled {
-            debug!("Gateway API disabled in configuration");
-            return None;
-        }
-
-        if config.gateway.jwt_secret.is_empty() {
-            warn!("Gateway enabled but JWT secret not configured - gateway will not start");
-            warn!("Set jwt_secret in config or ICN_GATEWAY_JWT_SECRET environment variable");
-            return None;
-        }
-
-        let gateway_addr: SocketAddr = match config.gateway.bind_addr.parse() {
-            Ok(addr) => addr,
-            Err(e) => {
-                warn!(
-                    "Invalid gateway bind address '{}': {} - gateway will not start",
-                    config.gateway.bind_addr, e
-                );
-                return None;
-            }
-        };
-
-        Some(Self {
-            addr: gateway_addr,
-            jwt_secret: config.gateway.jwt_secret.clone().into_bytes(),
-            data_dir: Some(config.data_dir.clone()),
-        })
-    }
-}
-
-/// Dependencies for Gateway server initialization
-pub struct GatewayDeps {
-    /// Event broadcaster for WebSocket delivery
-    pub event_broadcaster: Option<Arc<icn_gateway::EventBroadcaster>>,
-    /// Compute handle for task submission
-    pub compute_handle: Option<ComputeHandle>,
-}
-
-/// Spawn the Gateway server in a dedicated thread
-///
-/// The gateway uses actix-web which has its own runtime, so we spawn it
-/// in a separate thread to avoid conflicts with the main tokio runtime.
-pub fn spawn_gateway_server(config: GatewayConfig, deps: GatewayDeps) -> JoinHandle<()> {
-    info!("Gateway JWT secret verified, spawning server...");
-
-    let addr = config.addr;
-    let broadcaster = deps.event_broadcaster;
-    let compute_handle = deps.compute_handle;
-
-    // Spawn gateway in a dedicated thread (actix-web has its own runtime)
-    let join_handle = std::thread::spawn(move || {
-        // SAFETY: Runtime creation only fails with invalid config or resource exhaustion
-        #[allow(clippy::unwrap_used)]
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async move {
-            let mut gateway_server = if let Some(b) = broadcaster {
-                info!("Using shared EventBroadcaster for real-time WebSocket delivery");
-                icn_gateway::GatewayServer::new_with_broadcaster(
-                    config.addr,
-                    config.jwt_secret,
-                    config.data_dir,
-                    b,
-                )
-            } else {
-                icn_gateway::GatewayServer::new(config.addr, config.jwt_secret)
-            };
-
-            // Connect compute handle if available
-            if let Some(handle) = compute_handle {
-                gateway_server = gateway_server.with_compute_handle(handle);
-            }
-
-            if let Err(e) = gateway_server.run().await {
-                warn!("Gateway server error: {}", e);
-            }
-        });
-    });
-
-    info!("Gateway API spawned on {}", addr);
-
-    // Note: std::thread::JoinHandle needs to be converted to tokio::task::JoinHandle
-    // The gateway runs in its own thread, so we return a blocking task that waits for it
-    tokio::task::spawn_blocking(move || {
-        let _ = join_handle.join();
-    })
 }
