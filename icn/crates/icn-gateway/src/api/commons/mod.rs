@@ -384,20 +384,34 @@ pub struct DevBootstrapStandingRequest {
 /// Returns `true` only when BOTH dev gates are satisfied:
 /// 1. `ICN_ENABLE_ADMIN_ENDPOINTS=true` (same explicit opt-in as the SDIS
 ///    `approve_ceremony` / `approve_recovery` admin endpoints), AND
-/// 2. the governance build posture is NOT `Production`
-///    (`ICN_GOVERNANCE_BUILD_MODE=production`).
+/// 2. the governance build posture is EXPLICITLY `test` or `rehearsal`
+///    (`ICN_GOVERNANCE_BUILD_MODE`).
 ///
-/// Default (no env set) is `false` → the endpoint is unavailable. The posture
-/// gate makes it impossible to enable in production even if the opt-in flag is
-/// set by mistake.
+/// Default (no env set) is `false` → the endpoint is unavailable. An unset,
+/// empty, unrecognized, `bootstrap` or `production` posture keeps it
+/// unavailable even if the opt-in flag is set by mistake: an unset posture is
+/// not a development posture.
 fn demo_standing_bootstrap_enabled() -> bool {
     let admin_enabled = std::env::var("ICN_ENABLE_ADMIN_ENDPOINTS")
         .unwrap_or_else(|_| "false".to_string())
         .to_lowercase()
         == "true";
-    let is_production = icn_governance_actor::http::GovernanceContextBuildMode::from_env()
-        == icn_governance_actor::http::GovernanceContextBuildMode::Production;
-    admin_enabled && !is_production
+    admin_enabled
+        && explicit_dev_posture(std::env::var("ICN_GOVERNANCE_BUILD_MODE").ok().as_deref())
+}
+
+/// Whether the RAW `ICN_GOVERNANCE_BUILD_MODE` value names an explicit
+/// non-operational posture (`test` or `rehearsal`).
+///
+/// Fail-closed: unset, empty, unrecognized, `bootstrap` and `production` are
+/// not development postures. `GovernanceContextBuildMode::parse` cannot be used
+/// here, because it maps unset and unrecognized values to `Bootstrap` and so
+/// loses the distinction between "explicitly chosen" and "defaulted".
+fn explicit_dev_posture(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("test") | Some("rehearsal")
+    )
 }
 
 /// POST /v1/commons/dev/bootstrap-standing — DEV/DEMO-ONLY.
@@ -410,7 +424,8 @@ fn demo_standing_bootstrap_enabled() -> bool {
 /// This deliberately bypasses the multi-steward SDIS proof-of-personhood
 /// ceremony and is therefore **double dev-gated** (see
 /// [`demo_standing_bootstrap_enabled`]): it returns `403 Forbidden` unless
-/// `ICN_ENABLE_ADMIN_ENDPOINTS=true` AND the posture is non-`Production`.
+/// `ICN_ENABLE_ADMIN_ENDPOINTS=true` AND the posture is explicitly `test` or
+/// `rehearsal`.
 ///
 /// Safety: it grants standing for the caller's own DID only — never an
 /// arbitrary DID — and removes no membership/SDIS/governance check. It adds a
@@ -427,7 +442,7 @@ pub async fn dev_bootstrap_standing(
     if !demo_standing_bootstrap_enabled() {
         return Err(GatewayError::Forbidden(
             "Demo standing bootstrap is disabled (requires ICN_ENABLE_ADMIN_ENDPOINTS=true and \
-             non-production posture)"
+             ICN_GOVERNANCE_BUILD_MODE explicitly test or rehearsal)"
                 .to_string(),
         ));
     }
