@@ -664,11 +664,27 @@ mod tests {
     use crate::auth::TokenClaims;
     use actix_web::{test, App, HttpMessage};
 
+    // `actix_web::test` is imported here, so this sync test names the
+    // built-in attribute explicitly.
+    #[::core::prelude::v1::test]
+    fn dev_bootstrap_standing_not_mountable_on_ipv4_mapped_loopback() {
+        // Pinned decision (review F3): an IPv4-mapped IPv6 loopback bind
+        // (`[::ffff:127.0.0.1]`) does NOT count as loopback for the mount
+        // decision. `Ipv6Addr::is_loopback` is false for the mapped form, so the
+        // route stays unmounted. Fail-closed: a bind that only *maps* to loopback
+        // never mounts the dev bootstrap, even with every dev gate set.
+        let mapped_loopback: std::net::SocketAddr = "[::ffff:127.0.0.1]:8080".parse().unwrap();
+        for posture in ["test", "rehearsal"] {
+            assert!(
+                !dev_bootstrap_standing_mountable(Some("true"), Some(posture), &mapped_loopback),
+                "posture={posture}"
+            );
+        }
+    }
+
     /// SECURITY: the dev standing bootstrap may be mounted only with the
     /// explicit opt-in AND an explicit test/rehearsal posture AND a loopback
     /// bind — never on a routable or all-interfaces listener.
-    // `actix_web::test` is imported here, so this sync test names the
-    // built-in attribute explicitly.
     #[::core::prelude::v1::test]
     fn dev_bootstrap_standing_requires_optin_posture_and_loopback() {
         let loopback_v4: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
