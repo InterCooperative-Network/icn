@@ -342,17 +342,18 @@ pub type ProposalDispatchEvidenceHook = Arc<
         + Sync,
 >;
 
-/// Async predicate: is `did` an active steward in the commons layer?
+/// Async predicate: does `did` hold active steward office in `domain_id`?
 ///
-/// Called by SDIS proposal handlers (AppointSteward, RemoveSteward) before
-/// touching the governance manager. Returning `false` causes 403 Forbidden.
-/// Steward standing is a global status — not domain-scoped — so no domain_id
-/// parameter is needed. It represents a strictly higher authority level than
-/// Member standing: all stewards are members, but not all members are stewards.
+/// Called by SDIS proposal handlers (AppointSteward, RemoveSteward) with the
+/// deciding domain before touching the governance manager. Returning `false`
+/// causes 403 Forbidden. Steward office is held in one institution: office in
+/// another domain, or a record with no jurisdiction, confers no standing here.
 ///
 /// `None` disables the gate (useful in tests that do not wire commons).
 pub type StewardStandingChecker = Arc<
-    dyn Fn(Did) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+    dyn Fn(Did, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Async predicate: does `did` hold active Member standing in `domain_id`?

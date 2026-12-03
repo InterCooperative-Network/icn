@@ -1070,6 +1070,34 @@ pub fn n2a_deferred_namespaces() -> Vec<DeferredNamespace> {
                                 writes the survivor back and orphans the losers. No domain rule \
                                 authorizes that merge (#2676).",
         },
+        DeferredNamespace {
+            name: "governance/replication_sequence",
+            // `gov:repl:seq:v1:` ‖ u32_be len ‖ author spelling ‖ u32_be len ‖ domain id
+            // (apps/governance/src/replication_sequence.rs `sequence_key`). Written on the
+            // first signed governance emission of every (author, domain) pair, so a node that
+            // has closed one proposal holds at least one row.
+            prefix: b"gov:repl:seq:v1:",
+            gate: "#2627 registry: governance replication-sequence disposition (owner decision)",
+            inventory_rows: &[24],
+            posture: DeferredCollisionPosture::ReportOnly,
+            posture_rationale: "Startup only — not a statement that alias handling is safe, \
+                                and a deviation from ReportOnly's contract the owner must accept: \
+                                the counter refuses nothing at the point of use. At startup \
+                                nothing scans or merges the keyspace (one watermark per raw key, \
+                                read lazily, only that key written back), so no row is collapsed \
+                                or orphaned. The value is a high-water mark keyed by the signed \
+                                author's spelling, and Did equality is already key equality, so \
+                                an alias-spelled principal gets its own watermark and REISSUES \
+                                sequence numbers already signed for that principal — reachable \
+                                in-process today, not only at migration. The consequence is \
+                                latent while no receiver reads seq (op_id hashes the signed \
+                                body). The fix belongs in the counter (key on identifier bytes); \
+                                any migration must merge MaxMonotonic. Reporting is incomplete: \
+                                scanned as WholeKey, the u32 author length lands in the shape so \
+                                aliases of different length are not grouped, and a domain id \
+                                that spells did:icn: adds a false principal or an unreadable \
+                                row.",
+        },
     ]
 }
 
@@ -1971,6 +1999,43 @@ pub fn n2a_keyspaces() -> Vec<KeyspaceDescriptor> {
                         Assignment is not authority: the action-item routes authorize by \
                         domain membership and creator identity, never by this index.",
         },
+        KeyspaceDescriptor {
+            name: "icn-commons/steward_by_did",
+            // `commons/stewards/by_did/<spelling>` is the whole key: the one
+            // writer (`CommonsStore::put_steward`, reached by registration and
+            // every lifecycle transition) appends `holder_did.to_string()` and
+            // nothing else, so `did_ends_key` states the writer's exact shape.
+            // The primary subspace `commons/stewards/<hex StewardId>` is a
+            // lexical neighbour, not a member: it is keyed by opaque hex,
+            // carries no spelling in the key, lies outside this prefix and is
+            // neither claimed nor cleared by it. A `did:icn:` in a primary's
+            // stored *value* is not key material and is invisible to a key
+            // scan. Any other key under `commons/stewards/` that carries a
+            // spelling stays UNCOVERED until its own disposition is argued.
+            prefix: b"commons/stewards/by_did/",
+            inventory_rows: &[64],
+            disposition: MergeDisposition::FailClosed,
+            basis: RuleBasis::Established,
+            slash_ends_did: false,
+            did_ends_key: true,
+            principal_region: PrincipalRegion::WholeKey,
+            rationale: "Steward-by-holder-DID index over the StewardRecord namespace: key = holder \
+                        spelling, value = hex StewardId. A StewardId is SHA-256(\"steward:\" || \
+                        steward_did.as_str()) — a hash over a spelling, not over the principal — \
+                        so two spellings of one holder can reach two independent StewardRecords \
+                        with their own status, term, bond, jurisdiction and attestation history. \
+                        Merging the index rows that reach them would first decide which office \
+                        holder survives, and no rule in the repository decides that. Two rows \
+                        pointing at one steward id are refused on the same ground: equal values \
+                        do not authorize collapsing the spellings. RuleBasis::Established records \
+                        only that refusal is the rule — no merge rule is authorized and none is \
+                        proposed. One row per principal is clear. The one writer refuses, at write time, \
+                        an alias spelling of a holder already indexed, a second steward for one \
+                        holder, and any record whose identity disagrees with its key or with the \
+                        record already filed, so this refusal is the backstop for state \
+                        written before that guard. Already-split steward records are not \
+                        dispositioned here.",
+        },
     ]
 }
 
@@ -1983,11 +2048,12 @@ mod tests {
     /// gathered with, unchanged, then the Commons holder-by-DID index
     /// (#2627 M3), the Commons anchor-by-DID index (#2627 M4a), the treasury
     /// primary rows (#2627 M1) and the listing-interest uniqueness rows
-    /// (#2627 M4b). Registry order is not merge order — treasury registered
-    /// first but sits second-to-last here — so this list is the order itself,
-    /// pinned, and every addition appends to the tail of the registry rather
-    /// than reordering what preceded it.
-    const WHOLE_KEY_NAMES: [&str; 16] = [
+    /// (#2627 M4b), then the Commons steward-by-DID index. Registry
+    /// order is not merge order — treasury registered first but sits
+    /// third-to-last here — so this list is the order itself, pinned, and
+    /// every addition appends to the tail of the registry rather than
+    /// reordering what preceded it.
+    const WHOLE_KEY_NAMES: [&str; 17] = [
         "icn-net/replay_max_seq",
         "icn-net/replay_finalized",
         "icn-net/replay_sender_regime",
@@ -2004,6 +2070,7 @@ mod tests {
         "icn-commons/anchor_by_did",
         "icn-ledger/treasury",
         "icn-gateway/listing_interest_uniqueness",
+        "icn-commons/steward_by_did",
     ];
 
     /// Build a `did:icn:` spelling of `bytes` in the given multibase base.
@@ -2480,6 +2547,78 @@ mod tests {
         assert_eq!(scanned, 1, "only the registered row was scanned");
     }
 
+    /// Characterization, not endorsement: the deferral scans this keyspace as `WholeKey`, so the
+    /// u32 length field in front of the author is carried into the canonical shape verbatim.
+    /// Two spellings of one author with different lengths therefore land in different shapes
+    /// and are NOT grouped as a collision. A covered disposition needs a length-framed region.
+    #[test]
+    fn governance_replication_sequence_aliases_of_different_length_are_not_grouped_yet() {
+        let (b58, b16) = two_spellings(0x25);
+        assert_ne!(
+            b58.len(),
+            b16.len(),
+            "precondition: the spellings differ in length"
+        );
+        let row = |author: &str| {
+            let mut key = b"gov:repl:seq:v1:".to_vec();
+            key.extend_from_slice(&(author.len() as u32).to_be_bytes());
+            key.extend_from_slice(author.as_bytes());
+            key.extend_from_slice(&4u32.to_be_bytes());
+            key.extend_from_slice(b"coop");
+            key
+        };
+        let (s1, s2) = (40u64.to_be_bytes(), 3u64.to_be_bytes());
+        let store = store_with_raw(&[(row(&b58), &s1), (row(&b16), &s2)]);
+        let reports = scan_deferred(&store, &n2a_deferred_namespaces()).unwrap();
+        let r = reports
+            .iter()
+            .find(|r| r.name == "governance/replication_sequence")
+            .unwrap();
+        assert_eq!(r.report.rows_with_readable_did, 2, "both rows are read");
+        assert!(
+            r.report.collision_groups.is_empty(),
+            "if this fails the scan now groups length-varying aliases: update the rationale"
+        );
+    }
+
+    /// A node that has closed one proposal holds a replication-sequence row naming its own DID.
+    /// That row is deferred, not uncovered, and does not block the startup gate.
+    #[test]
+    fn governance_replication_sequence_row_is_deferred_and_does_not_block() {
+        let (one, _) = two_spellings(0x24);
+        let mut key = b"gov:repl:seq:v1:".to_vec();
+        key.extend_from_slice(&(one.len() as u32).to_be_bytes());
+        key.extend_from_slice(one.as_bytes());
+        let domain = b"coop-board";
+        key.extend_from_slice(&(domain.len() as u32).to_be_bytes());
+        key.extend_from_slice(domain);
+        let seq = 11u64.to_be_bytes();
+        let store = store_with_raw(&[(key, &seq)]);
+
+        let deferrals = n2a_deferred_namespaces();
+        let a = audit(&store, &[], &deferrals);
+        assert_eq!(a.deferred_did_rows(), 1, "the author row is deferred");
+        assert_eq!(a.uncovered_did_rows(), 0, "and not uncovered");
+        assert!(
+            a.is_clear(),
+            "a node that closed a proposal must still start"
+        );
+        let d = deferrals
+            .iter()
+            .find(|d| d.name == "governance/replication_sequence")
+            .expect("registered");
+        assert_eq!(d.posture, DeferredCollisionPosture::ReportOnly);
+        let reports = scan_deferred(&store, &deferrals).unwrap();
+        let r = reports
+            .iter()
+            .find(|r| r.name == "governance/replication_sequence")
+            .unwrap();
+        assert_eq!(
+            r.report.rows_with_readable_did, 1,
+            "the author row is read, not skipped"
+        );
+        assert!(!r.blocks());
+    }
     #[test]
     fn every_principal_row_lands_in_exactly_one_of_three_states() {
         // covered | deferred | uncovered — and nothing may fall through.

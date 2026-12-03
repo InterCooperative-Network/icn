@@ -14,7 +14,7 @@ use utoipa::ToSchema;
 use crate::commons_mgr::CommonsManager;
 use crate::error::{GatewayError, Result};
 use crate::middleware::get_claims;
-use icn_identity::{AnchorStatus, Did, POPAttestation, POPLevel, POPMethod, PersonhoodAnchor};
+use icn_identity::{Did, POPAttestation, POPLevel, POPMethod, PersonhoodAnchor};
 
 // ============================================================================
 // Response/Request DTOs
@@ -45,6 +45,9 @@ pub struct AttestationResponse {
     pub is_valid: bool,
 }
 
+// Retained for API-schema compatibility only: the PUT route refuses every
+// request and does not read this body (see `update_anchor_status`). The doc comment below
+// feeds the generated OpenAPI schema, so it is left unchanged.
 /// Update anchor status request
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UpdateAnchorStatusRequest {
@@ -276,76 +279,26 @@ pub async fn add_attestation(
 // Status Update Endpoints
 // ============================================================================
 
-/// PUT /v1/commons/anchor/{id}/status - Update anchor status (governance only)
+/// PUT /v1/commons/anchor/{id}/status - Retired: anchor status is not set from
+/// caller requests.
+///
+/// A personhood anchor is a person's identity root. This route used to let any
+/// authenticated caller suspend, revoke or reactivate ANY anchor, recording the
+/// caller as the `authority`. An attestation issuer has authority over its own
+/// attestation, not over the person's anchor, and no governed anchor-status
+/// path exists yet.
+/// The route stays mounted so existing clients get a clear 403 rather than a
+/// 404/405. The body is not read.
 #[put("/{anchor_id}/status")]
-pub async fn update_anchor_status(
-    http_req: HttpRequest,
-    path: web::Path<String>,
-    body: web::Json<UpdateAnchorStatusRequest>,
-    commons_manager: web::Data<Arc<CommonsManager>>,
-) -> Result<HttpResponse> {
-    // This would typically require governance authority
-    let claims = get_claims(&http_req)
+pub async fn update_anchor_status(http_req: HttpRequest) -> Result<HttpResponse> {
+    // Authentication still precedes authorization, as on every other route.
+    let _claims = get_claims(&http_req)
         .ok_or_else(|| GatewayError::AuthenticationFailed("Authentication required".to_string()))?;
-
-    let authority_did = claims
-        .sub
-        .parse::<Did>()
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid DID in token: {e}")))?;
-
-    let anchor_id = path.into_inner();
-
-    // Verify anchor exists
-    let _anchor = commons_manager
-        .get_anchor(&anchor_id)
-        .await?
-        .ok_or_else(|| GatewayError::NotFound("Anchor not found".to_string()))?;
-
-    // Parse status
-    let status = match body.status.to_lowercase().as_str() {
-        "active" => AnchorStatus::Active,
-        "suspended" => {
-            let reason = body
-                .reason
-                .clone()
-                .unwrap_or_else(|| "No reason provided".to_string());
-            let now = icn_time::current_timestamp_secs();
-            AnchorStatus::Suspended {
-                reason,
-                suspended_at: now,
-                until: None,
-                authority: authority_did,
-            }
-        }
-        "revoked" => {
-            let reason = body
-                .reason
-                .clone()
-                .unwrap_or_else(|| "No reason provided".to_string());
-            let now = icn_time::current_timestamp_secs();
-            AnchorStatus::Revoked {
-                reason,
-                revoked_at: now,
-                evidence: vec![],
-                authority: authority_did,
-            }
-        }
-        _ => {
-            return Err(GatewayError::BadRequest(
-                "Invalid status. Must be: active, suspended, or revoked".to_string(),
-            ))
-        }
-    };
-
-    commons_manager
-        .update_anchor_status(&anchor_id, status)
-        .await?;
-
-    Ok(HttpResponse::Ok().json(serde_json::json!({
-        "status": "updated",
-        "anchor_id": anchor_id,
-        "new_status": body.status,
-    })))
+    Err(GatewayError::Forbidden(
+        "personhood anchor status is not changed by caller requests; anchor suspension and \
+         revocation require an institutional decision"
+            .to_string(),
+    ))
 }
 
 // ============================================================================

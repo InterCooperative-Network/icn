@@ -1649,7 +1649,7 @@ enum StewardCommands {
         gateway: Option<String>,
     },
 
-    /// Register as a steward (requires Strong POP level)
+    /// Retired: steward office comes only from an accepted AppointSteward proposal
     Register {
         /// Term duration in days (30-730)
         #[arg(long, default_value = "365")]
@@ -12819,65 +12819,17 @@ async fn handle_steward_command(
             }
         }
 
-        StewardCommands::Register {
-            term_days,
-            bond,
-            governance_approval,
-            jurisdiction,
-            specializations,
-            gateway,
-        } => {
-            println!("Register as Steward");
-            println!("===================\n");
-
-            let gateway = gateway
-                .or_else(|| std::env::var("ICN_GATEWAY").ok())
-                .unwrap_or_else(|| "http://localhost:8080".to_string());
-            let client = reqwest::Client::new();
-
-            // Get auth token from keystore
-            let keystore_path = data_dir.join("keystore.age");
-            if !keystore_path.exists() {
-                bail!("No keystore found. Run 'icnctl id init' first.");
-            }
-
-            // Build request body
-            let specs: Vec<String> = specializations
-                .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
-                .unwrap_or_default();
-
-            let body = serde_json::json!({
-                "term_duration_days": term_days,
-                "bond_amount": bond,
-                "governance_approval": governance_approval,
-                "jurisdiction": jurisdiction,
-                "specializations": specs,
-            });
-
-            let url = format!("{gateway}/v1/steward");
-
-            // Note: In production, this would need auth token
-            match client.post(&url).json(&body).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        let data: serde_json::Value = resp.json().await?;
-                        println!("Successfully registered as steward!");
-                        println!(
-                            "  Steward ID: {}",
-                            data["steward_id"].as_str().unwrap_or("unknown")
-                        );
-                        println!("  Term: {term_days} days");
-                        println!("  Bond: {bond} credits");
-                    } else {
-                        let text = resp.text().await.unwrap_or_default();
-                        println!("Registration failed: {status} - {text}");
-                    }
-                }
-                Err(e) => {
-                    println!("Could not reach gateway at {gateway}: {e}");
-                }
-            }
+        StewardCommands::Register { .. } => {
+            // `POST /v1/steward` is retired: steward office is conferred only by
+            // an ACCEPTED AppointSteward governance decision, whose governed
+            // dispatch registers the steward. Refuse locally rather than send a
+            // request the gateway refuses (and that this command never
+            // authenticated).
+            bail!(
+                "'icnctl steward register' is retired: steward office is conferred only by an \
+                 accepted AppointSteward proposal (POST /v1/gov/proposals/sdis/appoint-steward), \
+                 not by self-registration"
+            );
         }
 
         StewardCommands::Retire {
