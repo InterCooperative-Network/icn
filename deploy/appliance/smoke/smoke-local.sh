@@ -25,12 +25,11 @@
 #                - drive the member loop from the HOST through the proxy:
 #                  standing -> action card -> complete -> receipt, with the
 #                  receipt binding check (32-byte record_hash). The proxy
-#                  allows only GET|POST on /v1/gov/*, so the PUT completion
-#                  is asserted 403 at the proxy and then performed in the VM
-#                  over loopback (see the PUT note at that step)
+#                  allows GET|POST on /v1/gov/* plus PUT on exactly the
+#                  action-item status route and the rehearsal pending-publish
+#                  edit route; the completion PUT goes through the proxy
 #                - drive the rehearsal organizer->member loop (#2406/#2407/
-#                  #2408) from the HOST through the same proxy (PUT steps in
-#                  the VM, as above):
+#                  #2408) from the HOST through the same proxy:
 #                  organizer + member sessions via `icn-demo-seed --session`,
 #                  review approve -> preview digest -> WRONG-digest 409 ->
 #                  digest-bound confirm 201 -> member-only completion ->
@@ -626,7 +625,11 @@ if [ "$DEMO" = 1 ]; then
         [ "$C" = "400" ] || { err "[demo] SECURITY: proxy raw-URI $trick got HTTP $C (expected 400)"; exit 16; }
     done
     C="$(px_code -X DELETE -H "$AUTH" "$PXH/v1/gov/domains/$DEMO_DOMAIN")"
-    [ "$C" = "403" ] || { err "[demo] proxy DELETE on /v1/gov got HTTP $C (expected 403: GET|POST only)"; exit 16; }
+    [ "$C" = "403" ] || { err "[demo] proxy DELETE on /v1/gov got HTTP $C (expected 403)"; exit 16; }
+    C="$(px_code -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH/v1/gov/domains/$DEMO_DOMAIN")"
+    [ "$C" = "403" ] || { err "[demo] proxy PUT on a non-allowlisted /v1/gov path got HTTP $C (expected 403)"; exit 16; }
+    C="$(px_code -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH/v1/commons/dev/bootstrap-standing")"
+    [ "$C" = "404" ] || { err "[demo] proxy PUT on /v1/commons/dev got HTTP $C (expected 404)"; exit 16; }
     # Inside the VM, on loopback, the dev bootstrap IS mounted (that is how the
     # seed got standing): the same request the proxy refused succeeds locally.
     C="$(vm_http POST /v1/commons/dev/bootstrap-standing "$DEMO_JWT" "{\"jurisdiction_id\":\"$DEMO_DOMAIN\"}")"
@@ -644,17 +647,11 @@ if [ "$DEMO" = 1 ]; then
     [ "$N_BEFORE" = "1" ] || { err "[demo] expected 1 open card for $DEMO_ITEM, found $N_BEFORE"; exit 13; }
 
     log "[demo] 3/4 discharge (PUT .../status {\"status\":\"completed\"} — the member-shell's documented call)..."
-    # PUT NOTE: the restricted surface allows only GET|POST on /v1/gov/*
-    # (network-ops allowlist, fixed). The member shell completes with PUT, so
-    # through the proxy this call is refused (403) — a browser cannot complete
-    # an action item via the proxy until that allowlist decision changes. The
-    # smoke records the refusal and performs the completion in the VM over
-    # loopback, so the receipt half of the loop is still exercised.
+    # Through the proxy: PUT is allowed on exactly this status route (and the
+    # rehearsal pending-publish edit route); no loopback fallback.
     C="$(px_code -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
         "$GWH/v1/gov/domains/$DEMO_DOMAIN/action-items/$DEMO_ITEM/status")"
-    [ "$C" = "403" ] || { err "[demo] proxy PUT completion got HTTP $C (expected 403 from the GET|POST method gate)"; exit 13; }
-    C="$(vm_http PUT "/v1/gov/domains/$DEMO_DOMAIN/action-items/$DEMO_ITEM/status" "$DEMO_JWT" '{"status":"completed"}')"
-    [ "$C" = "200" ] || { err "[demo] in-VM loopback completion PUT got HTTP $C (expected 200)"; exit 13; }
+    case "$C" in 2??) : ;; *) err "[demo] completion PUT through the proxy got HTTP $C (expected 2xx)"; exit 13 ;; esac
 
     log "[demo] 4/4 receipt (GET completion-receipt + binding check)..."
     RECEIPT="$(curl -sf -m 10 -H "$AUTH" \
@@ -811,8 +808,8 @@ if [ "$DEMO" = 1 ]; then
         || { err "[demo] confirm response missing ladder record hashes"; exit 15; }
 
     log "[demo] rehearsal 7/8: organizer cannot complete; assigned member completes + receipt binds..."
-    # PUT steps run in the VM over loopback (see the PUT NOTE in the member loop).
-    NEG_CODE="$(vm_http PUT "/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/status" "$ORG_JWT" '{"status":"completed"}')"
+    NEG_CODE="$(px_code -X PUT -H "$ORG_AUTH" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
+        "$GWH/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/status")"
     [ "$NEG_CODE" = "403" ] \
         || { err "[demo] SECURITY: organizer JWT got HTTP $NEG_CODE (expected 403) on member completion"; exit 15; }
     N_CARDS="$(curl -sf -m 10 -H "$MEM_AUTH" "$GWH/v1/gov/me/action-cards" \
@@ -821,9 +818,7 @@ if [ "$DEMO" = 1 ]; then
         || { err "[demo] confirmed rehearsal item not visible as the member's action card (found $N_CARDS)"; exit 15; }
     C="$(px_code -X PUT -H "$MEM_AUTH" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
         "$GWH/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/status")"
-    [ "$C" = "403" ] || { err "[demo] proxy PUT member completion got HTTP $C (expected 403 from the method gate)"; exit 15; }
-    C="$(vm_http PUT "/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/status" "$MEM_JWT" '{"status":"completed"}')"
-    [ "$C" = "200" ] || { err "[demo] in-VM loopback member completion PUT got HTTP $C (expected 200)"; exit 15; }
+    case "$C" in 2??) : ;; *) err "[demo] member completion PUT through the proxy got HTTP $C (expected 2xx)"; exit 15 ;; esac
     REH_RECEIPT="$(curl -sf -m 10 -H "$MEM_AUTH" \
         "$GWH/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/completion-receipt")" \
         || { err "[demo] rehearsal completion-receipt fetch failed"; exit 15; }
@@ -946,8 +941,8 @@ if [ "$DEMO" = 1 ]; then
 [appliance-smoke] DEMO PASS
   proxy:    http://127.0.0.1:${PROXY_FWD_PORT}/ (host-forwarded to the VM's restricted proxy :${PROXY_GUEST_PORT})
   gateway:  127.0.0.1:8080 inside the VM only (not forwarded)
-  surface:  dev/bootstrap/admin/entities 404, raw-URI 400, non-GET|POST 403 at the proxy
-  loop:     standing -> action card -> discharge (PUT in-VM; proxy 403) -> receipt
+  surface:  dev/bootstrap/admin/entities 404, raw-URI 400, other PUT/DELETE 403 at the proxy
+  loop:     standing -> action card -> discharge (PUT via proxy) -> receipt
   rehearsal: review -> digest confirm -> action item -> member receipt
             (+ wrong-digest 409, role negatives, in-VM steward verify)
   outbound: $( [ "$ALLOW_OUTBOUND" != "1" ] \
@@ -956,9 +951,7 @@ if [ "$DEMO" = 1 ]; then
 
 NOTE: DEMO PASS means the member loop AND the rehearsal organizer->member
 loop work end-to-end on this image from a clean boot, through the same
-restricted proxy a stranger's browser would use — except the PUT
-completion/edit steps, which that proxy refuses (GET|POST only) and this smoke
-performs in the VM over loopback. HTTP-contract coverage:
+restricted proxy a stranger's browser would use. HTTP-contract coverage:
 the browser surface itself is rendered by a human or a Playwright witness,
 not by this smoke. Fictional fixture institution, dev gates, test posture —
 NOT production, NOT a pilot, NOT federation.

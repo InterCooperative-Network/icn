@@ -39,7 +39,33 @@ location ^~ /v1/sdis/        { return 404; }
 location = /v1/health         { proxy_pass http://127.0.0.1:8080; }
 location = /v1/auth/challenge { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
 location = /v1/auth/verify    { limit_except POST { deny all; } proxy_pass http://127.0.0.1:8080; }
-location ^~ /v1/gov/          { limit_except GET POST { deny all; } proxy_pass http://127.0.0.1:8080; }
+# PUT allowances: exactly two member-shell
+# routes, as anchored top-level regex locations, one path component per segment
+# ([A-Za-z0-9._-]+: no '/', no '%', no ':'). They are reached because the generic
+# /v1/gov/ block below is a PLAIN prefix (a `^~` prefix would stop regex
+# evaluation). The ^~ deny prefixes above (/v1/dev/, /v1/commons/, ...) still win
+# for their paths, and none overlaps /v1/gov/. Regexes match the decoded,
+# normalized $uri; the $icn_bad_uri guard (server level, before any location)
+# has already returned 400 for %2f/%5c/%2e/%00/%25, `//` and dot-segments. `\z`
+# (absolute end) rather than `$`, so a decoded trailing newline cannot satisfy
+# the anchor; such a URI falls through to the generic block (PUT -> 403).
+#
+# (1) member action-item completion — shell.js: PUT .../action-items/{id}/status.
+#     The shell never GETs or POSTs this exact path: PUT only.
+location ~ ^/v1/gov/domains/[A-Za-z0-9._-]+/action-items/[A-Za-z0-9._-]+/status\z {
+    limit_except PUT { deny all; }
+    proxy_pass http://127.0.0.1:8080;
+}
+# (2) organizer pending-publish row — shell.js orgRowPath(rowId) with no suffix;
+#     apps/governance/src/http/rehearsal.rs resource
+#     "/domains/{domain_id}/rehearsal/pending-publish/{row_id}" (.get + .put).
+#     The shell GETs this path (row detail) and PUTs it (edit): GET|PUT.
+location ~ ^/v1/gov/domains/[A-Za-z0-9._-]+/rehearsal/pending-publish/[A-Za-z0-9._-]+\z {
+    limit_except GET PUT { deny all; }
+    proxy_pass http://127.0.0.1:8080;
+}
+# Every other /v1/gov path: GET|POST only (PUT/DELETE/... -> 403).
+location /v1/gov/             { limit_except GET POST { deny all; } proxy_pass http://127.0.0.1:8080; }
 location ^~ /v1/              { return 404; }   # every other API path: not part of the restricted surface
 
 # Landing page is the front door.
