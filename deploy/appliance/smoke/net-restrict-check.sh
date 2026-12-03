@@ -4,7 +4,10 @@
 # Deterministic, VM-free check that smoke-local.sh constructs the QEMU
 # user-mode netdev with the intended isolation posture (#1727 / #2386):
 #
-#   1. --demo (default)      -> restrict=on present + all three hostfwds
+#   1. --demo (default)      -> restrict=on present + SSH and the restricted
+#                               proxy hostfwd ONLY (127.0.0.1:18080 -> :8088);
+#                               no forward to the gateway (:8080), the shell
+#                               server (:8090) or a session endpoint (:8091)
 #   2. --demo + ALLOW=1      -> restrict=on ABSENT (explicit, loud override)
 #   3. base (non-demo)       -> restrict=on ABSENT, SSH hostfwd only
 #                               (ordinary smoke behavior unchanged)
@@ -42,24 +45,35 @@ netdev() {
     done
     env -u ICN_APPLIANCE_ALLOW_OUTBOUND \
         -u ICN_APPLIANCE_SSH_PORT \
-        -u ICN_APPLIANCE_GW_FWD_PORT \
-        -u ICN_APPLIANCE_SHELL_FWD_PORT \
+        -u ICN_APPLIANCE_PROXY_FWD_PORT \
         ${assigns[@]+"${assigns[@]}"} \
         bash "$SMOKE" "$@" --print-netdev
 }
 
-# Case 1: demo default -> restricted, all forwards present.
+# Case 1: demo default -> restricted, SSH + proxy forward only.
 ND="$(netdev --demo)"
 case "$ND" in
     *restrict=on*) : ;;
     *) bad "case 1: --demo default lacks restrict=on: $ND" ;;
 esac
-for want in "hostfwd=tcp:127.0.0.1:2222-:22" "hostfwd=tcp:127.0.0.1:18080-:8080" "hostfwd=tcp:127.0.0.1:18090-:8090"; do
+for want in "hostfwd=tcp:127.0.0.1:2222-:22" "hostfwd=tcp:127.0.0.1:18080-:8088"; do
     case "$ND" in
         *"$want"*) : ;;
         *) bad "case 1: --demo default missing forward '$want': $ND" ;;
     esac
 done
+for forbid in "-:8080" "-:8090" "-:8091"; do
+    case "$ND" in
+        *"$forbid"*) bad "case 1: --demo forwards a non-proxy guest port ('$forbid'): $ND" ;;
+        *) : ;;
+    esac
+done
+NFWD="$(grep -o 'hostfwd=' <<<"$ND" | wc -l | tr -d ' ')"
+[ "$NFWD" = "2" ] || bad "case 1: --demo should have exactly 2 hostfwds (SSH + proxy), found $NFWD: $ND"
+case "$ND" in
+    *hostfwd=tcp::*|*hostfwd=tcp:0.0.0.0:*) bad "case 1: a hostfwd is not pinned to 127.0.0.1: $ND" ;;
+    *) : ;;
+esac
 
 # Case 2: explicit override -> unrestricted.
 ND="$(netdev ICN_APPLIANCE_ALLOW_OUTBOUND=1 --demo)"
@@ -79,13 +93,13 @@ case "$ND" in
     *) bad "case 3: SSH hostfwd missing: $ND" ;;
 esac
 case "$ND" in
-    *18080*|*18090*) bad "case 3: non-demo smoke gained demo forwards: $ND" ;;
+    *18080*|*8088*) bad "case 3: non-demo smoke gained demo forwards: $ND" ;;
     *) : ;;
 esac
 
 # Case 4: constructed, not hard-coded — custom ports must appear.
-ND="$(netdev ICN_APPLIANCE_SSH_PORT=2299 ICN_APPLIANCE_GW_FWD_PORT=28080 ICN_APPLIANCE_SHELL_FWD_PORT=28090 --demo)"
-for want in "hostfwd=tcp:127.0.0.1:2299-:22" "hostfwd=tcp:127.0.0.1:28080-:8080" "hostfwd=tcp:127.0.0.1:28090-:8090" "restrict=on"; do
+ND="$(netdev ICN_APPLIANCE_SSH_PORT=2299 ICN_APPLIANCE_PROXY_FWD_PORT=28080 --demo)"
+for want in "hostfwd=tcp:127.0.0.1:2299-:22" "hostfwd=tcp:127.0.0.1:28080-:8088" "restrict=on"; do
     case "$ND" in
         *"$want"*) : ;;
         *) bad "case 4: custom-port netdev missing '$want': $ND" ;;
