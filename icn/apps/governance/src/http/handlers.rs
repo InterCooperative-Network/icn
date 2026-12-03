@@ -10938,6 +10938,35 @@ mod tests {
             assert!(matches!(state, ProposalState::Open { .. }), "{state:?}");
         }
 
+        /// A TrustThreshold close with a suspension checker but no membership
+        /// resolver cannot enumerate the members, so it cannot know whose
+        /// weight may flow through a delegation. It is refused (503), not
+        /// tallied without exclusions.
+        #[tokio::test]
+        async fn trust_threshold_close_refused_with_503_when_no_membership_resolver_is_wired() {
+            let alice = new_did();
+            let mgr = manager_with_domain(MembershipSource::TrustThreshold(0.3)).await;
+            let id = open_proposal_for(&mgr, &alice).await;
+            mgr.cast_vote(id.clone(), alice.clone(), VoteChoice::For, None)
+                .await
+                .unwrap();
+            let ctx = gate_ctx(
+                mgr.clone(),
+                checker_for(new_did(), SuspensionStanding::NotSuspended),
+                None,
+            );
+            let status = post_as(
+                ctx,
+                &alice,
+                format!("/proposals/{}/close", id.0),
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(status, 503);
+            let state = state_of(&mgr, &id).await;
+            assert!(matches!(state, ProposalState::Open { .. }), "{state:?}");
+        }
+
         // ------------------------------- proposal-scoped delegation lookup
 
         /// A store that fails the next read of a proposal record once armed:

@@ -1172,6 +1172,10 @@ pub async fn handle_governance_delegation_revoke(
 }
 
 #[cfg(test)]
+#[path = "governance_write_standing_tests.rs"]
+mod write_standing_tests;
+
+#[cfg(test)]
 mod delegation_auth_tests {
     use super::*;
     use icn_identity::KeyPair;
