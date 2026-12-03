@@ -1443,6 +1443,16 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
             return Ok(StewardPrincipalClassification::Held(Box::new(steward)));
         }
 
+        // Rows are compared by decoded identifier bytes, as the anchor classifier
+        // does, not by parsing each suffix into a validated `Did`. A holder
+        // spelling from `Did::from_anchor_id` decodes to a principal but is not
+        // an Ed25519 point, so `Did::from_str` rejects it; reading such a row as
+        // malformed would make one legitimate row refuse every later steward
+        // write. `identifier_bytes_of_spelling` is the decode `Did` equality
+        // delegates to, so this is the same relation: equal bytes are the same
+        // principal, and a holder that decodes to nothing equals no other
+        // spelling (its exact spelling already missed above).
+        let want = identifier_bytes_of_spelling(holder.as_str()).ok();
         for (key, _) in self.store.scan(STEWARD_BY_DID_PREFIX)? {
             // A key without the prefix it was scanned under is a backend
             // contract this store cannot interpret; skipping it would turn
@@ -1457,12 +1467,13 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
                     StewardIndexDefect::MalformedRow,
                 ));
             };
-            let Ok(row_did) = Did::from_str(spelling) else {
+            // A suffix that names no ICN principal is unreadable evidence.
+            let Ok(row_bytes) = identifier_bytes_of_spelling(spelling) else {
                 return Ok(StewardPrincipalClassification::Unreadable(
                     StewardIndexDefect::MalformedRow,
                 ));
             };
-            if row_did == *holder {
+            if want == Some(row_bytes) {
                 return Ok(StewardPrincipalClassification::SamePrincipalOtherSpelling);
             }
         }
