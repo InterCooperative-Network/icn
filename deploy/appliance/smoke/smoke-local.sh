@@ -620,10 +620,20 @@ if [ "$DEMO" = 1 ]; then
         C="$(px_code -X "$1" -H "$AUTH" -H 'Content-Type: application/json' -d "{\"jurisdiction_id\":\"$DEMO_DOMAIN\"}" "$PXH$2")"
         [ "$C" = "$3" ] || { err "[demo] SECURITY: proxy $1 $2 got HTTP $C (expected $3)"; exit 16; }
     done
-    for trick in "/v1/gov/../commons/dev/bootstrap-standing" "/v1/gov/%2e%2e/commons/dev/bootstrap-standing" "//v1/commons/dev/bootstrap-standing"; do
+    # Raw-URI guard (400 before any location): encoded and doubled-slash forms,
+    # interior dot-segments, and TRAILING dot-segments both at the end of the
+    # request URI and directly before a query string (`/..?`, `/.?`).
+    for trick in "/v1/gov/../commons/dev/bootstrap-standing" "/v1/gov/%2e%2e/commons/dev/bootstrap-standing" \
+                 "//v1/commons/dev/bootstrap-standing" "/v1/gov/./domains" "/v1/gov%2fdomains" \
+                 "/v1/gov/domains/$DEMO_DOMAIN/.." "/v1/gov/domains/$DEMO_DOMAIN/." \
+                 "/v1/gov/domains/$DEMO_DOMAIN/..?q=1" "/v1/gov/domains/$DEMO_DOMAIN/.?q=1" \
+                 "/v1/gov/domains/$DEMO_DOMAIN/action-items/x/status/..?" "/v1/gov/..?"; do
         C="$(px_code --path-as-is -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH$trick")"
         [ "$C" = "400" ] || { err "[demo] SECURITY: proxy raw-URI $trick got HTTP $C (expected 400)"; exit 16; }
     done
+    # /v1/health is GET (and HEAD) only.
+    C="$(px_code -X POST -H 'Content-Type: application/json' -d '{}' "$PXH/v1/health")"
+    [ "$C" = "403" ] || { err "[demo] proxy POST /v1/health got HTTP $C (expected 403: GET only)"; exit 16; }
     C="$(px_code -X DELETE -H "$AUTH" "$PXH/v1/gov/domains/$DEMO_DOMAIN")"
     [ "$C" = "403" ] || { err "[demo] proxy DELETE on /v1/gov got HTTP $C (expected 403)"; exit 16; }
     C="$(px_code -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH/v1/gov/domains/$DEMO_DOMAIN")"
