@@ -269,6 +269,71 @@ mod tests {
         );
     }
 
+    /// Resolve a local `#/components/schemas/<Name>` reference against the
+    /// serialized document; non-reference schemas are returned unchanged.
+    fn resolve_schema<'a>(
+        doc: &'a serde_json::Value,
+        schema: &'a serde_json::Value,
+    ) -> &'a serde_json::Value {
+        match schema.get("$ref").and_then(|r| r.as_str()) {
+            Some(reference) => {
+                let name = reference
+                    .strip_prefix("#/components/schemas/")
+                    .unwrap_or_else(|| panic!("unexpected schema reference: {reference}"));
+                &doc["components"]["schemas"][name]
+            }
+            None => schema,
+        }
+    }
+
+    fn required_fields(schema: &serde_json::Value) -> Vec<&str> {
+        schema["required"]
+            .as_array()
+            .map(|fields| fields.iter().filter_map(|f| f.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The close endpoint answers 503 with two different bodies: the
+    /// evidence-initialization refusal (`error` + `reason`) and the
+    /// suspension-standing refusal (`error` only, as serialized by
+    /// `ApiError::ServiceUnavailable`). The documented contract must admit
+    /// both, so generated clients do not require a `reason` that legitimate
+    /// standing refusals omit.
+    #[test]
+    fn close_proposal_503_admits_both_refusal_bodies() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI document");
+        let schema = &doc["paths"]["/gov/proposals/{proposal_id}/close"]["post"]["responses"]
+            ["503"]["content"]["application/json"]["schema"];
+        assert!(
+            !schema.is_null(),
+            "close_proposal 503 must document a JSON body"
+        );
+        let schema = resolve_schema(&doc, schema);
+
+        // A single (non-union) body is treated as a one-variant union so the
+        // assertions below report the contract gap rather than a shape error.
+        let variants: Vec<&serde_json::Value> = match schema["oneOf"].as_array() {
+            Some(variants) => variants.iter().map(|v| resolve_schema(&doc, v)).collect(),
+            None => vec![schema],
+        };
+        let required: Vec<Vec<&str>> = variants.iter().map(|v| required_fields(v)).collect();
+
+        assert!(
+            required
+                .iter()
+                .any(|r| r.contains(&"error") && !r.contains(&"reason")),
+            "close_proposal 503 must admit a standing-refusal body with `error` and no \
+             required `reason`; documented variants' required fields: {required:?}"
+        );
+        assert!(
+            required
+                .iter()
+                .any(|r| r.contains(&"error") && r.contains(&"reason")),
+            "close_proposal 503 must still admit the evidence-unavailable body carrying \
+             `reason`; documented variants' required fields: {required:?}"
+        );
+    }
+
     /// The federation topology route is served by the gateway (server.rs wires
     /// `api::federation::get_topology`), so it must also appear in the generated
     /// OpenAPI document along with its response schemas. Otherwise clients using
