@@ -149,8 +149,10 @@ http://localhost:18080/member-shell/?mode=live&demo=launcher
 ```
 
 The page and the API share this one address: a proxy inside the VM serves the
-page and forwards only health, key-based sign-in, and `GET`/`POST` on the
-governance API. Everything else is refused.
+page and forwards only health, key-based sign-in, `GET`/`POST` on the
+governance API, and `PUT` on exactly two governance routes (completing an
+action, and the organizer's edit of a pending item). Everything else is
+blocked.
 
 ## Get A Session
 
@@ -171,16 +173,10 @@ paste session credential
    |
 review action card
    |
-complete action   <- refused today (HTTP 403), see below
+complete action
    |
 receipt appears
 ```
-
-**Known open limitation.** Completing an action (and the organizer's edit of
-a pending item) uses `PUT`, which the VM's browser proxy does not forward
-(only `GET`/`POST` on the governance API). The browser flow therefore stops at
-the open action card today, pending a maintainer decision on the fixed
-allowlist.
 
 ## Health Check
 

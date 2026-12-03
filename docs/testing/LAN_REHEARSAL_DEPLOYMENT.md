@@ -23,7 +23,7 @@ flowchart LR
     subgraph VM["Dedicated appliance VM (Debian 13, onboot)"]
         N["nginx — the single origin"]
         N -->|"static"| S["/usr/share/icn/static/web<br/>rehearsal-landing + member-shell + fixtures"]
-        N -->|"restricted /v1 surface only<br/>health, auth challenge/verify, GET+POST /v1/gov/*"| G["icnd gateway 127.0.0.1:8080<br/>JWT auth, rehearsal build mode"]
+        N -->|"restricted /v1 surface only<br/>health, auth challenge/verify,<br/>GET+POST /v1/gov/*, PUT on 2 shell routes"| G["icnd gateway 127.0.0.1:8080<br/>JWT auth, rehearsal build mode"]
         OP["operator shell on the VM<br/>sudo icn-demo-session-link"] --> SEED["icn-demo-seed<br/>trusted-local mint, per-role scopes"]
         SEED -->|"loopback"| G
         G --> ST[("sled state<br/>/var/lib/icn<br/>durable receipts")]
@@ -32,8 +32,11 @@ flowchart LR
 
 - Every browser fetch is **same-origin**; the session credential is held in
   page memory only (never URL, cookie, or storage).
-- nginx forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}` and
-  `GET|POST /v1/gov/*` (the surface shared with the demo profile,
+- nginx forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}`,
+  `GET|POST /v1/gov/*`, `PUT` on exactly
+  `/v1/gov/domains/{domain}/action-items/{item}/status` and `GET|PUT` on
+  exactly `/v1/gov/domains/{domain}/rehearsal/pending-publish/{row}` (the
+  surface shared with the demo profile,
   `deploy/appliance/nginx/icn-restricted-surface.inc`); every other `/v1` path
   is 404, including `/v1/dev/*` and `/v1/commons/*`. There is no session
   endpoint: a DEV/DEMO session is minted only by an operator running
@@ -143,10 +146,9 @@ deliberately not offered.
 - The gateway (8080) and the member-shell static server (8090) are
   **loopback-bound** (as in the demo profile); the LAN nginx site replaces the
   demo proxy site, so nginx is the only LAN-reachable HTTP surface.
-- **Open:** only `GET|POST` reach `/v1/gov/*`, so the member's action-item
-  completion and the organizer's pending-publish edit (both `PUT`) are refused
-  (403) — the browser loop does not currently complete end-to-end, pending a
-  maintainer decision on the fixed allowlist.
+- The two `PUT` routes accept only path segments matching `[A-Za-z0-9._-]+`;
+  a domain id containing `:` is refused (403) there. The appliance's fictional
+  domains match.
 - nginx serves no CSP header yet (the static pages set none) — candidate
   follow-up, not a regression versus the witnessed loopback posture.
 - There is no browser status endpoint; the landing page reads `/v1/health`

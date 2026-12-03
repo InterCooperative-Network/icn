@@ -344,7 +344,7 @@ What it adds (and the base image does NOT have):
 |---|---|---|
 | member-shell + pilot-ui fixtures | `/usr/share/icn/static/web/` | static reference client (#2026), fixture + live-local modes |
 | `icn-member-shell.service` | `127.0.0.1:8090` | python3 stdlib static server, dev-only, not forwarded |
-| in-VM restricted proxy (nginx) | `sites-available/icn-demo` (guest `:8088`), `/etc/nginx/icn/icn-restricted-surface.inc`, `conf.d/icn-restricted-map.conf` | the ONLY browser path: serves the landing page (`/` → `/rehearsal-landing/`) and member shell statically and forwards only `/v1/health`, `POST /v1/auth/challenge`, `POST /v1/auth/verify`, `GET\|POST /v1/gov/*`. Every other `/v1` path 404 (incl. `/v1/dev/*`, `/v1/commons/*`, `/v1/ws`, `/v1/metrics`, `/v1/logs`, `/v1/sdis/*`); encoded/dot-segment URIs 400; other methods on `/v1/gov` 403. Same surface as the LAN profile. nginx must already be in the base image — the build fails otherwise (no networked install; see [lan/README.md](lan/README.md) "Build-host networking") |
+| in-VM restricted proxy (nginx) | `sites-available/icn-demo` (guest `:8088`), `/etc/nginx/icn/icn-restricted-surface.inc`, `conf.d/icn-restricted-map.conf` | the ONLY browser path: serves the landing page (`/` → `/rehearsal-landing/`) and member shell statically and forwards only `/v1/health`, `POST /v1/auth/challenge`, `POST /v1/auth/verify`, `GET\|POST /v1/gov/*`, `PUT` on exactly `/v1/gov/domains/{domain}/action-items/{item}/status` (PUT only), and `GET\|PUT` on exactly `/v1/gov/domains/{domain}/rehearsal/pending-publish/{row}` (segments `[A-Za-z0-9._-]+`). Every other `/v1` path 404 (incl. `/v1/dev/*`, `/v1/commons/*`, `/v1/ws`, `/v1/metrics`, `/v1/logs`, `/v1/sdis/*`); encoded/dot-segment URIs 400; any other method on `/v1/gov` 403. Same surface as the LAN profile. nginx must already be in the base image — the build fails otherwise (no networked install; see [lan/README.md](lan/README.md) "Build-host networking") |
 | `20-demo-profile.conf` drop-in | `icnd.service.d/` | gateway bind `127.0.0.1:8080` (loopback only; the proxy is the path in), dev gates (`ICN_ENABLE_ADMIN_ENDPOINTS`, `ICN_GOVERNANCE_BUILD_MODE=rehearsal`), `ICN_CORS_ORIGINS` = `http://localhost:18080`, `http://127.0.0.1:18080` |
 | `icn-demo-session-link` | `/usr/local/sbin/` | the ONLY way to get a browser session: `sudo icn-demo-session-link [--role member\|organizer] [--fresh] [--port N] [--json]`, run inside the VM. Checks the DEV/DEMO posture, runs the fixed `icn-demo-seed --session <role>`, prints the member-shell link and, separately, the short-lived role-scoped session credential to paste (never in the URL). `--fresh` (organizer only) starts a new rehearsal generation |
 | `icn-demo-status` | `/usr/local/sbin/` | operator view of workspace counts (no HTTP endpoint exposes it) |
@@ -369,11 +369,9 @@ StaticList member of `nycn-federation-gov` via the package) — it is never
 returned to the browser. The organizer confirms one fictional item (creating one
 real action item + the ADR-0026 receipt ladder); the member completes it; a
 steward runs `sudo icn-demo-verify --rehearsal` to check the whole loop.
-**Known open limitation:** the proxy allows only `GET|POST` on `/v1/gov/*`, so
-the member's completion (`PUT .../action-items/{id}/status`) and the organizer's
-pending-publish edit (`PUT`) are refused through it (403); the browser loop does
-not currently complete end-to-end, pending a maintainer decision on the fixed
-allowlist. Fictional
+The proxy forwards the member's completion `PUT` and the organizer's
+pending-publish row `PUT`, so the browser loop completes end-to-end through it.
+Fictional
 data on an isolated node; not production, not a pilot, not live federation. The
 software loop is proven end-to-end against a real rehearsal-mode `icnd`; the full
 assembled-image (KVM) witness is a separate step — see
@@ -399,9 +397,8 @@ guest `:8088`; `ICN_APPLIANCE_PROXY_FWD_PORT`, default 18080, which the CORS
 allowlist pins), seeds the loop in-VM, asserts the restricted surface
 (404/400/403 at the proxy), then drives **standing -> card -> complete ->
 receipt** from the host through the proxy — the same path a stranger's browser
-takes — and checks the receipt's 32-byte `record_hash` binding. The completion
-`PUT` is asserted 403 at the proxy and then performed inside the VM over
-loopback (the known limitation above).
+takes, including the completion and pending-publish edit `PUT`s (expected
+2xx) — and checks the receipt's 32-byte `record_hash` binding.
 
 Honesty labels for the demo image:
 

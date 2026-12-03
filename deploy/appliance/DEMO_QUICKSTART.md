@@ -12,12 +12,10 @@ One VM. One browser. The core ICN loop, honestly labeled:
 > inside the VM (`sudo icn-demo-session-link`); no browser request can mint one.
 > See [docs/demo/rehearsal-node-appliance-loop.md](../../docs/demo/rehearsal-node-appliance-loop.md).
 >
-> **Known open limitation:** the in-VM proxy forwards only `GET|POST` on
-> `/v1/gov/*`. The member's completion (`PUT .../action-items/{id}/status`) and
-> the organizer's pending-publish edit (`PUT`) are refused through it (403), so
-> the browser loop does **not** currently complete end-to-end. The scripted
-> smoke asserts that 403 and performs the completion inside the VM over
-> loopback. Pending a maintainer decision on the fixed allowlist.
+> The in-VM proxy forwards the two `PUT` routes the shell needs — the
+> member's completion (`PUT .../action-items/{item}/status`) and the organizer's
+> pending-publish row edit (`PUT .../rehearsal/pending-publish/{row}`) — so the
+> browser loop completes end-to-end through it.
 
 ## What this demonstrates
 
@@ -185,8 +183,7 @@ Workspace counts: `sudo icn-demo-status` in the VM.
 
 ## The demo script (5 steps)
 
-> These five steps are the member action-item loop. Step 3 does **not**
-> currently complete in the browser — see the known open limitation at the top.
+> These five steps are the member action-item loop.
 
 1. **Inspect standing** — open the link printed by
    `sudo icn-demo-session-link` (the gateway field is pre-filled with the page
@@ -195,11 +192,9 @@ Workspace counts: `sudo icn-demo-status` in the VM.
    fictional NYCN institution.
 2. **Inspect the action card** — one open card: "Confirm Summit 2026 venue
    booking" (`action_item / complete`, fictional).
-3. **Discharge the action** — the shell's completion is
-   `PUT .../status {"status":"completed"}`, which the restricted proxy refuses
-   (403: only `GET|POST` on `/v1/gov/*`). **Known open limitation** pending a
-   maintainer decision on the allowlist; the scripted smoke performs this call
-   inside the VM over loopback instead. Steps 4–5 assume it was done.
+3. **Discharge the action** — complete it in the shell (live-mode
+   mutation: `PUT .../status {"status":"completed"}` under the hood, one of the
+   two `PUT` routes the restricted proxy forwards).
 4. **View the receipt** — the shell fetches the completion receipt: item,
    domain, actor DID, transition, timestamp, and the 32-byte BLAKE3
    `record_hash` that binds them.
@@ -238,8 +233,8 @@ Workspace counts: `sudo icn-demo-status` in the VM.
 | Stale state after re-running the demo | Each seed (`icn-demo-session-link` or `icn-demo-seed`) adds a new open card. Old session credentials die with `icn-demo-reset` (new per-instance secret). When in doubt: overlay reset. |
 | 13/13 rehearsal slow | It builds nothing (uses installed binaries) but runs a full governed lifecycle; a few minutes at 2 GB RAM is normal. |
 | `icn-demo-session-link` refuses | It needs `sudo`, a demo-profile image, and icnd running with the DEV/DEMO posture (`ICN_ENABLE_ADMIN_ENDPOINTS=true` + `ICN_GOVERNANCE_BUILD_MODE=rehearsal`); it also fails if the standing bootstrap is degraded. Read its error, then `journalctl -u icnd`. |
-| Completing the action card fails with **403** | Expected: the restricted proxy allows only `GET|POST` on `/v1/gov/*` and completion is a `PUT`. Known open limitation (see top). Same for the organizer's pending-publish edit. |
-| `/v1/dev/...`, `/v1/commons/...`, `/v1/ws`, `/v1/metrics` return **404** | By design: the proxy forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}`, and `GET|POST /v1/gov/*`. Encoded or dot-segment URIs return 400. |
+| A `PUT` (or `DELETE`) on `/v1/gov/...` returns **403** | By design: the proxy allows `PUT` only on the completion route and the pending-publish row route, and each path segment must match `[A-Za-z0-9._-]+` — a domain id containing `:` (e.g. `coop:x`) is refused on those routes. The appliance's fictional domain (`nycn-federation-gov`) matches. Every other non-`GET`/`POST` method on `/v1/gov` is 403. |
+| `/v1/dev/...`, `/v1/commons/...`, `/v1/ws`, `/v1/metrics` return **404** | By design: the proxy forwards only `/v1/health`, `POST /v1/auth/challenge`, `POST /v1/auth/verify`, `GET`/`POST` on `/v1/gov/*`, `PUT` on exactly `/v1/gov/domains/{domain}/action-items/{item}/status` (member completion; PUT only), and `GET`/`PUT` on exactly `/v1/gov/domains/{domain}/rehearsal/pending-publish/{row}` (organizer row detail and edit). Every other `/v1` path is 404. Encoded or dot-segment URIs return 400. |
 | `icnd` won't start / sled lock held | A previous `icnd` did not exit cleanly and still holds the sled DB lock. In the VM: `systemctl restart icnd` (clears the stale process + lock). If it persists: `sudo icn-demo-reset` (destructive) or overlay reset. |
 | Live node unreachable — abandon the live demo | Fall back without a node: open `…/member-shell/?mode=demo` (self-labeled fixtures, no credential, no node), or show recorded screenshots. Say plainly it is the fixture/recorded fallback, not a live run. |
 
@@ -247,7 +242,7 @@ Workspace counts: `sudo icn-demo-status` in the VM.
 
 | Tier | Surfaces |
 |---|---|
-| **live-local** | node boot, `/v1/health`, standing, action cards, discharge (in-VM loopback only; refused through the proxy — see top), completion receipt, receipt binding check, 13/13 chain rehearsal — on this VM's own node |
+| **live-local** | node boot, `/v1/health`, standing, action cards, discharge, completion receipt, receipt binding check, 13/13 chain rehearsal — on this VM's own node |
 | **fixture-backed** | member-shell `?mode=demo` panes (self-labeled), NYCN institution package contents |
 | **design-only / absent** | production posture, signed/immutable image, federation, multi-org, pilots, attendance-receipt retrieval endpoint (known gap, `docs/dev/openapi-member-surface-gaps.md`) |
 

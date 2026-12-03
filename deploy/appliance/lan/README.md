@@ -19,7 +19,13 @@ browser origin.
   asserted-Host lines:
   - `/v1/health`
   - `POST /v1/auth/challenge`, `POST /v1/auth/verify` (other methods 403)
-  - `GET|POST /v1/gov/*` (other methods 403)
+  - `GET|POST /v1/gov/*`
+  - `PUT` on exactly `/v1/gov/domains/{domain}/action-items/{item}/status`
+    (member completion; PUT only) and `GET|PUT` on exactly
+    `/v1/gov/domains/{domain}/rehearsal/pending-publish/{row}` (organizer row
+    detail and edit); each segment must match `[A-Za-z0-9._-]+`, so a domain
+    id containing `:` is refused (403) there
+  - any other method on `/v1/gov` returns **403**
   - every other `/v1/*` path returns **404**, including `/v1/dev/*`,
     `/v1/commons/*` (the dev standing bootstrap),
     `/v1/ws`, `/v1/metrics`, `/v1/logs` and `/v1/sdis/*`
@@ -33,10 +39,6 @@ browser origin.
   be remote bootstrap): there is no session endpoint. LAN login uses key-based
   `auth/challenge` + `auth/verify`; a DEV/DEMO session comes only from an
   operator running `sudo icn-demo-session-link` inside the VM.
-  **Known open limitation:** only `GET|POST` reach `/v1/gov/*`, so the member
-  shell's action-item completion and the organizer's pending-publish edit
-  (both `PUT`) are refused (403), pending a maintainer decision on the fixed
-  allowlist.
 - a rendered icnd drop-in (`30-lan-origin.conf`) whose `ICN_CORS_ORIGINS` is
   the demo profile's loopback set **plus exactly this one origin**, and which
   sets `GATEWAY_BASE_URL` to that origin

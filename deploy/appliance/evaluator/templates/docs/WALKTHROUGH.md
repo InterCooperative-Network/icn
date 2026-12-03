@@ -31,7 +31,7 @@ paste session credential
    |
 standing/action card
    |
-complete (refused today; see Step 5)
+complete
    |
 receipt
 ```
@@ -73,20 +73,19 @@ credential field and connect. The credential is never put in the link.
 
 The page shows your fictional membership standing and one open action card.
 
-## Step 5: Complete The Action (Known Limitation)
+## Step 5: Complete The Action
 
-The intended click-through is:
+Follow the action card shown in the page and complete it.
+
+The click-through is:
 
 ```text
 standing -> action card -> complete -> receipt
 ```
 
-Today the completion step is **refused** in the browser (HTTP 403). The VM's
-browser proxy forwards only `GET` and `POST` to the governance API, and
-completing an action uses `PUT`. This is a known, open limitation pending a
-maintainer decision; the browser flow does not currently reach the receipt.
-What you can confirm in the browser is the session, standing and the action
-card.
+## Step 6: Confirm The Result
+
+The receipt is the visible proof that the local browser flow completed.
 
 ## What To Notice
 

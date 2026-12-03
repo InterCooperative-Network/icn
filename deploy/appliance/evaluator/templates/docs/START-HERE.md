@@ -34,7 +34,7 @@ current browser-facing member shell working today.
 8. Run the printed session command, paste the credential
       |
       v
-9. Standing and action card (completion: known limitation)
+9. Click through to receipt
 ```
 
 ## What You Will See
@@ -111,13 +111,8 @@ terminal, run the session command the launcher printed (it ends in
 the page and connect:
 
 ```text
-paste credential -> standing -> action card
+paste credential -> standing -> action card -> complete -> receipt
 ```
-
-Completing the action is **refused** in the browser today (HTTP 403): the VM's
-browser proxy forwards only `GET` and `POST` to the governance API, and
-completion uses `PUT`. This is a known, open limitation pending a maintainer
-decision, so the browser flow does not currently reach the receipt.
 
 ## Step 7: Stop
 
@@ -152,8 +147,8 @@ This package shows:
 - `icnd` starting inside the VM,
 - gateway health inside the VM,
 - the current member shell served from the VM,
-- a local browser demo flow up to the open action card (completion and its
-  receipt are a known open limitation in the browser today).
+- a local browser demo flow,
+- a receipt at the end of the flow.
 
 ## What This Does Not Claim
 

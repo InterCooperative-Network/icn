@@ -21,13 +21,11 @@ one command  →  tunnel to the VM's restricted proxy; browser opens the organiz
   →  steward verifies: sudo icn-demo-verify --rehearsal
 ```
 
-**Known open limitation.** The in-VM proxy (the only browser path) forwards
-only `GET|POST` on `/v1/gov/*`. The member's completion
-(`PUT .../action-items/{id}/status`) and the organizer's pending-publish edit
-(`PUT`) are refused through it (403), so the browser loop does **not**
-currently complete end-to-end; it stops at the assigned action card. The
-scripted smoke performs the completion inside the VM over loopback. Pending a
-maintainer decision on the fixed allowlist.
+The in-VM proxy (the only browser path) forwards `GET|POST` on `/v1/gov/*`
+plus `PUT` on exactly two routes: the member's completion
+(`PUT .../action-items/{item}/status`) and the organizer's pending-publish row
+edit (`GET|PUT .../rehearsal/pending-publish/{row}`). The browser loop
+completes end-to-end through it.
 
 Fictional data on an isolated node. **Not production, not a pilot, not live
 federation.** Receipts record process facts and grant no authority.
@@ -120,8 +118,7 @@ validate with **no DID and no credential**.
   `7437e412`; evidence summary posted on #2386/#1746/#2398.
   That witness predates the restricted-proxy rework: it used the since-removed
   browser launcher and session endpoint, and the gateway bound `0.0.0.0` then.
-  Under the current posture the browser completion `PUT` is refused at the
-  proxy (known limitation above).
+  Re-run the smoke for claims about the current posture.
   The witness binds to `8c0fe926` — re-run `icn-rehearsal-node.sh smoke-image`
   for claims about any later commit (recurring automation is tracked in
   #2398).

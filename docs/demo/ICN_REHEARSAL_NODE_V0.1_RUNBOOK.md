@@ -29,12 +29,9 @@ own SSH tunnels.
 - Completing that action produces a completion receipt (the canonical mutation
   is `PUT /v1/gov/domains/{domain_id}/action-items/{item_id}/status` with
   `{"status":"completed"}`; the receipt is fetched from
-  `GET .../completion-receipt`). **Known open limitation:** the in-VM proxy
-  (the only browser path) forwards only `GET|POST` on `/v1/gov/*`, so this
-  `PUT` — and the organizer's pending-publish edit, also a `PUT` — is refused
-  from the browser (403). The smoke performs the completion inside the VM over
-  loopback; the browser loop does not currently complete end-to-end, pending a
-  maintainer decision on the fixed allowlist.
+  `GET .../completion-receipt`). The in-VM proxy (the only browser path)
+  forwards this `PUT` and the organizer's pending-publish row `PUT`, so the
+  loop completes in the browser.
 - The receipt can be re-fetched and consistency-checked
   (`sudo icn-demo-verify <item-id>`).
 - Since #2406–#2408: the full rehearsal **organizer→member** loop runs on the
@@ -86,12 +83,12 @@ substrate — present it as the first application, not as the product.
 | Piece | Role |
 |---|---|
 | `deploy/appliance/build-image.sh` | Builds the QCOW2 appliance image; `ICN_APPLIANCE_DEMO_PROFILE=1` adds the DEMO profile. Run separately — the wrapper never builds. |
-| `deploy/appliance/smoke/smoke-local.sh --real --demo` | Boots a disposable QEMU overlay and drives the full loop headlessly through the same restricted proxy a browser uses (host `127.0.0.1:18080` → guest `:8088`), asserting the proxy's 404/400/403 surface; the completion `PUT` is asserted 403 there and performed in the VM over loopback. |
+| `deploy/appliance/smoke/smoke-local.sh --real --demo` | Boots a disposable QEMU overlay and drives the full loop headlessly through the same restricted proxy a browser uses (host `127.0.0.1:18080` → guest `:8088`), asserting the proxy's 404/400/403 surface and sending the completion and pending-publish edit `PUT`s through it (expected 2xx). |
 | `deploy/appliance/scripts/icn-demo-seed.sh` | In-VM: mints a short-lived DEV/DEMO session JWT via **trusted local issuance** (signs with this VM's own per-instance gateway secret — see the auth-boundary note below), bootstraps the fixture institution. Legacy mode (no `--session`) additionally creates one action item and is not idempotent — use reset for a clean slate. Since #2408, `--session organizer\|member` mints a least-privilege role session with an idempotent workspace ensure and NO pre-seeded item (the organizer's confirm creates it). |
 | `deploy/appliance/scripts/icn-demo-verify.sh` | In-VM: per-item receipt consistency check; `--chain` runs the bundled 13-of-13 receipt-chain rehearsal. |
 | `deploy/appliance/scripts/icn-demo-reset.sh` | In-VM: marker-gated demo-state reset (does not reseed). |
 | `deploy/appliance/scripts/icn-demo-session-link.sh` | In-VM, root, the ONLY session source: `sudo icn-demo-session-link [--role member\|organizer] [--fresh] [--port N] [--json]` checks the DEV/DEMO posture, runs the fixed `icn-demo-seed --session <role>`, and prints the member-shell link and, separately, the short-lived role-scoped credential to paste (never in the URL). |
-| `deploy/appliance/nginx/` | The in-VM restricted proxy (guest `:8088`): serves the landing page and member shell and forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}`, `GET\|POST /v1/gov/*`; shared with the LAN profile. |
+| `deploy/appliance/nginx/` | The in-VM restricted proxy (guest `:8088`): serves the landing page and member shell and forwards only `/v1/health`, `POST /v1/auth/{challenge,verify}`, `GET\|POST /v1/gov/*`, `PUT` on exactly `.../action-items/{item}/status`, `GET\|PUT` on exactly `.../rehearsal/pending-publish/{row}`; shared with the LAN profile. |
 | `deploy/appliance/scripts/open-proxmox-demo.sh` | Workstation tunnel: one SSH tunnel `localhost:18080` → the VM proxy `:8088`; opens the member shell and prints the session-link commands — no gateway typing. |
 | `web/member-shell/` | The browser surface the appliance serves (through the in-VM proxy): standing, action cards, the single completion mutation, receipt rendering, permanent honesty banner, i18n seam, automated accessibility harness. |
 | `demo/nycn-dogfood/run.sh` | The workstation-native sibling of the same loop (deliberately on gateway `:8085`); useful for development without a VM. |
@@ -151,7 +148,7 @@ bash deploy/appliance/scripts/icn-rehearsal-node.sh smoke-image
 
 This boots a disposable local QEMU overlay (the image is never modified) and
 drives the demo loop headlessly: health → member shell → seed → standing →
-action card → complete (in-VM loopback; 403 at the proxy) → receipt.
+action card → complete → receipt.
 
 Cloud-init seed: one of two preconditions must hold, or the run fails before
 the VM boots (the wrapper preflights this):
@@ -196,8 +193,8 @@ a URL. The organizer reviews the fictional pending-publish rows, approves,
 previews the digest-bound plan, and confirms — creating one real local action
 item and its ADR-0026 process receipts. `sudo icn-demo-session-link` then mints
 a FRESH least-privilege **member** credential (never a token upgrade) for
-"Continue as the assigned member"; completing the item from the browser is
-currently refused at the proxy (the `PUT` limitation above). No browser
+"Continue as the assigned member", which completes the item and shows the
+completion receipt. No browser
 request can mint a session. Full loop description:
 [rehearsal-node-appliance-loop.md](rehearsal-node-appliance-loop.md).
 
@@ -311,9 +308,6 @@ one command away inside the same VM.
   `open-running-node` route stays operator-provided. #1727's
   shell-level demo-mode criteria (fixture loader as default, live mode as a
   labeled opt-in with a mutation warning) remain open.
-- Browser completion (`PUT .../status`) and the organizer's pending-publish
-  edit (`PUT`) are refused by the restricted proxy's `GET|POST` allowlist —
-  open, pending a maintainer decision.
 - Action cards derive from three of five source paths; `signal_rule` and
   `obligation_lifecycle` are reserved and not emitted.
 - v0.2 (a two-node local proof) is a separate follow-up issue, not this path.
