@@ -761,3 +761,60 @@ fn a_revoked_orphan_admits_no_further_status_rewrite() {
         .expect_err("INVARIANT terminal: reactivation must refuse");
     assert_eq!(primary_rows(&store), primaries_before, "nothing written");
 }
+
+// ─── Index rows are read by identifier bytes, not by key validation ───────────
+
+/// A holder DID derived from an anchor id (`Did::from_anchor_id`).
+/// `[2u8; 32]` is not a valid Ed25519 point (pinned by an icn-identity test), so
+/// `Did::from_str` rejects this spelling while `Did` equality still resolves it.
+fn anchor_derived_holder() -> Did {
+    let did = Did::from_anchor_id(&[2u8; 32]);
+    assert!(
+        did.to_verifying_key().is_err(),
+        "control: the fixture must not be a valid Ed25519 point, or the test proves nothing"
+    );
+    did
+}
+
+/// INVARIANT (a legitimate row is not unreadable evidence): an index row whose
+/// holder spelling decodes to a principal, but not to a signing key, does not
+/// make the namespace unreadable. An unrelated holder still registers.
+#[test]
+fn an_anchor_derived_holder_row_does_not_block_unrelated_steward_writes() {
+    let store = backend();
+    let stewards = CommonsStore::new(store.clone());
+
+    let anchor_holder = anchor_derived_holder();
+    stewards
+        .put_steward(&record(&principal(3), &anchor_holder))
+        .expect("an anchor-derived holder's first row is accepted");
+    assert_eq!(index_rows(&store).len(), 1);
+
+    let unrelated = principal(4);
+    stewards
+        .put_steward(&record(&unrelated, &unrelated))
+        .expect("INVARIANT: an unrelated holder is not refused because of a decodable row");
+    assert_eq!(index_rows(&store).len(), 2);
+}
+
+/// Control (an undecodable row stays unreadable evidence): a row whose suffix
+/// names no ICN principal at all still refuses every write that must read the
+/// namespace, so the fix above does not skip rows it cannot interpret.
+#[test]
+fn an_undecodable_index_row_still_refuses_unrelated_writes() {
+    let store = backend();
+    let stewards = CommonsStore::new(store.clone());
+
+    let mut key = STEWARD_BY_DID_PREFIX.to_vec();
+    key.extend_from_slice(b"did:icn:not-a-multibase-identifier");
+    store.put(&key, b"00").unwrap();
+
+    let unrelated = principal(5);
+    let err = stewards
+        .put_steward(&record(&unrelated, &unrelated))
+        .expect_err("an undecodable row is unreadable evidence, not absence");
+    assert!(
+        err.to_string().contains("steward_index_malformed"),
+        "the refusal names its reason class, got: {err}"
+    );
+}
