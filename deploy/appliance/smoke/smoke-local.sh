@@ -754,6 +754,16 @@ if [ "$DEMO" = 1 ]; then
     N_EXEC_ROWS="$(jq '[.rows[]? | select(.kind=="action_item")] | length' <<<"$REH_ROWS")"
     [ "$N_EXEC_ROWS" = "1" ] || { err "[demo] expected exactly 1 action_item row, found $N_EXEC_ROWS"; exit 15; }
 
+    # The second narrow PUT route: the organizer's pending-publish edit
+    # (shell.js orgRowPath(rowId), GET row detail + PUT edit) through the proxy.
+    # Done before review: an edit always demands fresh review.
+    log "[demo] rehearsal 3b/8: organizer row detail (GET) + edit (PUT) through the proxy..."
+    C="$(px_code -H "$ORG_AUTH" "$REH/pending-publish/$REH_ROW")"
+    [ "$C" = "200" ] || { err "[demo] organizer row detail GET through the proxy got HTTP $C (expected 200)"; exit 15; }
+    C="$(px_code -X PUT -H "$ORG_AUTH" -H 'Content-Type: application/json' \
+        -d '{"plain_summary":"Smoke: organizer edit through the restricted proxy"}' "$REH/pending-publish/$REH_ROW")"
+    case "$C" in 2??) : ;; *) err "[demo] organizer edit PUT through the proxy got HTTP $C (expected 2xx)"; exit 15 ;; esac
+
     # Capability negatives BEFORE the positive path: the loop is evidence of
     # separation only if the wrong role is denied on the same live surface.
     log "[demo] rehearsal 4/8: capability negatives (member!=review, organizer!=bind)..."
