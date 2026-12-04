@@ -162,8 +162,8 @@ launcher printed (an `ssh ... sudo icn-demo-session-link --example` line; `--exa
 also creates the one example action item the member completes). It prints the
 link and, separately, a short-lived session credential. Paste the credential
 into the page's credential field and connect. The credential never goes in the
-link. For the organizer rehearsal add `--role organizer` (a new run:
-`--role organizer --fresh`).
+link. For the organizer rehearsal, use the separate command printed by the
+launcher. Use the fresh organizer command to start a new rehearsal.
 
 Expected browser path:
 

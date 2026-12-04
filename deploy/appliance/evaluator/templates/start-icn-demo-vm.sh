@@ -254,7 +254,8 @@ if [ "$TUNNEL_UP" -ne 1 ]; then
 fi
 
 URL="http://localhost:${PROXY_PORT}/member-shell/?mode=live&demo=launcher"
-SESSION_CMD="ssh -i $KEY -p $SSH_PORT -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no ${SSH_USER}@127.0.0.1 sudo icn-demo-session-link --example"
+printf -v SESSION_CMD 'ssh -i %q -p %q -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no %q sudo icn-demo-session-link' \
+  "$KEY" "$SSH_PORT" "${SSH_USER}@127.0.0.1"
 
 cat <<EOF_READY
 
@@ -269,8 +270,12 @@ Health check:
 Get a session (a local operator action in the VM; no browser request can
 mint one). Run this in another terminal; it prints the link and a
 short-lived credential to paste into the page:
-  ${SESSION_CMD}
-For the organizer rehearsal add: --role organizer   (new run: --role organizer --fresh)
+  ${SESSION_CMD} --example
+
+For the organizer rehearsal, run:
+  ${SESSION_CMD} --role organizer
+To start a fresh organizer rehearsal, run:
+  ${SESSION_CMD} --role organizer --fresh
 Leave this terminal open during the demo. Press Ctrl-C here to stop the VM.
 
 EOF_READY
