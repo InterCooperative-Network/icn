@@ -55,18 +55,25 @@ NYCN pilot, production trusted issuance.</p>
     subgraph VM[&quot;Dedicated appliance VM (Debian 13, onboot)&quot;]
         N[&quot;nginx — the single origin&quot;]
         N --&gt;|&quot;static&quot;| S[&quot;/usr/share/icn/static/web&lt;br/&gt;rehearsal-landing + member-shell + fixtures&quot;]
-        N --&gt;|&quot;/v1/*&quot;| G[&quot;icnd gateway 127.0.0.1-visible bind :8080&lt;br/&gt;JWT auth, rehearsal build mode&quot;]
-        N --&gt;|&quot;/v1/dev/demo/*&quot;| D[&quot;icn-demo-session :8091&lt;br/&gt;LOOPBACK ONLY — fixed commands&quot;]
-        D --&gt; SEED[&quot;icn-demo-seed / icn-demo-status&lt;br/&gt;trusted-local mint, per-role scopes&quot;]
+        N --&gt;|&quot;restricted /v1 surface only&lt;br/&gt;health, auth challenge/verify,&lt;br/&gt;GET+POST /v1/gov/*, PUT on 2 shell routes&quot;| G[&quot;icnd gateway 127.0.0.1:8080&lt;br/&gt;JWT auth, rehearsal build mode&quot;]
+        OP[&quot;operator shell on the VM&lt;br/&gt;sudo icn-demo-session-link&quot;] --&gt; SEED[&quot;icn-demo-seed&lt;br/&gt;trusted-local mint, per-role scopes&quot;]
+        SEED --&gt;|&quot;loopback&quot;| G
         G --&gt; ST[(&quot;sled state&lt;br/&gt;/var/lib/icn&lt;br/&gt;durable receipts&quot;)]
     end
 </code></pre>
 <ul>
 <li>Every browser fetch is <strong>same-origin</strong>; the session credential is held in
 page memory only (never URL, cookie, or storage).</li>
-<li>The session endpoint keeps its loopback bind; nginx is the only LAN path to
-it, and its server-side origin allowlist carries exactly the one deployed
-origin.</li>
+<li>nginx forwards only <code>/v1/health</code>, <code>POST /v1/auth/{challenge,verify}</code>,
+<code>GET|POST /v1/gov/*</code>, <code>PUT</code> on exactly
+<code>/v1/gov/domains/{domain}/action-items/{item}/status</code> and <code>GET|PUT</code> on
+exactly <code>/v1/gov/domains/{domain}/rehearsal/pending-publish/{row}</code> (the
+surface shared with the demo profile,
+<code>deploy/appliance/nginx/icn-restricted-surface.inc</code>); every other <code>/v1</code> path
+is 404, including <code>/v1/dev/*</code> and <code>/v1/commons/*</code>. There is no session
+endpoint: a DEV/DEMO session is minted only by an operator running
+<code>sudo icn-demo-session-link [--role organizer] [--fresh]</code> on the VM, which
+prints the shell link and, separately, the credential to paste.</li>
 <li>DNS: an A record for the origin host in the operator&#39;s <strong>internal</strong> zone.
 TLS: a leaf from the operator&#39;s <strong>internal CA</strong> (workstations must already
 trust its root). No public DNS, no tunnel, no port-forward.</li>
@@ -125,13 +132,8 @@ initializes <code>icnd</code>. First boot takes a few minutes.</p>
 </tr>
 <tr>
 <td><code>icn-member-shell</code></td>
-<td>loopback-era static server (kept for smoke parity)</td>
+<td>loopback-bound static server (not on any browser path)</td>
 <td>always; enabled</td>
-</tr>
-<tr>
-<td><code>icn-demo-session</code></td>
-<td>loopback session/status endpoint</td>
-<td>on-failure; enabled</td>
 </tr>
 <tr>
 <td><code>nginx</code></td>
@@ -157,7 +159,9 @@ process (see <code>REHEARSAL_RESET_AND_RECOVERY.md</code>).</p>
 <p>Use <code>deploy/appliance/scripts/icn-rehearsal-ctl.sh</code> from the operator machine
 (<code>REHEARSAL_SSH=icnops@&lt;vm&gt;</code>): <code>status</code>, <code>start|stop|restart</code>, <code>logs [unit]</code>,
 <code>verify</code>, <code>reset</code> (destructive, confirmed), <code>update</code> (prints the procedure).
-Logs: <code>journalctl -u icnd|icn-member-shell|icn-demo-session|nginx</code> on the VM.</p>
+Logs: <code>journalctl -u icnd|icn-member-shell|nginx</code> on the VM. Sessions:
+<code>sudo icn-demo-session-link [--role organizer]</code> on the VM. Workspace counts:
+<code>sudo icn-demo-status</code> on the VM.</p>
 <h2 id="update--rollback">Update / rollback</h2>
 <p>Update = rebuild the image from the new commit → copy → stop VM → re-import
 disk → boot → re-run the workstation walkthrough. Replacing the disk starts a
@@ -167,8 +171,8 @@ qcow2 (keep at least one prior image). An in-place binary update path is
 deliberately not offered.</p>
 <h2 id="reset--teardown--backup">Reset / teardown / backup</h2>
 <ul>
-<li>Per-run reset: the landing page&#39;s <strong>Start a new rehearsal</strong> (workspace
-generation reset; receipts remain).</li>
+<li>Per-run reset: <code>sudo icn-demo-session-link --role organizer --fresh</code> on the
+VM (workspace generation reset; receipts remain).</li>
 <li>Full reset: <code>sudo icn-demo-reset</code> on the VM (wipes <code>/var/lib/icn</code>,
 regenerates secrets).</li>
 <li>Teardown: <code>qm stop &lt;vmid&gt; &amp;&amp; qm destroy &lt;vmid&gt;</code>, then remove the DNS record.</li>
@@ -181,15 +185,16 @@ the recovery path. Snapshot before risky experiments if desired
 <li>The bearer session credential transits the LAN inside TLS when the origin is
 <code>https</code>; with a plain-<code>http</code> origin it is unencrypted on the LAN — the build
 warns, and <code>https</code> with an internal CA is the intended posture.</li>
-<li>The gateway (8080), the member-shell static server (8090), and the session
-endpoint (8091) are all <strong>loopback-bound</strong> in the LAN profile; nginx is the
-only LAN-reachable HTTP surface. (This narrows the demo profile, which binds
-the gateway/shell to <code>0.0.0.0</code>.)</li>
+<li>The gateway (8080) and the member-shell static server (8090) are
+<strong>loopback-bound</strong> (as in the demo profile); the LAN nginx site replaces the
+demo proxy site, so nginx is the only LAN-reachable HTTP surface.</li>
+<li>The two <code>PUT</code> routes accept only path segments matching <code>[A-Za-z0-9._-]+</code>;
+a domain id containing <code>:</code> is refused (403) there. The appliance&#39;s fictional
+domains match.</li>
 <li>nginx serves no CSP header yet (the static pages set none) — candidate
 follow-up, not a regression versus the witnessed loopback posture.</li>
-<li>The status endpoint (<code>GET /v1/dev/demo/status</code>) is unauthenticated by design
-and therefore returns <strong>counts only</strong> — never titles, DIDs, hashes, or
-credentials.</li>
+<li>There is no browser status endpoint; the landing page reads <code>/v1/health</code>
+only, and workspace counts are an operator view (<code>sudo icn-demo-status</code>).</li>
 </ul>
 </article> <div class="doc-footer" data-astro-cid-uadgga6g> <a href="https://github.com/InterCooperative-Network/icn/blob/main/docs/testing/LAN_REHEARSAL_DEPLOYMENT.md" target="_blank" rel="noopener" class="source-link" data-astro-cid-uadgga6g>
 View source on GitHub ↗
