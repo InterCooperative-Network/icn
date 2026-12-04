@@ -98,6 +98,13 @@ async fn build_app(
                     .service(
                         web::scope("/commons")
                             .configure(api::commons::configure)
+                            // A loopback gateway: the dev route is mounted
+                            // exactly when the env gates hold.
+                            .configure(api::commons::configure_dev_routes(
+                                api::commons::dev_bootstrap_standing_mountable_from_env(
+                                    &std::net::SocketAddr::from(([127, 0, 0, 1], 8080)),
+                                ),
+                            ))
                             .wrap(HttpAuthentication::bearer(jwt_auth)),
                     ),
             ),

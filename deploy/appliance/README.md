@@ -343,8 +343,11 @@ What it adds (and the base image does NOT have):
 | Piece | Where | What it is |
 |---|---|---|
 | member-shell + pilot-ui fixtures | `/usr/share/icn/static/web/` | static reference client (#2026), fixture + live-local modes |
-| `icn-member-shell.service` | `:8090` | python3 stdlib static server, dev-only |
-| `20-demo-profile.conf` drop-in | `icnd.service.d/` | gateway bind `0.0.0.0:8080` (hostfwd reachability), dev gates (`ICN_ENABLE_ADMIN_ENDPOINTS`, `ICN_GOVERNANCE_BUILD_MODE=rehearsal`), `ICN_CORS_ORIGINS` for the shell |
+| `icn-member-shell.service` | `127.0.0.1:8090` | python3 stdlib static server, dev-only, not forwarded |
+| in-VM restricted proxy (nginx) | `sites-available/icn-demo` (guest `:8088`), `/etc/nginx/icn/icn-restricted-surface.inc`, `conf.d/icn-restricted-map.conf` | the ONLY browser path: serves the landing page (`/` → `/rehearsal-landing/`) and member shell statically and forwards only `/v1/health`, `POST /v1/auth/challenge`, `POST /v1/auth/verify`, `GET\|POST /v1/gov/*`, `PUT` on exactly `/v1/gov/domains/{domain}/action-items/{item}/status` (PUT only), and `GET\|PUT` on exactly `/v1/gov/domains/{domain}/rehearsal/pending-publish/{row}` (segments `[A-Za-z0-9._-]+`). Every other `/v1` path 404 (incl. `/v1/dev/*`, `/v1/commons/*`, `/v1/ws`, `/v1/metrics`, `/v1/logs`, `/v1/sdis/*`); encoded/dot-segment URIs 400; any other method on `/v1/gov` 403. Same surface as the LAN profile. nginx must already be in the base image — the build fails otherwise (no networked install; see [lan/README.md](lan/README.md) "Build-host networking") |
+| `20-demo-profile.conf` drop-in | `icnd.service.d/` | gateway bind `127.0.0.1:8080` (loopback only; the proxy is the path in), dev gates (`ICN_ENABLE_ADMIN_ENDPOINTS`, `ICN_GOVERNANCE_BUILD_MODE=rehearsal`), `ICN_CORS_ORIGINS` = `http://localhost:18080`, `http://127.0.0.1:18080` |
+| `icn-demo-session-link` | `/usr/local/sbin/` | the ONLY way to get a browser session: `sudo icn-demo-session-link [--role member\|organizer] [--fresh] [--example] [--port N] [--json]`, run inside the VM. Checks the DEV/DEMO posture, runs the fixed `icn-demo-seed --session <role>`, prints the member-shell link and, separately, the short-lived role-scoped session credential to paste (never in the URL). `--fresh` (organizer only) starts a new rehearsal generation; `--example` (member only) runs the legacy seed instead, creating one example action item for a member-only walkthrough. On a LAN-profile image the link uses the origin in `/etc/icn/lan-profile.env` |
+| `icn-demo-status` | `/usr/local/sbin/` | operator view of workspace counts (no HTTP endpoint exposes it) |
 | `icn-demo-seed` | `/usr/local/sbin/` | legacy: seeds NYCN fixture + one open action item, prints the dev browser credential. `--session organizer\|member` (#2386): idempotent Rehearsal Node workspace init + fictional label bind, then a least-privilege per-role browser credential (organizer = read+review+confirm; member = read+complete) |
 | `icn-demo-verify` | `/usr/local/sbin/` | receipt binding check; `--chain` runs the bundled 13/13 governed receipt-chain rehearsal; `--rehearsal` (#2386) verifies the organizer→member loop + least-privilege matrix + value-withheld evidence |
 | `icn-demo-reset` | `/usr/local/sbin/` | destructive reset: wipe node state, re-run firstboot, reseed |
@@ -352,19 +355,23 @@ What it adds (and the base image does NOT have):
 
 **Rehearsal Node loop (#2386).** The daemon runs `ICN_GOVERNANCE_BUILD_MODE=rehearsal`
 (a labeled non-production stance, strictly additive over `test` — it mounts the
-organizer review→confirm surface; Production validation is unchanged). The
-loopback demo-session endpoint mints a least-privilege session per **role**
-(`{"role":"organizer"|"member"}` → a fixed `icn-demo-seed --session <role>`
-command; no request bytes reach the command). The no-paste launcher opens the
-organizer surface; the browser's "Continue as the assigned member" link mints a
-**fresh** member credential (never an upgrade of the organizer credential). The
+organizer review→confirm surface; Production validation is unchanged). An operator
+inside the VM mints a least-privilege session per **role** with
+`sudo icn-demo-session-link [--role organizer]` (a fixed
+`icn-demo-seed --session <role>`); no browser request can mint a session or
+seed the node. The organizer surface's "Continue as the assigned member" link
+needs a **fresh** member credential from `sudo icn-demo-session-link` (never an
+upgrade of the organizer credential). The
 internal setup credential
 (`governance:read` + `governance:rehearsal:setup`) initializes the workspace and
 binds the fictional `Example member (fictional)` label to the operator DID (a
 StaticList member of `nycn-federation-gov` via the package) — it is never
 returned to the browser. The organizer confirms one fictional item (creating one
 real action item + the ADR-0026 receipt ladder); the member completes it; a
-steward runs `sudo icn-demo-verify --rehearsal` to check the whole loop. Fictional
+steward runs `sudo icn-demo-verify --rehearsal` to check the whole loop.
+The proxy forwards the member's completion `PUT` and the organizer's
+pending-publish row `PUT`, so the browser loop completes end-to-end through it.
+Fictional
 data on an isolated node; not production, not a pilot, not live federation. The
 software loop is proven end-to-end against a real rehearsal-mode `icnd`; the full
 assembled-image (KVM) witness is a separate step — see
@@ -385,10 +392,13 @@ ICN_APPLIANCE_SSH_KEY=... ICN_APPLIANCE_CLOUD_INIT_SEED=... \
 bash deploy/appliance/smoke/smoke-local.sh --real --demo
 ```
 
-`--demo` forwards the gateway (host `18080`) and shell (host `18090`), seeds
-the loop in-VM, then drives **standing -> card -> complete -> receipt** from
-the host through the forwarded ports — the same path a stranger's browser
-takes — and checks the receipt's 32-byte `record_hash` binding.
+`--demo` forwards only SSH and the restricted proxy (host `127.0.0.1:18080` →
+guest `:8088`; `ICN_APPLIANCE_PROXY_FWD_PORT`, default 18080, which the CORS
+allowlist pins), seeds the loop in-VM, asserts the restricted surface
+(404/400/403 at the proxy), then drives **standing -> card -> complete ->
+receipt** from the host through the proxy — the same path a stranger's browser
+takes, including the completion and pending-publish edit `PUT`s (expected
+2xx) — and checks the receipt's 32-byte `record_hash` binding.
 
 Honesty labels for the demo image:
 

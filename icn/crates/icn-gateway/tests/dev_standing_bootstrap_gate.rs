@@ -181,6 +181,12 @@ async fn build_app(
                     .service(
                         web::scope("/commons")
                             .configure(api::commons::configure)
+                            // The dev route is mounted unconditionally here so
+                            // these tests exercise the handler's own request-time
+                            // gate (opt-in + posture); mount-time loopback
+                            // containment is covered by
+                            // `dev_standing_bootstrap_loopback.rs`.
+                            .configure(api::commons::configure_dev_routes(true))
                             .wrap(HttpAuthentication::bearer(jwt_auth)),
                     )
                     .service(

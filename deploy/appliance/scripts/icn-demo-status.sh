@@ -18,8 +18,8 @@
 # unavailable" — that IS the status); non-zero only for operator errors
 # (not root, env file missing).
 #
-# Consumed by the loopback demo-session endpoint (GET /v1/dev/demo/status)
-# for the landing page's health/state strip, and usable directly:
+# An operator view (no HTTP endpoint exposes it; the landing page shows only
+# /v1/health). Usage:
 #   sudo icn-demo-status
 # ============================================================================
 set -euo pipefail

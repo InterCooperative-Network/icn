@@ -26,15 +26,12 @@ else
   WORK_ROOT_EPHEMERAL=1
 fi
 SSH_PORT="${ICN_DEMO_SSH_PORT:-22222}"
-GW_PORT="${ICN_DEMO_GW_PORT:-18080}"
-# The member-shell host-forward port is FIXED at 18090 and intentionally not
-# overridable: the demo image's CORS/origin allowlist only permits the fixed
-# localhost:8090/18090 origins, so the browser must load the shell from
-# localhost:18090 for the session mint + authenticated gateway calls to pass.
-# (Gateway/session forward ports are the request TARGETS, not the browser Origin,
-# so those remain overridable.)
-SHELL_PORT=18090
-SESSION_PORT="${ICN_DEMO_SESSION_PORT:-18091}"
+# The browser reaches ONE origin: the VM's in-VM restricted proxy (guest
+# 127.0.0.1:8088 via the tunnel below), which serves the shell and forwards only
+# health, key-based sign-in and /v1/gov GET|POST to the loopback gateway. The
+# host port is FIXED at 18080: the image's gateway CORS allowlist pins
+# http://localhost:18080 and http://127.0.0.1:18080.
+PROXY_PORT=18080
 SSH_USER="${ICN_DEMO_SSH_USER:-debian}"
 VM_MEMORY="${ICN_DEMO_VM_MEMORY:-2048}"
 VM_CPUS="${ICN_DEMO_VM_CPUS:-2}"
@@ -182,9 +179,7 @@ require_tool curl
 require_tool sha256sum
 
 port_free "$SSH_PORT"
-port_free "$GW_PORT"
-port_free "$SHELL_PORT"
-port_free "$SESSION_PORT"
+port_free "$PROXY_PORT"
 
 prepare_seed
 
@@ -222,18 +217,16 @@ wait_for_ssh
 wait_in_vm "firstboot" 120 "sudo test -f /var/lib/icn/.firstboot-complete"
 wait_in_vm "icnd" 120 "systemctl is-active icnd"
 wait_in_vm "gateway health" 60 "curl -sf http://127.0.0.1:8080/v1/health"
-wait_in_vm "member shell" 60 "curl -sf http://127.0.0.1:8090/member-shell/index.html"
+wait_in_vm "restricted proxy" 60 "curl -sf http://127.0.0.1:8088/member-shell/index.html"
 
-log "Opening localhost tunnels to the VM services."
+log "Opening the localhost tunnel to the VM's restricted proxy."
 ssh -N \
   -o ExitOnForwardFailure=yes \
   -o UserKnownHostsFile=/dev/null \
   -o StrictHostKeyChecking=no \
   -o ServerAliveInterval=30 \
   -o GatewayPorts=no \
-  -L "127.0.0.1:${GW_PORT}:127.0.0.1:8080" \
-  -L "127.0.0.1:${SHELL_PORT}:127.0.0.1:8090" \
-  -L "127.0.0.1:${SESSION_PORT}:127.0.0.1:8091" \
+  -L "127.0.0.1:${PROXY_PORT}:127.0.0.1:8088" \
   -i "$KEY" \
   -p "$SSH_PORT" \
   "${SSH_USER}@127.0.0.1" &
@@ -249,18 +242,20 @@ for _ in $(seq 1 30); do
     err "The browser tunnel exited before it became reachable (a local process may have won the port bind race). Free the ports and rerun."
     exit 8
   fi
-  if curl -sf -m 3 "http://127.0.0.1:${SHELL_PORT}/member-shell/index.html" >/dev/null 2>&1; then
+  if curl -sf -m 3 "http://127.0.0.1:${PROXY_PORT}/member-shell/index.html" >/dev/null 2>&1; then
     TUNNEL_UP=1
     break
   fi
   sleep 1
 done
 if [ "$TUNNEL_UP" -ne 1 ]; then
-  err "The browser surface did not become reachable at http://127.0.0.1:${SHELL_PORT}; not printing a dead URL."
+  err "The browser surface did not become reachable at http://127.0.0.1:${PROXY_PORT}; not printing a dead URL."
   exit 8
 fi
 
-URL="http://localhost:${SHELL_PORT}/member-shell/?mode=live&demo=launcher&gw=${GW_PORT}&session=${SESSION_PORT}"
+URL="http://localhost:${PROXY_PORT}/member-shell/?mode=live&demo=launcher"
+printf -v SESSION_CMD 'ssh -i %q -p %q -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no %q sudo icn-demo-session-link' \
+  "$KEY" "$SSH_PORT" "${SSH_USER}@127.0.0.1"
 
 cat <<EOF_READY
 
@@ -270,9 +265,17 @@ Open this in the browser:
   $URL
 
 Health check:
-  http://localhost:${GW_PORT}/v1/health
+  http://localhost:${PROXY_PORT}/v1/health
 
-In the page, click "Start local demo".
+Get a session (a local operator action in the VM; no browser request can
+mint one). Run this in another terminal; it prints the link and a
+short-lived credential to paste into the page:
+  ${SESSION_CMD} --example
+
+For the organizer rehearsal, run:
+  ${SESSION_CMD} --role organizer
+To start a fresh organizer rehearsal, run:
+  ${SESSION_CMD} --role organizer --fresh
 Leave this terminal open during the demo. Press Ctrl-C here to stop the VM.
 
 EOF_READY

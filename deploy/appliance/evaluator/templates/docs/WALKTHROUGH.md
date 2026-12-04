@@ -18,6 +18,8 @@ verify checksums automatically
 VM starts automatically
    |
 open browser URL printed by launcher
+   |
+run the session command printed by launcher
 ```
 
 ## Browser Path
@@ -25,7 +27,7 @@ open browser URL printed by launcher
 ```text
 member shell
    |
-Start local demo
+paste session credential
    |
 standing/action card
    |
@@ -54,28 +56,35 @@ ICN demo VM is ready.
 Open:
 
 ```text
-http://localhost:18090/member-shell/?mode=live&demo=launcher&gw=18080&session=18091
+http://localhost:18080/member-shell/?mode=live&demo=launcher
 ```
 
-## Step 3: Start The Demo
+The gateway address is already filled in with the page's own address.
 
-Click:
+## Step 3: Get A Session
 
-```text
-Start local demo
-```
+Sessions are started by an operator inside the VM, never from the browser. In a
+second terminal, run the session command the launcher printed (it ends in
+`sudo icn-demo-session-link --example`, which also creates the example action
+item). It prints the same link and, separately, a
+short-lived session credential. Paste the credential into the page's
+credential field and connect. The credential is never put in the link.
 
-## Step 4: Complete The Action
+## Step 4: Inspect Standing And The Action Card
 
-Follow the action card shown in the page.
+The page shows your fictional membership standing and one open action card.
 
-The intended click-through is:
+## Step 5: Complete The Action
+
+Follow the action card shown in the page and complete it.
+
+The click-through is:
 
 ```text
 standing -> action card -> complete -> receipt
 ```
 
-## Step 5: Confirm The Result
+## Step 6: Confirm The Result
 
 The receipt is the visible proof that the local browser flow completed.
 

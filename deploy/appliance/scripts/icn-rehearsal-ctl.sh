@@ -14,11 +14,11 @@
 # Subcommands:
 #   status    health summary: services, gateway health, sanitized workspace
 #             state (via icn-demo-status), origin probe, last deploy commit
-#   start|stop|restart   the rehearsal services (icnd, member-shell, session, nginx)
+#   start|stop|restart   the rehearsal services (icnd, member-shell, nginx)
 #   logs [unit]          recent journal (default: icnd)
 #   reset     FULL appliance state reset (destructive; asks for confirmation;
-#             wraps `sudo icn-demo-reset`). The browser "Start a new rehearsal"
-#             is the normal, non-destructive per-run reset.
+#             wraps `sudo icn-demo-reset`). The normal, non-destructive
+#             per-run reset is `sudo icn-demo-session-link --role organizer --fresh`.
 #   verify    run `sudo icn-demo-verify --rehearsal` on the VM (steward check)
 #   update    print the supported update procedure (image rebuild + reimport);
 #             deliberately NOT automated from here — see
@@ -32,7 +32,7 @@ CONF="${XDG_CONFIG_HOME:-$HOME/.config}/icn-rehearsal/ctl.env"
 
 [ -n "${REHEARSAL_SSH:-}" ] || { echo "REHEARSAL_SSH not set (e.g. icnops@rehearsal-vm); set it in the environment or $CONF" >&2; exit 2; }
 
-UNITS="icnd icn-member-shell icn-demo-session nginx"
+UNITS="icnd icn-member-shell nginx"
 run(){ ssh -o BatchMode=yes -o ConnectTimeout=6 "$REHEARSAL_SSH" "$@"; }
 
 cmd="${1:-status}"
@@ -60,14 +60,14 @@ case "$cmd" in
     # sudo command, so an unconstrained argument would be a command-injection
     # vector on the VM. Reject anything not in the allowlist.
     case "$unit" in
-      icnd|icn-member-shell|icn-demo-session|nginx|qemu-guest-agent|icn-appliance-firstboot) : ;;
+      icnd|icn-member-shell|nginx|qemu-guest-agent|icn-appliance-firstboot) : ;;
       *) echo "unknown unit '$unit' (allowed: $UNITS icn-appliance-firstboot)" >&2; exit 2 ;;
     esac
     run "sudo journalctl -u $unit -n 100 --no-pager"
     ;;
   reset)
     echo "FULL appliance reset: wipes /var/lib/icn (receipts, identity) and re-runs firstboot."
-    echo "The browser 'Start a new rehearsal' is the normal per-run reset — use this only to rebuild local state."
+    echo "'sudo icn-demo-session-link --role organizer --fresh' is the normal per-run reset — use this only to rebuild local state."
     printf 'Type RESET to proceed: '
     read -r answer
     [ "$answer" = "RESET" ] || { echo "aborted"; exit 1; }

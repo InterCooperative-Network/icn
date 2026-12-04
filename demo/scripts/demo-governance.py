@@ -212,18 +212,20 @@ def bootstrap_standing(identity: Identity):
     The gateway enforces Commons standing on proposal submission and voting.
     Real deployments confer standing through governed membership flows; this
     local demo uses the dev-gated bootstrap bridge, which only exists when the
-    node runs with ICN_ENABLE_ADMIN_ENDPOINTS=true and a non-production
-    governance posture (the devnet compose sets both). Never available in
-    production configuration.
+    node runs with ICN_ENABLE_ADMIN_ENDPOINTS=true, an explicit test/rehearsal
+    governance posture, AND a loopback gateway bind (start-demo.sh sets all
+    three; the deploy/devnet compose cannot, its in-container bind is 0.0.0.0).
+    Never available in production configuration.
     """
     status, resp = api("POST", "/commons/dev/bootstrap-standing", {
         "jurisdiction_id": DOMAIN_ID,
     }, identity.token)
     if status != 200:
         fail(f"bootstrap-standing failed for {identity.name} — the node must "
-             f"run with ICN_ENABLE_ADMIN_ENDPOINTS=true and a non-production "
-             f"governance posture (e.g. ICN_GOVERNANCE_BUILD_MODE=test; set by "
-             f"deploy/devnet and the demo launcher scripts)", status, resp)
+             f"run with ICN_ENABLE_ADMIN_ENDPOINTS=true, "
+             f"ICN_GOVERNANCE_BUILD_MODE=test or rehearsal, and a loopback "
+             f"gateway bind (set by demo/scripts/start-demo.sh; a 404 means the "
+             f"route is unmounted, e.g. a 0.0.0.0 bind)", status, resp)
     narrator(f"  {identity.name} now holds active Member standing in {DOMAIN_ID} (dev bootstrap).")
 
 

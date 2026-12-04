@@ -28,7 +28,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 DATA_DIR="${DATA_DIR:-/tmp/icn-demo}"
-BIND="0.0.0.0:${PORT}"
+# Loopback bind: the dev standing bootstrap demo-governance.py needs is mounted only
+# on a loopback bind, and ICN_DEV_MODE (set below) must never meet a non-loopback one.
+BIND="127.0.0.1:${PORT}"
 
 cleanup() {
   if [ -n "$GATEWAY_PID" ] && kill -0 "$GATEWAY_PID" 2>/dev/null; then
