@@ -197,8 +197,23 @@ pub async fn init_governance_evidence(inputs: GovernanceEvidenceInputs) -> Gover
         _ => None,
     };
 
-    // E8: retention cleanup only after a successful backfill. Blocking pool.
+    // E8: retention cleanup only after a successful backfill, and never while a
+    // close journal entry is unresolved (or the journal could not be scanned):
+    // a retained close is replayed on a later startup, and pruning the terminal
+    // execution record it refers to would make that replay record a fresh
+    // obligation and execute the decision again (F1 / D-F1b hazard H2).
+    // Blocking pool.
+    let close_obligations_unresolved =
+        !close_recovery.residual.is_empty() || close_recovery.scan_error.is_some();
     let retention_cleanup_ran = match (&dispatch_evidence_backfill, post_backfill_cleanup) {
+        (_, Some(_)) if close_obligations_unresolved => {
+            info!(
+                residual = close_recovery.residual.len(),
+                scan_failed = close_recovery.scan_error.is_some(),
+                "Execution-record retention cleanup skipped: unresolved close journal obligations"
+            );
+            false
+        }
         (Some(Ok(_)), Some(cleanup)) => match blocking_step("retention cleanup", cleanup).await {
             Ok(()) => true,
             Err(e) => {

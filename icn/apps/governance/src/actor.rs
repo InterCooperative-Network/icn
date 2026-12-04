@@ -28,7 +28,7 @@ use icn_governance::{
     ProtocolParameterStore, TallySnapshot, Timestamp, Vote, VoteChoice, VoteTally, VotingPrincipal,
 };
 
-use icn_kernel_api::events::{EventEmitter, SystemEvent};
+use icn_kernel_api::events::{EmitAck, EventEmitter, SystemEvent};
 
 /// Gossip topic for governance messages
 const GOVERNANCE_TOPIC: &str = "governance:proposal";
@@ -2173,11 +2173,16 @@ impl GovernanceActor {
         decided_at: u64,
         governance_decision_hash: Option<String>,
     ) -> std::result::Result<(), String> {
-        // Accumulates failures of the DURABLE obligations (action items,
-        // institutional effect, mandate). If non-empty, the caller keeps the
-        // write-ahead journal entry so a later idempotent replay can complete
-        // them rather than dropping the obligation. The downstream event is a
-        // fire-and-forget trigger and does not gate (re-emit is at-least-once).
+        // Accumulates failures of the DURABLE obligations (execution
+        // obligation, action items, institutional effect, mandate). If
+        // non-empty, the caller keeps the write-ahead journal entry so a later
+        // idempotent replay can complete them rather than dropping the
+        // obligation. For an accepted outcome the downstream event gates too
+        // (F1): the journal entry is retired only once an acknowledging
+        // subscriber reports the execution obligation durably recorded (or not
+        // applicable). A missing or failed acknowledgement keeps the entry.
+        // With no event bus at all there is no execution layer to obligate and
+        // nothing gates (unchanged).
         let mut failures: Vec<String> = Vec::new();
 
         // Downstream event — drives ledger transactions / event-driven execution.
@@ -2216,7 +2221,34 @@ impl GovernanceActor {
                     decided_at,
                 },
             };
-            event_bus.emit(event).await;
+            match event {
+                SystemEvent::ProposalAccepted { .. } => {
+                    match event_bus.emit_acknowledged(event).await {
+                        EmitAck::Recorded | EmitAck::NotApplicable => {}
+                        EmitAck::NotAcknowledged => failures.push(format!(
+                            "execution obligation for accepted proposal {} was not acknowledged \
+                             by any subscriber",
+                            proposal.id.0
+                        )),
+                        EmitAck::Failed(e) => failures.push(format!(
+                            "execution obligation for accepted proposal {} was not recorded: {e}",
+                            proposal.id.0
+                        )),
+                    }
+                }
+                SystemEvent::ProposalExecutionFailed { ref error, .. } => {
+                    // An accepted proposal whose payload cannot be serialized
+                    // has no execution obligation anywhere; never let that pass
+                    // as a completed close.
+                    let failure = format!(
+                        "accepted proposal {} has no recorded execution obligation: {error}",
+                        proposal.id.0
+                    );
+                    event_bus.emit(event).await;
+                    failures.push(failure);
+                }
+                other => event_bus.emit(other).await,
+            }
         }
 
         // Decision-to-Action bridge — materialize durable action items
@@ -3974,30 +4006,31 @@ impl GovernanceActor {
                 now,
             );
             item.id = Self::deterministic_action_item_id(proposal_id, index);
-            match store.get(&proposal.domain_id, &item.id) {
+            // One atomic store step (H1): create only if the item neither exists
+            // nor was deliberately deleted. Replaying this close must not undo a
+            // later authorized deletion, and must not clobber a later edit.
+            match store.create_derived_if_absent(&item) {
+                Ok(icn_governance::DerivedItemCreate::Created) => created += 1,
                 // Already materialized — preserve its current state (e.g. an
                 // in-progress/completed status), do not re-create.
-                Ok(Some(_)) => continue,
-                Ok(None) => match store.save(&item) {
-                    Ok(()) => created += 1,
-                    Err(e) => {
-                        warn!(
-                            "Failed to create action item '{}' from proposal {}: {e}",
-                            spec.title, proposal_id.0
-                        );
-                        failures.push(format!("{}: {e}", spec.title));
-                    }
-                },
-                Err(e) => {
-                    // Cannot confirm whether this obligation already exists, so do
-                    // not risk duplicating or clobbering it. Treat as a failure so
-                    // the write-ahead journal entry is retained for a later
-                    // idempotent replay.
-                    warn!(
-                        "Failed to check existing action item '{}' for proposal {}: {e}",
+                Ok(icn_governance::DerivedItemCreate::AlreadyExists) => continue,
+                // Materialized earlier and then deliberately deleted: the
+                // obligation was met and later undone by an authorized action.
+                Ok(icn_governance::DerivedItemCreate::Deleted) => {
+                    info!(
+                        "Action item '{}' from proposal {} was deleted after creation; not recreating",
                         spec.title, proposal_id.0
                     );
-                    failures.push(format!("{} (existence check failed): {e}", spec.title));
+                }
+                Err(e) => {
+                    // Cannot establish existence or deletion state: do not risk
+                    // resurrecting or duplicating it. Treat as a failure so the
+                    // write-ahead journal entry is retained for a later replay.
+                    warn!(
+                        "Failed to materialize action item '{}' for proposal {}: {e}",
+                        spec.title, proposal_id.0
+                    );
+                    failures.push(format!("{}: {e}", spec.title));
                 }
             }
         }

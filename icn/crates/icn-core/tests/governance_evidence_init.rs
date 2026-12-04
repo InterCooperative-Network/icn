@@ -859,19 +859,22 @@ async fn journaled_executable_accept_produces_dispatch_evidence() {
     let dispatched = Arc::new(AtomicBool::new(false));
     let dispatched_flag = dispatched.clone();
     let subscription = bus
-        .subscribe(icn_governance_actor::create_effect_subscription(
-            move |effects: Vec<KernelEffect>, receipt_id: String| {
-                let results: Vec<_> = effects.iter().map(|_| ok_result()).collect();
-                icn_kernel_api::effects::DispatchEvidenceSink::record_effects(
-                    sink_for_callback.as_ref(),
-                    &receipt_id,
-                    &effects,
-                    &results,
-                    now(),
-                );
-                dispatched_flag.store(true, Ordering::SeqCst);
-            },
-        ))
+        .subscribe_acknowledged(
+            icn_governance_actor::create_acknowledged_effect_subscription(
+                move |effects: Vec<KernelEffect>, receipt_id: String| {
+                    let results: Vec<_> = effects.iter().map(|_| ok_result()).collect();
+                    icn_kernel_api::effects::DispatchEvidenceSink::record_effects(
+                        sink_for_callback.as_ref(),
+                        &receipt_id,
+                        &effects,
+                        &results,
+                        now(),
+                    );
+                    dispatched_flag.store(true, Ordering::SeqCst);
+                    icn_kernel_api::events::SubscriberAck::Recorded
+                },
+            ),
+        )
         .await;
 
     let node = spawn_node(&d.state, Some(bus.clone())).await;
@@ -1254,24 +1257,27 @@ async fn recovered_execution_lacking_evidence_is_healed_by_the_backfill() {
     let exec_for_callback = exec.clone();
     let bus = Arc::new(EventBus::new());
     let subscription = bus
-        .subscribe(icn_governance_actor::create_effect_subscription(
-            move |effects: Vec<KernelEffect>, receipt_id: String| {
-                let mut record = ExecutionRecord::new_pending(
-                    "hash-recovered",
-                    "p",
-                    &receipt_id,
-                    effects.clone(),
-                );
-                record.set_results(effects.iter().map(|_| ok_result()).collect());
-                record.mark_confirmed(vec![], vec![]);
-                exec_for_callback
-                    .put(
-                        format!("{EXECUTION_RECORD_KEY_PREFIX}hash-recovered").as_bytes(),
-                        &serde_json::to_vec(&record).unwrap(),
-                    )
-                    .unwrap();
-            },
-        ))
+        .subscribe_acknowledged(
+            icn_governance_actor::create_acknowledged_effect_subscription(
+                move |effects: Vec<KernelEffect>, receipt_id: String| {
+                    let mut record = ExecutionRecord::new_pending(
+                        "hash-recovered",
+                        "p",
+                        &receipt_id,
+                        effects.clone(),
+                    );
+                    record.set_results(effects.iter().map(|_| ok_result()).collect());
+                    record.mark_confirmed(vec![], vec![]);
+                    exec_for_callback
+                        .put(
+                            format!("{EXECUTION_RECORD_KEY_PREFIX}hash-recovered").as_bytes(),
+                            &serde_json::to_vec(&record).unwrap(),
+                        )
+                        .unwrap();
+                    icn_kernel_api::events::SubscriberAck::Recorded
+                },
+            ),
+        )
         .await;
 
     let node = spawn_node(&d.state, Some(bus.clone())).await;
@@ -1297,5 +1303,37 @@ async fn recovered_execution_lacking_evidence_is_healed_by_the_backfill() {
         "the recovered execution's lost evidence was healed: {e:?}"
     );
     drop(subscription);
+    node.release().await;
+}
+
+/// F1 / D-F1b (H2): a replayed accepted close whose execution obligation is not
+/// acknowledged (the bus has no acknowledging subscriber) keeps its journal
+/// entry and is reported as a residual; while it is unresolved, retention
+/// cleanup is skipped so it cannot prune an execution record a later replay
+/// depends on. The decision itself stays accepted and governance is Ready.
+#[tokio::test]
+async fn cleanup_is_skipped_while_a_close_obligation_is_unacknowledged() {
+    let d = dirs();
+    let id = journaled_text_close(&d).await;
+    let node = spawn_node(&d.state, Some(Arc::new(EventBus::new()))).await;
+    let shared = SharedGatewayStore::open(&d.data).unwrap();
+    let exec: Arc<dyn Store> = Arc::new(SledStore::temporary().unwrap());
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_flag = ran.clone();
+    let (init, readiness) = establish_governance_evidence(inputs(
+        &node,
+        Some(Ok(evidence_view(&shared))),
+        Some(Arc::new(DeferredDispatchEvidenceSink::new())),
+        Some(exec),
+        Some(Box::new(move || ran_flag.store(true, Ordering::SeqCst))),
+    ))
+    .await;
+    let e = established(&init);
+    assert_eq!(e.close_recovery.residual.len(), 1, "{:?}", e.close_recovery);
+    assert!(!e.retention_cleanup_ran);
+    assert!(!ran.load(Ordering::SeqCst), "cleanup must not run");
+    assert_eq!(node.intents(), 1, "the journal entry is kept");
+    assert!(matches!(node.stored(&id), ProposalState::Accepted { .. }));
+    assert_eq!(readiness, EvidenceReadiness::Ready);
     node.release().await;
 }

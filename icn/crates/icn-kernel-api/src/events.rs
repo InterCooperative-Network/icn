@@ -127,6 +127,52 @@ pub enum SystemEvent {
 /// Callback function for event subscribers
 pub type EventCallback = Arc<dyn Fn(SystemEvent) + Send + Sync>;
 
+/// What one acknowledging subscriber did with an event that may carry a
+/// durable obligation (F1: an accepted decision's execution obligation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscriberAck {
+    /// The event carries no obligation for this subscriber (for example a
+    /// rejected outcome, or an accepted decision that translates to no
+    /// effects).
+    NotApplicable,
+    /// The obligation is on stable storage.
+    Recorded,
+    /// The obligation could not be durably recorded (or the payload could not
+    /// be translated); it is NOT recoverable through this subscriber.
+    Failed(String),
+}
+
+/// Callback for a subscriber that acknowledges what it did with each event.
+pub type AckEventCallback = Arc<dyn Fn(SystemEvent) -> SubscriberAck + Send + Sync>;
+
+/// Folded acknowledgement of one emission across all acknowledging subscribers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitAck {
+    /// No acknowledging subscriber handled the event. The emitter cannot know
+    /// whether any obligation was recorded and must treat it as unrecorded.
+    NotAcknowledged,
+    /// Every acknowledging subscriber reported no obligation.
+    NotApplicable,
+    /// At least one subscriber durably recorded an obligation and none failed.
+    Recorded,
+    /// At least one subscriber failed (a panicking subscriber counts as failed).
+    Failed(String),
+}
+
+impl EmitAck {
+    /// Fold one subscriber's acknowledgement into this one. Failed wins over
+    /// Recorded, which wins over NotApplicable, which wins over NotAcknowledged.
+    pub fn fold(self, ack: SubscriberAck) -> EmitAck {
+        match (self, ack) {
+            (EmitAck::Failed(a), SubscriberAck::Failed(b)) => EmitAck::Failed(format!("{a}; {b}")),
+            (EmitAck::Failed(a), _) => EmitAck::Failed(a),
+            (_, SubscriberAck::Failed(b)) => EmitAck::Failed(b),
+            (EmitAck::Recorded, _) | (_, SubscriberAck::Recorded) => EmitAck::Recorded,
+            (_, SubscriberAck::NotApplicable) => EmitAck::NotApplicable,
+        }
+    }
+}
+
 /// Trait for emitting system events.
 ///
 /// Implementations handle the actual broadcast mechanism (e.g., in-memory
@@ -136,4 +182,15 @@ pub type EventCallback = Arc<dyn Fn(SystemEvent) + Send + Sync>;
 pub trait EventEmitter: Send + Sync {
     /// Emit an event to all subscribers
     async fn emit(&self, event: SystemEvent);
+
+    /// Emit an event and report what acknowledging subscribers did with it.
+    ///
+    /// Subscribers run synchronously, so the result describes state that is
+    /// already durable when this returns. The default cannot observe any
+    /// acknowledgement and reports [`EmitAck::NotAcknowledged`], which callers
+    /// must treat as "obligation not recorded".
+    async fn emit_acknowledged(&self, event: SystemEvent) -> EmitAck {
+        self.emit(event).await;
+        EmitAck::NotAcknowledged
+    }
 }

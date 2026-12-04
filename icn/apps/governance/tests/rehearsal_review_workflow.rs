@@ -214,6 +214,13 @@ fn make_ctx(mode: GovernanceContextBuildMode) -> GovernanceContext<NoopEventEmit
 struct SharedItemStore(Arc<InMemoryActionItemStore>);
 
 impl icn_governance::ActionItemStoreBackend for SharedItemStore {
+    fn create_derived_if_absent(
+        &self,
+        item: &ActionItem,
+    ) -> icn_governance::Result<icn_governance::DerivedItemCreate> {
+        self.0.create_derived_if_absent(item)
+    }
+
     fn save(&self, item: &ActionItem) -> icn_governance::Result<()> {
         self.0.save(item)
     }
