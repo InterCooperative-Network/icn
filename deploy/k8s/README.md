@@ -1,5 +1,19 @@
 # ICN Kubernetes Deployment
 
+> **LEGACY — UNSUPPORTED.** This `deploy/k8s/` tree is legacy homelab-specific
+> material. Per [ADR-0086](../../docs/adr/ADR-0086-deployment-profiles.md) it
+> contains homelab-specific defaults and is **not a generic operator entry
+> point**. Do not use it to deploy ICN.
+>
+> - Supported Kubernetes entry points: [`deploy/helm/icn/`](../helm/icn/) and
+>   [`deploy/kubernetes/`](../kubernetes/).
+> - The former `reference/` cluster snapshots (stale `kubectl get` dumps that
+>   nothing applied) have been removed; they remain available in git history.
+> - A bounded archive, genericization, or private-repository move of this tree
+>   is still pending per ADR-0086.
+>
+> The rest of this document is retained only as historical reference.
+
 This directory contains all Kubernetes manifests and deployment scripts for running ICN on a K3s cluster.
 
 ## Architecture Overview
