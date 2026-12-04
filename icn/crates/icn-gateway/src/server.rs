@@ -1898,7 +1898,8 @@ impl GatewayServer {
             // outside the gateway's meaning-firewall domain-ref budget.
             // In TrustService mode (daemon-backed): calls get_dids_above_threshold
             // through the kernel/app boundary. In standalone mode: resolver is None,
-            // so TrustThreshold domains fail-open (excluded_delegators = None).
+            // so a TrustThreshold close is refused (503): its members, and so
+            // its suspension exclusions, cannot be established.
             membership_resolver: {
                 use icn_governance::{MembershipResolver, TrustServiceMembershipResolver};
                 trust_service_for_gov.map(|svc| -> std::sync::Arc<dyn MembershipResolver> {
