@@ -1846,15 +1846,33 @@ impl GatewayServer {
         // the sole source of truth for institutional authority.
         let steward_checker = steward_standing_checker(commons_manager.clone());
 
-        // Suspension gate: voters with MemberStatus::Suspended (set by an accepted
-        // FreezeMember proposal) are blocked from casting votes. Wired here so the
-        // governance app never imports icn-coop types — the closure is the only
-        // crossing point, same pattern as member_checker and steward_checker.
+        // Suspension gate: members with MemberStatus::Suspended (set by an accepted
+        // FreezeMember proposal) are blocked from submitting, opening, voting and
+        // delegating, and excluded from delegation expansion at close. A read that
+        // cannot establish standing maps to `Unavailable`, which the handlers
+        // refuse (503) — never to "not suspended". Wired here so the governance
+        // app never imports icn-coop types — the closure is the only crossing
+        // point, same pattern as member_checker and steward_checker.
         let coop_manager_for_suspension = coop_manager.clone();
         let suspension_checker: icn_governance_actor::http::configure::SuspensionChecker =
             std::sync::Arc::new(move |did, domain_id| {
                 let mgr = coop_manager_for_suspension.clone();
-                Box::pin(async move { mgr.is_member_suspended(&domain_id, &did).await })
+                Box::pin(async move {
+                    use icn_governance_actor::http::configure::SuspensionStanding;
+                    match mgr.is_member_suspended(&domain_id, &did).await {
+                        Ok(true) => SuspensionStanding::Suspended,
+                        Ok(false) => SuspensionStanding::NotSuspended,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                %did,
+                                domain_id = %domain_id,
+                                "suspension standing could not be established"
+                            );
+                            SuspensionStanding::Unavailable
+                        }
+                    }
+                })
             });
 
         // SDIS dispatch ownership.
@@ -1900,7 +1918,8 @@ impl GatewayServer {
             // outside the gateway's meaning-firewall domain-ref budget.
             // In TrustService mode (daemon-backed): calls get_dids_above_threshold
             // through the kernel/app boundary. In standalone mode: resolver is None,
-            // so TrustThreshold domains fail-open (excluded_delegators = None).
+            // so a TrustThreshold close is refused (503): its members, and so
+            // its suspension exclusions, cannot be established.
             membership_resolver: {
                 use icn_governance::{MembershipResolver, TrustServiceMembershipResolver};
                 trust_service_for_gov.map(|svc| -> std::sync::Arc<dyn MembershipResolver> {
