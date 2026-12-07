@@ -459,6 +459,11 @@ impl DecisionExecutor {
     ///
     /// # Returns
     /// Effect results, or an empty vec if already executed.
+    ///
+    /// For a decision whose effect sequence was already admitted and persisted (a retry or a
+    /// recovery of a nonterminal record), the persisted sequence is dispatched, never `effects`:
+    /// a later translation is not a new act of authorization. Use [`Self::execute_admitted`] to
+    /// learn which sequence was dispatched.
     pub async fn execute(
         &self,
         effects: Vec<KernelEffect>,
@@ -466,6 +471,22 @@ impl DecisionExecutor {
         decision_hash: &str,
         proposal_id: &str,
     ) -> Result<Vec<EffectResult>> {
+        Ok(self
+            .execute_admitted(effects, decision_receipt_id, decision_hash, proposal_id)
+            .await?
+            .results)
+    }
+
+    /// As [`Self::execute`], returning the effect sequence actually dispatched alongside its
+    /// results (`effects[i]` pairs with `results[i]`). Both are empty when nothing was
+    /// dispatched (already terminal, deduplicated, or permanently failed).
+    pub async fn execute_admitted(
+        &self,
+        effects: Vec<KernelEffect>,
+        decision_receipt_id: &str,
+        decision_hash: &str,
+        proposal_id: &str,
+    ) -> Result<AdmittedExecution> {
         // M-C1 S2a: one in-process execution per decision at a time, held across
         // key selection, the idempotency read, dispatch and the record write.
         let _claim = self.claim(decision_receipt_id).await;
@@ -534,7 +555,7 @@ impl DecisionExecutor {
                         receipt_id = %decision_receipt_id,
                         "Canonical terminal record exists for recovered legacy row, skipping"
                     );
-                    return Ok(vec![]);
+                    return Ok(AdmittedExecution::default());
                 }
             }
         }
@@ -547,7 +568,7 @@ impl DecisionExecutor {
                     status = ?existing.status,
                     "Decision already executed (idempotency check), skipping"
                 );
-                return Ok(vec![]);
+                return Ok(AdmittedExecution::default());
             }
 
             // If it's in Executing state, another execution may be in progress
@@ -573,19 +594,31 @@ impl DecisionExecutor {
                 record.mark_permanently_failed("Max retries exceeded");
                 self.store.put(&record)?;
                 self.mark_related_escrows_failed(&record, "max retries exceeded");
-                return Ok(vec![]);
+                return Ok(AdmittedExecution::default());
             }
         }
 
-        // 2. Preserve existing record if present (retains retry count),
-        //    otherwise create a new Pending record.
+        // 2. Preserve existing record if present (retains retry count and the
+        //    admitted effect sequence), otherwise create a new Pending record.
+        //
+        // S46 A1: once a decision's ordered effect sequence has been admitted and
+        // persisted, a retry or recovery dispatches THAT sequence. A later translation
+        // of the same decision is not a new act of institutional authorization, so it
+        // never replaces the stored effects and is never dispatched.
         let (mut record, status_before) = if let Some(existing) = self.store.get(decision_hash)? {
             if !existing.is_terminal() {
-                // Preserve retry count, update effects for this attempt
                 let prev = existing.status;
-                let mut rec = existing;
-                rec.effects = effects.clone();
-                (rec, Some(prev))
+                if existing.effects != effects {
+                    warn!(
+                        decision_hash = %decision_hash,
+                        receipt_id = %decision_receipt_id,
+                        admitted_effects = existing.effects.len(),
+                        offered_effects = effects.len(),
+                        "Re-dispatch offered a translation that differs from the admitted effects; \
+                         dispatching the admitted sequence"
+                    );
+                }
+                (existing, Some(prev))
             } else {
                 // Terminal records were already caught by idempotency check above,
                 // but handle defensively.
@@ -612,6 +645,9 @@ impl DecisionExecutor {
         };
         record.status = ExecutionStatus::Pending;
         self.store.put(&record)?;
+        // The sequence this attempt dispatches: the admitted one for an existing record,
+        // the given one for a genuinely new decision (now persisted as admitted).
+        let dispatched = record.effects.clone();
 
         // 3. Transition to Executing
         record.mark_executing();
@@ -621,7 +657,7 @@ impl DecisionExecutor {
             decision_hash = %decision_hash,
             proposal_id = %proposal_id,
             receipt_id = %decision_receipt_id,
-            effect_count = effects.len(),
+            effect_count = dispatched.len(),
             attempt = record.retries + 1,
             status_before = ?status_before.unwrap_or(ExecutionStatus::Pending),
             status_after = ?ExecutionStatus::Executing,
@@ -631,7 +667,7 @@ impl DecisionExecutor {
         // 4. Delegate to EffectDispatcher
         let results = match self
             .dispatcher
-            .execute_effects(effects, decision_receipt_id)
+            .execute_effects(dispatched.clone(), decision_receipt_id)
             .await
         {
             Ok(results) => results,
@@ -761,7 +797,10 @@ impl DecisionExecutor {
             );
         }
 
-        Ok(results)
+        Ok(AdmittedExecution {
+            effects: dispatched,
+            results,
+        })
     }
 
     /// Query execution status for a decision hash.
@@ -817,6 +856,16 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Options for [`DecisionExecutor::recover_in_flight_with`].
+/// What one [`DecisionExecutor::execute_admitted`] call dispatched: the effect sequence (for a
+/// retry, the admitted persisted sequence) and its per-effect results, index-aligned.
+#[derive(Debug, Default, Clone)]
+pub struct AdmittedExecution {
+    /// The effects actually dispatched.
+    pub effects: Vec<KernelEffect>,
+    /// One result per dispatched effect.
+    pub results: Vec<EffectResult>,
+}
+
 #[derive(Default)]
 pub struct RecoveryOptions {
     /// Leave records carrying actor-bound control effects untouched.
@@ -952,13 +1001,10 @@ pub fn create_decision_executor_callback_with_sink(
                 }
             };
 
-            // Only clone the effects vector when a sink is actually
-            // wired — otherwise the clone is dead weight on the hot
-            // execution path.
-            let effects_for_sink = sink.as_ref().map(|_| effects.clone());
-
+            // S46 A1: the sink receives the effects actually dispatched (for a
+            // retry, the admitted sequence), so evidence pairs effects[i] with results[i].
             let exec_result = executor
-                .execute(effects, &decision_receipt_id, &decision_hash, &proposal_id)
+                .execute_admitted(effects, &decision_receipt_id, &decision_hash, &proposal_id)
                 .await;
 
             // Drop the permit before invoking the sink so any
@@ -968,7 +1014,10 @@ pub fn create_decision_executor_callback_with_sink(
             drop(_permit);
 
             match exec_result {
-                Ok(results) => {
+                Ok(AdmittedExecution {
+                    effects: dispatched,
+                    results,
+                }) => {
                     let success_count = results.iter().filter(|r| r.success).count();
                     info!(
                         receipt_id = %decision_receipt_id,
@@ -977,8 +1026,7 @@ pub fn create_decision_executor_callback_with_sink(
                         success = success_count,
                         "Decision execution complete"
                     );
-                    if let (Some(sink), Some(effects_for_sink)) = (sink.as_ref(), effects_for_sink)
-                    {
+                    if let Some(sink) = sink.as_ref() {
                         if !results.is_empty() {
                             let recorded_at = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -986,7 +1034,7 @@ pub fn create_decision_executor_callback_with_sink(
                                 .unwrap_or(0);
                             sink.record_effects(
                                 &decision_receipt_id,
-                                &effects_for_sink,
+                                &dispatched,
                                 &results,
                                 recorded_at,
                             );
