@@ -453,10 +453,11 @@ pub trait CommonsStoreBackend: Send + Sync {
     ///   I/O or corruption error) only part of the batch may be visible. Callers must not assume
     ///   any of these and must re-read. A failure the backend detects before applying anything
     ///   (for example a refused request) leaves nothing applied.
-    /// - **Crash/restart**: an implementation must never make a batch that the backend did not
-    ///   finish committing visible in part after recovery, to the extent its storage engine
-    ///   guarantees this (sled replays an atomic batch only when its commit completed; see the
-    ///   `SledCommonsStore` implementation).
+    /// - **Crash/restart**: after a crash during an otherwise successful commit, recovery shows
+    ///   all of the batch or none of it, to the extent the storage engine guarantees this (sled
+    ///   replays a batch only once its commit is sealed). This does NOT extend to a batch that
+    ///   already returned `Err`: a backend-internal failure part-way through may leave a prefix
+    ///   that is also replayed after a clean restart, so the `Err` rule (re-read) still applies.
     ///
     /// There is deliberately **no default implementation** (the same rule as `icn-store`'s
     /// `Store::delete_atomic`): a default could only loop `put`/`delete`, which is exactly the
