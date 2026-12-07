@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use hex;
-use icn_commons::CommonsHandle;
+use icn_commons::{CommonsHandle, CommonsListingError};
 use icn_governance::{
     Amendment, AmendmentChange, AmendmentId, AmendmentStatus, Appeal, AppealEvidence, AppealId,
     AppealOutcome, AppealResponse, AppealStatus, Charter, CharterStatus, FounderSignature, OrgType,
@@ -630,12 +630,13 @@ impl CommonsManager {
             .await
     }
 
-    /// List members by status.
+    /// List members by status. An unreadable holder keyspace is an error, never an empty
+    /// roster.
     pub async fn list_members_by_status(
         &self,
         jurisdiction: &JurisdictionId,
         status: Option<MembershipStatus>,
-    ) -> Vec<(String, Affiliation)> {
+    ) -> Result<Vec<(String, Affiliation)>, CommonsListingError> {
         self.handle
             .list_members_by_status(jurisdiction, status)
             .await

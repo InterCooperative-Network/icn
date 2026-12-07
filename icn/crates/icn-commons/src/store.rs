@@ -272,6 +272,107 @@ impl StewardIndexDefect {
     }
 }
 
+// ============================================================================
+// Fallible listings (S46 A2)
+// ============================================================================
+
+/// The `keyspace` a holder listing reports in a [`CommonsListingError`].
+const LISTING_KEYSPACE_HOLDERS: &str = "commons/holders";
+/// The `keyspace` a steward listing reports in a [`CommonsListingError`].
+const LISTING_KEYSPACE_STEWARDS: &str = "commons/stewards";
+/// A primary key whose suffix is not the hex record id the writer files it under.
+const LISTING_REASON_KEY_UNCLASSIFIABLE: &str = "primary_key_unclassifiable";
+/// A primary row whose value does not decode as the record its keyspace holds.
+const LISTING_REASON_ROW_UNDECODABLE: &str = "primary_row_undecodable";
+
+/// Why a Commons listing could not be produced as a complete answer.
+///
+/// A listing is an enumeration of authoritative state, so it has exactly three outcomes: the
+/// complete list (which may be empty), "the state could not be read right now", and "the state
+/// was read but some of it is not a record". The last two must never be reported as the first:
+/// an empty or shortened list on failure is a false authoritative statement ("no members").
+///
+/// Carried as a class and a count, never as content, for the reason [`HolderIndexDefect`] is: a
+/// diagnostic that reproduced a key, a DID or row bytes would put member identities into logs and
+/// error bodies. `Unavailable` keeps the backend error as its `source` for operators; its
+/// `Display` does not repeat it.
+#[derive(Debug)]
+pub enum CommonsListingError {
+    /// The scan itself failed; nothing is known about the keyspace.
+    Unavailable {
+        /// The keyspace that was being listed (a fixed name, not a key).
+        keyspace: &'static str,
+        /// The backend error.
+        source: anyhow::Error,
+    },
+    /// The scan succeeded, but `unreadable_rows` primary rows cannot be read as records.
+    Invalid {
+        /// The keyspace that was being listed (a fixed name, not a key).
+        keyspace: &'static str,
+        /// How many primary rows are unreadable (keys and values together).
+        unreadable_rows: usize,
+        /// `primary_key_unclassifiable` if any key was not a hex record id (it takes
+        /// precedence), else `primary_row_undecodable`.
+        reason_class: &'static str,
+    },
+}
+
+impl CommonsListingError {
+    /// The keyspace that was being listed.
+    pub fn keyspace(&self) -> &'static str {
+        match self {
+            CommonsListingError::Unavailable { keyspace, .. }
+            | CommonsListingError::Invalid { keyspace, .. } => keyspace,
+        }
+    }
+
+    /// A stable, payload-free reason class for diagnostics.
+    pub fn reason_class(&self) -> &'static str {
+        match self {
+            CommonsListingError::Unavailable { .. } => "listing_unavailable",
+            CommonsListingError::Invalid { reason_class, .. } => reason_class,
+        }
+    }
+
+    /// How many primary rows were unreadable (zero for `Unavailable`: nothing was read).
+    pub fn unreadable_rows(&self) -> usize {
+        match self {
+            CommonsListingError::Unavailable { .. } => 0,
+            CommonsListingError::Invalid {
+                unreadable_rows, ..
+            } => *unreadable_rows,
+        }
+    }
+}
+
+impl std::fmt::Display for CommonsListingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommonsListingError::Unavailable { keyspace, .. } => {
+                write!(f, "commons listing unavailable: scan of {keyspace} failed")
+            }
+            CommonsListingError::Invalid {
+                keyspace,
+                unreadable_rows,
+                reason_class,
+            } => write!(
+                f,
+                "commons listing invalid: {unreadable_rows} unreadable primary row(s) in \
+                 {keyspace} ({reason_class})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CommonsListingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CommonsListingError::Unavailable { source, .. } => Some(&**source),
+            CommonsListingError::Invalid { .. } => None,
+        }
+    }
+}
+
 /// What the steward-by-holder-DID namespace proves about one holder principal.
 ///
 /// The index is keyed by the holder's *textual* spelling, and its value — a
@@ -888,6 +989,68 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         serde_json::from_slice(data).context("Deserialization failed")
     }
 
+    /// Scan `prefix` for a strict listing and return the values of its primary rows, plus how
+    /// many keys could not be classified.
+    ///
+    /// A key under one of `index_prefixes` (matched as an exact byte prefix, never a substring)
+    /// is an index row and is skipped. Every other key must be `prefix` followed by exactly
+    /// `2 * id_bytes` lowercase hex digits — the shape the writer files a primary under — or it
+    /// is counted as unclassifiable: the layout says a record belongs there, so silently
+    /// skipping it would shorten the listing. A scan error is `Unavailable`, never an empty list.
+    fn listing_primary_rows(
+        &self,
+        keyspace: &'static str,
+        prefix: &[u8],
+        index_prefixes: &[&[u8]],
+        id_bytes: usize,
+    ) -> Result<(Vec<Vec<u8>>, usize), CommonsListingError> {
+        let entries = self
+            .store
+            .scan(prefix)
+            .map_err(|source| CommonsListingError::Unavailable { keyspace, source })?;
+        let mut primaries = Vec::with_capacity(entries.len());
+        let mut unclassifiable = 0usize;
+        for (key, value) in entries {
+            if index_prefixes.iter().any(|index| key.starts_with(index)) {
+                continue;
+            }
+            let well_formed = key.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 2 * id_bytes
+                    && suffix
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            });
+            if well_formed {
+                primaries.push(value);
+            } else {
+                unclassifiable += 1;
+            }
+        }
+        Ok((primaries, unclassifiable))
+    }
+
+    /// `Ok` only when every primary row was classified and decoded.
+    fn listing_verdict(
+        keyspace: &'static str,
+        unclassifiable: usize,
+        undecodable: usize,
+    ) -> Result<(), CommonsListingError> {
+        let unreadable_rows = unclassifiable + undecodable;
+        if unreadable_rows == 0 {
+            return Ok(());
+        }
+        let reason_class = if unclassifiable > 0 {
+            LISTING_REASON_KEY_UNCLASSIFIABLE
+        } else {
+            LISTING_REASON_ROW_UNDECODABLE
+        };
+        Err(CommonsListingError::Invalid {
+            keyspace,
+            unreadable_rows,
+            reason_class,
+        })
+    }
+
     // ========================================================================
     // PersonhoodAnchor Operations
     // ========================================================================
@@ -1384,21 +1547,28 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         Ok(false)
     }
 
-    /// List all holders
-    pub fn list_holders(&self) -> Result<Vec<CommonsHolderRecord>> {
-        let entries = self.store.scan(HOLDER_PREFIX)?;
-        let mut holders = Vec::new();
-
-        for (key, value) in entries {
-            // Skip index entries
-            let key_str = String::from_utf8_lossy(&key);
-            if !key_str.contains("/by_did/") && !key_str.contains("/by_anchor/") {
-                if let Ok(holder) = Self::deserialize::<CommonsHolderRecord>(&value) {
-                    holders.push(holder);
-                }
+    /// Every holder primary record, in key order, or why the list cannot be complete.
+    ///
+    /// `Ok(vec![])` means a successful scan found no holder. A failed scan is
+    /// [`CommonsListingError::Unavailable`]; a primary key that is not a hex holder id, or a
+    /// primary row that does not decode, is [`CommonsListingError::Invalid`] — never an omitted
+    /// row. For valid data the result equals what the retired lossy `list_holders` returned.
+    pub fn read_holders(&self) -> Result<Vec<CommonsHolderRecord>, CommonsListingError> {
+        let (rows, unclassifiable) = self.listing_primary_rows(
+            LISTING_KEYSPACE_HOLDERS,
+            HOLDER_PREFIX,
+            &[HOLDER_BY_DID_PREFIX, HOLDER_BY_ANCHOR_PREFIX],
+            HOLDER_ID_BYTES,
+        )?;
+        let mut holders = Vec::with_capacity(rows.len());
+        let mut undecodable = 0usize;
+        for value in rows {
+            match Self::deserialize::<CommonsHolderRecord>(&value) {
+                Ok(holder) => holders.push(holder),
+                Err(_) => undecodable += 1,
             }
         }
-
+        Self::listing_verdict(LISTING_KEYSPACE_HOLDERS, unclassifiable, undecodable)?;
         Ok(holders)
     }
 
@@ -1773,20 +1943,26 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         Ok(None)
     }
 
-    /// List all stewards
-    pub fn list_stewards(&self) -> Result<Vec<StewardRecord>> {
-        let entries = self.store.scan(STEWARD_PREFIX)?;
-        let mut stewards = Vec::new();
-
-        for (key, value) in entries {
-            let key_str = String::from_utf8_lossy(&key);
-            if !key_str.contains("/by_did/") {
-                if let Ok(steward) = Self::deserialize::<StewardRecord>(&value) {
-                    stewards.push(steward);
-                }
+    /// Every steward primary record, in key order, or why the list cannot be complete.
+    ///
+    /// Same contract as [`Self::read_holders`], over `commons/stewards/` with
+    /// `commons/stewards/by_did/` as the only index sub-keyspace.
+    pub fn read_stewards(&self) -> Result<Vec<StewardRecord>, CommonsListingError> {
+        let (rows, unclassifiable) = self.listing_primary_rows(
+            LISTING_KEYSPACE_STEWARDS,
+            STEWARD_PREFIX,
+            &[STEWARD_BY_DID_PREFIX],
+            STEWARD_ID_BYTES,
+        )?;
+        let mut stewards = Vec::with_capacity(rows.len());
+        let mut undecodable = 0usize;
+        for value in rows {
+            match Self::deserialize::<StewardRecord>(&value) {
+                Ok(steward) => stewards.push(steward),
+                Err(_) => undecodable += 1,
             }
         }
-
+        Self::listing_verdict(LISTING_KEYSPACE_STEWARDS, unclassifiable, undecodable)?;
         Ok(stewards)
     }
 
