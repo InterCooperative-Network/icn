@@ -550,8 +550,21 @@ impl DecisionExecutor {
         // shadow is skipped. If that row's stored effects carry a federation
         // decision_hash whose canonical record is already terminal, the canonical
         // record still wins — dedupe instead of re-dispatching the stale row.
+        //
+        // S46 A1b: an existing nonterminal row is re-dispatched with its STORED sequence
+        // (A1), so the hash that sequence carries identifies what would run — the same
+        // binding legacy adoption uses above. The offered translation is still consulted,
+        // so this only ever adds a skip, never a dispatch. It does not settle canonical
+        // decision identity (K6).
         if decision_hash == decision_receipt_id {
-            if let Some(canonical_hash) = extract_decision_hash(&effects) {
+            let stored_hash = self
+                .store
+                .get(decision_receipt_id)?
+                .and_then(|row| extract_decision_hash(&row.effects));
+            for canonical_hash in stored_hash
+                .into_iter()
+                .chain(extract_decision_hash(&effects))
+            {
                 if canonical_hash != decision_receipt_id
                     && self
                         .store
@@ -562,7 +575,7 @@ impl DecisionExecutor {
                     debug!(
                         decision_hash = %canonical_hash,
                         receipt_id = %decision_receipt_id,
-                        "Canonical terminal record exists for recovered legacy row, skipping"
+                        "Canonical terminal record exists for legacy row, skipping"
                     );
                     return Ok(AdmittedExecution::default());
                 }
