@@ -467,6 +467,12 @@ impl DecisionExecutor {
     /// recovery of a nonterminal record), the persisted sequence is dispatched, never `effects`:
     /// a later translation is not a new act of authorization. Use [`Self::execute_admitted`] to
     /// learn which sequence was dispatched.
+    ///
+    /// # Errors
+    /// Returns [`AmbiguousLegacyExecutionRecord`] (without dispatching or writing anything) when
+    /// a nonterminal record exists for the decision but holds no admitted effects: such a record
+    /// is a pre-effects legacy or corrupted row whose decision may already have executed, so it
+    /// requires operator reconciliation through an authorized path rather than re-admission.
     pub async fn execute(
         &self,
         effects: Vec<KernelEffect>,
@@ -619,7 +625,7 @@ impl DecisionExecutor {
         let (mut record, status_before) = if let Some(existing) = self.store.get(decision_hash)? {
             if !existing.is_terminal() {
                 let prev = existing.status;
-                let mut rec = existing;
+                let rec = existing;
                 if rec.effects.is_empty() {
                     error!(
                         decision_hash = %decision_hash,

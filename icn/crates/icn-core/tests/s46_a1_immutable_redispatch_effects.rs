@@ -390,9 +390,11 @@ const LEGACY_RECEIPT: &str = "zz-legacy-receipt";
 
 /// Dual-row legacy adoption during recovery (the #2094 -> #2096 upgrade window): a canonical
 /// hash-keyed row and a legacy receipt-keyed row of the SAME decision, with different stored
-/// effects. Sled scans "exec:sha256:..." before "exec:zz-...", so recovery processes the canonical
-/// row first; key adoption then dispatches the legacy row's admitted sequence. The recovery
-/// evidence must name the sequence actually dispatched, paired with its results.
+/// effects. Recovery orders rows by `started_at` (stable sort; the canonical row is created first,
+/// and the key order "exec:sha256:..." < "exec:zz-..." only breaks ties within one second), so the
+/// canonical row is processed first; key adoption then dispatches the legacy row's admitted
+/// sequence. The recovery evidence must name the sequence actually dispatched, paired with its
+/// results.
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_evidence_names_the_adopted_legacy_sequence_actually_dispatched() {
     let dir = tempfile::tempdir().unwrap();
