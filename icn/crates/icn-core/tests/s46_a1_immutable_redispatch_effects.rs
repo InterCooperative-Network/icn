@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use icn_core::supervisor::decision_executor::{
-    create_decision_executor_callback_with_sink, DecisionExecutor, RecoveryOptions,
+    create_decision_executor_callback_with_sink, AmbiguousLegacyExecutionRecord, DecisionExecutor,
+    RecoveryOptions,
 };
 use icn_core::supervisor::effect_dispatcher::EffectDispatcher;
 use icn_core::supervisor::execution_store::SledExecutionStore;
@@ -358,24 +359,79 @@ async fn a_failed_attempt_retries_the_admitted_effects() {
     assert_eq!(row_effects(&raw_row(&n.sled, HASH)), admitted());
 }
 
-/// A nonterminal row that holds no effects has no admitted sequence to protect: the offered
-/// translation is dispatched and becomes the admitted, persisted sequence.
+/// A nonterminal row that holds no effects is AMBIGUOUS: since 4ecb6d6ce every production row
+/// stores its admitted effects, so an empty sequence means a pre-effects legacy row (or a
+/// corrupted/raw-written one, `effects` being `serde(default)`) whose decision may already have
+/// executed. Re-dispatch is refused, nothing is applied, and the row is left byte-identical.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_row_without_effects_adopts_the_offered_translation() {
+async fn a_row_without_effects_is_ambiguous_and_is_refused_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let n = node(dir.path());
     admit_and_crash(&n.store, vec![]);
-    let offered = spend(HASH, RECEIPT, 99);
-    let results = n
+    let before = raw_row(&n.sled, HASH);
+    let err = n
         .executor
-        .execute(offered.clone(), RECEIPT, HASH, PROPOSAL)
+        .execute(spend(HASH, RECEIPT, 99), RECEIPT, HASH, PROPOSAL)
+        .await
+        .expect_err("an ambiguous legacy row must not be re-dispatched");
+    assert!(
+        err.downcast_ref::<AmbiguousLegacyExecutionRecord>()
+            .is_some(),
+        "{err:#}"
+    );
+    assert!(
+        n.ledger.entries.lock().unwrap().is_empty(),
+        "nothing applied"
+    );
+    assert_eq!(raw_row(&n.sled, HASH), before, "the row is left untouched");
+}
+
+const LEGACY_RECEIPT: &str = "zz-legacy-receipt";
+
+/// Dual-row legacy adoption during recovery (the #2094 -> #2096 upgrade window): a canonical
+/// hash-keyed row and a legacy receipt-keyed row of the SAME decision, with different stored
+/// effects. Sled scans "exec:sha256:..." before "exec:zz-...", so recovery processes the canonical
+/// row first; key adoption then dispatches the legacy row's admitted sequence. The recovery
+/// evidence must name the sequence actually dispatched, paired with its results.
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_evidence_names_the_adopted_legacy_sequence_actually_dispatched() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = node(dir.path());
+    let canonical = spend(HASH, LEGACY_RECEIPT, 10);
+    let legacy = spend(HASH, LEGACY_RECEIPT, 20);
+    let mut c = ExecutionRecord::new_pending(HASH, PROPOSAL, LEGACY_RECEIPT, canonical.clone());
+    c.mark_executing();
+    n.store.put(&c).unwrap();
+    let mut l =
+        ExecutionRecord::new_pending(LEGACY_RECEIPT, PROPOSAL, LEGACY_RECEIPT, legacy.clone());
+    l.mark_executing();
+    n.store.put(&l).unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    n.executor
+        .recover_in_flight_with(RecoveryOptions {
+            defer_actor_control: false,
+            sink: Some(sink.clone() as Arc<dyn DispatchEvidenceSink>),
+        })
         .await
         .unwrap();
-    assert!(results[0].success, "{:?}", results[0]);
+
+    let applied = n.ledger.entries.lock().unwrap().clone();
     assert_eq!(
-        *n.ledger.entries.lock().unwrap(),
-        vec![(HASH.to_string(), 99)]
+        applied,
+        vec![(HASH.to_string(), 20)],
+        "the legacy admitted sequence ran once"
     );
-    assert_eq!(row_effects(&raw_row(&n.sled, HASH)), offered);
-    assert!(row_contains_exact_bytes(&raw_row(&n.sled, HASH), &offered));
+    let batches = sink.batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1, "{batches:?}");
+    assert_eq!(
+        batches[0].0, legacy,
+        "evidence names the dispatched (adopted) sequence"
+    );
+    assert_eq!(
+        batches[0].1.len(),
+        batches[0].0.len(),
+        "effects[i] pairs results[i]"
+    );
+    assert!(batches[0].1[0].success, "{:?}", batches[0].1[0]);
 }

@@ -609,16 +609,33 @@ impl DecisionExecutor {
         // of the same decision is not a new act of institutional authorization, so it
         // never replaces the stored effects and is never dispatched.
         //
-        // A row that holds no effects has no admitted sequence to protect (the close
-        // path never executes an empty batch and recovery skips such rows): it adopts
-        // the offered translation, as a genuinely first dispatch would.
+        // A nonterminal row that holds NO effects is ambiguous, not unadmitted: since
+        // 4ecb6d6ce every production row stores its admitted effects (the close path never
+        // executes an empty batch; recovery skips such rows), so an empty sequence means a
+        // pre-effects legacy row or a corrupted/raw-written one (`effects` is
+        // `serde(default)`), whose decision may already have executed. Re-dispatching it with
+        // a fresh translation would silently re-admit the decision, so it is refused and left
+        // untouched for operator reconciliation, exactly as recovery already skips it.
         let (mut record, status_before) = if let Some(existing) = self.store.get(decision_hash)? {
             if !existing.is_terminal() {
                 let prev = existing.status;
                 let mut rec = existing;
                 if rec.effects.is_empty() {
-                    rec.effects = effects.clone();
-                } else if rec.effects != effects {
+                    error!(
+                        decision_hash = %decision_hash,
+                        receipt_id = %decision_receipt_id,
+                        status = ?prev,
+                        offered_effects = effects.len(),
+                        "Refusing re-dispatch: the existing nonterminal execution record holds no \
+                         admitted effect sequence (legacy or corrupted row); operator \
+                         reconciliation required"
+                    );
+                    return Err(AmbiguousLegacyExecutionRecord {
+                        decision_hash: decision_hash.to_string(),
+                    }
+                    .into());
+                }
+                if rec.effects != effects {
                     warn!(
                         decision_hash = %decision_hash,
                         receipt_id = %decision_receipt_id,
@@ -863,6 +880,17 @@ fn unix_now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A nonterminal execution record exists for the decision but holds no admitted effect sequence
+/// (a pre-effects legacy row or a corrupted one). Re-dispatch is refused and the row is left
+/// untouched: its decision may already have executed, so dispatching a fresh translation would
+/// re-admit it. Detect with `err.downcast_ref::<AmbiguousLegacyExecutionRecord>()`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("execution record {decision_hash} is nonterminal but holds no admitted effects; refusing re-dispatch")]
+pub struct AmbiguousLegacyExecutionRecord {
+    /// The record's key.
+    pub decision_hash: String,
 }
 
 /// What one [`DecisionExecutor::execute_admitted`] call dispatched: the effect sequence (for a
