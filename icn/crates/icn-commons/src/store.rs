@@ -445,12 +445,18 @@ pub trait CommonsStoreBackend: Send + Sync {
         Ok(())
     }
 
-    /// Apply every write in `writes` as one indivisible unit: at every point from which the
-    /// persisted state is read again (a crash and recovery, a reopen, a restart) either all of
-    /// them are visible or none is.
+    /// Apply every write in `writes` as one unit.
     ///
-    /// `Ok` means all were applied. `Err` means the outcome is UNKNOWN to the caller (the batch
-    /// may or may not have been applied); callers must not assume either, and must re-read.
+    /// - **`Ok`**: every write was applied (visibility; durability still follows the backend's
+    ///   normal flush rules, as for [`Self::put`]).
+    /// - **`Err`**: the outcome is UNKNOWN to the caller: none, all, or (on a backend-internal
+    ///   I/O or corruption error) only part of the batch may be visible. Callers must not assume
+    ///   any of these and must re-read. A failure the backend detects before applying anything
+    ///   (for example a refused request) leaves nothing applied.
+    /// - **Crash/restart**: an implementation must never make a batch that the backend did not
+    ///   finish committing visible in part after recovery, to the extent its storage engine
+    ///   guarantees this (sled replays an atomic batch only when its commit completed; see the
+    ///   `SledCommonsStore` implementation).
     ///
     /// There is deliberately **no default implementation** (the same rule as `icn-store`'s
     /// `Store::delete_atomic`): a default could only loop `put`/`delete`, which is exactly the

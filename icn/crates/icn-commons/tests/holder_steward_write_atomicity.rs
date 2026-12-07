@@ -314,3 +314,52 @@ fn the_in_memory_backend_applies_a_whole_batch() {
         ]
     );
 }
+
+/// A steward write whose batch is applied and then reported as failed must not leave a stale
+/// cached steward record.
+#[test]
+fn an_uncertain_steward_write_does_not_leave_a_stale_cached_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let erased: Arc<dyn CommonsStoreBackend> =
+        Arc::new(AppliedThenErr(SledCommonsStore::open(dir.path()).unwrap()));
+    let store = CommonsStore::new(erased);
+    let _ = store.put_holder(&holder(8));
+    let first = steward(9, 8);
+    let id = first.id().to_hex();
+    let _ = store.put_steward(&first); // applied, reported failed
+    assert!(
+        store.get_steward(&id).unwrap().is_some(),
+        "cache primed from storage"
+    );
+    let mut extended = first.clone();
+    extended.term_end += 86_400;
+    assert!(store.put_steward(&extended).is_err(), "reported failure");
+    let seen = store.get_steward(&id).unwrap().expect("present");
+    assert_eq!(
+        serde_json::to_value(&seen).unwrap(),
+        serde_json::to_value(&extended).unwrap(),
+        "after an uncertain write the store must re-read storage, not serve a stale cache"
+    );
+}
+
+/// A holder delete whose batch is applied and then reported as failed must not keep serving the
+/// deleted holder from cache.
+#[test]
+fn an_uncertain_holder_delete_does_not_leave_a_stale_cached_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let erased: Arc<dyn CommonsStoreBackend> =
+        Arc::new(AppliedThenErr(SledCommonsStore::open(dir.path()).unwrap()));
+    let store = CommonsStore::new(erased);
+    let h = holder(10);
+    let id = hex::encode(h.id());
+    let _ = store.put_holder(&h);
+    assert!(
+        store.get_holder(&id).unwrap().is_some(),
+        "cache primed from storage"
+    );
+    assert!(store.delete_holder(&id).is_err(), "reported failure");
+    assert!(
+        store.get_holder(&id).unwrap().is_none(),
+        "the delete was applied; the store must not serve the deleted holder from cache"
+    );
+}
