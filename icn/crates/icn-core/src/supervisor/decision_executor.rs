@@ -61,9 +61,14 @@ use super::effect_dispatcher::EffectDispatcher;
 
 /// Maximum number of automatic retries before marking permanently failed.
 const MAX_RETRIES: u32 = 3;
-/// Maximum age of terminal records (seconds) to retain on startup.
+/// Age threshold (seconds) of the former ADR-0094 step-7 retention policy.
+///
+/// Execution-record deletion is suspended (ADR-0094 amendment, S46 R3-i). This
+/// value only classifies terminal records as "would have been pruned" in
+/// [`CleanupReport`]; nothing is deleted because of it.
 pub const MAX_CONFIRMED_AGE_SECS: u64 = 30 * 24 * 60 * 60;
-/// Maximum number of terminal records to retain after startup cleanup.
+/// Count threshold of the former ADR-0094 step-7 retention policy. Reporting
+/// only while deletion is suspended; see [`MAX_CONFIRMED_AGE_SECS`].
 pub const MAX_CONFIRMED_COUNT: usize = 10_000;
 
 /// Maximum number of concurrent decision executions (backpressure).
@@ -327,60 +332,61 @@ impl DecisionExecutor {
         Ok(report)
     }
 
-    /// Best-effort startup cleanup of old terminal records.
+    /// ADR-0094 step 7 (E8), as amended by S46 R3-i: **report only**.
     ///
-    /// Deletes `Confirmed` and `PermanentlyFailed` records older than
-    /// `MAX_CONFIRMED_AGE_SECS`. Then enforces `MAX_CONFIRMED_COUNT` cap by
-    /// deleting oldest remaining terminal records.
+    /// Deletion of execution records is suspended. A terminal record
+    /// (`Confirmed`, `NotExecuted` or `PermanentlyFailed`) is the executor's
+    /// only general proof that a decision was already applied or refused: the
+    /// idempotency check in [`Self::execute`] skips a decision exactly when its
+    /// terminal record exists. Deleting the record lets a later re-emitted
+    /// acceptance (close-journal replay at boot, or any redelivery) admit and
+    /// dispatch the decision again, with a fresh translation. Until a successor
+    /// ADR authorises an identity-preserving retention policy, this method
+    /// deletes nothing, and no configuration, environment variable, CLI flag
+    /// or cargo feature makes it delete.
     ///
-    /// This method intentionally returns `Result` so callers can log and
-    /// continue startup without aborting.
+    /// It reports what the former policy would have deleted (terminal records
+    /// finished before `now - MAX_CONFIRMED_AGE_SECS`, then the oldest beyond
+    /// `MAX_CONFIRMED_COUNT`) as counts and one age, never record contents.
+    ///
+    /// Returns `Err` only if a status listing fails; callers log and continue.
+    /// Nothing is deleted on either path.
     pub fn cleanup_old_records(&self) -> Result<CleanupReport> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = unix_now_secs();
         let cutoff = now.saturating_sub(MAX_CONFIRMED_AGE_SECS);
 
-        let mut terminal = Vec::new();
-        terminal.extend(self.store.list_by_status(ExecutionStatus::Confirmed)?);
-        terminal.extend(self.store.list_by_status(ExecutionStatus::NotExecuted)?);
-        terminal.extend(
-            self.store
-                .list_by_status(ExecutionStatus::PermanentlyFailed)?,
-        );
+        // Only each terminal record's finish time is kept; the decoded records
+        // of one status are dropped before the next status is listed.
+        let mut finished: Vec<u64> = Vec::new();
+        let mut count_terminal = |status: ExecutionStatus| -> Result<usize> {
+            let records = self.store.list_by_status(status)?;
+            finished.extend(
+                records
+                    .iter()
+                    .map(|r| r.finished_at.unwrap_or(r.started_at)),
+            );
+            Ok(records.len())
+        };
+        let terminal_confirmed = count_terminal(ExecutionStatus::Confirmed)?;
+        let terminal_not_executed = count_terminal(ExecutionStatus::NotExecuted)?;
+        let terminal_permanently_failed = count_terminal(ExecutionStatus::PermanentlyFailed)?;
 
-        terminal.sort_by_key(|r| r.finished_at.unwrap_or(r.started_at));
+        let terminal_total = finished.len();
+        let would_prune_by_age = finished.iter().filter(|&&f| f < cutoff).count();
+        let would_prune_by_count_cap = terminal_total
+            .saturating_sub(would_prune_by_age)
+            .saturating_sub(MAX_CONFIRMED_COUNT);
+        let oldest_terminal_age_secs = finished.iter().min().map(|&f| now.saturating_sub(f));
 
-        let mut report = CleanupReport::default();
-
-        for record in &terminal {
-            let finished = record.finished_at.unwrap_or(record.started_at);
-            if finished < cutoff {
-                self.store.delete(&record.decision_hash)?;
-                report.deleted_old += 1;
-            }
-        }
-
-        // Re-query after age-based pruning and enforce count cap.
-        let mut terminal_after = Vec::new();
-        terminal_after.extend(self.store.list_by_status(ExecutionStatus::Confirmed)?);
-        terminal_after.extend(self.store.list_by_status(ExecutionStatus::NotExecuted)?);
-        terminal_after.extend(
-            self.store
-                .list_by_status(ExecutionStatus::PermanentlyFailed)?,
-        );
-        terminal_after.sort_by_key(|r| r.finished_at.unwrap_or(r.started_at));
-
-        if terminal_after.len() > MAX_CONFIRMED_COUNT {
-            let excess = terminal_after.len() - MAX_CONFIRMED_COUNT;
-            for record in terminal_after.iter().take(excess) {
-                self.store.delete(&record.decision_hash)?;
-                report.deleted_excess += 1;
-            }
-        }
-
-        Ok(report)
+        Ok(CleanupReport {
+            terminal_total,
+            terminal_confirmed,
+            terminal_not_executed,
+            terminal_permanently_failed,
+            would_prune_by_age,
+            would_prune_by_count_cap,
+            oldest_terminal_age_secs,
+        })
     }
 
     /// Best-effort remediation for escrows stuck in `Releasing` when a decision
@@ -855,13 +861,28 @@ impl RecoveryReport {
     }
 }
 
-/// Report from startup retention cleanup.
-#[derive(Debug, Default)]
+/// Report from ADR-0094 step 7 (E8), which is report-only while execution-record
+/// deletion is suspended (S46 R3-i).
+///
+/// Counts and one age only; it never carries record contents. Nothing counted
+/// here was deleted: `would_prune_*` are what the former policy
+/// ([`MAX_CONFIRMED_AGE_SECS`], then [`MAX_CONFIRMED_COUNT`]) would have removed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CleanupReport {
-    /// Number of terminal records deleted for exceeding age threshold.
-    pub deleted_old: usize,
-    /// Number of terminal records deleted to enforce count threshold.
-    pub deleted_excess: usize,
+    /// Terminal records: `Confirmed` + `NotExecuted` + `PermanentlyFailed`.
+    pub terminal_total: usize,
+    /// Terminal `Confirmed` records.
+    pub terminal_confirmed: usize,
+    /// Terminal `NotExecuted` records (recorded refusals).
+    pub terminal_not_executed: usize,
+    /// Terminal `PermanentlyFailed` records.
+    pub terminal_permanently_failed: usize,
+    /// Terminal records the former age pass would have deleted. Retained.
+    pub would_prune_by_age: usize,
+    /// Terminal records the former count-cap pass would then have deleted. Retained.
+    pub would_prune_by_count_cap: usize,
+    /// Age in seconds of the oldest terminal record, if any.
+    pub oldest_terminal_age_secs: Option<u64>,
 }
 
 /// Create an effect executor callback that routes through the DecisionExecutor.
@@ -1662,30 +1683,42 @@ mod tests {
         assert_ne!(a.proposal_id, b.proposal_id);
     }
 
+    /// S46 R3-i: ADR-0094 step 7 is report-only. An aged record of every
+    /// terminal status survives it and is counted as what the former policy
+    /// would have pruned.
     #[tokio::test]
-    async fn test_exec_record_retention_cleanup_old_records_but_keeps_recent() {
+    async fn test_exec_record_retention_suspended_keeps_aged_terminal_records() {
         let (executor, store) = make_test_executor();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = unix_now_secs();
+        let aged = now.saturating_sub(MAX_CONFIRMED_AGE_SECS + 100);
 
-        let mut old_confirmed = ExecutionRecord::new_pending("old-c", "p-old", "r-old", vec![]);
-        old_confirmed.status = ExecutionStatus::Confirmed;
-        old_confirmed.started_at = now.saturating_sub(MAX_CONFIRMED_AGE_SECS + 100);
-        old_confirmed.finished_at = Some(now.saturating_sub(MAX_CONFIRMED_AGE_SECS + 100));
-        store.put(&old_confirmed).unwrap();
-
-        let mut recent_confirmed = ExecutionRecord::new_pending("new-c", "p-new", "r-new", vec![]);
-        recent_confirmed.status = ExecutionStatus::Confirmed;
-        recent_confirmed.started_at = now.saturating_sub(60);
-        recent_confirmed.finished_at = Some(now.saturating_sub(60));
-        store.put(&recent_confirmed).unwrap();
+        for (hash, status, at) in [
+            ("old-c", ExecutionStatus::Confirmed, aged),
+            ("old-nx", ExecutionStatus::NotExecuted, aged),
+            ("old-pf", ExecutionStatus::PermanentlyFailed, aged),
+            ("new-c", ExecutionStatus::Confirmed, now.saturating_sub(60)),
+        ] {
+            let mut record = ExecutionRecord::new_pending(hash, "p", "r", vec![]);
+            record.status = status;
+            record.started_at = at;
+            record.finished_at = Some(at);
+            store.put(&record).unwrap();
+        }
 
         let report = executor.cleanup_old_records().unwrap();
-        assert_eq!(report.deleted_old, 1);
-        assert!(store.get("old-c").unwrap().is_none());
-        assert!(store.get("new-c").unwrap().is_some());
+        assert_eq!(report.terminal_total, 4);
+        assert_eq!(report.terminal_confirmed, 2);
+        assert_eq!(report.terminal_not_executed, 1);
+        assert_eq!(report.terminal_permanently_failed, 1);
+        assert_eq!(report.would_prune_by_age, 3);
+        assert_eq!(report.would_prune_by_count_cap, 0);
+        assert!(report.oldest_terminal_age_secs.unwrap() >= MAX_CONFIRMED_AGE_SECS + 100);
+        for hash in ["old-c", "old-nx", "old-pf", "new-c"] {
+            assert!(
+                store.get(hash).unwrap().is_some(),
+                "{hash}: step 7 must not delete execution records"
+            );
+        }
     }
 
     #[tokio::test]

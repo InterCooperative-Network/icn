@@ -20,29 +20,37 @@ use super::actors::{
     CoreActorHandles, EventSubscriptionHandles, GatewayActorHandles, ShutdownHandles,
 };
 
-/// Best-effort startup retention cleanup of old terminal execution records.
+/// ADR-0094 step 7 (E8): execution-record retention, report-only.
 ///
-/// Runs inside governance evidence initialization, only after its #1987
-/// dispatch-evidence backfill succeeded: pruning before the backfill could
-/// delete a terminal record whose `EffectDispatchEvidence` was lost in the
-/// crash window before it can be healed.
+/// Deletion is suspended (ADR-0094 amendment, S46 R3-i): a terminal execution
+/// record is the executor's proof that a decision was applied or refused, and
+/// deleting it re-opens replay. Every boot that reaches this step logs one
+/// info line with what the former policy would have pruned (counts and the
+/// oldest age, never record contents), so the suspension and the history it
+/// retains stay visible to operators. Runs inside governance evidence
+/// initialization after its #1987 dispatch-evidence backfill succeeded.
 fn run_execution_record_cleanup(executor: &super::decision_executor::DecisionExecutor) {
     match executor.cleanup_old_records() {
         Ok(report) => {
-            if report.deleted_old > 0 || report.deleted_excess > 0 {
-                info!(
-                    deleted_old = report.deleted_old,
-                    deleted_excess = report.deleted_excess,
-                    "Startup cleanup pruned terminal execution records"
-                );
-            } else {
-                debug!("Startup cleanup: no terminal execution records pruned");
-            }
+            info!(
+                terminal_total = report.terminal_total,
+                terminal_confirmed = report.terminal_confirmed,
+                terminal_not_executed = report.terminal_not_executed,
+                terminal_permanently_failed = report.terminal_permanently_failed,
+                would_prune_by_age = report.would_prune_by_age,
+                would_prune_by_count_cap = report.would_prune_by_count_cap,
+                oldest_terminal_age_secs = report.oldest_terminal_age_secs.unwrap_or(0),
+                former_max_age_secs = super::decision_executor::MAX_CONFIRMED_AGE_SECS,
+                former_max_count = super::decision_executor::MAX_CONFIRMED_COUNT,
+                "Execution-record retention deletion is SUSPENDED (ADR-0094 step 7, S46 R3-i): \
+                 nothing was deleted; would_prune_* count what the former policy would have pruned"
+            );
         }
         Err(e) => {
             warn!(
                 error = %e,
-                "Startup cleanup failed (non-fatal, continuing startup)"
+                "Execution-record retention report failed (non-fatal, continuing startup; \
+                 nothing is deleted on any path)"
             );
         }
     }
@@ -1039,13 +1047,10 @@ async fn spawn_actors_with_identity(
         // re-emitted by close recovery through this subscription.
         in_flight_executor = decision_executor.clone();
 
-        // Best-effort startup retention cleanup (non-fatal). It prunes only
-        // terminal records, so in-flight records survive it whichever runs
-        // first. It runs (Issue
-        // #1987 follow-up) after the dispatch-evidence backfill so pruning
-        // cannot delete a terminal record whose evidence was lost in the crash
-        // window before it can be healed. Governance evidence initialization
-        // runs it after a successful backfill, and skips it otherwise.
+        // ADR-0094 step 7 (E8), report-only while execution-record deletion is
+        // suspended (S46 R3-i): it deletes nothing and logs what the former
+        // policy would have pruned. Governance evidence initialization runs it
+        // after a successful dispatch-evidence backfill, and skips it otherwise.
         let cleanup_executor = decision_executor.clone();
         post_backfill_cleanup = Some(Box::new(move || {
             run_execution_record_cleanup(&cleanup_executor)
