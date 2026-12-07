@@ -18,6 +18,7 @@ use crate::commons_mgr::CommonsManager;
 use crate::error::{GatewayError, Result};
 use crate::middleware::get_claims;
 use crate::pagination::{paginate_items, Cursored, PaginatedList, PaginationRequest};
+use icn_commons::CommonsListingError;
 use icn_identity::{
     CommonsRevocationReason, Did, JurisdictionId, MembershipCapability, MembershipStatus,
 };
@@ -645,7 +646,8 @@ pub async fn list_members(
 
     let members = commons_manager
         .list_members_by_status(&jurisdiction_id, status_filter)
-        .await;
+        .await
+        .map_err(listing_error_to_gateway)?;
 
     // Convert to MemberResponse and sort by joined_at descending (newest first)
     let mut member_responses: Vec<MemberResponse> = members
@@ -681,6 +683,31 @@ pub async fn list_members(
         paginate_items(member_responses, &pagination_request);
 
     Ok(HttpResponse::Ok().json(paginated))
+}
+
+/// Map a roster listing failure to its HTTP class (S46 A2).
+///
+/// A roster that could not be read completely is never answered as `200 []`: temporary
+/// unavailability is 503, unreadable persisted state is 500. The audit line carries the
+/// keyspace, the reason class and a count — never a DID or a key; the response body is the
+/// sanitized generic message `GatewayError::error_response` produces.
+fn listing_error_to_gateway(error: CommonsListingError) -> GatewayError {
+    tracing::warn!(
+        target: "commons_audit",
+        action = "member_listing_refused",
+        keyspace = error.keyspace(),
+        reason_class = error.reason_class(),
+        unreadable_rows = error.unreadable_rows(),
+        "Refusing to answer a member roster from incompletely readable Commons state"
+    );
+    match error {
+        CommonsListingError::Unavailable { .. } => GatewayError::ServiceUnavailable(
+            "Membership roster is temporarily unavailable".to_string(),
+        ),
+        CommonsListingError::Invalid { .. } => GatewayError::InternalError(
+            "Membership roster could not be read from authoritative state".to_string(),
+        ),
+    }
 }
 
 /// Query parameters for listing members (with cursor pagination)
@@ -761,4 +788,33 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(remove_role)
         .service(list_members)
         .service(exit_membership);
+}
+
+#[cfg(test)]
+mod listing_error_mapping_tests {
+    use super::*;
+    use actix_web::{http::StatusCode, ResponseError};
+
+    /// Scan failure is temporary unavailability: 503, never `200 []`.
+    #[test]
+    fn unavailable_roster_maps_to_503() {
+        let error = listing_error_to_gateway(CommonsListingError::Unavailable {
+            keyspace: "commons/holders",
+            source: anyhow::anyhow!("injected scan failure"),
+        });
+        assert!(matches!(error, GatewayError::ServiceUnavailable(_)));
+        assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Unreadable persisted state is a server fault: 500, never `200 []`.
+    #[test]
+    fn invalid_roster_maps_to_500() {
+        let error = listing_error_to_gateway(CommonsListingError::Invalid {
+            keyspace: "commons/holders",
+            unreadable_rows: 1,
+            reason_class: "primary_row_undecodable",
+        });
+        assert!(matches!(error, GatewayError::InternalError(_)));
+        assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

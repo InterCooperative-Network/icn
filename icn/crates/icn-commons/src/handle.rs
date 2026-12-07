@@ -8,7 +8,9 @@
 //! `CommonsManager` delegates all operations through this handle.
 
 use crate::inner::CommonsInner;
-use crate::store::{CommonsStoreBackend, InMemoryCommonsStore, SledCommonsStore};
+use crate::store::{
+    CommonsListingError, CommonsStoreBackend, InMemoryCommonsStore, SledCommonsStore,
+};
 use anyhow::{Context, Result};
 use icn_governance::{
     Amendment, AmendmentChange, AmendmentId, Appeal, AppealEvidence, AppealId, AppealOutcome,
@@ -776,12 +778,13 @@ impl CommonsHandle {
             .await
     }
 
-    /// List members of a jurisdiction by status.
+    /// List members of a jurisdiction by status. An unreadable holder keyspace is an error,
+    /// never an empty roster.
     pub async fn list_members_by_status(
         &self,
         jurisdiction_id: &JurisdictionId,
         status: Option<MembershipStatus>,
-    ) -> Vec<(String, Affiliation)> {
+    ) -> Result<Vec<(String, Affiliation)>, CommonsListingError> {
         self.inner
             .read()
             .await

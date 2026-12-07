@@ -30,8 +30,8 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::store::{
-    AnchorEnrollmentClassification, CommonsStore, CommonsStoreBackend, HolderMintClassification,
-    StewardPrincipalClassification,
+    AnchorEnrollmentClassification, CommonsListingError, CommonsStore, CommonsStoreBackend,
+    HolderMintClassification, StewardPrincipalClassification,
 };
 
 /// CommonsInner holds all substrate-type operations for the commons layer.
@@ -1048,7 +1048,7 @@ impl CommonsInner {
         active_only: bool,
         jurisdiction: Option<&str>,
     ) -> Result<Vec<StewardRecord>> {
-        let all_stewards = self.store.list_stewards()?;
+        let all_stewards = self.store.read_stewards()?;
 
         let mut results: Vec<StewardRecord> = all_stewards
             .into_iter()
@@ -1072,7 +1072,7 @@ impl CommonsInner {
 
     /// List stewards who can issue attestations
     pub async fn list_attesters(&self) -> Result<Vec<StewardRecord>> {
-        let all_stewards = self.store.list_stewards()?;
+        let all_stewards = self.store.read_stewards()?;
         let attesters: Vec<StewardRecord> = all_stewards
             .into_iter()
             .filter(|s| s.can_attest())
@@ -1790,16 +1790,16 @@ impl CommonsInner {
         Ok(affiliation.is_active() && affiliation.has_capability(capability))
     }
 
-    /// List members of a jurisdiction by status
+    /// List members of a jurisdiction by status.
+    ///
+    /// `Ok(vec![])` only when the holder keyspace was read completely and nobody matches. An
+    /// unreadable keyspace is an error, never "no members" (S46 A2).
     pub async fn list_members_by_status(
         &self,
         jurisdiction_id: &JurisdictionId,
         status: Option<MembershipStatus>,
-    ) -> Vec<(String, Affiliation)> {
-        let holders = match self.store.list_holders() {
-            Ok(h) => h,
-            Err(_) => return Vec::new(),
-        };
+    ) -> Result<Vec<(String, Affiliation)>, CommonsListingError> {
+        let holders = self.store.read_holders()?;
 
         let mut results = Vec::new();
         for holder in holders {
@@ -1811,7 +1811,7 @@ impl CommonsInner {
             }
         }
 
-        results
+        Ok(results)
     }
 
     // ========== Amendment Operations (v0.6.0 Constitutional Governance) ==========
