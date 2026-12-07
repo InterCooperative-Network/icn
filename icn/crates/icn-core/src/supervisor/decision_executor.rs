@@ -258,20 +258,23 @@ impl DecisionExecutor {
             let receipt_id = record.decision_receipt_id.clone();
             let proposal_id = record.proposal_id.clone();
             let effects = record.effects.clone();
-            let effects_for_sink = options.sink.as_ref().map(|_| effects.clone());
 
+            // S46 A1: record the effects actually dispatched (legacy-key adoption can
+            // dispatch another row's admitted sequence), so evidence pairs effects[i]
+            // with results[i].
             match self
-                .execute(effects, &receipt_id, &decision_hash, &proposal_id)
+                .execute_admitted(effects, &receipt_id, &decision_hash, &proposal_id)
                 .await
             {
-                Ok(results) => {
-                    if let (Some(sink), Some(effects_for_sink)) =
-                        (options.sink.as_ref(), effects_for_sink)
-                    {
+                Ok(AdmittedExecution {
+                    effects: dispatched,
+                    results,
+                }) => {
+                    if let Some(sink) = options.sink.as_ref() {
                         if !results.is_empty() {
                             sink.record_effects(
                                 &receipt_id,
-                                &effects_for_sink,
+                                &dispatched,
                                 &results,
                                 unix_now_secs(),
                             );
@@ -459,6 +462,17 @@ impl DecisionExecutor {
     ///
     /// # Returns
     /// Effect results, or an empty vec if already executed.
+    ///
+    /// For a decision whose effect sequence was already admitted and persisted (a retry or a
+    /// recovery of a nonterminal record), the persisted sequence is dispatched, never `effects`:
+    /// a later translation is not a new act of authorization. Use [`Self::execute_admitted`] to
+    /// learn which sequence was dispatched.
+    ///
+    /// # Errors
+    /// Returns [`AmbiguousLegacyExecutionRecord`] (without dispatching or writing anything) when
+    /// a nonterminal record exists for the decision but holds no admitted effects: such a record
+    /// is a pre-effects legacy or corrupted row whose decision may already have executed, so it
+    /// requires operator reconciliation through an authorized path rather than re-admission.
     pub async fn execute(
         &self,
         effects: Vec<KernelEffect>,
@@ -466,6 +480,22 @@ impl DecisionExecutor {
         decision_hash: &str,
         proposal_id: &str,
     ) -> Result<Vec<EffectResult>> {
+        Ok(self
+            .execute_admitted(effects, decision_receipt_id, decision_hash, proposal_id)
+            .await?
+            .results)
+    }
+
+    /// As [`Self::execute`], returning the effect sequence actually dispatched alongside its
+    /// results (`effects[i]` pairs with `results[i]`). Both are empty when nothing was
+    /// dispatched (already terminal, deduplicated, or permanently failed).
+    pub async fn execute_admitted(
+        &self,
+        effects: Vec<KernelEffect>,
+        decision_receipt_id: &str,
+        decision_hash: &str,
+        proposal_id: &str,
+    ) -> Result<AdmittedExecution> {
         // M-C1 S2a: one in-process execution per decision at a time, held across
         // key selection, the idempotency read, dispatch and the record write.
         let _claim = self.claim(decision_receipt_id).await;
@@ -534,7 +564,7 @@ impl DecisionExecutor {
                         receipt_id = %decision_receipt_id,
                         "Canonical terminal record exists for recovered legacy row, skipping"
                     );
-                    return Ok(vec![]);
+                    return Ok(AdmittedExecution::default());
                 }
             }
         }
@@ -547,7 +577,7 @@ impl DecisionExecutor {
                     status = ?existing.status,
                     "Decision already executed (idempotency check), skipping"
                 );
-                return Ok(vec![]);
+                return Ok(AdmittedExecution::default());
             }
 
             // If it's in Executing state, another execution may be in progress
@@ -573,18 +603,54 @@ impl DecisionExecutor {
                 record.mark_permanently_failed("Max retries exceeded");
                 self.store.put(&record)?;
                 self.mark_related_escrows_failed(&record, "max retries exceeded");
-                return Ok(vec![]);
+                return Ok(AdmittedExecution::default());
             }
         }
 
-        // 2. Preserve existing record if present (retains retry count),
-        //    otherwise create a new Pending record.
+        // 2. Preserve existing record if present (retains retry count and the
+        //    admitted effect sequence), otherwise create a new Pending record.
+        //
+        // S46 A1: once a decision's ordered effect sequence has been admitted and
+        // persisted, a retry or recovery dispatches THAT sequence. A later translation
+        // of the same decision is not a new act of institutional authorization, so it
+        // never replaces the stored effects and is never dispatched.
+        //
+        // A nonterminal row that holds NO effects is ambiguous, not unadmitted: since
+        // 4ecb6d6ce every production row stores its admitted effects (the close path never
+        // executes an empty batch; recovery skips such rows), so an empty sequence means a
+        // pre-effects legacy row or a corrupted/raw-written one (`effects` is
+        // `serde(default)`), whose decision may already have executed. Re-dispatching it with
+        // a fresh translation would silently re-admit the decision, so it is refused and left
+        // untouched for operator reconciliation, exactly as recovery already skips it.
         let (mut record, status_before) = if let Some(existing) = self.store.get(decision_hash)? {
             if !existing.is_terminal() {
-                // Preserve retry count, update effects for this attempt
                 let prev = existing.status;
-                let mut rec = existing;
-                rec.effects = effects.clone();
+                let rec = existing;
+                if rec.effects.is_empty() {
+                    error!(
+                        decision_hash = %decision_hash,
+                        receipt_id = %decision_receipt_id,
+                        status = ?prev,
+                        offered_effects = effects.len(),
+                        "Refusing re-dispatch: the existing nonterminal execution record holds no \
+                         admitted effect sequence (legacy or corrupted row); operator \
+                         reconciliation required"
+                    );
+                    return Err(AmbiguousLegacyExecutionRecord {
+                        decision_hash: decision_hash.to_string(),
+                    }
+                    .into());
+                }
+                if rec.effects != effects {
+                    warn!(
+                        decision_hash = %decision_hash,
+                        receipt_id = %decision_receipt_id,
+                        admitted_effects = rec.effects.len(),
+                        offered_effects = effects.len(),
+                        "Re-dispatch offered a translation that differs from the admitted effects; \
+                         dispatching the admitted sequence"
+                    );
+                }
                 (rec, Some(prev))
             } else {
                 // Terminal records were already caught by idempotency check above,
@@ -612,6 +678,9 @@ impl DecisionExecutor {
         };
         record.status = ExecutionStatus::Pending;
         self.store.put(&record)?;
+        // The sequence this attempt dispatches: the admitted one for an existing record,
+        // the given one for a genuinely new decision (now persisted as admitted).
+        let dispatched = record.effects.clone();
 
         // 3. Transition to Executing
         record.mark_executing();
@@ -621,7 +690,7 @@ impl DecisionExecutor {
             decision_hash = %decision_hash,
             proposal_id = %proposal_id,
             receipt_id = %decision_receipt_id,
-            effect_count = effects.len(),
+            effect_count = dispatched.len(),
             attempt = record.retries + 1,
             status_before = ?status_before.unwrap_or(ExecutionStatus::Pending),
             status_after = ?ExecutionStatus::Executing,
@@ -631,7 +700,7 @@ impl DecisionExecutor {
         // 4. Delegate to EffectDispatcher
         let results = match self
             .dispatcher
-            .execute_effects(effects, decision_receipt_id)
+            .execute_effects(dispatched.clone(), decision_receipt_id)
             .await
         {
             Ok(results) => results,
@@ -761,7 +830,10 @@ impl DecisionExecutor {
             );
         }
 
-        Ok(results)
+        Ok(AdmittedExecution {
+            effects: dispatched,
+            results,
+        })
     }
 
     /// Query execution status for a decision hash.
@@ -814,6 +886,27 @@ fn unix_now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A nonterminal execution record exists for the decision but holds no admitted effect sequence
+/// (a pre-effects legacy row or a corrupted one). Re-dispatch is refused and the row is left
+/// untouched: its decision may already have executed, so dispatching a fresh translation would
+/// re-admit it. Detect with `err.downcast_ref::<AmbiguousLegacyExecutionRecord>()`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("execution record {decision_hash} is nonterminal but holds no admitted effects; refusing re-dispatch")]
+pub struct AmbiguousLegacyExecutionRecord {
+    /// The record's key.
+    pub decision_hash: String,
+}
+
+/// What one [`DecisionExecutor::execute_admitted`] call dispatched: the effect sequence (for a
+/// retry, the admitted persisted sequence) and its per-effect results, index-aligned.
+#[derive(Debug, Default, Clone)]
+pub struct AdmittedExecution {
+    /// The effects actually dispatched.
+    pub effects: Vec<KernelEffect>,
+    /// One result per dispatched effect.
+    pub results: Vec<EffectResult>,
 }
 
 /// Options for [`DecisionExecutor::recover_in_flight_with`].
@@ -878,9 +971,10 @@ pub fn create_decision_executor_callback(
 /// Variant of [`create_decision_executor_callback`] that also invokes an
 /// app-layer [`DispatchEvidenceSink`] after execution completes.
 ///
-/// When `sink` is `Some`, the sink is called with the original effects
-/// and their corresponding per-effect results once the executor has
-/// finished. The sink call is best-effort and runs on the same spawned
+/// When `sink` is `Some`, the sink is called with the effects actually
+/// dispatched (for a retry of an admitted decision, the admitted persisted
+/// sequence, not the offered translation) and their per-effect results once
+/// the executor has finished. The sink call is best-effort and runs on the same spawned
 /// task; failures in the sink do not affect execution recording.
 ///
 /// This is the seam that closes the actor-path dispatch-evidence gap:
@@ -952,13 +1046,10 @@ pub fn create_decision_executor_callback_with_sink(
                 }
             };
 
-            // Only clone the effects vector when a sink is actually
-            // wired — otherwise the clone is dead weight on the hot
-            // execution path.
-            let effects_for_sink = sink.as_ref().map(|_| effects.clone());
-
+            // S46 A1: the sink receives the effects actually dispatched (for a
+            // retry, the admitted sequence), so evidence pairs effects[i] with results[i].
             let exec_result = executor
-                .execute(effects, &decision_receipt_id, &decision_hash, &proposal_id)
+                .execute_admitted(effects, &decision_receipt_id, &decision_hash, &proposal_id)
                 .await;
 
             // Drop the permit before invoking the sink so any
@@ -968,7 +1059,10 @@ pub fn create_decision_executor_callback_with_sink(
             drop(_permit);
 
             match exec_result {
-                Ok(results) => {
+                Ok(AdmittedExecution {
+                    effects: dispatched,
+                    results,
+                }) => {
                     let success_count = results.iter().filter(|r| r.success).count();
                     info!(
                         receipt_id = %decision_receipt_id,
@@ -977,8 +1071,7 @@ pub fn create_decision_executor_callback_with_sink(
                         success = success_count,
                         "Decision execution complete"
                     );
-                    if let (Some(sink), Some(effects_for_sink)) = (sink.as_ref(), effects_for_sink)
-                    {
+                    if let Some(sink) = sink.as_ref() {
                         if !results.is_empty() {
                             let recorded_at = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -986,7 +1079,7 @@ pub fn create_decision_executor_callback_with_sink(
                                 .unwrap_or(0);
                             sink.record_effects(
                                 &decision_receipt_id,
-                                &effects_for_sink,
+                                &dispatched,
                                 &results,
                                 recorded_at,
                             );
