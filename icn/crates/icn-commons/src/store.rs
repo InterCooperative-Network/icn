@@ -403,6 +403,24 @@ fn steward_write_reduces_authority(
 // Storage Backend Trait
 // ============================================================================
 
+/// One write of a [`CommonsStoreBackend::write_atomic`] batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommonsWrite<'a> {
+    /// Set `key` to `value`.
+    Put { key: &'a [u8], value: &'a [u8] },
+    /// Remove `key` (absent is not an error).
+    Delete { key: &'a [u8] },
+}
+
+impl<'a> CommonsWrite<'a> {
+    /// The key this write touches.
+    pub fn key(&self) -> &'a [u8] {
+        match self {
+            CommonsWrite::Put { key, .. } | CommonsWrite::Delete { key } => key,
+        }
+    }
+}
+
 /// Low-level key-value store backend trait
 pub trait CommonsStoreBackend: Send + Sync {
     /// Get a value by key
@@ -426,6 +444,19 @@ pub trait CommonsStoreBackend: Send + Sync {
     fn flush(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Apply every write in `writes` as one indivisible unit: at every point from which the
+    /// persisted state is read again (a crash and recovery, a reopen, a restart) either all of
+    /// them are visible or none is.
+    ///
+    /// `Ok` means all were applied. `Err` means the outcome is UNKNOWN to the caller (the batch
+    /// may or may not have been applied); callers must not assume either, and must re-read.
+    ///
+    /// There is deliberately **no default implementation** (the same rule as `icn-store`'s
+    /// `Store::delete_atomic`): a default could only loop `put`/`delete`, which is exactly the
+    /// torn primary/index write this method exists to prevent, and a new backend would inherit
+    /// the defect silently.
+    fn write_atomic(&self, writes: &[CommonsWrite<'_>]) -> Result<()>;
 }
 
 /// Allow `Arc<dyn CommonsStoreBackend>` to be used as a backend directly.
@@ -445,6 +476,9 @@ impl CommonsStoreBackend for Arc<dyn CommonsStoreBackend> {
     }
     fn flush(&self) -> Result<()> {
         self.as_ref().flush()
+    }
+    fn write_atomic(&self, writes: &[CommonsWrite<'_>]) -> Result<()> {
+        self.as_ref().write_atomic(writes)
     }
 }
 
@@ -529,6 +563,24 @@ impl CommonsStoreBackend for InMemoryCommonsStore {
                 poisoned.into_inner()
             })
             .remove(key);
+        Ok(())
+    }
+
+    fn write_atomic(&self, writes: &[CommonsWrite<'_>]) -> Result<()> {
+        let mut data = self.data.write().unwrap_or_else(|poisoned| {
+            warn!("Data lock poisoned, recovering");
+            poisoned.into_inner()
+        });
+        for write in writes {
+            match write {
+                CommonsWrite::Put { key, value } => {
+                    data.insert(key.to_vec(), value.to_vec());
+                }
+                CommonsWrite::Delete { key } => {
+                    data.remove(*key);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -712,6 +764,21 @@ impl CommonsStoreBackend for SledCommonsStore {
 
     fn flush(&self) -> Result<()> {
         self.db.flush().context("Failed to flush Sled database")?;
+        Ok(())
+    }
+
+    /// One `sled::Batch` applied with `apply_batch`, which sled commits atomically.
+    fn write_atomic(&self, writes: &[CommonsWrite<'_>]) -> Result<()> {
+        let mut batch = sled::Batch::default();
+        for write in writes {
+            match write {
+                CommonsWrite::Put { key, value } => batch.insert(*key, *value),
+                CommonsWrite::Delete { key } => batch.remove(*key),
+            }
+        }
+        self.db
+            .apply_batch(batch)
+            .context("Failed to apply atomic Commons write batch")?;
         Ok(())
     }
 }
@@ -1068,18 +1135,36 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         let did = holder.holder_did.to_string();
         let anchor_id = hex::encode(holder.anchor_id);
 
-        // Store main record
+        // Main record, DID index and anchor index: one atomic batch (S46 A3), so a failed
+        // index write never leaves a primary row behind.
         let key = Self::make_key(HOLDER_PREFIX, &id);
         let value = Self::serialize(holder)?;
-        self.store.put(&key, &value)?;
-
-        // Update DID index
         let did_key = Self::make_key(HOLDER_BY_DID_PREFIX, &did);
-        self.store.put(&did_key, id.as_bytes())?;
-
-        // Update anchor index
         let anchor_key = Self::make_key(HOLDER_BY_ANCHOR_PREFIX, &anchor_id);
-        self.store.put(&anchor_key, id.as_bytes())?;
+        if let Err(error) = self.store.write_atomic(&[
+            CommonsWrite::Put {
+                key: &key,
+                value: &value,
+            },
+            CommonsWrite::Put {
+                key: &did_key,
+                value: id.as_bytes(),
+            },
+            CommonsWrite::Put {
+                key: &anchor_key,
+                value: id.as_bytes(),
+            },
+        ]) {
+            // The outcome is unknown: drop the cached entry so later reads re-read storage.
+            self.holder_cache
+                .write()
+                .unwrap_or_else(|poisoned| {
+                    warn!("Holder cache lock poisoned, recovering");
+                    poisoned.into_inner()
+                })
+                .pop(&id);
+            return Err(error);
+        }
 
         // Update cache
         self.holder_cache
@@ -1257,16 +1342,25 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
             let did = holder.holder_did.to_string();
             let anchor_id = hex::encode(holder.anchor_id);
 
-            // Delete main record
+            // Main record and both indexes: one atomic batch (S46 A3).
             let key = Self::make_key(HOLDER_PREFIX, id);
-            self.store.delete(&key)?;
-
-            // Delete indexes
             let did_key = Self::make_key(HOLDER_BY_DID_PREFIX, &did);
-            self.store.delete(&did_key)?;
-
             let anchor_key = Self::make_key(HOLDER_BY_ANCHOR_PREFIX, &anchor_id);
-            self.store.delete(&anchor_key)?;
+            let removed = self.store.write_atomic(&[
+                CommonsWrite::Delete { key: &key },
+                CommonsWrite::Delete { key: &did_key },
+                CommonsWrite::Delete { key: &anchor_key },
+            ]);
+            if let Err(error) = removed {
+                self.holder_cache
+                    .write()
+                    .unwrap_or_else(|poisoned| {
+                        warn!("Holder cache lock poisoned, recovering");
+                        poisoned.into_inner()
+                    })
+                    .pop(id);
+                return Err(error);
+            }
 
             // Remove from cache
             self.holder_cache
@@ -1590,16 +1684,31 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         let id = steward.id().to_hex();
         let did = steward.holder_did.to_string();
 
-        // Store main record
+        // Main record and (for a full write) the DID index: one atomic batch (S46 A3).
+        // A record-only write never touches the index, which must not be created, moved or
+        // rewritten for a row the guard refused to vouch for.
         let key = Self::make_key(STEWARD_PREFIX, &id);
         let value = Self::serialize(steward)?;
-        self.store.put(&key, &value)?;
-
-        // Update DID index — never for a record-only write, which must not
-        // create, move or rewrite a row the guard refused to vouch for.
+        let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &did);
+        let mut writes = vec![CommonsWrite::Put {
+            key: &key,
+            value: &value,
+        }];
         if mode == StewardWriteMode::Full {
-            let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &did);
-            self.store.put(&did_key, id.as_bytes())?;
+            writes.push(CommonsWrite::Put {
+                key: &did_key,
+                value: id.as_bytes(),
+            });
+        }
+        if let Err(error) = self.store.write_atomic(&writes) {
+            self.steward_cache
+                .write()
+                .unwrap_or_else(|poisoned| {
+                    warn!("Steward cache lock poisoned, recovering");
+                    poisoned.into_inner()
+                })
+                .pop(&id);
+            return Err(error);
         }
 
         // Update cache
