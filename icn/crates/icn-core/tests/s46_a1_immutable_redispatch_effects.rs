@@ -297,3 +297,85 @@ async fn a_genuinely_new_decision_dispatches_and_persists_its_own_effects() {
     assert_eq!(row_effects(&raw_row(&n.sled, HASH)), fresh);
     assert!(row_contains_exact_bytes(&raw_row(&n.sled, HASH), &fresh));
 }
+
+/// A retranslation with a different effect COUNT is still not dispatched; the close-path evidence
+/// pairs the admitted effect with its single result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retranslation_with_more_effects_is_not_dispatched_and_evidence_stays_paired() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = node(dir.path());
+    admit_and_crash(&n.store, spend(HASH, RECEIPT, 10));
+    let sink = Arc::new(RecordingSink::default());
+    let callback = create_decision_executor_callback_with_sink(
+        n.executor.clone(),
+        Some(sink.clone() as Arc<dyn DispatchEvidenceSink>),
+    );
+    let mut offered = spend(HASH, RECEIPT, 99);
+    offered.extend(spend(HASH, RECEIPT, 7));
+    callback(offered, RECEIPT.to_string());
+    let mut waited = Duration::ZERO;
+    while sink.batches.lock().unwrap().is_empty() {
+        assert!(
+            waited < Duration::from_secs(30),
+            "no dispatch evidence recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += Duration::from_millis(20);
+    }
+    let batches = sink.batches.lock().unwrap().clone();
+    assert_eq!(batches[0].0, admitted());
+    assert_eq!(
+        batches[0].1.len(),
+        batches[0].0.len(),
+        "effects[i] pairs results[i]"
+    );
+    assert_eq!(
+        *n.ledger.entries.lock().unwrap(),
+        vec![(HASH.to_string(), 10)]
+    );
+    assert_eq!(row_effects(&raw_row(&n.sled, HASH)), admitted());
+}
+
+/// A Failed attempt with retries left retries the admitted sequence, not a retranslation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_attempt_retries_the_admitted_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = node(dir.path());
+    let mut record = ExecutionRecord::new_pending(HASH, PROPOSAL, RECEIPT, admitted());
+    record.mark_executing();
+    record.mark_failed("transient");
+    n.store.put(&record).unwrap();
+    let results = n
+        .executor
+        .execute(spend(HASH, RECEIPT, 99), RECEIPT, HASH, PROPOSAL)
+        .await
+        .unwrap();
+    assert!(results[0].success, "{:?}", results[0]);
+    assert_eq!(
+        *n.ledger.entries.lock().unwrap(),
+        vec![(HASH.to_string(), 10)]
+    );
+    assert_eq!(row_effects(&raw_row(&n.sled, HASH)), admitted());
+}
+
+/// A nonterminal row that holds no effects has no admitted sequence to protect: the offered
+/// translation is dispatched and becomes the admitted, persisted sequence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_without_effects_adopts_the_offered_translation() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = node(dir.path());
+    admit_and_crash(&n.store, vec![]);
+    let offered = spend(HASH, RECEIPT, 99);
+    let results = n
+        .executor
+        .execute(offered.clone(), RECEIPT, HASH, PROPOSAL)
+        .await
+        .unwrap();
+    assert!(results[0].success, "{:?}", results[0]);
+    assert_eq!(
+        *n.ledger.entries.lock().unwrap(),
+        vec![(HASH.to_string(), 99)]
+    );
+    assert_eq!(row_effects(&raw_row(&n.sled, HASH)), offered);
+    assert!(row_contains_exact_bytes(&raw_row(&n.sled, HASH), &offered));
+}

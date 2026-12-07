@@ -258,20 +258,23 @@ impl DecisionExecutor {
             let receipt_id = record.decision_receipt_id.clone();
             let proposal_id = record.proposal_id.clone();
             let effects = record.effects.clone();
-            let effects_for_sink = options.sink.as_ref().map(|_| effects.clone());
 
+            // S46 A1: record the effects actually dispatched (legacy-key adoption can
+            // dispatch another row's admitted sequence), so evidence pairs effects[i]
+            // with results[i].
             match self
-                .execute(effects, &receipt_id, &decision_hash, &proposal_id)
+                .execute_admitted(effects, &receipt_id, &decision_hash, &proposal_id)
                 .await
             {
-                Ok(results) => {
-                    if let (Some(sink), Some(effects_for_sink)) =
-                        (options.sink.as_ref(), effects_for_sink)
-                    {
+                Ok(AdmittedExecution {
+                    effects: dispatched,
+                    results,
+                }) => {
+                    if let Some(sink) = options.sink.as_ref() {
                         if !results.is_empty() {
                             sink.record_effects(
                                 &receipt_id,
-                                &effects_for_sink,
+                                &dispatched,
                                 &results,
                                 unix_now_secs(),
                             );
@@ -605,20 +608,27 @@ impl DecisionExecutor {
         // persisted, a retry or recovery dispatches THAT sequence. A later translation
         // of the same decision is not a new act of institutional authorization, so it
         // never replaces the stored effects and is never dispatched.
+        //
+        // A row that holds no effects has no admitted sequence to protect (the close
+        // path never executes an empty batch and recovery skips such rows): it adopts
+        // the offered translation, as a genuinely first dispatch would.
         let (mut record, status_before) = if let Some(existing) = self.store.get(decision_hash)? {
             if !existing.is_terminal() {
                 let prev = existing.status;
-                if existing.effects != effects {
+                let mut rec = existing;
+                if rec.effects.is_empty() {
+                    rec.effects = effects.clone();
+                } else if rec.effects != effects {
                     warn!(
                         decision_hash = %decision_hash,
                         receipt_id = %decision_receipt_id,
-                        admitted_effects = existing.effects.len(),
+                        admitted_effects = rec.effects.len(),
                         offered_effects = effects.len(),
                         "Re-dispatch offered a translation that differs from the admitted effects; \
                          dispatching the admitted sequence"
                     );
                 }
-                (existing, Some(prev))
+                (rec, Some(prev))
             } else {
                 // Terminal records were already caught by idempotency check above,
                 // but handle defensively.
@@ -855,7 +865,6 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Options for [`DecisionExecutor::recover_in_flight_with`].
 /// What one [`DecisionExecutor::execute_admitted`] call dispatched: the effect sequence (for a
 /// retry, the admitted persisted sequence) and its per-effect results, index-aligned.
 #[derive(Debug, Default, Clone)]
@@ -866,6 +875,7 @@ pub struct AdmittedExecution {
     pub results: Vec<EffectResult>,
 }
 
+/// Options for [`DecisionExecutor::recover_in_flight_with`].
 #[derive(Default)]
 pub struct RecoveryOptions {
     /// Leave records carrying actor-bound control effects untouched.
@@ -927,9 +937,10 @@ pub fn create_decision_executor_callback(
 /// Variant of [`create_decision_executor_callback`] that also invokes an
 /// app-layer [`DispatchEvidenceSink`] after execution completes.
 ///
-/// When `sink` is `Some`, the sink is called with the original effects
-/// and their corresponding per-effect results once the executor has
-/// finished. The sink call is best-effort and runs on the same spawned
+/// When `sink` is `Some`, the sink is called with the effects actually
+/// dispatched (for a retry of an admitted decision, the admitted persisted
+/// sequence, not the offered translation) and their per-effect results once
+/// the executor has finished. The sink call is best-effort and runs on the same spawned
 /// task; failures in the sink do not affect execution recording.
 ///
 /// This is the seam that closes the actor-path dispatch-evidence gap:
