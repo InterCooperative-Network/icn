@@ -437,3 +437,94 @@ async fn recovery_evidence_names_the_adopted_legacy_sequence_actually_dispatched
     );
     assert!(batches[0].1[0].success, "{:?}", batches[0].1[0]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// S46 A1b: the canonical-terminal guard consults the stored (admitted) sequence of a legacy row.
+// ---------------------------------------------------------------------------------------------
+
+fn seed(n: &Node, key: &str, effects: Vec<KernelEffect>, terminal: bool) {
+    let mut r = ExecutionRecord::new_pending(key, PROPOSAL, LEGACY_RECEIPT, effects);
+    r.mark_executing();
+    if terminal {
+        r.mark_confirmed(vec![], vec![]);
+    }
+    n.store.put(&r).unwrap();
+}
+
+/// A redelivery whose retranslation carries no hash reaches the guard under the receipt key. The
+/// legacy row's STORED sequence carries the canonical hash, whose record is already terminal: the
+/// stale legacy row must not run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hashless_redelivery_does_not_rerun_a_stale_legacy_row_when_canonical_is_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = node(dir.path());
+    seed(&n, HASH, spend(HASH, LEGACY_RECEIPT, 10), true);
+    seed(&n, LEGACY_RECEIPT, spend(HASH, LEGACY_RECEIPT, 20), false);
+    let (before_c, before_l) = (raw_row(&n.sled, HASH), raw_row(&n.sled, LEGACY_RECEIPT));
+    let r = n
+        .executor
+        .execute_admitted(
+            spend("", LEGACY_RECEIPT, 30),
+            LEGACY_RECEIPT,
+            LEGACY_RECEIPT,
+            PROPOSAL,
+        )
+        .await
+        .unwrap();
+    assert!(r.effects.is_empty() && r.results.is_empty(), "{r:?}");
+    assert!(
+        n.ledger.entries.lock().unwrap().is_empty(),
+        "nothing applied"
+    );
+    assert_eq!(raw_row(&n.sled, HASH), before_c);
+    assert_eq!(raw_row(&n.sled, LEGACY_RECEIPT), before_l);
+}
+
+/// The same through the close-path callback.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_close_path_does_not_rerun_a_stale_legacy_row_when_canonical_is_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = node(dir.path());
+    seed(&n, HASH, spend(HASH, LEGACY_RECEIPT, 10), true);
+    seed(&n, LEGACY_RECEIPT, spend(HASH, LEGACY_RECEIPT, 20), false);
+    let before_l = raw_row(&n.sled, LEGACY_RECEIPT);
+    let callback = create_decision_executor_callback_with_sink(n.executor.clone(), None);
+    callback(spend("", LEGACY_RECEIPT, 30), LEGACY_RECEIPT.to_string());
+    // The skip leaves no trace, so poll a bounded window that ends early on any ledger write.
+    // Non-vacuity of this window is shown by the fail-first run on A1 (the stale row's 20 is
+    // applied within it).
+    let mut waited = Duration::ZERO;
+    while n.ledger.entries.lock().unwrap().is_empty() && waited < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += Duration::from_millis(20);
+    }
+    assert!(
+        n.ledger.entries.lock().unwrap().is_empty(),
+        "nothing applied"
+    );
+    assert_eq!(raw_row(&n.sled, LEGACY_RECEIPT), before_l);
+}
+
+/// Control: canonical row ABSENT, legacy row nonterminal with stored HASH, hashless offer: the
+/// legacy admitted sequence runs once (the guard only skips for a TERMINAL canonical record).
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_canonical_record_the_legacy_admitted_sequence_runs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = node(dir.path());
+    seed(&n, LEGACY_RECEIPT, spend(HASH, LEGACY_RECEIPT, 20), false);
+    let r = n
+        .executor
+        .execute_admitted(
+            spend("", LEGACY_RECEIPT, 30),
+            LEGACY_RECEIPT,
+            LEGACY_RECEIPT,
+            PROPOSAL,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.effects, spend(HASH, LEGACY_RECEIPT, 20));
+    assert_eq!(
+        *n.ledger.entries.lock().unwrap(),
+        vec![(HASH.to_string(), 20)]
+    );
+}
