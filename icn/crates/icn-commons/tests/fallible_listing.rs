@@ -304,7 +304,7 @@ async fn f3_undecodable_holder_primary_is_invalid_not_omitted() {
 
     let error = f.store.read_holders().unwrap_err();
     assert_invalid(&error, "commons/holders", 1, UNDECODABLE);
-    assert_payload_free(&error, &[valid.holder_did.clone()]);
+    assert_payload_free(&error, std::slice::from_ref(&valid.holder_did));
 
     let roster = f.inner.list_members_by_status(&jurisdiction(), None).await;
     assert_invalid(&roster.unwrap_err(), "commons/holders", 1, UNDECODABLE);
