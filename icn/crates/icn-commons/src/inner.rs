@@ -425,7 +425,7 @@ impl CommonsInner {
                 // The derivation below is unchanged by M3: altering it would
                 // re-key every weak holder already persisted, which is a
                 // migration and not a guard.
-                let anchor_bytes: [u8; 32] = Sha256::digest(did.to_string().as_bytes()).into();
+                let anchor_bytes = crate::store::weak_holder_anchor_id(did);
                 let mut holder =
                     CommonsHolderRecord::new(anchor_bytes, did.clone(), POPLevel::Weak);
                 holder.set_display_name(display_name);

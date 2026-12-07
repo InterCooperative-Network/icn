@@ -26,6 +26,7 @@ use icn_identity::{
 };
 use lru::LruCache;
 use serde::{de::DeserializeOwned, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
@@ -95,6 +96,34 @@ pub enum HolderIndexDefect {
     /// re-filing the row under the body's spelling would be a normalization no
     /// rule here permits.
     PrimaryMismatch,
+    /// No holder-by-DID row names this principal under any spelling, yet a
+    /// holder primary does: the primary filed under the id a weak mint for
+    /// this spelling would write, or a primary under any id whose body carries
+    /// this principal (S46 CO-1a).
+    ///
+    /// This is the shape a creation leaves when its index writes did not land
+    /// (a pre-A3 split write, or a non-latching `write_atomic` error that
+    /// left a prefix of the batch). The primary is durable evidence that a
+    /// holder was being created; the missing row is evidence that the creation
+    /// did not finish. Neither is absence. Minting would overwrite or duplicate
+    /// a record this layer cannot account for, and re-indexing it would be a
+    /// repair no rule here authorizes, so the mint refuses and the record is
+    /// left byte-for-byte for an operator.
+    PrimaryUnindexed,
+    /// No holder-by-DID row names this principal and no primary occupies the
+    /// id a weak mint would write, but the holder-by-anchor row that mint
+    /// would write already exists (S46 CO-1a).
+    ///
+    /// An index row without its primary is the shape an interrupted delete or
+    /// a foreign writer leaves. It is not absence, and the mint would write
+    /// over it.
+    AnchorIndexOccupied,
+    /// A key under the holder primary namespace is not a hex holder id, or a
+    /// primary row does not decode (S46 CO-1a).
+    ///
+    /// Such a row may be a holder for this principal; it cannot be ruled out,
+    /// so it is unreadable evidence, not absent evidence.
+    PrimaryUnreadable,
 }
 
 impl HolderIndexDefect {
@@ -104,6 +133,9 @@ impl HolderIndexDefect {
             HolderIndexDefect::MalformedRow => "holder_index_malformed",
             HolderIndexDefect::PrimaryMissing => "holder_index_primary_missing",
             HolderIndexDefect::PrimaryMismatch => "holder_index_primary_mismatch",
+            HolderIndexDefect::PrimaryUnindexed => "holder_primary_unindexed",
+            HolderIndexDefect::AnchorIndexOccupied => "holder_anchor_index_occupied",
+            HolderIndexDefect::PrimaryUnreadable => "holder_primary_unreadable",
         }
     }
 }
@@ -221,9 +253,25 @@ pub enum HolderMintClassification {
     SamePrincipalOtherSpelling,
     /// No physical row names this principal, and every row in the namespace was
     /// readable enough for that to be a proof rather than a guess.
+    ///
+    /// Since S46 CO-1a this also proves that nothing a mint would write over
+    /// exists: no primary or holder-by-anchor row occupies the weak mint's
+    /// id, and no readable primary under any id carries this principal.
     ProvenAbsent,
     /// The namespace cannot be read as evidence about this principal.
     Unreadable(HolderIndexDefect),
+}
+
+/// The anchor id — and so the holder id — a weak holder minted for this exact
+/// textual spelling is filed under: `SHA-256` of the spelling.
+///
+/// One definition for the mint and for the classifier that decides whether the
+/// mint may run (S46 CO-1a), so the key the classifier checks is the key the
+/// mint writes. The derivation itself is unchanged since M3: altering it would
+/// re-key every weak holder already persisted, which is a migration, not a
+/// guard.
+pub(crate) fn weak_holder_anchor_id(did: &Did) -> [u8; 32] {
+    Sha256::digest(did.to_string().as_bytes()).into()
 }
 
 // ============================================================================
@@ -1490,6 +1538,58 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
             };
             if row_did == *did {
                 return Ok(HolderMintClassification::SamePrincipalOtherSpelling);
+            }
+        }
+
+        // S46 CO-1a. No index row names this principal, which is still not
+        // proof that no holder exists: a creation whose index writes did not
+        // land leaves its primary with no row pointing at it, and every point
+        // lookup reads that as absence. The weak id is a function of the
+        // spelling, so the ghost of an earlier mint for this very spelling sits
+        // exactly where the new record would be written. Absence is therefore
+        // also proven against what the mint would overwrite, and against every
+        // primary that could carry this principal. Nothing here writes,
+        // re-indexes or removes a row: a torn record is refused and left as
+        // found.
+        let target = hex::encode(weak_holder_anchor_id(did));
+        if self.store.exists(&Self::make_key(HOLDER_PREFIX, &target))? {
+            return Ok(HolderMintClassification::Unreadable(
+                HolderIndexDefect::PrimaryUnindexed,
+            ));
+        }
+        if self
+            .store
+            .exists(&Self::make_key(HOLDER_BY_ANCHOR_PREFIX, &target))?
+        {
+            return Ok(HolderMintClassification::Unreadable(
+                HolderIndexDefect::AnchorIndexOccupied,
+            ));
+        }
+        // A failed scan is an error, never absence; an unclassifiable key or
+        // an undecodable row may be this principal's holder, so it refuses.
+        let (primaries, unclassifiable) = self.listing_primary_rows(
+            LISTING_KEYSPACE_HOLDERS,
+            HOLDER_PREFIX,
+            &[HOLDER_BY_DID_PREFIX, HOLDER_BY_ANCHOR_PREFIX],
+            HOLDER_ID_BYTES,
+        )?;
+        if unclassifiable > 0 {
+            return Ok(HolderMintClassification::Unreadable(
+                HolderIndexDefect::PrimaryUnreadable,
+            ));
+        }
+        for value in primaries {
+            let Ok(holder) = Self::deserialize::<CommonsHolderRecord>(&value) else {
+                return Ok(HolderMintClassification::Unreadable(
+                    HolderIndexDefect::PrimaryUnreadable,
+                ));
+            };
+            // Principal equality, not spelling equality: a primary carrying
+            // any spelling of this principal is a holder for it.
+            if holder.holder_did == *did {
+                return Ok(HolderMintClassification::Unreadable(
+                    HolderIndexDefect::PrimaryUnindexed,
+                ));
             }
         }
 
