@@ -412,7 +412,21 @@ impl CommonsInner {
     /// stops a *new* duplicate from being created and leaves the disposition of
     /// any already-derived duplicate to the migration that owns it.
     pub async fn update_display_name(&self, did: &Did, display_name: String) -> Result<()> {
-        match self.store.classify_holder_mint(did)? {
+        // A backend read failure while classifying is an error, never absence:
+        // it is audited like a refusal, and the error itself is returned
+        // unchanged. The audit line carries only the reason class, never the
+        // error text, which may quote stored row content. Nothing has been
+        // written at this point.
+        let classification = self.store.classify_holder_mint(did).inspect_err(|_| {
+            warn!(
+                target: "commons_audit",
+                action = "holder_weak_mint_refused",
+                reason = "holder_namespace_read_failed",
+                "Refusing to mint a weak holder: the holder namespace could not be \
+                 read, so absence of this principal is not proven"
+            );
+        })?;
+        match classification {
             HolderMintClassification::Held(mut holder) => {
                 holder.set_display_name(display_name);
                 self.store.put_holder(&holder)?;
@@ -425,7 +439,7 @@ impl CommonsInner {
                 // The derivation below is unchanged by M3: altering it would
                 // re-key every weak holder already persisted, which is a
                 // migration and not a guard.
-                let anchor_bytes: [u8; 32] = Sha256::digest(did.to_string().as_bytes()).into();
+                let anchor_bytes = crate::store::weak_holder_anchor_id(did);
                 let mut holder =
                     CommonsHolderRecord::new(anchor_bytes, did.clone(), POPLevel::Weak);
                 holder.set_display_name(display_name);
@@ -442,6 +456,12 @@ impl CommonsInner {
                 bail!("holder_principal_already_indexed");
             }
             HolderMintClassification::Unreadable(defect) => {
+                // Availability cost (S46 CO-1 S1): one unreadable row anywhere
+                // under the holder namespace lands every first-time weak mint
+                // on this node here (fail-closed), until an operator
+                // intervenes. S1 repairs, re-indexes and removes nothing;
+                // recovery is a later CO-1 slice or operator procedure. See
+                // `classify_holder_mint`.
                 warn!(
                     target: "commons_audit",
                     action = "holder_weak_mint_refused",
