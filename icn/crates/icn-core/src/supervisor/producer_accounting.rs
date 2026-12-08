@@ -32,6 +32,25 @@
 //! It does NOT make an accepted decision durable. A process death loses these
 //! counters together with the queued task; durable admission of the obligation
 //! is #2993 (F1) and the K6/R3 admission work.
+//!
+//! Coverage and limits (S46 A4):
+//! - **Executor hand-offs only.** It counts the two producers that reach
+//!   [`DecisionExecutor`](super::decision_executor::DecisionExecutor): the
+//!   accepted-effects callback and startup in-flight recovery. Producers that
+//!   bypass the executor — detached gateway-hook tasks, scheduler ticks, direct
+//!   RPC and officeholder writers — are NOT counted here; "every hand-off" above
+//!   means every hand-off to this executor, not every producer in the system.
+//! - **API-only counts.** The counts are readable only through this in-process
+//!   Rust API ([`ProducerAccounting::snapshot`], [`ProducerAccounting::in_flight`],
+//!   [`ProducerAccounting::in_flight_for`]). Metrics, RPC/health snapshots and a
+//!   shutdown in-flight report are deferred to a follow-up; in a running daemon
+//!   the only signal today is the `Abandoned` warning on drop.
+//! - **No explicit capacity cap.** Memory is proportional to the unsettled
+//!   hand-offs (one receipt id and counter per in-flight decision, plus fixed
+//!   counter arrays); every entry has an RAII owner that removes it on settle or
+//!   drop. Nothing refuses or sheds at a bound. The spawn queue beneath the
+//!   callback is pre-existing and unbounded (it spawns before the semaphore);
+//!   this module does not bound it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -71,19 +90,23 @@ pub enum ProducerOutcome {
     NotExecuted,
     /// Dispatched; at least one hard failure (record `Failed`, retry pending).
     Failed,
-    /// Nothing dispatched: the decision was already terminal, deduplicated by a
-    /// canonical terminal record, or exhausted its retries on this attempt.
+    /// Nothing dispatched: the decision was already terminal or deduplicated by a
+    /// canonical terminal record. (Exhaustion is [`Self::Exhausted`].)
     NoDispatch,
     /// Refused: an ambiguous non-terminal record holds no admitted effects and
     /// needs operator reconciliation.
     Refused,
-    /// The executor returned an error (store or dispatcher) before an outcome.
+    /// The executor returned an error (store or dispatcher) before an outcome,
+    /// or recovery could not persist an exhausted record's `PermanentlyFailed`
+    /// status. Nothing was dispatched by this hand-off in the latter case.
     Errored,
     /// Recovery left an actor-control record untouched for a later boot.
     Deferred,
     /// Recovery skipped a non-terminal record with no stored effects.
     SkippedNoEffects,
-    /// Recovery marked an exhausted record permanently failed.
+    /// Nothing dispatched; the decision had exhausted its retries and its
+    /// `PermanentlyFailed` record was persisted — by recovery or inside the
+    /// executor alike. A failed write settles [`Self::Errored`] instead.
     Exhausted,
     /// The hand-off was dropped without an outcome: its task was dropped
     /// (runtime shutdown), its semaphore closed, or the producer returned early.
@@ -122,14 +145,16 @@ impl ProducerOutcome {
 
     /// Classify one `execute_admitted` result. Mirrors the executor's own
     /// terminal decision: any hard failure is `Failed`; all rows structurally
-    /// not executed is `NotExecuted`; otherwise `Confirmed`. An empty dispatch
-    /// is `NoDispatch`.
+    /// not executed is `NotExecuted`; otherwise `Confirmed`. An exhausted
+    /// decision whose `PermanentlyFailed` record persisted is `Exhausted`; any
+    /// other empty dispatch is `NoDispatch`.
     pub fn of_execution(result: &anyhow::Result<AdmittedExecution>) -> Self {
         match result {
             Err(e) if e.downcast_ref::<AmbiguousLegacyExecutionRecord>().is_some() => {
                 ProducerOutcome::Refused
             }
             Err(_) => ProducerOutcome::Errored,
+            Ok(admitted) if admitted.permanently_failed => ProducerOutcome::Exhausted,
             Ok(admitted) if admitted.results.is_empty() => ProducerOutcome::NoDispatch,
             Ok(admitted) if admitted.results.iter().any(|r| r.is_hard_failure()) => {
                 ProducerOutcome::Failed
@@ -355,6 +380,7 @@ mod tests {
         Ok(AdmittedExecution {
             effects: Vec::new(),
             results,
+            permanently_failed: false,
         })
     }
 
@@ -396,6 +422,14 @@ mod tests {
         assert_eq!(
             ProducerOutcome::of_execution(&ok(vec![])),
             ProducerOutcome::NoDispatch
+        );
+        let exhausted: anyhow::Result<AdmittedExecution> = Ok(AdmittedExecution {
+            permanently_failed: true,
+            ..AdmittedExecution::default()
+        });
+        assert_eq!(
+            ProducerOutcome::of_execution(&exhausted),
+            ProducerOutcome::Exhausted
         );
         assert_eq!(
             ProducerOutcome::of_execution(&ok(vec![result(true, false)])),

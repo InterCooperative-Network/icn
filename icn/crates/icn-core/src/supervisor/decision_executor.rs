@@ -244,18 +244,27 @@ impl DecisionExecutor {
                     // Exhausted retries — mark permanently failed
                     let mut rec = record;
                     rec.mark_permanently_failed("Max retries exceeded (recovery)");
-                    if let Err(e) = self.store.put(&rec) {
+                    let persisted = if let Err(e) = self.store.put(&rec) {
                         warn!(
                             decision_hash = %rec.decision_hash,
                             error = %e,
                             "Failed to mark exhausted decision as PermanentlyFailed"
                         );
+                        false
                     } else {
                         self.mark_related_escrows_failed(&rec, "max retries exceeded (recovery)");
-                    }
+                        true
+                    };
+                    // S46 A4 (P10): Exhausted only when the PermanentlyFailed record
+                    // persisted; a failed write is a store error, exactly as the same
+                    // write failing inside `execute_admitted` is.
                     self.producer_accounting
                         .hand_off(ProducerKind::InFlightRecovery, &rec.decision_receipt_id)
-                        .settle(ProducerOutcome::Exhausted);
+                        .settle(if persisted {
+                            ProducerOutcome::Exhausted
+                        } else {
+                            ProducerOutcome::Errored
+                        });
                     report.skipped_max_retries += 1;
                     continue;
                 }
@@ -297,6 +306,7 @@ impl DecisionExecutor {
                 Ok(AdmittedExecution {
                     effects: dispatched,
                     results,
+                    ..
                 }) => {
                     if let Some(sink) = options.sink.as_ref() {
                         if !results.is_empty() {
@@ -644,7 +654,10 @@ impl DecisionExecutor {
                 record.mark_permanently_failed("Max retries exceeded");
                 self.store.put(&record)?;
                 self.mark_related_escrows_failed(&record, "max retries exceeded");
-                return Ok(AdmittedExecution::default());
+                return Ok(AdmittedExecution {
+                    permanently_failed: true,
+                    ..AdmittedExecution::default()
+                });
             }
         }
 
@@ -874,6 +887,7 @@ impl DecisionExecutor {
         Ok(AdmittedExecution {
             effects: dispatched,
             results,
+            permanently_failed: false,
         })
     }
 
@@ -948,6 +962,10 @@ pub struct AdmittedExecution {
     pub effects: Vec<KernelEffect>,
     /// One result per dispatched effect.
     pub results: Vec<EffectResult>,
+    /// `true` when this call found the decision's retries exhausted and persisted its
+    /// `PermanentlyFailed` record (nothing dispatched). Lets producer accounting settle
+    /// `Exhausted` from what actually happened (S46 A4).
+    pub permanently_failed: bool,
 }
 
 /// Options for [`DecisionExecutor::recover_in_flight_with`].
@@ -1111,6 +1129,7 @@ pub fn create_decision_executor_callback_with_sink(
                 Ok(AdmittedExecution {
                     effects: dispatched,
                     results,
+                    ..
                 }) => {
                     let success_count = results.iter().filter(|r| r.success).count();
                     info!(
