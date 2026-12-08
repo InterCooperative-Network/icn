@@ -1458,6 +1458,34 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
     /// This is deliberately *not* a change to [`Self::get_holder_by_did`]:
     /// reads stay fail-closed per spelling. It answers only the question a mint
     /// must ask.
+    ///
+    /// # Availability cost (S46 CO-1 S1)
+    ///
+    /// The proof is node-wide, so its failure is too. A single unreadable row
+    /// anywhere under the holder namespace — a holder-by-DID row whose key
+    /// does not parse as a DID, a primary that does not decode, or a key under
+    /// `commons/holders/` that is neither an index row nor a hex holder id —
+    /// makes **every** first-time weak mint on this node refuse (fail-closed),
+    /// for every principal, not only the one the row may belong to: an
+    /// unreadable row may be anyone's holder. A torn or foreign row that *is*
+    /// readable (a primary with no index row, an orphaned anchor index, a
+    /// foreign record at the mint target) refuses the principal it names or
+    /// whose mint target it occupies. Either way the refusal persists until an
+    /// operator intervenes: S1 performs no repair, re-index or removal by
+    /// mandate, and recovery belongs to a later CO-1 slice or an operator
+    /// procedure. A principal whose exact spelling is already held is
+    /// unaffected; only the miss path pays.
+    ///
+    /// A backend read failure on the miss path is an `Err`, never absence.
+    ///
+    /// # Cost
+    ///
+    /// A first-time mint scans the holder-by-DID rows and then every row under
+    /// the holder prefix (which re-reads both index keyspaces), about `3N` rows
+    /// for `N` holders, loads them into memory and decodes every holder
+    /// primary. The caller holds the commons write lock throughout, so every
+    /// other commons mutation waits for the scan. Acceptable at alpha scale;
+    /// a hit on the exact spelling pays one point read.
     pub fn classify_holder_mint(&self, did: &Did) -> Result<HolderMintClassification> {
         // The exact spelling. A hit here is also where the primary is proven to
         // carry the principal its index row claims: `get_holder_by_did` does
