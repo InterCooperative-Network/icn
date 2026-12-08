@@ -37,6 +37,7 @@ pub mod init_steward;
 pub mod lifecycle;
 pub mod nat_dial;
 pub mod network_policy;
+pub mod producer_accounting;
 pub mod shutdown;
 pub mod version_tracker;
 

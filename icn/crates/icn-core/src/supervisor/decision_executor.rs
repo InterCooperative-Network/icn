@@ -58,6 +58,7 @@ use icn_kernel_api::execution::{
 };
 
 use super::effect_dispatcher::EffectDispatcher;
+use super::producer_accounting::{ProducerAccounting, ProducerKind, ProducerOutcome};
 
 /// Maximum number of automatic retries before marking permanently failed.
 const MAX_RETRIES: u32 = 3;
@@ -78,6 +79,9 @@ pub struct DecisionExecutor {
     concurrency_limit: Arc<Semaphore>,
     /// Per-decision in-process exclusion (M-C1 S2a); see [`Self::claim`].
     claims: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// In-memory accounting of producer hand-offs (S46 A4); see
+    /// [`Self::producer_accounting`].
+    producer_accounting: Arc<ProducerAccounting>,
 }
 
 impl DecisionExecutor {
@@ -89,6 +93,7 @@ impl DecisionExecutor {
             escrow_store: None,
             concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_EXECUTIONS)),
             claims: Arc::default(),
+            producer_accounting: Arc::default(),
         }
     }
 
@@ -128,6 +133,13 @@ impl DecisionExecutor {
     #[cfg(test)]
     fn claims_in_progress(&self) -> usize {
         self.claims.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// In-memory accounting of every hand-off of an accepted decision to this
+    /// executor and its single outcome (S46 A4). Observability only: it is
+    /// not persisted and changes no execution decision.
+    pub fn producer_accounting(&self) -> &Arc<ProducerAccounting> {
+        &self.producer_accounting
     }
 
     /// Get a reference to the execution store.
@@ -206,6 +218,9 @@ impl DecisionExecutor {
                         status = ?record.status,
                         "Cannot recover decision: no stored effects (pre-upgrade record)"
                     );
+                    self.producer_accounting
+                        .hand_off(ProducerKind::InFlightRecovery, &record.decision_receipt_id)
+                        .settle(ProducerOutcome::SkippedNoEffects);
                     report.skipped_no_effects += 1;
                     continue;
                 }
@@ -218,6 +233,9 @@ impl DecisionExecutor {
                         "Deferring recovery of a veto/force-close decision: governance evidence \
                          does not admit terminal transitions"
                     );
+                    self.producer_accounting
+                        .hand_off(ProducerKind::InFlightRecovery, &record.decision_receipt_id)
+                        .settle(ProducerOutcome::Deferred);
                     report.deferred_actor_control += 1;
                     continue;
                 }
@@ -226,20 +244,38 @@ impl DecisionExecutor {
                     // Exhausted retries — mark permanently failed
                     let mut rec = record;
                     rec.mark_permanently_failed("Max retries exceeded (recovery)");
-                    if let Err(e) = self.store.put(&rec) {
+                    let persisted = if let Err(e) = self.store.put(&rec) {
                         warn!(
                             decision_hash = %rec.decision_hash,
                             error = %e,
                             "Failed to mark exhausted decision as PermanentlyFailed"
                         );
+                        false
                     } else {
                         self.mark_related_escrows_failed(&rec, "max retries exceeded (recovery)");
-                    }
+                        true
+                    };
+                    // S46 A4 (P10): Exhausted only when the PermanentlyFailed record
+                    // persisted; a failed write is a store error, exactly as the same
+                    // write failing inside `execute_admitted` is.
+                    self.producer_accounting
+                        .hand_off(ProducerKind::InFlightRecovery, &rec.decision_receipt_id)
+                        .settle(if persisted {
+                            ProducerOutcome::Exhausted
+                        } else {
+                            ProducerOutcome::Errored
+                        });
                     report.skipped_max_retries += 1;
                     continue;
                 }
 
-                recoverable.push(record);
+                // S46 A4: hand off when collected, so a pass aborted by a later `?`
+                // settles the remaining records Abandoned instead of dropping them
+                // unobserved.
+                let handoff = self
+                    .producer_accounting
+                    .hand_off(ProducerKind::InFlightRecovery, &record.decision_receipt_id);
+                recoverable.push((handoff, record));
             }
         }
 
@@ -253,7 +289,7 @@ impl DecisionExecutor {
             "Recovering in-flight decisions from prior crash"
         );
 
-        for record in recoverable {
+        for (handoff, record) in recoverable {
             let decision_hash = record.decision_hash.clone();
             let receipt_id = record.decision_receipt_id.clone();
             let proposal_id = record.proposal_id.clone();
@@ -262,13 +298,15 @@ impl DecisionExecutor {
             // S46 A1: record the effects actually dispatched (legacy-key adoption can
             // dispatch another row's admitted sequence), so evidence pairs effects[i]
             // with results[i].
-            match self
+            let executed = self
                 .execute_admitted(effects, &receipt_id, &decision_hash, &proposal_id)
-                .await
-            {
+                .await;
+            handoff.settle(ProducerOutcome::of_execution(&executed));
+            match executed {
                 Ok(AdmittedExecution {
                     effects: dispatched,
                     results,
+                    ..
                 }) => {
                     if let Some(sink) = options.sink.as_ref() {
                         if !results.is_empty() {
@@ -616,7 +654,10 @@ impl DecisionExecutor {
                 record.mark_permanently_failed("Max retries exceeded");
                 self.store.put(&record)?;
                 self.mark_related_escrows_failed(&record, "max retries exceeded");
-                return Ok(AdmittedExecution::default());
+                return Ok(AdmittedExecution {
+                    permanently_failed: true,
+                    ..AdmittedExecution::default()
+                });
             }
         }
 
@@ -846,6 +887,7 @@ impl DecisionExecutor {
         Ok(AdmittedExecution {
             effects: dispatched,
             results,
+            permanently_failed: false,
         })
     }
 
@@ -920,6 +962,10 @@ pub struct AdmittedExecution {
     pub effects: Vec<KernelEffect>,
     /// One result per dispatched effect.
     pub results: Vec<EffectResult>,
+    /// `true` when this call found the decision's retries exhausted and persisted its
+    /// `PermanentlyFailed` record (nothing dispatched). Lets producer accounting settle
+    /// `Exhausted` from what actually happened (S46 A4).
+    pub permanently_failed: bool,
 }
 
 /// Options for [`DecisionExecutor::recover_in_flight_with`].
@@ -1024,6 +1070,12 @@ pub fn create_decision_executor_callback_with_sink(
         let sink = sink.clone();
         let semaphore = executor.concurrency_limit.clone();
         let effect_count = effects.len();
+        // S46 A4: count the hand-off before the decision leaves this producer.
+        // The task settles it; a task dropped unsettled (runtime shutdown,
+        // closed semaphore) records it Abandoned.
+        let handoff = executor
+            .producer_accounting
+            .hand_off(ProducerKind::EffectCallback, &decision_receipt_id);
 
         // Extract decision_hash from first effect that carries one.
         // Treasury and some other effects embed decision_hash.
@@ -1071,10 +1123,13 @@ pub fn create_decision_executor_callback_with_sink(
             // and must never block new decisions.
             drop(_permit);
 
+            handoff.settle(ProducerOutcome::of_execution(&exec_result));
+
             match exec_result {
                 Ok(AdmittedExecution {
                     effects: dispatched,
                     results,
+                    ..
                 }) => {
                     let success_count = results.iter().filter(|r| r.success).count();
                     info!(
