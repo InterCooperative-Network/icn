@@ -675,6 +675,7 @@
       "decision.kv.classification": "Classification",
       "decision.read.ok": "completed",
       "decision.read.failed": "failed: {error}",
+      "decision.read.notStanding": "answered, but not with a standing response — treated as a failed read",
       "decision.read.refused": "refused: the path is not a decision fixture file, so it was not requested",
 
       "decision.scenario.heading": "Which situation?",

@@ -2667,7 +2667,8 @@
     var did = read.ok && read.body && typeof read.body.did === "string" ? read.body.did : "";
     box.appendChild(dwDetails("decision.showTechnical", [
       [t("decision.kv.did"), did || t("identity.unknownDid")],
-      [t("decision.kv.readOutcome"), read.ok ? t("decision.read.ok")
+      [t("decision.kv.readOutcome"), read.ok
+        ? (st.state === "unavailable" ? t("decision.read.notStanding") : t("decision.read.ok"))
         : (read.refused ? t("decision.read.refused") : t("decision.read.failed", { error: String(read.error || "") }))],
       [t("decision.kv.classification"), st.state + (st.reason ? " (" + st.reason + ")" : "")],
       [t("decision.kv.fixtureFile"), persona.standing_fixture]
