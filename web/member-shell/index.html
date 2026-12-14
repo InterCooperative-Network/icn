@@ -228,6 +228,25 @@
     <div id="evidence-export-body"></div>
   </section>
 
+  <!-- Decision walkthrough (?mode=demo&surface=decision). Fixture-only,
+       demo-only: follow one fictional co-op decision from standing to outcome,
+       with the four evidence stages (decided / authorized / attempted /
+       completed) kept separate. Practice votes stay in page memory; this
+       surface makes no request except GETs of its own fixture files under
+       fixtures/decision-walkthrough/. Starts hidden; shell.js reveals it. -->
+  <section id="decision-section" hidden aria-labelledby="decision-h">
+    <h2 id="decision-h" data-i18n="decision.heading">Follow a decision</h2>
+    <p class="explain" data-i18n="decision.explain">
+      Follow one fictional co-op decision from who may vote, through the vote,
+      to what was decided, and whether the resulting work was authorized,
+      attempted, and completed.
+    </p>
+    <div id="decision-body"></div>
+    <!-- Persistent live region (exists before its text changes) so practice
+         vote outcomes are announced. Not rebuilt by re-renders. -->
+    <p id="decision-status" class="muted" role="status" aria-live="polite"></p>
+  </section>
+
   <!-- Help path: the spec requires a visible way to ask for help. -->
   <section id="help-section" aria-labelledby="help-h">
     <h2 id="help-h" data-i18n="help.heading">Need help?</h2>
@@ -254,6 +273,9 @@
 
 <!-- i18n seam loads BEFORE shell.js so window.ICNI18n is available at boot. -->
 <script src="i18n.js"></script>
+<!-- Pure, side-effect-free rule/evidence module for the decision walkthrough
+     (defines window.ICNDecisionWalkthrough only). Loaded BEFORE shell.js. -->
+<script src="decision-walkthrough.js"></script>
 <script src="shell.js"></script>
 </body>
 </html>

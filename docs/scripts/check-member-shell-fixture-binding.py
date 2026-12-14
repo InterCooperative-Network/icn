@@ -45,11 +45,11 @@ FIXTURE_LITERAL = re.compile(
     r"""["']((?:\.\./pilot-ui/)?fixtures/[A-Za-z0-9._/-]+\.json)["']"""
 )
 
-# The CONTRACTUAL binding set. These nine paths are the shell's committed
+# The CONTRACTUAL binding set. These twelve paths are the shell's committed
 # fixture surface (demo pack standing/cards borrowed from pilot-ui, local
-# receipt + pending-publish, the community set of three, and the
-# process-evidence pair). An explicit set — rather than a count floor — is
-# deliberate: it fails when an expected binding disappears, when a NEW binding
+# receipt + pending-publish, the community set of three, the process-evidence
+# pair, and the decision-walkthrough trio). An explicit set — rather than a
+# count floor — is deliberate: it fails when an expected binding disappears, when a NEW binding
 # is added without review, and when the extraction pattern silently stops
 # matching the surface (any of those makes the extracted set differ). The
 # tradeoff: intentional fixture changes must update this set in the same PR,
@@ -65,6 +65,13 @@ EXPECTED_BINDINGS = frozenset(
         "fixtures/community-completion-receipt.json",
         "fixtures/process-evidence-receipts.json",
         "fixtures/process-evidence-export.json",
+        # Decision walkthrough (?mode=demo&surface=decision). The three pack
+        # files are bound here; each persona's standing file is named inside
+        # personas.json (not a shell.js literal) and is checked by
+        # web/member-shell/decision-walkthrough.test.cjs instead.
+        "fixtures/decision-walkthrough/context.json",
+        "fixtures/decision-walkthrough/personas.json",
+        "fixtures/decision-walkthrough/scenarios.json",
     }
 )
 

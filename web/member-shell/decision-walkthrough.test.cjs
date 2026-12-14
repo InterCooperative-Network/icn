@@ -1,0 +1,616 @@
+/* ICN member-shell — decision walkthrough tests (`?mode=demo&surface=decision`).
+ *
+ * DEV/TEST TOOL — NOT part of the member shell, NOT loaded by index.html, NOT
+ * shipped. Dependency-free: plain node, no npm, no browser. The pure rule /
+ * standing / evidence-stage module is required directly; the rendered surface
+ * is driven through dom-harness.cjs (a minimal in-process DOM that runs the
+ * page's real scripts and spies on every network-ish call).
+ *
+ *   node web/member-shell/decision-walkthrough.test.cjs
+ *   MS_DIR=/path/to/copy node web/member-shell/decision-walkthrough.test.cjs   # mutation runs
+ *
+ * Exits 0 and prints ALL_TESTS_PASSED only if every assertion holds; otherwise
+ * prints the failures and exits non-zero (fails closed).
+ *
+ * The node DOM harness is NOT a browser: it proves rendering logic, text and
+ * request behaviour, not layout, focus visibility, or assistive-technology
+ * behaviour.
+ */
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const MS = path.resolve(process.env.MS_DIR || __dirname);
+const { loadShell } = require(path.join(__dirname, 'dom-harness.cjs'));
+const FIX = path.join(MS, 'fixtures', 'decision-walkthrough');
+const QUERY = '?mode=demo&surface=decision';
+
+let DW = null;
+let dwLoadError = null;
+try { DW = require(path.join(MS, 'decision-walkthrough.js')); } catch (e) { dwLoadError = e; }
+function mod() { if (!DW) { throw new Error('decision-walkthrough.js did not load: ' + (dwLoadError && dwLoadError.message)); } return DW; }
+
+const tests = [];
+function test(name, fn) { tests.push({ name, fn }); }
+function ok(cond, msg) { if (!cond) { throw new Error(msg || 'assertion failed'); } }
+function eq(a, b, msg) {
+  const sa = JSON.stringify(a), sb = JSON.stringify(b);
+  if (sa !== sb) { throw new Error((msg || 'not equal') + ': got ' + sa + ', want ' + sb); }
+}
+
+// Forbidden in this surface's text and fixtures (ICN vocabulary rule + "never
+// render settled/paid"). Word-boundary, case-insensitive.
+const FORBIDDEN = /\b(ledgers?|tokens?|payments?|settled|paid)\b/i;
+
+// ---------------------------------------------------------------------------
+// Pure module: the decision rule
+// ---------------------------------------------------------------------------
+const RULE = { kind: 'simple_majority_of_votes_cast', quorum: { numerator: 1, denominator: 2 } };
+const DEADLINE = 1767225600;
+function sc(eligible, yes, no, withheld, open) {
+  return { eligible_members: eligible, tally_from_others: { yes, no, withheld }, deadline: DEADLINE, as_of: open ? DEADLINE - 86400 : DEADLINE + 86400 };
+}
+const ev = (r, s, v) => mod().evaluate(r || RULE, s, v === undefined ? null : v);
+
+test('rule: quorum required is ceil(eligible * fraction), integer-exact', () => {
+  const q = mod().quorumRequired;
+  eq([q(5, RULE.quorum), q(6, RULE.quorum), q(7, RULE.quorum), q(1, RULE.quorum), q(0, RULE.quorum)], [3, 3, 4, 1, 0]);
+  eq([q(4, { numerator: 2, denominator: 3 }), q(3, { numerator: 2, denominator: 3 }), q(10, { numerator: 1, denominator: 1 })], [3, 2, 10]);
+});
+
+test('rule: open scenario without the persona vote is open, not decided', () => {
+  const r = ev(null, sc(5, 2, 1, 1, true));
+  eq([r.outcome, r.voting, r.counts.participated, r.counts.notYet, r.quorumRequired, r.quorumMet], ['open', 'open', 4, 1, 3, true]);
+});
+
+test('rule: last eligible member votes yes -> closes early and carries (3 yes vs 1 no)', () => {
+  const r = ev(null, sc(5, 2, 1, 1, true), 'yes');
+  eq([r.outcome, r.reason, r.voting, r.closedBy, r.counts.yes, r.counts.participated, r.personaVoteCounted], ['carried', 'majority_yes', 'closed', 'all_participated', 3, 5, true]);
+});
+
+test('rule: tie with quorum met is NOT carried (decided), never unresolved', () => {
+  const r = ev(null, sc(5, 2, 1, 1, true), 'no');
+  eq([r.outcome, r.reason, r.counts.yes, r.counts.no], ['not_carried', 'tie', 2, 2]);
+  const r2 = ev(null, sc(6, 2, 2, 0, false));
+  eq([r2.outcome, r2.reason], ['not_carried', 'tie']);
+});
+
+test('rule: withheld vote counts toward quorum, not toward the majority', () => {
+  const w = ev(null, sc(5, 2, 1, 1, true), 'withhold');
+  eq([w.outcome, w.counts.withheld, w.counts.yes, w.counts.participated], ['carried', 2, 2, 5]);
+  // quorum met ONLY because withheld counts: 1 yes + 2 withheld = 3 of 6.
+  eq(ev(null, sc(6, 1, 0, 2, false)).outcome, 'carried');
+  // majority NOT helped by withheld: 1 yes vs 2 no, 2 withheld.
+  const n = ev(null, sc(5, 1, 2, 2, false));
+  eq([n.outcome, n.reason], ['not_carried', 'majority_no']);
+});
+
+test('rule: quorum boundary (exactly met vs one short)', () => {
+  eq(ev(null, sc(6, 2, 1, 0, false)).outcome, 'carried');
+  const short = ev(null, sc(6, 2, 0, 0, false));
+  eq([short.outcome, short.reason, short.quorumMet], ['unresolved', 'quorum_not_met', false]);
+  const seven = ev(null, sc(7, 2, 0, 1, false));
+  eq([seven.outcome, seven.reason, seven.quorumRequired], ['unresolved', 'quorum_not_met', 4]);
+});
+
+test('rule: zero votes is unresolved (quorum not met), never rejected', () => {
+  const r = ev(null, sc(5, 0, 0, 0, false));
+  eq([r.outcome, r.reason], ['unresolved', 'quorum_not_met']);
+  const e0 = ev(null, sc(0, 0, 0, 0, false));
+  eq(e0.outcome, 'unresolved');
+});
+
+test('rule: quorum met only by withheld votes is unresolved (no yes/no votes)', () => {
+  const r = ev(null, sc(4, 0, 0, 2, false));
+  eq([r.outcome, r.reason, r.quorumMet], ['unresolved', 'no_votes_for_or_against', true]);
+});
+
+test('rule: strict majority (3-2 carries, 2-3 does not)', () => {
+  eq(ev(null, sc(5, 3, 2, 0, false)).outcome, 'carried');
+  eq(ev(null, sc(5, 2, 3, 0, false)).outcome, 'not_carried');
+  eq(ev(null, sc(9, 1, 0, 0, false)).outcome, 'unresolved');
+});
+
+test('rule: deadline boundary (as_of == deadline is closed; one second before is open)', () => {
+  const s = sc(5, 2, 1, 0, true);
+  s.as_of = DEADLINE; eq(ev(null, s).voting, 'closed'); eq(ev(null, s).closedBy, 'deadline');
+  s.as_of = DEADLINE - 1; eq(ev(null, s).voting, 'open');
+});
+
+test('rule: persona vote is not applied after voting closed', () => {
+  const r = ev(null, sc(5, 2, 2, 0, false), 'yes');
+  eq([r.personaVoteCounted, r.counts.yes, r.outcome], [false, 2, 'not_carried']);
+  const full = ev(null, sc(4, 2, 1, 1, true), 'yes');   // everyone already took part
+  eq([full.voting, full.closedBy, full.personaVoteCounted, full.counts.yes], ['closed', 'all_participated', false, 2]);
+});
+
+test('rule: inconsistent fixture tally or unknown rule never yields an outcome', () => {
+  eq(ev(null, sc(3, 2, 1, 1, false)).outcome, 'invalid');
+  eq(ev(null, sc(5, -1, 1, 1, false)).outcome, 'invalid');
+  eq(ev(null, sc(5, 1.5, 1, 1, false)).outcome, 'invalid');
+  eq(ev({ kind: 'two_thirds', quorum: RULE.quorum }, sc(5, 4, 0, 0, false)).outcome, 'invalid');
+  eq(ev({ kind: RULE.kind, quorum: { numerator: 1, denominator: 0 } }, sc(5, 4, 0, 0, false)).outcome, 'invalid');
+  const noTime = sc(5, 4, 0, 0, false); delete noTime.as_of;
+  eq(ev(null, noTime).outcome, 'invalid');
+  eq(ev(null, sc(5, 2, 1, 1, true), 'maybe').personaVoteCounted, false);
+});
+
+// ---------------------------------------------------------------------------
+// Pure module: standing classification + eligibility
+// ---------------------------------------------------------------------------
+const DOM = 'coop.example';
+const okRead = (body) => ({ ok: true, body });
+const member = { did: 'did:icn:example-a-not-live', domains: [{ domain_id: DOM, status: 'member' }] };
+
+test('standing: member of this institution -> eligible', () => {
+  eq(mod().classifyStanding(okRead(member), DOM).state, 'eligible');
+});
+test('standing: well-formed standing without this institution -> ineligible (not a member)', () => {
+  const s = mod().classifyStanding(okRead({ did: 'did:icn:x', domains: [{ domain_id: 'other', status: 'member' }] }), DOM);
+  eq([s.state, s.reason], ['ineligible', 'not_member']);
+  const empty = mod().classifyStanding(okRead({ did: 'did:icn:x', domains: [] }), DOM);
+  eq([empty.state, empty.reason], ['ineligible', 'not_member']);
+  const susp = mod().classifyStanding(okRead({ did: 'did:icn:x', domains: [{ domain_id: DOM, status: 'suspended' }] }), DOM);
+  eq([susp.state, susp.reason, susp.status], ['ineligible', 'membership_status', 'suspended']);
+});
+test('standing: failed or malformed read -> unavailable, NEVER ineligible', () => {
+  const c = (read, d) => mod().classifyStanding(read, d === undefined ? DOM : d);
+  eq([c({ ok: false, error: 'HTTP 503' }).state, c({ ok: false, error: 'HTTP 503' }).reason], ['unavailable', 'read_failed']);
+  eq(c(null).state, 'unavailable');
+  eq([c(okRead({ error: 'standing service unavailable' })).state, c(okRead({ error: 'x' })).reason], ['unavailable', 'not_a_standing_response']);
+  eq(c(okRead(null)).state, 'unavailable');
+  eq(c(okRead({ did: 'did:icn:x', domains: 'none' })).state, 'unavailable');
+  eq(c(okRead({ did: 'did:icn:x', domains: [null] })).state, 'unavailable');
+  eq(c(okRead({ domains: [] })).state, 'unavailable');
+  eq([c(okRead(member), '').state, c(okRead(member), '').reason], ['unavailable', 'no_context']);
+});
+test('eligibility: refusal reasons and precedence', () => {
+  const open = ev(null, sc(5, 2, 1, 1, true));
+  const closed = ev(null, sc(5, 2, 1, 1, false));
+  const S = (state) => ({ state });
+  eq(mod().canVote(S('eligible'), open), { allowed: true, reason: null });
+  eq(mod().canVote(S('eligible'), closed), { allowed: false, reason: 'voting_closed' });
+  eq(mod().canVote(S('ineligible'), open), { allowed: false, reason: 'not_member' });
+  eq(mod().canVote(S('unavailable'), open), { allowed: false, reason: 'standing_unavailable' });
+  eq(mod().canVote(S('unavailable'), closed), { allowed: false, reason: 'standing_unavailable' });
+  eq(mod().canVote(null, open), { allowed: false, reason: 'standing_unavailable' });
+  eq(mod().canVote(S('eligible'), ev(null, sc(3, 2, 1, 1, true))), { allowed: false, reason: 'invalid_fixture' });
+});
+
+// ---------------------------------------------------------------------------
+// Pure module: four evidence stages never collapse
+// ---------------------------------------------------------------------------
+const PROP = 'prop-x';
+const AI = { id: 'ai-x', proposal_id: PROP, summary: 's' };
+const ATT = { id: 'att-x', action_item_id: 'ai-x', summary: 'started' };
+const RCPT = { item_id: 'ai-x', transition: 'completed', completed_at: 1, record_hash: [] };
+const carried = () => ev(null, sc(5, 3, 1, 0, false));
+const stages = (res, evd) => mod().evidenceStages(res, evd, PROP).map((s) => s.stage + ':' + s.status);
+
+test('stages: decision alone -> decided only; authorized/attempted/completed absent', () => {
+  eq(stages(carried(), {}), ['decided:present', 'authorized:absent', 'attempted:absent', 'completed:absent']);
+  eq(stages(carried(), undefined), ['decided:present', 'authorized:absent', 'attempted:absent', 'completed:absent']);
+});
+test('stages: attempted but not demonstrated complete', () => {
+  eq(stages(carried(), { action_item: AI, execution_attempt: ATT }), ['decided:present', 'authorized:present', 'attempted:present', 'completed:absent']);
+});
+test('stages: fully evidenced', () => {
+  eq(stages(carried(), { action_item: AI, execution_attempt: ATT, completion_receipt: RCPT }), ['decided:present', 'authorized:present', 'attempted:present', 'completed:present']);
+});
+test('stages: a later stage without its prerequisite is inconsistent, never present', () => {
+  eq(stages(carried(), { completion_receipt: RCPT }), ['decided:present', 'authorized:absent', 'attempted:absent', 'completed:inconsistent']);
+  eq(stages(carried(), { action_item: AI, completion_receipt: RCPT }), ['decided:present', 'authorized:present', 'attempted:absent', 'completed:inconsistent']);
+  eq(stages(carried(), { execution_attempt: ATT }), ['decided:present', 'authorized:absent', 'attempted:inconsistent', 'completed:absent']);
+});
+test('stages: authorization requires a CARRIED decision about THIS proposal', () => {
+  const notCarried = ev(null, sc(5, 1, 3, 0, false));
+  eq(stages(notCarried, { action_item: AI }), ['decided:present', 'authorized:inconsistent', 'attempted:absent', 'completed:absent']);
+  eq(stages(ev(null, sc(7, 1, 0, 0, false)), { action_item: AI, execution_attempt: ATT, completion_receipt: RCPT }),
+    ['decided:absent', 'authorized:inconsistent', 'attempted:inconsistent', 'completed:inconsistent']);
+  eq(stages(ev(null, sc(5, 2, 1, 1, true)), { action_item: AI }), ['decided:absent', 'authorized:inconsistent', 'attempted:absent', 'completed:absent']);
+  eq(stages(carried(), { action_item: { id: 'ai-x', proposal_id: 'other' } }), ['decided:present', 'authorized:inconsistent', 'attempted:absent', 'completed:absent']);
+});
+test('stages: completion receipt must match the action item and say completed', () => {
+  const base = { action_item: AI, execution_attempt: ATT };
+  eq(stages(carried(), Object.assign({ completion_receipt: Object.assign({}, RCPT, { item_id: 'ai-other' }) }, base))[3], 'completed:inconsistent');
+  eq(stages(carried(), Object.assign({ completion_receipt: Object.assign({}, RCPT, { transition: 'started' }) }, base))[3], 'completed:inconsistent');
+  eq(stages(carried(), Object.assign({}, base, { execution_attempt: { id: 'att', action_item_id: 'ai-other' } }))[2], 'attempted:inconsistent');
+});
+
+// ---------------------------------------------------------------------------
+// Pure module: fixture-only GET guard
+// ---------------------------------------------------------------------------
+test('guard: only fixtures/decision-walkthrough/*.json paths pass', () => {
+  const g = mod().isDecisionFixturePath;
+  ok(g('fixtures/decision-walkthrough/context.json'), 'context.json must pass');
+  ok(g('fixtures/decision-walkthrough/standing-member.json'), 'standing file must pass');
+  [
+    'fixtures/decision-walkthrough/../../v1/gov/me/standing', '../pilot-ui/fixtures/icn-organizer-demo/standing.json',
+    '/v1/gov/me/standing', 'http://127.0.0.1:8080/v1/gov/me/standing', '//evil.example/x.json',
+    'fixtures/decision-walkthrough/x.txt', 'fixtures/decision-walkthrough//x.json', 'fixtures/other/x.json',
+    'fixtures/decision-walkthrough/a.json?x=1', 'fixtures/decision-walkthrough/..json', 'FIXTURES/decision-walkthrough/x.json',
+    ' fixtures/decision-walkthrough/x.json', null, undefined, 42, {}
+  ].forEach((p) => ok(!g(p), 'must refuse ' + JSON.stringify(p)));
+});
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+function readFixtures() {
+  return fs.readdirSync(FIX).filter((f) => f.endsWith('.json')).map((f) => ({ f, text: fs.readFileSync(path.join(FIX, f), 'utf8') }));
+}
+test('fixtures: present, valid JSON, fictional ids, no forbidden words', () => {
+  const files = readFixtures();
+  ['context.json', 'personas.json', 'scenarios.json'].forEach((n) => ok(files.some((x) => x.f === n), 'missing ' + n));
+  files.forEach(({ f, text }) => {
+    JSON.parse(text);
+    const m = text.match(FORBIDDEN); ok(!m, f + ' contains forbidden word ' + (m && m[0]));
+    (text.match(/did:icn:[A-Za-z0-9._:-]+/g) || []).forEach((d) => ok(/^did:icn:example-.*-not-live$/.test(d), f + ' non-fictional DID ' + d));
+  });
+  const personas = JSON.parse(fs.readFileSync(path.join(FIX, 'personas.json'), 'utf8')).personas;
+  eq(personas.length, 3, 'three personas');
+  personas.forEach((p) => {
+    ok(mod().isDecisionFixturePath(p.standing_fixture), 'persona path guarded: ' + p.standing_fixture);
+    ok(fs.existsSync(path.join(MS, p.standing_fixture)), 'persona standing fixture exists: ' + p.standing_fixture);
+  });
+});
+test('fixtures: scenario pack covers open, unresolved, decided-only, attempted-only, fully evidenced', () => {
+  const ctx = JSON.parse(fs.readFileSync(path.join(FIX, 'context.json'), 'utf8'));
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8'));
+  const seen = pack.scenarios.map((s) => {
+    const r = mod().evaluate(ctx.rule, s, null);
+    return r.outcome + '|' + mod().evidenceStages(r, s.evidence, s.proposal.id).map((x) => x.status).join(',');
+  });
+  ok(seen.indexOf('open|absent,absent,absent,absent') !== -1, 'an open scenario with no evidence: ' + seen);
+  ok(seen.some((x) => x.indexOf('unresolved|') === 0), 'an unresolved scenario');
+  ok(seen.indexOf('carried|present,absent,absent,absent') !== -1, 'decided-only');
+  ok(seen.indexOf('carried|present,present,present,absent') !== -1, 'attempted-not-completed');
+  ok(seen.indexOf('carried|present,present,present,present') !== -1, 'fully evidenced');
+  pack.scenarios.forEach((s) => ok(!/ballot/i.test(JSON.stringify(s)), 'scenario fixtures carry aggregate counts only'));
+});
+
+// ---------------------------------------------------------------------------
+// Rendered surface (node DOM harness)
+// ---------------------------------------------------------------------------
+async function open(opts) {
+  const page = await loadShell(Object.assign({ msDir: MS, query: QUERY }, opts || {}));
+  ok(page.errors.length === 0, 'script errors: ' + page.errors.join(' | '));
+  return page;
+}
+const q = (page, sel) => page.document.querySelector(sel);
+async function persona(page, id) { const b = q(page, '[data-persona-id="' + id + '"]'); ok(b, 'persona button ' + id); await page.click(b); }
+async function scenario(page, id) { const b = q(page, '[data-scenario-id="' + id + '"]'); ok(b, 'scenario button ' + id); await page.click(b); }
+const sectionText = (page) => page.visibleText(page.byId('decision-section'));
+const voteButtons = (page) => ['yes', 'no', 'withhold'].map((v) => q(page, '[data-vote="' + v + '"]')).filter(Boolean);
+const stageMap = (page) => {
+  const out = {};
+  page.document.querySelectorAll('[data-stage]').forEach((li) => { out[li.getAttribute('data-stage')] = li.getAttribute('data-stage-status'); });
+  return out;
+};
+
+test('surface: index.html loads the pure module before shell.js', async () => {
+  const page = await open();
+  const i = page.scripts.indexOf('decision-walkthrough.js'), j = page.scripts.indexOf('shell.js');
+  ok(i !== -1 && j !== -1 && i < j, 'script order: ' + page.scripts.join(','));
+});
+
+test('surface: context, banner, standing and rule are rendered (positive baseline)', async () => {
+  const page = await open();
+  const sec = page.byId('decision-section');
+  ok(sec && !sec.hidden, 'decision section visible');
+  const banner = page.byId('honesty-banner').textContent;
+  ok(/Fixture-backed demo/.test(banner) && /nothing is live/.test(banner) && /nothing is signed/.test(banner), 'banner: ' + banner);
+  const text = sectionText(page);
+  ok(/Juniper Row Tool Cooperative/.test(text), 'institution named');
+  ok(/cooperative/i.test(q(page, '#decision-context').textContent), 'context kind');
+  ok(/more Yes than No/i.test(text) && /tie is not carried/i.test(text), 'rule written out');
+  ok(/withheld/i.test(text) && /quorum/i.test(text), 'rule mentions withheld + quorum');
+  eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'eligible', 'default persona is the member');
+  ok(page.byId('standing-section').hidden && page.byId('cards-section').hidden, 'ordinary demo sections stay hidden');
+  eq(page.violations, [], 'no innerHTML/storage violations');
+});
+
+test('surface: eligible member gets controls, votes yes, decision carries; stages ii-iv absent', async () => {
+  const page = await open();
+  eq(voteButtons(page).length, 3, 'yes/no/withhold controls');
+  voteButtons(page).forEach((b) => eq(b.getAttribute('type'), 'button', 'vote controls are type=button'));
+  ok(/You have not voted/.test(sectionText(page)), 'not-voted state stated');
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'open');
+  await page.click(q(page, '[data-vote="yes"]'));
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'carried');
+  const text = sectionText(page);
+  ok(/Your practice vote: Yes/.test(text), 'own vote shown');
+  ok(/Decided: carried/.test(text), 'carried shown');
+  eq(stageMap(page), { decided: 'present', authorized: 'absent', attempted: 'absent', completed: 'absent' });
+  ok(!/Completed \(receipt shown\)/.test(text), 'a decision never renders as completion');
+  ok(/practice/i.test(page.byId('decision-status').textContent), 'status region announces the practice vote');
+  ok(q(page, '#decision-vote-reset'), 'reset offered');
+  eq(voteButtons(page).length, 0, 'no second vote while one is held');
+});
+
+test('surface: eligible member votes no -> tie -> not carried (decided, not unresolved)', async () => {
+  const page = await open();
+  await page.click(q(page, '[data-vote="no"]'));
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'not_carried');
+  ok(/tied/i.test(q(page, '#decision-outcome').textContent), 'tie explained');
+  ok(!/Unresolved/.test(q(page, '#decision-outcome').textContent), 'tie is not unresolved');
+});
+
+test('surface: withholding is visibly different from not voting and is explained by the rule', async () => {
+  const page = await open();
+  const before = q(page, '#decision-tally').textContent;
+  ok(/Withheld: 1/.test(before) && /Not yet taken part: 1/.test(before), 'initial tally: ' + before);
+  await page.click(q(page, '[data-vote="withhold"]'));
+  const after = q(page, '#decision-tally').textContent;
+  ok(/Withheld: 2/.test(after) && /Not yet taken part: 0/.test(after), 'tally after withhold: ' + after);
+  ok(/counts? toward quorum/i.test(after) && /not toward the majority/i.test(after), 'withheld treatment stated');
+  ok(/neither/i.test(after), 'not-voted treatment stated');
+  const text = sectionText(page);
+  ok(/You withheld your vote/.test(text) && !/You have not voted/.test(text), 'own withheld state shown');
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'carried');
+  await page.click(q(page, '#decision-vote-reset'));
+  ok(/You have not voted/.test(sectionText(page)), 'reset returns to not-voted');
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'open');
+});
+
+test('surface: ineligible persona is refused with a plain reason and no vote control', async () => {
+  const page = await open();
+  await persona(page, 'not-a-member');
+  eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'ineligible');
+  const st = q(page, '#decision-standing').textContent;
+  ok(/not a member of Juniper Row Tool Cooperative/.test(st), 'standing text: ' + st);
+  eq(voteButtons(page).length, 0, 'no vote controls');
+  const refusal = q(page, '[data-refusal-reason]');
+  ok(refusal, 'refusal rendered');
+  eq(refusal.getAttribute('data-refusal-reason'), 'not_member');
+  ok(/Action unavailable/.test(refusal.textContent) && /only members/i.test(refusal.textContent), 'refusal text: ' + refusal.textContent);
+});
+
+test('surface: a stale vote control (detached by a persona switch) cannot cast a vote for the new persona', async () => {
+  // Not a normal user path (a detached button cannot be clicked by a person);
+  // it exercises the eligibility re-check inside the vote handler, which is
+  // the defence-in-depth behind "no control is rendered when refused".
+  for (const id of ['not-a-member', 'standing-unavailable']) {
+    const page = await open();
+    const stale = q(page, '[data-vote="yes"]');
+    ok(stale, 'eligible persona had a control');
+    await persona(page, id);
+    stale.click();
+    await page.settle();
+    const text = sectionText(page);
+    ok(!/Your practice vote/.test(text), id + ': stale control cast a vote');
+    eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'open', id + ': outcome unchanged');
+    eq(page.byId('decision-status').textContent, '', id + ': nothing announced');
+  }
+});
+
+test('surface: standing unavailable is refused, never shown as "not a member" or as eligible', async () => {
+  const page = await open();
+  await persona(page, 'standing-unavailable');
+  eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'unavailable');
+  const st = q(page, '#decision-standing').textContent;
+  ok(/could not be read/.test(st), 'unavailable text: ' + st);
+  ok(!/You are not a member/.test(st) && !/You are a member/.test(st), 'unavailable is neither member nor non-member');
+  ok(/does not mean you are not a member/.test(st), 'explicitly not a non-membership claim');
+  eq(voteButtons(page).length, 0, 'no vote controls');
+  eq(q(page, '[data-refusal-reason]').getAttribute('data-refusal-reason'), 'standing_unavailable');
+  ok(/could not be read/.test(q(page, '[data-refusal-reason]').textContent), 'refusal names the read failure');
+});
+
+test('surface: real read failures (network reject, 404, guard-refused path) are all "unavailable"', async () => {
+  for (const mode of ['reject', '404']) {
+    const page = await open({ routes: (url) => (url.pathname.endsWith('/standing-member.json') ? (mode === 'reject' ? 'reject' : { status: 404, body: 'Not Found' }) : null) });
+    eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'unavailable', mode);
+    eq(voteButtons(page).length, 0, mode + ': no controls');
+  }
+  // A hostile persona fixture pointing at a gateway route: refused by the
+  // fixture-only guard BEFORE any request, and rendered as unavailable.
+  const personas = JSON.parse(fs.readFileSync(path.join(FIX, 'personas.json'), 'utf8'));
+  personas.personas[0].standing_fixture = 'fixtures/decision-walkthrough/../../../v1/gov/me/standing';
+  const page = await open({ routes: (url) => (url.pathname.endsWith('/personas.json') ? { status: 200, body: personas } : null) });
+  eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'unavailable', 'guarded path');
+  ok(!page.requests.some((r) => /\/v1\//.test(r.path)), 'no request to a gateway route: ' + page.requests.map((r) => r.path).join(','));
+  // Traversal paths that DO end in .json and DO resolve to real, well-formed
+  // standing files: one outside the decision folder (would read as
+  // "ineligible"), one back into it (would read as "eligible"). Both must be
+  // refused before any request and render as unavailable.
+  const trav = JSON.parse(fs.readFileSync(path.join(FIX, 'personas.json'), 'utf8'));
+  trav.personas[1].standing_fixture = 'fixtures/decision-walkthrough/../../../pilot-ui/fixtures/icn-organizer-demo/standing.json';
+  trav.personas[2].standing_fixture = 'fixtures/decision-walkthrough/x/../standing-member.json';
+  const p2 = await open({ routes: (url) => (url.pathname.endsWith('/personas.json') ? { status: 200, body: trav } : null) });
+  for (const id of ['not-a-member', 'standing-unavailable']) {
+    await persona(p2, id);
+    eq(q(p2, '#decision-standing').getAttribute('data-standing-state'), 'unavailable', 'traversal path for ' + id);
+    eq(voteButtons(p2).length, 0, id + ': no controls via traversal');
+  }
+  const outside = p2.requests.filter((r) => !/^\/member-shell\/fixtures\/decision-walkthrough\/[A-Za-z0-9._-]+\.json$/.test(r.path));
+  eq(outside.map((r) => r.path), [], 'requests outside the decision fixture folder');
+});
+
+test('surface: unresolved scenario renders as unresolved, not rejected; eligible member refused as closed', async () => {
+  const page = await open();
+  await scenario(page, 'closed-quorum-not-met');
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'unresolved');
+  const out = q(page, '#decision-outcome').textContent;
+  ok(/Unresolved/.test(out) && /not a rejection/i.test(out), 'unresolved text: ' + out);
+  ok(!/not carried/i.test(out) && !/rejected\b/i.test(out.replace(/not a rejection/i, '')), 'never rendered as rejected');
+  eq(stageMap(page), { decided: 'absent', authorized: 'absent', attempted: 'absent', completed: 'absent' });
+  eq(voteButtons(page).length, 0, 'no controls after close');
+  eq(q(page, '[data-refusal-reason]').getAttribute('data-refusal-reason'), 'voting_closed');
+});
+
+test('surface: decided-only / attempted-only / fully-evidenced stage labels come from fixture evidence', async () => {
+  const page = await open();
+  await scenario(page, 'decided-nothing-authorized');
+  eq(stageMap(page), { decided: 'present', authorized: 'absent', attempted: 'absent', completed: 'absent' });
+  let t = q(page, '#decision-stages').textContent;
+  ok(/Decided/.test(t) && /Not authorized/.test(t) && /Not attempted/.test(t) && /Not completed/.test(t), 'decided-only labels: ' + t);
+  ok(!q(page, '#decision-receipt'), 'no receipt for decided-only');
+
+  await scenario(page, 'attempted-not-completed');
+  eq(stageMap(page), { decided: 'present', authorized: 'present', attempted: 'present', completed: 'absent' });
+  t = q(page, '#decision-stages').textContent;
+  ok(/Authorized/.test(t) && /Attempted/.test(t) && /Not completed/.test(t) && !/Completed \(receipt shown\)/.test(t), 'attempted-only labels: ' + t);
+  ok(!q(page, '#decision-receipt'), 'no receipt for attempted-only');
+
+  await scenario(page, 'fully-evidenced');
+  eq(stageMap(page), { decided: 'present', authorized: 'present', attempted: 'present', completed: 'present' });
+  t = q(page, '#decision-stages').textContent;
+  ok(/Completed \(receipt shown\)/.test(t), 'completed label: ' + t);
+  const rc = q(page, '#decision-receipt');
+  ok(rc, 'receipt rendered');
+  ok(/Action completed/.test(rc.textContent) && /not signed/i.test(rc.textContent), 'receipt plain summary + illustrative caption');
+  // Each stage carries its own provenance line.
+  page.document.querySelectorAll('[data-stage]').forEach((li) => ok(li.querySelector('.provenance'), 'provenance line on ' + li.getAttribute('data-stage')));
+  ok(/computed on this page/i.test(q(page, '[data-stage="decided"] .provenance').textContent), 'decided provenance is the computation');
+  ok(/fixture/i.test(q(page, '[data-stage="completed"] .provenance').textContent), 'completion provenance is the fixture');
+});
+
+test('surface: evidence attached to a non-carried or open decision is never shown as authorized/completed', async () => {
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8'));
+  const full = pack.scenarios.filter((s) => s.id === 'fully-evidenced')[0];
+  pack.scenarios.forEach((s) => { if (s.id === 'open-your-vote-counts' || s.id === 'closed-quorum-not-met') { s.evidence = full.evidence; } });
+  const page = await open({ routes: (url) => (url.pathname.endsWith('/scenarios.json') ? { status: 200, body: pack } : null) });
+  for (const id of ['open-your-vote-counts', 'closed-quorum-not-met']) {
+    await scenario(page, id);
+    const m = stageMap(page);
+    eq([m.authorized, m.attempted, m.completed], ['inconsistent', 'inconsistent', 'inconsistent'], id);
+    const t = q(page, '#decision-stages').textContent;
+    ok(!/Completed \(receipt shown\)/.test(t) && !/Authorized —/.test(t), id + ' labels: ' + t);
+    ok(!q(page, '#decision-receipt'), id + ': no receipt rendered');
+  }
+});
+
+test('surface: individual ballots and technical ids stay out of the default view', async () => {
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8'));
+  pack.scenarios.forEach((s) => { s.ballots = [{ voter_label: 'CANARY-VOTER-LABEL', voter_did: 'did:icn:example-canary-not-live', vote: 'no' }]; });
+  const page = await open({ routes: (url) => (url.pathname.endsWith('/scenarios.json') ? { status: 200, body: pack } : null) });
+  const scen = page.document.querySelectorAll('[data-scenario-id]').map((b) => b.getAttribute('data-scenario-id'));
+  ok(scen.length >= 5, 'scenarios listed');
+  for (const id of scen) {
+    await scenario(page, id);
+    const all = page.allText(page.byId('decision-section'));
+    ok(!/CANARY/.test(all) && !/example-canary/.test(all), id + ': ballot canary leaked');
+    const vis = sectionText(page);
+    ok(!/did:icn:/.test(vis), id + ': DID in default view');
+    ok(!/\b(prop|ai|attempt)-example-/.test(vis), id + ': technical id in default view');
+    ok(/Show technical detail/.test(vis), id + ': technical detail disclosure offered');
+  }
+  // The ids DO exist under the disclosure (positive control for the check above).
+  await scenario(page, 'fully-evidenced');
+  ok(/did:icn:example-/.test(page.allText(page.byId('decision-section'))), 'ids are available under disclosures');
+});
+
+test('surface: no request except GETs of its own fixture files, across every persona, scenario and vote', async () => {
+  const page = await open();
+  const personas = page.document.querySelectorAll('[data-persona-id]').map((b) => b.getAttribute('data-persona-id'));
+  const scen = page.document.querySelectorAll('[data-scenario-id]').map((b) => b.getAttribute('data-scenario-id'));
+  eq(personas.length, 3, 'three personas');
+  let votes = 0;
+  for (const p of personas) {
+    await persona(page, p);
+    for (const s of scen) {
+      await scenario(page, s);
+      for (const v of ['yes', 'no', 'withhold']) {
+        const b = q(page, '[data-vote="' + v + '"]');
+        if (b) { await page.click(b); votes++; await page.click(q(page, '#decision-vote-reset')); }
+      }
+    }
+  }
+  ok(votes >= 3, 'votes were actually exercised (' + votes + ')');
+  const bad = page.requests.filter((r) => r.method !== 'GET' || r.kind !== 'fetch' || !/^\/member-shell\/fixtures\/decision-walkthrough\/[A-Za-z0-9._-]+\.json$/.test(r.path));
+  eq(bad, [], 'non-fixture or non-GET requests');
+  const paths = new Set(page.requests.map((r) => r.path));
+  ['context', 'personas', 'scenarios', 'standing-member', 'standing-nonmember', 'standing-unavailable'].forEach((n) =>
+    ok(paths.has('/member-shell/fixtures/decision-walkthrough/' + n + '.json'), 'expected GET of ' + n + '.json (spy installed)'));
+  eq(page.violations, [], 'no violations');
+});
+
+test('surface: no forbidden words in any rendered state (and text is non-empty)', async () => {
+  const page = await open();
+  const personas = page.document.querySelectorAll('[data-persona-id]').map((b) => b.getAttribute('data-persona-id'));
+  const scen = page.document.querySelectorAll('[data-scenario-id]').map((b) => b.getAttribute('data-scenario-id'));
+  let checked = 0;
+  const check = (label) => {
+    const all = page.allText(page.document.body);
+    ok(all.length > 500 && /Follow a decision/.test(all), label + ': rendered text present');
+    const m = all.match(FORBIDDEN); ok(!m, label + ': forbidden word "' + (m && m[0]) + '"');
+    ok(!/\bdecision\.[a-z][A-Za-z.]+\b/.test(page.allText(page.byId('decision-section'))), label + ': raw i18n key rendered');
+    checked++;
+  };
+  for (const p of personas) {
+    await persona(page, p);
+    for (const s of scen) {
+      await scenario(page, s); check(p + '/' + s);
+      const b = q(page, '[data-vote="withhold"]');
+      if (b) { await page.click(b); check(p + '/' + s + '/withhold'); await page.click(q(page, '#decision-vote-reset')); }
+    }
+  }
+  ok(checked >= 15, 'states checked: ' + checked);
+});
+
+test('surface: hostile fixture strings are escaped, never parsed as markup', async () => {
+  const HOSTILE = '<img src=x onerror="alert(1)"><script>alert(2)</script>&amp;';
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8'));
+  pack.scenarios.forEach((s) => { s.label = HOSTILE; s.description = HOSTILE; s.proposal.title = HOSTILE; s.proposal.summary = HOSTILE; if (s.evidence && s.evidence.action_item) { s.evidence.action_item.summary = HOSTILE; s.evidence.action_item.assignee_label = HOSTILE; } if (s.evidence && s.evidence.execution_attempt) { s.evidence.execution_attempt.summary = HOSTILE; } });
+  const ctx = JSON.parse(fs.readFileSync(path.join(FIX, 'context.json'), 'utf8'));
+  ctx.institution.name = HOSTILE;
+  const personas = JSON.parse(fs.readFileSync(path.join(FIX, 'personas.json'), 'utf8'));
+  personas.personas.forEach((p) => { p.label = HOSTILE; p.description = HOSTILE; });
+  const page = await open({ routes: (url) => {
+    if (url.pathname.endsWith('/scenarios.json')) { return { status: 200, body: pack }; }
+    if (url.pathname.endsWith('/context.json')) { return { status: 200, body: ctx }; }
+    if (url.pathname.endsWith('/personas.json')) { return { status: 200, body: personas }; }
+    return null;
+  } });
+  await scenario(page, 'fully-evidenced');
+  const sec = page.byId('decision-section');
+  eq(sec.querySelectorAll('img').length + sec.querySelectorAll('script').length, 0, 'no injected elements');
+  const html = page.serialize(sec);
+  ok(html.indexOf('&lt;img src=x onerror="alert(1)"&gt;&lt;script&gt;') !== -1, 'hostile text serialized escaped');
+  ok(sec.textContent.indexOf(HOSTILE) !== -1, 'hostile text shown literally');
+  eq(page.violations, [], 'no innerHTML writes');
+});
+
+test('surface: fixture load failure degrades honestly (no controls, no outcome)', async () => {
+  const page = await open({ routes: (url) => (url.pathname.endsWith('/scenarios.json') ? { status: 404, body: 'Not Found' } : null) });
+  eq(voteButtons(page).length, 0, 'no controls');
+  ok(!q(page, '#decision-outcome'), 'no outcome rendered');
+  ok(/could not be loaded/i.test(sectionText(page)), 'failure stated: ' + sectionText(page));
+  ok(/Sync delayed \/ degraded/.test(page.byId('sync-chip').textContent), 'closed-vocabulary degraded chip');
+});
+
+test('surface: pseudo-locale flips the new chrome strings (i18n coverage)', async () => {
+  const page = await open({ query: QUERY + '&lang=qps-ploc' });
+  const h = page.byId('decision-h').textContent;
+  ok(/^⟦.*⟧$/.test(h), 'heading wrapped: ' + h);
+  const stillEnglish = ['Your standing here', 'The decision rule', 'From decision to completed work', 'Show technical detail'].filter((s) => page.allText(page.byId('decision-section')).indexOf(s) !== -1);
+  eq(stillEnglish, [], 'unextracted strings');
+});
+
+test('regression: default demo and live routes do not show or fetch the decision surface', async () => {
+  for (const qs of ['?mode=demo', '?mode=demo&set=community', '?mode=live', '?mode=live&surface=decision', '?mode=live&surface=organizer']) {
+    const page = await open({ query: qs });
+    ok(page.byId('decision-section') ? page.byId('decision-section').hidden : true, qs + ': decision section hidden');
+    ok(!page.requests.some((r) => /decision-walkthrough/.test(r.path)), qs + ': no decision fixture requests');
+  }
+  const demo = await open({ query: '?mode=demo' });
+  ok(!demo.byId('standing-section').hidden && !demo.byId('cards-section').hidden, 'default demo still renders standing + cards');
+});
+
+// ---------------------------------------------------------------------------
+(async () => {
+  let pass = 0;
+  const failures = [];
+  for (const t of tests) {
+    try { await t.fn(); pass++; console.log('  PASS', t.name); }
+    catch (e) {
+      const msg = String(e && e.message).length > 400 ? String(e.message).slice(0, 400) + '…' : String(e && e.message);
+      failures.push(t.name + ' — ' + msg); console.log('  FAIL', t.name, '—', msg);
+    }
+  }
+  console.log('\n' + pass + ' passed, ' + failures.length + ' failed, ' + tests.length + ' total');
+  if (failures.length) { console.log('TESTS_FAILED'); process.exit(1); }
+  console.log('ALL_TESTS_PASSED');
+})();

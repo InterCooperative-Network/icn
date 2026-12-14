@@ -49,6 +49,7 @@ A banner naming the active tier is permanently visible.
 | **Demo** | `?mode=demo` | "Fixture-backed demo — no live node, nothing signed." | Fixture rendering rehearsal only. Consumes the committed pilot-ui fixture pack (`web/pilot-ui/fixtures/icn-organizer-demo/standing.json` + `action-cards.json`) by relative fetch — those files are CI-drift-guarded and are **not** duplicated here. Deadlines are read relative to the fixture's own `generated_at` snapshot (and the UI says so), because frozen data must not pretend to be current. |
 | **Live** | default (or `?mode=live`) | "Live-local node — dev rehearsal, not production." | Talks to a locally running gateway (default `http://localhost:8080`). Dev rehearsal against real endpoint shapes; no production, pilot, or live-federation claim. |
 | **Organizer rehearsal** | `?mode=live&surface=organizer` | "Rehearsal mode — fictional data on an isolated node…" | Interactive organizer review→confirm (#2386) against a **Rehearsal-mode** gateway (`ICN_GOVERNANCE_BUILD_MODE=rehearsal`). Fictional data; confirming creates real ADR-0026 receipts + one action item on that isolated node. Live-only; not a pilot, not production, not live federation. See the organizer section below. |
+| **Decision walkthrough** | `?mode=demo&surface=decision` | "Fixture-backed demo — nothing is live, nothing is signed. Votes here are practice only…" | Fixture-only rehearsal of following one fictional co-op decision from standing to outcome, with separately evidenced decided / authorized / attempted / completed stages. Practice votes stay in page memory; only GETs of its own fixtures. See the section below. |
 
 ### Demo-mode receipt fixture
 
@@ -144,6 +145,54 @@ surface: not organizer-ready, not accessibility-validated (the human assistive-
 technology gate #2041 stays open), not a pilot, not production, not live
 federation; receipts record process facts and grant no authority.
 
+## Decision walkthrough (`?mode=demo&surface=decision`)
+
+A **fixture-only** demo surface for following one fictional co-op decision
+from standing to outcome. Banner: "Fixture-backed demo — nothing is live,
+nothing is signed. Votes here are practice only…". `surface=decision` is
+honoured only in demo mode; in live mode it is ignored.
+
+What it shows, plain language first (ids, DIDs and fixture paths only under
+"Show technical detail"):
+
+- **Context** — a fictional institution (Juniper Row Tool Cooperative, kind:
+  cooperative) from `fixtures/decision-walkthrough/context.json`.
+- **Standing for three fictional personas**, each read from its own fixture
+  file when you switch: a member (eligible), a member of a different co-op
+  (not a member here → refused), and a person whose standing read fails
+  (standing unavailable → refused). A failed or malformed read is always
+  "standing unavailable" — never "not a member", never eligible.
+- **Proposal and decision rule**, written out and applied by code
+  (`decision-walkthrough.js`): carried when Yes > No among votes cast (a tie
+  is not carried); quorum = at least half of eligible members take part;
+  withheld votes count toward quorum but not the majority; not-yet-voted
+  counts toward neither; voting closes at the deadline or once every eligible
+  member has taken part; closing without quorum (or with no Yes/No votes) is
+  **unresolved, not rejected**. Times follow the fixture's own clock (`as_of`).
+- **Eligibility or an explicit refusal** ("Action unavailable. …" with the
+  reason). Refused personas get no vote control.
+- **Practice vote** — Yes / No / Withhold, held in page memory only and
+  cleared on any switch. Only aggregate totals plus your own practice vote are
+  shown; the fixtures contain no individual ballots.
+- **Four separate evidence stages** — decided (computed by the rule),
+  authorized (an action item for this proposal exists), attempted (an
+  execution attempt is recorded), completed (a completion receipt is shown).
+  Stages ii–iv come only from fixture evidence and each needs the one before
+  it; evidence out of order is shown as not evidenced. A decision never
+  renders as completion. The receipt is an illustrative, unsigned
+  `ActionItemCompletionReceipt`-shaped fixture.
+
+Five situations: open (your vote is the last one), closed without quorum
+(unresolved), decided with nothing authorized, authorized + attempted without
+completion, and fully evidenced.
+
+What it does **not** do or show: no gateway call, no real vote, no recorded or
+signed anything, no production identity, no institutional authority, no
+treasury or other economic effect, no individual ballots. Its only network use
+is `GET` of its own files under `fixtures/decision-walkthrough/` (a path guard
+refuses anything else before a request is made). It has not been rendered in a
+browser or checked with assistive technology yet (see "Node tests" below).
+
 ## How to run
 
 Serve the **`web/` directory** as the root (the demo fixture fetch crosses
@@ -162,6 +211,7 @@ Then open:
   `http://localhost:8080`)
 - Organizer rehearsal: <http://localhost:8000/member-shell/?mode=live&surface=organizer>
   (needs a gateway started with `ICN_GOVERNANCE_BUILD_MODE=rehearsal`)
+- Decision walkthrough (fixture-only): <http://localhost:8000/member-shell/?mode=demo&surface=decision>
 
 Live-mode note: the browser enforces CORS, and the shell's requests carry
 an `Authorization` header, which forces a CORS preflight. Start the node
@@ -336,6 +386,21 @@ locale + RTL across the surface's states; `organizer-mock.cjs` is the shared
 stateful runtime mock both use. **An automated pass is not the human
 assistive-technology gate (#2041).**
 
+## Node tests for the decision walkthrough (no browser, no npm)
+
+```bash
+node web/member-shell/decision-walkthrough.test.cjs          # rule, standing, stages, guard, rendered surface
+node web/member-shell/walkthrough-decision.cjs ./out-decision # step-by-step text + static HTML snapshots
+```
+
+Both use `dom-harness.cjs`, a small dependency-free in-process DOM that parses
+`index.html`, runs the page's own scripts in a node `vm` context, and records
+every fetch / XHR / beacon / WebSocket / form submit / navigation the page
+attempts. It is **not a browser**: it proves rendering logic, text, and request
+behaviour, but says nothing about layout, focus visibility, zoom, or
+assistive-technology behaviour. These tests are not yet wired into the CI
+`member-shell` job; the browser/axe drivers above do not cover this surface.
+
 ## What this does NOT claim
 
 - Not the production member shell; no platform decision (iOS/Android/PWA/
@@ -346,7 +411,9 @@ assistive-technology gate (#2041).**
   authority, and the human assistive-technology gate (#2041) stays open.
 - Not the full member-shell-v0 information architecture — the spec's ten
   surfaces include Decisions/Governance, Records/Artifacts, Privacy/Access,
-  and a scope switcher that this client does not implement.
+  and a scope switcher that this client does not implement. (The
+  `?surface=decision` walkthrough is a fixture-only rehearsal of one decision,
+  not the Decisions/Governance surface.)
 - No offline support, no local cache, no draft-intent queue.
 - No private-record (ScopedVault) surface.
 - Demo mode signs nothing and proves no runtime behavior; live mode is a

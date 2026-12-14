@@ -1,0 +1,121 @@
+{
+  "fixture_notice": "Fictional situations for one fictional co-op. Tallies are aggregate counts of OTHER members' participation only; no individual ballots are included. Outcomes are not stored here: the page computes them from the rule in context.json. Evidence objects are fictional and illustrative; nothing was recorded or signed.",
+  "scenarios": [
+    {
+      "id": "open-your-vote-counts",
+      "label": "Voting open: your vote is the last one",
+      "description": "Four of five members have taken part. Voting closes at the deadline or once every member has taken part.",
+      "proposal": {
+        "id": "prop-example-saturday-hours-not-live",
+        "title": "Open the tool room on Saturday mornings",
+        "summary": "Proposal to open the shared tool room from 9 to 12 on Saturdays, staffed by volunteer members on a rota."
+      },
+      "eligible_members": 5,
+      "tally_from_others": { "yes": 2, "no": 1, "withheld": 1 },
+      "deadline": 1767225600,
+      "as_of": 1766966400,
+      "evidence": {}
+    },
+    {
+      "id": "closed-quorum-not-met",
+      "label": "Closed: too few members took part",
+      "description": "The deadline passed before enough members took part.",
+      "proposal": {
+        "id": "prop-example-quiet-hours-not-live",
+        "title": "Set quiet hours for power tools",
+        "summary": "Proposal to limit loud power tools to weekday daytime hours."
+      },
+      "eligible_members": 7,
+      "tally_from_others": { "yes": 2, "no": 0, "withheld": 1 },
+      "deadline": 1764547200,
+      "as_of": 1766966400,
+      "evidence": {}
+    },
+    {
+      "id": "decided-nothing-authorized",
+      "label": "Decided, but no work authorized yet",
+      "description": "The proposal carried. No action item has been created from it yet.",
+      "proposal": {
+        "id": "prop-example-repair-night-not-live",
+        "title": "Move repair-skills night to Thursdays",
+        "summary": "Proposal to hold the monthly repair-skills evening on Thursdays instead of Tuesdays."
+      },
+      "eligible_members": 6,
+      "tally_from_others": { "yes": 4, "no": 1, "withheld": 1 },
+      "deadline": 1765152000,
+      "as_of": 1766966400,
+      "evidence": {}
+    },
+    {
+      "id": "attempted-not-completed",
+      "label": "Work started, completion not shown",
+      "description": "The proposal carried, an action item was created, and someone started the work. No completion receipt exists yet.",
+      "proposal": {
+        "id": "prop-example-shelf-labels-not-live",
+        "title": "Relabel the tool-room shelves in large print",
+        "summary": "Proposal to replace the small shelf labels with large-print labels so tools are easier to find and return."
+      },
+      "eligible_members": 5,
+      "tally_from_others": { "yes": 3, "no": 0, "withheld": 1 },
+      "deadline": 1763337600,
+      "as_of": 1766966400,
+      "evidence": {
+        "action_item": {
+          "id": "ai-example-shelf-labels-not-live",
+          "proposal_id": "prop-example-shelf-labels-not-live",
+          "summary": "Print and fit large-print labels on every tool-room shelf.",
+          "assignee_label": "Volunteer steward (fictional)",
+          "created_at": 1763424000
+        },
+        "execution_attempt": {
+          "id": "attempt-example-shelf-labels-not-live",
+          "action_item_id": "ai-example-shelf-labels-not-live",
+          "summary": "The volunteer steward started fitting labels; the work has not been shown complete.",
+          "started_at": 1763769600
+        }
+      }
+    },
+    {
+      "id": "fully-evidenced",
+      "label": "Decided, authorized, attempted and completed",
+      "description": "Every stage from decision to completed work has its own evidence, ending in a completion receipt.",
+      "proposal": {
+        "id": "prop-example-door-hours-not-live",
+        "title": "Post the tool-room opening hours on the door",
+        "summary": "Proposal to put a clear, large-print sign with the opening hours on the tool-room door."
+      },
+      "eligible_members": 5,
+      "tally_from_others": { "yes": 4, "no": 1, "withheld": 0 },
+      "deadline": 1762128000,
+      "as_of": 1766966400,
+      "evidence": {
+        "action_item": {
+          "id": "ai-example-door-sign-not-live",
+          "proposal_id": "prop-example-door-hours-not-live",
+          "summary": "Make and post a large-print opening-hours sign on the tool-room door.",
+          "assignee_label": "Volunteer steward (fictional)",
+          "created_at": 1762214400
+        },
+        "execution_attempt": {
+          "id": "attempt-example-door-sign-not-live",
+          "action_item_id": "ai-example-door-sign-not-live",
+          "summary": "The volunteer steward made the sign and posted it.",
+          "started_at": 1762300800
+        },
+        "completion_receipt": {
+          "item_id": "ai-example-door-sign-not-live",
+          "domain_id": "coop.juniper-row-tool-cooperative-example-not-live",
+          "actor_did": "did:icn:example-volunteer-steward-not-live",
+          "transition": "completed",
+          "completed_at": 1762473600,
+          "record_hash": [
+            17, 34, 51, 68, 85, 102, 119, 136,
+            153, 170, 187, 204, 221, 238, 255, 1,
+            18, 35, 52, 69, 86, 103, 120, 137,
+            154, 171, 188, 205, 222, 239, 0, 16
+          ]
+        }
+      }
+    }
+  ]
+}
