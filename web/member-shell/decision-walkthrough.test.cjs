@@ -608,6 +608,256 @@ test('regression: default demo and live routes do not show or fetch the decision
 });
 
 // ---------------------------------------------------------------------------
+// r2 (S47 corrective): accessible announcement of standing / refusal changes
+// ---------------------------------------------------------------------------
+// Two persistent live regions, present in the static page (not rebuilt by
+// re-renders): a polite one for expected, rule-based states (eligible, not a
+// member, voting closed) and an assertive one for failure states (standing
+// could not be read, inconsistent fixture). Both stay EMPTY on first render;
+// they are populated only after a user-initiated persona / scenario change has
+// been rendered. #decision-status stays reserved for practice-vote messages.
+const GLYPHS = /[✓✗⚠○◔●]/;
+const politeText = (page) => page.byId('decision-announce').textContent;
+const alertText = (page) => page.byId('decision-alert').textContent;
+
+test('announce: polite + assertive live regions exist in the static page and are silent on first render', async () => {
+  const html = fs.readFileSync(path.join(MS, 'index.html'), 'utf8');
+  ok(/<p id="decision-announce"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/.test(html), 'polite region in static index.html');
+  ok(/<p id="decision-alert"[^>]*role="alert"[^>]*aria-live="assertive"[^>]*aria-atomic="true"/.test(html), 'assertive region in static index.html');
+  const page = await open();
+  const pol = page.byId('decision-announce'), al = page.byId('decision-alert');
+  ok(pol && al, 'both regions present');
+  ok(pol.parentNode === page.byId('decision-section') && al.parentNode === page.byId('decision-section'), 'regions live outside the re-rendered body');
+  eq([pol.textContent, al.textContent, page.byId('decision-status').textContent], ['', '', ''], 'no first-render announcement');
+});
+
+test('announce: switching to the non-member announces standing and the refusal in words (polite)', async () => {
+  const page = await open();
+  const pol = page.byId('decision-announce');
+  await persona(page, 'not-a-member');
+  ok(page.byId('decision-announce') === pol, 'same live-region node after re-render');
+  const a = politeText(page);
+  ok(/Blake/.test(a), 'names the person: ' + a);
+  ok(/not a member of Juniper Row Tool Cooperative/.test(a), 'standing in words: ' + a);
+  ok(/Action unavailable/.test(a) && /only members/i.test(a), 'refusal in words: ' + a);
+  ok(!GLYPHS.test(a), 'no glyphs in the announcement: ' + a);
+  eq(alertText(page), '', 'assertive region not used for an expected rule-based refusal');
+  eq(page.byId('decision-status').textContent, '', 'vote status region untouched');
+});
+
+test('announce: switching to standing-unavailable announces assertively, never as "not a member"', async () => {
+  const page = await open();
+  await persona(page, 'not-a-member');
+  await persona(page, 'standing-unavailable');
+  const a = alertText(page);
+  ok(/Casey/.test(a) && /could not be read/.test(a), 'unavailable in words: ' + a);
+  ok(/does not mean you are not a member/.test(a), 'explicitly not a non-membership claim: ' + a);
+  ok(!/You are not a member/.test(a) && !GLYPHS.test(a), 'no non-member claim, no glyphs: ' + a);
+  eq(politeText(page), '', 'the earlier polite announcement is cleared, not left stale');
+});
+
+test('announce: switching back to the member announces eligibility and that a practice vote is offered', async () => {
+  const page = await open();
+  await persona(page, 'standing-unavailable');
+  await persona(page, 'member');
+  const a = politeText(page);
+  ok(/Avery/.test(a) && /You are a member of Juniper Row Tool Cooperative/.test(a), 'eligible in words: ' + a);
+  ok(/practice vote/i.test(a), 'vote availability stated: ' + a);
+  eq(alertText(page), '', 'assertive region cleared');
+});
+
+test('announce: a scenario switch announces the closed-voting refusal; a superseded standing read announces nothing', async () => {
+  const page = await open();
+  await scenario(page, 'closed-quorum-not-met');
+  const a = politeText(page);
+  ok(/Set quiet hours for power tools|too few members/.test(a), 'names the situation: ' + a);
+  ok(/Action unavailable/.test(a) && /closed/i.test(a), 'closed refusal in words: ' + a);
+  ok(!GLYPHS.test(a), 'no glyphs: ' + a);
+  // Two switches inside one task: only the LATEST persona's read may announce.
+  q(page, '[data-persona-id="standing-unavailable"]').click();
+  q(page, '[data-persona-id="not-a-member"]').click();
+  await page.settle();
+  ok(/Blake/.test(politeText(page)) && !/Casey/.test(politeText(page) + alertText(page)), 'stale read did not announce: ' + politeText(page) + ' | ' + alertText(page));
+  eq(alertText(page), '', 'superseded unavailable read left the assertive region empty');
+});
+
+test('announce: a person switch clears both regions at once, so nothing stale is live while the new standing is read', async () => {
+  const page = await open();
+  await persona(page, 'standing-unavailable');
+  ok(alertText(page) !== '', 'precondition: an assertive announcement is present');
+  q(page, '[data-persona-id="not-a-member"]').click();   // no settle: the standing read is still in flight
+  eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'loading', 'read in flight');
+  eq([politeText(page), alertText(page)], ['', ''], 'regions cleared at the switch');
+  await page.settle();
+  ok(/Blake/.test(politeText(page)), 'then the new state is announced');
+});
+
+test('announce: an inconsistent-fixture situation is announced assertively, and moving to a valid one clears it', async () => {
+  const page = await open(withScenarios((list) => { list.filter((x) => x.id === 'decided-nothing-authorized')[0].voting_status = 'open'; }));
+  await scenario(page, 'decided-nothing-authorized');
+  const a = alertText(page);
+  ok(/inconsistent/i.test(a) && /Action unavailable/.test(a) && !GLYPHS.test(a), 'invalid fixture in words: ' + a);
+  eq(politeText(page), '', 'not in the polite region');
+  await scenario(page, 'closed-quorum-not-met');
+  eq(alertText(page), '', 'stale assertive announcement cleared');
+  ok(/closed/i.test(politeText(page)), 'new state announced politely: ' + politeText(page));
+});
+
+test('announce: a superseded standing read that resolves LATE neither renders nor announces', async () => {
+  // The unavailable persona's read is made to fail fast (network reject), so
+  // it settles BEFORE the earlier, slower member read: the stale read must be
+  // dropped, not rendered over the newer selection.
+  const page = await open({ routes: (url) => (url.pathname.endsWith('/standing-unavailable.json') ? 'reject' : null) });
+  q(page, '[data-persona-id="not-a-member"]').click();
+  q(page, '[data-persona-id="standing-unavailable"]').click();
+  await page.settle();
+  eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'unavailable', 'the latest selection owns the view');
+  ok(/Casey/.test(alertText(page)) && !/Blake/.test(politeText(page) + alertText(page)), 'stale read announced: ' + politeText(page) + ' | ' + alertText(page));
+});
+
+// ---------------------------------------------------------------------------
+// r2: one deadline / closure rule; fixture closure validation
+// ---------------------------------------------------------------------------
+test('closure: one rule for open / closed at deadline / closed early', () => {
+  const c = (s, v) => mod().closure(ev(null, s, v), s);
+  const open = sc(5, 2, 1, 1, true);
+  eq([c(open).state, c(open).closedAt], ['open', null]);
+  const dl = sc(5, 2, 1, 1, false);
+  eq([c(dl).state, c(dl).closedAt], ['closed_deadline', DEADLINE]);
+  ok(c(dl).closedAt <= dl.as_of, 'a deadline closure date is never after the fixture clock');
+  const early = sc(4, 2, 1, 1, true);   // others already fill the eligible count
+  eq([c(early).state, c(early).closedAt, c(early).deadlinePassed], ['closed_early', null, false]);
+  eq(c(open, 'yes').state, 'closed_early', 'the last eligible vote closes early');
+  eq(c(sc(3, 2, 1, 1, false)).state, 'invalid');
+});
+
+test('closure: a scenario declared closed while its deadline is after as_of (and not everyone took part) is an invalid fixture', () => {
+  const bad = Object.assign(sc(5, 2, 1, 0, true), { voting_status: 'closed' });
+  const r = ev(null, bad);
+  eq([r.valid, r.outcome, r.reason], [false, 'invalid', 'closed_before_deadline']);
+  eq(mod().canVote({ state: 'eligible' }, r), { allowed: false, reason: 'invalid_fixture' });
+  const openLate = Object.assign(sc(5, 2, 1, 0, false), { voting_status: 'open' });
+  eq(ev(null, openLate).reason, 'open_after_close');
+  eq(ev(null, Object.assign(sc(5, 2, 1, 0, true), { voting_status: 'maybe' })).reason, 'invalid_voting_status');
+  // Consistent declarations stay valid: open, closed at deadline, closed early.
+  eq(ev(null, Object.assign(sc(5, 2, 1, 0, true), { voting_status: 'open' })).outcome, 'open');
+  eq(ev(null, Object.assign(sc(5, 2, 1, 0, false), { voting_status: 'closed' })).valid, true);
+  eq(ev(null, Object.assign(sc(4, 2, 1, 1, true), { voting_status: 'closed' })).closedBy, 'all_participated');
+  // The declaration is about the OTHERS' tally: the viewer's last vote closing it early is fine.
+  eq(ev(null, Object.assign(sc(5, 2, 1, 1, true), { voting_status: 'open' }), 'yes').closedBy, 'all_participated');
+});
+
+test('fixtures: every committed scenario declares voting_status consistent with its own clock', () => {
+  const ctx = JSON.parse(fs.readFileSync(path.join(FIX, 'context.json'), 'utf8'));
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8'));
+  pack.scenarios.forEach((s) => {
+    ok(s.voting_status === 'open' || s.voting_status === 'closed', s.id + ' declares voting_status');
+    const r = mod().evaluate(ctx.rule, s, null);
+    ok(r.valid, s.id + ' valid: ' + r.reason);
+    eq(r.voting, s.voting_status, s.id + ' declared vs computed');
+  });
+});
+
+function withScenarios(mutate) {
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8'));
+  mutate(pack.scenarios);
+  return { routes: (url) => (url.pathname.endsWith('/scenarios.json') ? { status: 200, body: pack } : null) };
+}
+const closedAtNodes = (page) => page.byId('decision-section').querySelectorAll('[data-closed-at]');
+
+test('surface: voting closed early never shows the future deadline as a closing date (C1-F2)', async () => {
+  const page = await open(withScenarios((list) => {
+    const s = list.filter((x) => x.id === 'open-your-vote-counts')[0];
+    s.tally_from_others = { yes: 2, no: 2, withheld: 1 };   // others already == eligible, deadline in the future
+    s.voting_status = 'closed';
+  }));
+  ok(q(page, '#decision-proposal').getAttribute('data-closure') === 'closed_early', 'closure state attribute');
+  const refusal = q(page, '[data-refusal-reason]');
+  eq(refusal.getAttribute('data-refusal-reason'), 'voting_closed');
+  ok(/early/i.test(refusal.textContent) && /every eligible member/i.test(refusal.textContent), 'early-closure reason stated: ' + refusal.textContent);
+  ok(!/closed \(/.test(refusal.textContent), 'no "closed (<date>)" claim: ' + refusal.textContent);
+  eq(closedAtNodes(page).length, 0, 'no closing date rendered for an early closure');
+  ok(/closed early/i.test(q(page, '#decision-proposal').textContent) && /before its deadline/i.test(q(page, '#decision-proposal').textContent), 'deadline line uses the early rule');
+});
+
+test('surface: every rendered closing date is at or before the fixture clock, in every scenario and after the last vote', async () => {
+  const page = await open();
+  const scen = page.document.querySelectorAll('[data-scenario-id]').map((b) => b.getAttribute('data-scenario-id'));
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8')).scenarios;
+  let dated = 0;
+  for (const id of scen) {
+    await scenario(page, id);
+    const s = pack.filter((x) => x.id === id)[0];
+    const state = q(page, '#decision-proposal').getAttribute('data-closure');
+    ok(['open', 'closed_deadline', 'closed_early'].indexOf(state) !== -1, id + ' closure state ' + state);
+    closedAtNodes(page).forEach((n) => { dated++; ok(Number(n.getAttribute('data-closed-at')) <= s.as_of, id + ': closing date after the fixture clock'); });
+    if (state === 'closed_deadline') { ok(closedAtNodes(page).length >= 1, id + ': deadline closure names its date'); }
+    const dlNode = q(page, '#decision-proposal [data-deadline]');
+    ok(dlNode && Number(dlNode.getAttribute('data-deadline')) === s.deadline, id + ': deadline carried consistently');
+  }
+  ok(dated >= 4, 'closed-at-deadline dates were checked (' + dated + ')');
+  await scenario(page, 'open-your-vote-counts');
+  await page.click(q(page, '[data-vote="yes"]'));
+  eq(q(page, '#decision-proposal').getAttribute('data-closure'), 'closed_early', 'the last vote closes early');
+  eq(closedAtNodes(page).length, 0, 'no future closing date after the last vote');
+  ok(/closed early/i.test(q(page, '#decision-proposal').textContent), 'early closure stated');
+});
+
+test('surface: a scenario declared closed with its deadline after the fixture clock renders an explicit invalid-fixture state', async () => {
+  const page = await open(withScenarios((list) => {
+    const s = list.filter((x) => x.id === 'open-your-vote-counts')[0];
+    s.voting_status = 'closed';
+  }));
+  const inv = q(page, '[data-invalid-reason]');
+  ok(inv, 'invalid-fixture state rendered');
+  eq(inv.getAttribute('data-invalid-reason'), 'closed_before_deadline');
+  ok(/inconsistent/i.test(inv.textContent) && /deadline/i.test(inv.textContent) && /fixture clock/i.test(inv.textContent), 'explains the inconsistency: ' + inv.textContent);
+  eq(voteButtons(page).length, 0, 'no vote controls');
+  eq(q(page, '[data-refusal-reason]').getAttribute('data-refusal-reason'), 'invalid_fixture');
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'invalid');
+  eq(closedAtNodes(page).length, 0, 'no closing date claimed');
+  ok(!/Voting closed/.test(sectionText(page)), 'never presented as closed');
+});
+
+// ---------------------------------------------------------------------------
+// r2: the rule is THIS fictional fixture's rule; fixtures are not live activity
+// ---------------------------------------------------------------------------
+test('rule semantics: tie, withheld, quorum fraction and early closure are stated as properties of this fictional, fixture-defined rule', async () => {
+  const page = await open();
+  const p = q(page, '#decision-proposal');
+  const intro = q(page, '#decision-rule-scope');
+  ok(intro, 'rule scope statement rendered');
+  const s = intro.textContent;
+  ok(/fictional/i.test(s) && /fixture/i.test(s), 'fictional + fixture-defined: ' + s);
+  ok(/not (a )?general governance rules?/i.test(s), 'not universal: ' + s);
+  ['tie', 'withheld', 'quorum', 'clos'].forEach((w) => ok(new RegExp(w, 'i').test(s), 'scope names ' + w + ': ' + s));
+  const items = p.querySelectorAll('li').map((li) => li.textContent);
+  ['tie is not carried', 'Withheld votes', 'Quorum', 'Voting closes'].forEach((needle) => {
+    const li = items.filter((x) => x.indexOf(needle) !== -1)[0];
+    ok(li && /this fictional rule/i.test(li), 'rule line marked as this fictional rule: ' + needle + ' -> ' + li);
+  });
+  // Outcomes computed by the rule say so too.
+  for (const id of ['closed-quorum-not-met', 'decided-nothing-authorized']) {
+    await scenario(page, id);
+    ok(/this fictional co-op's fixture-defined rule/i.test(q(page, '#decision-outcome').textContent), id + ': outcome names the fictional rule');
+  }
+  await scenario(page, 'open-your-vote-counts');
+  await page.click(q(page, '[data-vote="no"]'));
+  ok(/under this fictional rule a tie is not carried/i.test(q(page, '#decision-outcome').textContent), 'tie outcome names the fictional rule');
+});
+
+test('fixture notice: identities, votes and the completion receipt are said to be fixtures, not live institutional activity', async () => {
+  const page = await open();
+  const ctxText = page.visibleText(q(page, '#decision-context'));
+  ok(/fixtures?/i.test(ctxText) && /not live institutional activity/i.test(ctxText), 'context notice: ' + ctxText);
+  ['people', 'identities', 'votes', 'completion receipt'].forEach((w) => ok(new RegExp(w, 'i').test(ctxText), 'notice names ' + w));
+  ok(/fixture totals?, not live votes/i.test(page.visibleText(q(page, '#decision-tally'))), 'tally says fixture totals');
+  await scenario(page, 'fully-evidenced');
+  const rc = page.visibleText(q(page, '#decision-receipt'));
+  ok(/fixture/i.test(rc) && /not (a record of )?live institutional activity/i.test(rc), 'receipt notice in the default view: ' + rc);
+});
+
+// ---------------------------------------------------------------------------
 (async () => {
   let pass = 0;
   const failures = [];

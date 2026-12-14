@@ -21,6 +21,19 @@
  *    every eligible member has taken part.
  *  - Closed without quorum, or closed with quorum but no Yes/No votes at all:
  *    UNRESOLVED — no decision was reached. Never reported as rejected.
+ * These are properties of THIS fictional, fixture-defined rule (context.json),
+ * not general governance rules; the page says so wherever it shows the rule.
+ *
+ * Closure (one rule, see closure()): "open" while as_of < deadline and not
+ * every eligible member has taken part; "closed_deadline" once as_of >=
+ * deadline (the closing date shown is the deadline, never after as_of);
+ * "closed_early" once every eligible member has taken part before the
+ * deadline (no closing date is shown: the deadline was not reached, and the
+ * fixture does not record when the last member took part). A scenario MAY
+ * declare `voting_status: "open" | "closed"` for the OTHERS' tally; a
+ * declaration that disagrees with the computed state is an invalid fixture
+ * (e.g. declared closed while the deadline is after as_of and not everyone has
+ * taken part -> "closed_before_deadline"), never silently trusted or ignored.
  *
  * Evidence stages are four separate facts, each needing its own evidence; none
  * is ever inferred from another:
@@ -96,6 +109,11 @@
     var yes = t.yes, no = t.no, withheld = t.withheld;
     var pastDeadline = scenario.as_of >= scenario.deadline;
     var openBefore = !pastDeadline && (yes + no + withheld) < eligible;
+    if (scenario.voting_status !== undefined) {
+      if (scenario.voting_status !== "open" && scenario.voting_status !== "closed") { return invalid("invalid_voting_status"); }
+      if (scenario.voting_status === "closed" && openBefore) { return invalid("closed_before_deadline"); }
+      if (scenario.voting_status === "open" && !openBefore) { return invalid("open_after_close"); }
+    }
 
     var counted = false;
     if (openBefore && VOTES.indexOf(personaVote) !== -1) {
@@ -127,6 +145,24 @@
     else if (yes === no) { result.outcome = "not_carried"; result.reason = "tie"; }
     else { result.outcome = "not_carried"; result.reason = "majority_no"; }
     return result;
+  }
+
+  // closure(result, scenario) -> { state, deadline, asOf, closedAt, deadlinePassed }
+  //   state: "open" | "closed_deadline" | "closed_early" | "invalid".
+  //   closedAt is a timestamp ONLY for a deadline closure (and then equals the
+  //   deadline, which evaluate() guarantees is <= as_of); an early closure has
+  //   no closing date to show. Renderers take every open/closed/deadline
+  //   wording from this one function.
+  function closure(result, scenario) {
+    var sc = isObj(scenario) ? scenario : {};
+    var out = { state: "invalid", deadline: isTime(sc.deadline) ? sc.deadline : null,
+      asOf: isTime(sc.as_of) ? sc.as_of : null, closedAt: null, deadlinePassed: false };
+    if (!result || result.valid !== true) { return out; }
+    out.deadlinePassed = sc.as_of >= sc.deadline;
+    if (result.voting === "open") { out.state = "open"; }
+    else if (result.closedBy === "deadline") { out.state = "closed_deadline"; out.closedAt = sc.deadline; }
+    else { out.state = "closed_early"; }
+    return out;
   }
 
   // classifyStanding(read, domainId)
@@ -205,6 +241,7 @@
     isDecisionFixturePath: isDecisionFixturePath,
     quorumRequired: quorumRequired,
     evaluate: evaluate,
+    closure: closure,
     classifyStanding: classifyStanding,
     canVote: canVote,
     evidenceStages: evidenceStages

@@ -169,6 +169,26 @@ What it shows, plain language first (ids, DIDs and fixture paths only under
   counts toward neither; voting closes at the deadline or once every eligible
   member has taken part; closing without quorum (or with no Yes/No votes) is
   **unresolved, not rejected**. Times follow the fixture's own clock (`as_of`).
+  Every one of these (tie handling, withheld votes, the quorum fraction,
+  early closure) is a property of THIS fictional, fixture-defined rule, and
+  the page says so wherever it shows the rule or an outcome; none of it is
+  presented as a general governance rule.
+- **One closure rule** (`closure()` in `decision-walkthrough.js`): open;
+  closed at the deadline (the only case that shows a closing date, which is
+  then never after `as_of`); or closed early because every eligible member
+  took part (no closing date shown; the deadline is labelled "not reached").
+  A scenario may declare `voting_status: "open" | "closed"` for the others'
+  tally; a declaration that disagrees with the computed state (e.g. "closed"
+  while the deadline is after `as_of` and not everyone has taken part) makes
+  the scenario an **invalid fixture** with an explicit explanation, no tally,
+  no outcome and no vote. All committed scenarios declare it.
+- **Announcements** — two persistent live regions (`#decision-announce`,
+  polite; `#decision-alert`, assertive) are empty on first render and are
+  filled only after a user-initiated person or situation switch has
+  rendered: standing and vote availability (or the refusal) in words. Failure
+  states (standing could not be read, inconsistent fixture) use the assertive
+  region; expected rule-based states use the polite one. `#decision-status`
+  stays reserved for practice-vote messages.
 - **Eligibility or an explicit refusal** ("Action unavailable. …" with the
   reason). Refused personas get no vote control.
 - **Practice vote** — Yes / No / Withhold, held in page memory only and
@@ -180,7 +200,9 @@ What it shows, plain language first (ids, DIDs and fixture paths only under
   Stages ii–iv come only from fixture evidence and each needs the one before
   it; evidence out of order is shown as not evidenced. A decision never
   renders as completion. The receipt is an illustrative, unsigned
-  `ActionItemCompletionReceipt`-shaped fixture.
+  `ActionItemCompletionReceipt`-shaped fixture. The page states that the
+  people, their standing, the other members' votes and the completion receipt
+  are fixtures, not live institutional activity.
 
 Five situations: open (your vote is the last one), closed without quorum
 (unresolved), decided with nothing authorized, authorized + attempted without
@@ -398,8 +420,10 @@ Both use `dom-harness.cjs`, a small dependency-free in-process DOM that parses
 every fetch / XHR / beacon / WebSocket / form submit / navigation the page
 attempts. It is **not a browser**: it proves rendering logic, text, and request
 behaviour, but says nothing about layout, focus visibility, zoom, or
-assistive-technology behaviour. These tests are not yet wired into the CI
-`member-shell` job; the browser/axe drivers above do not cover this surface.
+assistive-technology behaviour, and it does not show that a live region is
+actually spoken. These tests are not yet wired into the CI `member-shell` job
+(a one-step addition is prepared but needs separate authorization for shared
+CI); the browser/axe drivers above do not cover this surface.
 
 ## What this does NOT claim
 

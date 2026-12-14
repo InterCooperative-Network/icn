@@ -2443,8 +2443,18 @@
   var DW_REFUSAL = {
     not_member: "decision.refusal.notMember",
     standing_unavailable: "decision.refusal.standingUnavailable",
-    voting_closed: "decision.refusal.votingClosed",
     invalid_fixture: "decision.refusal.invalidFixture"
+  };
+  // Voting-closed wording follows DWLIB.closure(): a deadline closure names
+  // its (past) date; an early closure names no date at all.
+  var DW_REFUSAL_CLOSED = {
+    closed_deadline: "decision.refusal.votingClosedDeadline",
+    closed_early: "decision.refusal.votingClosedEarly"
+  };
+  var DW_INVALID = {
+    closed_before_deadline: "decision.invalid.closedBeforeDeadline",
+    open_after_close: "decision.invalid.openAfterClose",
+    invalid_voting_status: "decision.invalid.votingStatus"
   };
   var DW_STAGE_PRESENT = {
     authorized: "decision.stage.authorized.present",
@@ -2530,12 +2540,46 @@
     setSyncChip(t(SYNC.DEGRADED), "warn", msg);
   }
 
+  // Standing / refusal announcements (persistent live regions in index.html,
+  // never rebuilt by renderDecision). Silent on first render: only a
+  // user-initiated switch (a click, which passes a focus id) announces, and
+  // only AFTER the new state has been rendered. Expected rule-based states go
+  // to the polite region; failure states (standing could not be read, an
+  // inconsistent fixture) go to the assertive region. Both are cleared at the
+  // start of every switch so no stale state lingers. Text only — the glyphs
+  // used on screen are never part of an announcement.
+  function dwClearAnnouncements() {
+    byId("decision-announce").textContent = "";
+    byId("decision-alert").textContent = "";
+  }
+
+  function dwAnnounce(kind) {
+    var st = dw.standing;
+    if (!st || !dw.ctx) { return; }
+    var inst = dw.ctx.institution;
+    var instName = String(inst.name || inst.domain_id || "");
+    var persona = dw.personas[dw.personaIdx] || {};
+    var scenario = dw.scenarios[dw.scenarioIdx] || {};
+    var before = DWLIB.evaluate(dw.ctx.rule, scenario, null);
+    var gate = DWLIB.canVote(st, before);
+    var text = t(kind === "persona" ? "decision.announce.persona" : "decision.announce.scenario", {
+      persona: String(persona.label || persona.id || ""),
+      scenario: String(scenario.label || scenario.id || ""),
+      standing: dwStandingText(st, instName),
+      vote: gate.allowed ? t("decision.announce.voteOffered") : dwRefusalText(gate, scenario, before, instName)
+    });
+    var assertive = st.state === "unavailable" || gate.reason === "invalid_fixture";
+    // Both regions were already cleared by the switch that led here.
+    byId(assertive ? "decision-alert" : "decision-announce").textContent = text;
+  }
+
   function selectDecisionPersona(idx, focusId) {
     dw.personaIdx = idx;
     dw.vote = null;
     dw.read = null;
     dw.standing = null;
     byId("decision-status").textContent = "";
+    dwClearAnnouncements();
     var seq = ++dw.seq;
     var persona = dw.personas[idx] || {};
     renderDecision(focusId);
@@ -2547,6 +2591,7 @@
       dw.read = read;
       dw.standing = DWLIB.classifyStanding(read, dw.ctx.institution.domain_id);
       renderDecision(focusId);
+      if (focusId) { dwAnnounce("persona"); }
     });
   }
 
@@ -2554,7 +2599,9 @@
     dw.scenarioIdx = idx;
     dw.vote = null;
     byId("decision-status").textContent = "";
+    dwClearAnnouncements();
     renderDecision(focusId);
+    if (focusId) { dwAnnounce("scenario"); }
   }
 
   // Practice vote: page memory only. Re-checks eligibility (defence in depth —
@@ -2608,6 +2655,7 @@
       name: instName, kind: kindKey ? t(kindKey) : String(inst.kind || "")
     }) }));
     box.appendChild(el("p", { class: "explain", text: t("decision.context.fictional") }));
+    box.appendChild(el("p", { class: "explain boundary", text: t("decision.context.fixturesNotLive") }));
     box.appendChild(dwDetails("decision.showTechnical", [
       [t("decision.kv.domainId"), inst.domain_id],
       [t("decision.kv.contextKind"), inst.kind],
@@ -2641,6 +2689,25 @@
     return box;
   }
 
+  function dwStandingText(st, instName) {
+    if (st.state === "eligible") { return t("decision.standing.eligible", { institution: instName }); }
+    if (st.state === "ineligible") {
+      return st.reason === "membership_status"
+        ? t("decision.standing.membershipStatus", { institution: instName, status: st.status })
+        : t("decision.standing.notMember", { institution: instName });
+    }
+    return t("decision.standing.unavailable");
+  }
+
+  // Refusal wording, shared by the rendered refusal and the announcement.
+  function dwRefusalText(gate, scenario, before, instName) {
+    if (gate.reason === "voting_closed") {
+      var cl = DWLIB.closure(before, scenario);
+      return t(DW_REFUSAL_CLOSED[cl.state] || DW_REFUSAL.invalid_fixture, { when: fmtAbs(cl.closedAt) });
+    }
+    return t(DW_REFUSAL[gate.reason] || DW_REFUSAL.invalid_fixture, { institution: instName });
+  }
+
   function dwStanding(instName) {
     var st = dw.standing;
     var persona = dw.personas[dw.personaIdx] || {};
@@ -2650,16 +2717,7 @@
       box.appendChild(el("p", { class: "decision-state neutral", text: "● " + t("decision.standing.loading") }));
       return box;
     }
-    var text;
-    if (st.state === "eligible") {
-      text = t("decision.standing.eligible", { institution: instName });
-    } else if (st.state === "ineligible") {
-      text = st.reason === "membership_status"
-        ? t("decision.standing.membershipStatus", { institution: instName, status: st.status })
-        : t("decision.standing.notMember", { institution: instName });
-    } else {
-      text = t("decision.standing.unavailable");
-    }
+    var text = dwStandingText(st, instName);
     var look = DW_STANDING_LOOK[st.state] || DW_STANDING_LOOK.unavailable;
     box.appendChild(el("p", { class: "decision-state " + look.tone, text: look.glyph + " " + text }));
     box.appendChild(el("p", { class: "muted", text: t("decision.standing.provenance") }));
@@ -2688,6 +2746,7 @@
       box.appendChild(el("p", { class: "decision-state warn", text: "⚠ " + t("decision.rule.unknown") }));
     } else {
       var q = rule.quorum;
+      box.appendChild(el("p", { id: "decision-rule-scope", class: "explain boundary", text: t("decision.rule.scope") }));
       var ul = el("ul");
       [
         t("decision.rule.who", { institution: instName }),
@@ -2702,12 +2761,23 @@
       box.appendChild(ul);
       box.appendChild(el("p", { class: "muted", text: t("decision.rule.computed") }));
     }
-    box.appendChild(el("p", { text: t("decision.time.deadline", { when: fmtAbs(scenario.deadline) }) }));
+    // One closure rule (DWLIB.closure): the deadline line, the voting state
+    // and any refusal all derive from it. A closing date is shown ONLY for a
+    // deadline closure, and is then never after the fixture clock.
+    var cl = DWLIB.closure(result, scenario);
+    box.setAttribute("data-closure", cl.state);
+    var dKey = cl.state === "closed_deadline" ? "decision.time.closedAtDeadline"
+      : (cl.state === "closed_early" ? "decision.time.closedEarly" : "decision.time.deadline");
+    box.appendChild(el("p", dwAttrs({ text: t(dKey, { when: fmtAbs(scenario.deadline) }) },
+      { "data-deadline": cl.deadline === null ? null : String(cl.deadline), "data-closed-at": cl.closedAt === null ? null : String(cl.closedAt) })));
     box.appendChild(el("p", { class: "muted", text: t("decision.time.asOf", { when: fmtAbs(scenario.as_of) }) }));
     if (result.valid) {
-      var vKey = result.voting === "open" ? "decision.voting.open"
-        : (result.closedBy === "deadline" ? "decision.voting.closedDeadline" : "decision.voting.closedAll");
-      box.appendChild(el("p", { class: "decision-state neutral", text: (result.voting === "open" ? "◔ " : "● ") + t(vKey) }));
+      var vKey = cl.state === "open" ? "decision.voting.open"
+        : (cl.state === "closed_deadline" ? "decision.voting.closedDeadline" : "decision.voting.closedAll");
+      box.appendChild(el("p", { class: "decision-state neutral", text: (cl.state === "open" ? "◔ " : "● ") + t(vKey) }));
+    } else if (result.reason !== "unknown_rule") {
+      box.appendChild(el("p", { class: "decision-state warn", "data-invalid-reason": String(result.reason),
+        text: "⚠ " + t(DW_INVALID[result.reason] || "decision.invalid.generic", { deadline: fmtAbs(scenario.deadline), asOf: fmtAbs(scenario.as_of) }) }));
     }
     box.appendChild(dwDetails("decision.showTechnical", [
       [t("decision.kv.proposalId"), proposal.id],
@@ -2756,10 +2826,12 @@
     }
     if (!gate.allowed) {
       box.setAttribute("data-vote-state", "refused");
-      box.appendChild(el("p", {
+      var before = DWLIB.evaluate(dw.ctx.rule, scenario, null);
+      var closedAt = gate.reason === "voting_closed" ? DWLIB.closure(before, scenario).closedAt : null;
+      box.appendChild(el("p", dwAttrs({
         class: "decision-state warn", "data-refusal-reason": gate.reason,
-        text: "✗ " + t(DW_REFUSAL[gate.reason] || DW_REFUSAL.invalid_fixture, { institution: instName, when: fmtAbs(scenario.deadline) })
-      }));
+        text: "✗ " + dwRefusalText(gate, scenario, before, instName)
+      }, { "data-closed-at": closedAt === null ? null : String(closedAt) })));
       return box;
     }
     box.appendChild(el("p", { class: "explain boundary", text: t("decision.vote.practice") }));
@@ -2800,6 +2872,9 @@
     }) }));
     box.appendChild(el("p", { class: "muted", text: t(result.personaVoteCounted
       ? "decision.stage.provenance.computedWithVote" : "decision.stage.provenance.computed") }));
+    if (result.outcome === "carried" || result.outcome === "not_carried" || result.outcome === "unresolved") {
+      box.appendChild(el("p", { class: "muted", text: t("decision.outcome.ruleNote") }));
+    }
     if (result.outcome === "carried" || result.outcome === "not_carried") {
       box.appendChild(el("p", { class: "explain boundary", text: t("decision.outcome.notWorkDone") }));
     }

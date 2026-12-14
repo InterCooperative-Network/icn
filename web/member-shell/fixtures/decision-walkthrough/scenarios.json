@@ -4,7 +4,7 @@
     {
       "id": "open-your-vote-counts",
       "label": "Voting open: your vote is the last one",
-      "description": "Four of five members have taken part. Voting closes at the deadline or once every member has taken part.",
+      "description": "Four of five members have taken part. Under this fictional co-op's rule, voting closes at the deadline or once every member has taken part.",
       "proposal": {
         "id": "prop-example-saturday-hours-not-live",
         "title": "Open the tool room on Saturday mornings",
@@ -14,6 +14,7 @@
       "tally_from_others": { "yes": 2, "no": 1, "withheld": 1 },
       "deadline": 1767225600,
       "as_of": 1766966400,
+      "voting_status": "open",
       "evidence": {}
     },
     {
@@ -29,6 +30,7 @@
       "tally_from_others": { "yes": 2, "no": 0, "withheld": 1 },
       "deadline": 1764547200,
       "as_of": 1766966400,
+      "voting_status": "closed",
       "evidence": {}
     },
     {
@@ -44,6 +46,7 @@
       "tally_from_others": { "yes": 4, "no": 1, "withheld": 1 },
       "deadline": 1765152000,
       "as_of": 1766966400,
+      "voting_status": "closed",
       "evidence": {}
     },
     {
@@ -59,6 +62,7 @@
       "tally_from_others": { "yes": 3, "no": 0, "withheld": 1 },
       "deadline": 1763337600,
       "as_of": 1766966400,
+      "voting_status": "closed",
       "evidence": {
         "action_item": {
           "id": "ai-example-shelf-labels-not-live",
@@ -88,6 +92,7 @@
       "tally_from_others": { "yes": 4, "no": 1, "withheld": 0 },
       "deadline": 1762128000,
       "as_of": 1766966400,
+      "voting_status": "closed",
       "evidence": {
         "action_item": {
           "id": "ai-example-door-sign-not-live",

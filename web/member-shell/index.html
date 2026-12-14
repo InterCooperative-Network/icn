@@ -242,6 +242,13 @@
       attempted, and completed.
     </p>
     <div id="decision-body"></div>
+    <!-- Persistent live regions for standing / refusal changes (exist before
+         their text changes; never rebuilt by re-renders; empty on first
+         render). Polite: expected rule-based states after a person or
+         situation switch (member, not a member, voting closed). Assertive:
+         failure states (standing could not be read, inconsistent fixture). -->
+    <p id="decision-announce" class="muted" role="status" aria-live="polite" aria-atomic="true"></p>
+    <p id="decision-alert" role="alert" aria-live="assertive" aria-atomic="true"></p>
     <!-- Persistent live region (exists before its text changes) so practice
          vote outcomes are announced. Not rebuilt by re-renders. -->
     <p id="decision-status" class="muted" role="status" aria-live="polite"></p>
