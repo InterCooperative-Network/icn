@@ -157,6 +157,24 @@ pub struct ProposalDeliberation {
     pub emitted_effects: Vec<ReconciledEffectEntry>,
 }
 
+/// A receipt, effect-index or dispatch-evidence read that
+/// [`GovernanceManager::get_deliberation`] needs could not be read.
+///
+/// Unavailable evidence is not absence of evidence: the trail is refused
+/// rather than assembled without the unreadable part. The error carries no
+/// backend detail (the cause is logged where it is observed), so its text is
+/// safe to map to a client-facing response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliberationEvidenceUnavailable;
+
+impl std::fmt::Display for DeliberationEvidenceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("deliberation evidence could not be read")
+    }
+}
+
+impl std::error::Error for DeliberationEvidenceUnavailable {}
+
 /// An emitted institutional effect record paired with its dispatch evidence
 /// and derived reconciliation status.
 #[derive(Debug, Clone)]
@@ -4914,6 +4932,12 @@ impl GovernanceManager {
     /// acceptance (matching the mapping in `http::handlers::close_proposal`).
     /// It reports shape only — not whether the effect was actually dispatched.
     ///
+    /// A failed read of the decision receipt, the effect index or a record's
+    /// dispatch evidence fails the call with [`DeliberationEvidenceUnavailable`]:
+    /// unavailable evidence is never rendered as absence. A manager with no
+    /// receipt store wired is a different case (not available by
+    /// construction) and still yields an empty effect list and no receipt.
+    ///
     /// This is a reverse read-model (proposal → meetings); no new state is
     /// written. Implementation scans `list_meetings(domain_id)` and filters
     /// matching agenda items — acceptable at per-domain meeting scale.
@@ -4981,9 +5005,9 @@ impl GovernanceManager {
                     tracing::warn!(
                         proposal_id = %proposal_id.0,
                         error = %e,
-                        "Receipt store error in get_deliberation",
+                        "get_deliberation: decision receipt read failed; refusing",
                     );
-                    None
+                    return Err(anyhow::Error::new(DeliberationEvidenceUnavailable));
                 }
             }
         } else {
@@ -4993,42 +5017,43 @@ impl GovernanceManager {
         let effect_kind = payload_effect_kind(&proposal.payload);
         let decided_at = proposal_decided_at(&proposal.state);
 
-        // Include any emitted institutional effect records. Store errors are
-        // downgraded to empty rather than failing the read — the deliberation
-        // trail remains useful even if the effect index is unavailable.
-        let records = self
-            .list_institutional_effects(proposal_id)
-            .unwrap_or_else(|e| {
+        // Include any emitted institutional effect records. A failed read of
+        // the effect index or of a record's dispatch evidence is unavailable
+        // evidence, not absence of evidence: the whole trail is refused (the
+        // first unreadable read wins) rather than rendering the effects as
+        // empty or as `emitted_only`.
+        let records = match self.list_institutional_effects(proposal_id) {
+            Ok(records) => records,
+            Err(e) => {
                 tracing::warn!(
                     proposal_id = %proposal_id.0,
                     error = %e,
-                    "get_deliberation: effect index read failed; returning empty list",
+                    "get_deliberation: effect index read failed; refusing",
                 );
-                vec![]
-            });
+                return Err(anyhow::Error::new(DeliberationEvidenceUnavailable));
+            }
+        };
 
-        let emitted_effects: Vec<ReconciledEffectEntry> = records
-            .into_iter()
-            .map(|record| {
-                let dispatch_evidence = self
-                    .list_dispatch_evidence(&record.record_id)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(
-                            record_id = %record.record_id,
-                            error = %e,
-                            "get_deliberation: evidence read failed; treating as empty",
-                        );
-                        vec![]
-                    });
-                let reconciliation_status =
-                    derive_reconciliation_status(&record, &dispatch_evidence);
-                ReconciledEffectEntry {
-                    record,
-                    dispatch_evidence,
-                    reconciliation_status,
+        let mut emitted_effects: Vec<ReconciledEffectEntry> = Vec::with_capacity(records.len());
+        for record in records {
+            let dispatch_evidence = match self.list_dispatch_evidence(&record.record_id) {
+                Ok(evidence) => evidence,
+                Err(e) => {
+                    tracing::warn!(
+                        record_id = %record.record_id,
+                        error = %e,
+                        "get_deliberation: evidence read failed; refusing",
+                    );
+                    return Err(anyhow::Error::new(DeliberationEvidenceUnavailable));
                 }
-            })
-            .collect();
+            };
+            let reconciliation_status = derive_reconciliation_status(&record, &dispatch_evidence);
+            emitted_effects.push(ReconciledEffectEntry {
+                record,
+                dispatch_evidence,
+                reconciliation_status,
+            });
+        }
 
         Ok(Some(ProposalDeliberation {
             proposal_id: proposal.id.clone(),
