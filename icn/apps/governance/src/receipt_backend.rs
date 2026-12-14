@@ -456,6 +456,25 @@ pub trait GovernanceReceiptBackend: Send + Sync {
         proposal_id: &str,
     ) -> Result<Option<GovernanceDecisionReceipt>, String>;
 
+    /// The governance decision receipt for `proposal_id`, read strictly.
+    ///
+    /// [`Self::get_governance_by_proposal`] skips an index value that is not a
+    /// 32-byte hash and an index entry whose receipt is missing, so `Ok(None)`
+    /// there cannot distinguish "no receipt was ever recorded" from "a receipt
+    /// is indexed but cannot be read". Callers that report evidence completeness
+    /// (the deliberation trail) use this method: a damaged index entry is an
+    /// `Err`, and `Ok(None)` means the index holds no receipt at all.
+    ///
+    /// The default delegates to the lenient lookup, which is correct for
+    /// in-memory backends that have no index to damage. Backends with a
+    /// persistent index MUST override it (the gateway `ReceiptStore` does).
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        self.get_governance_by_proposal(proposal_id)
+    }
+
     /// Every governance decision receipt stored for `proposal_id`, strictly.
     ///
     /// [`Self::get_governance_by_proposal`] returns one receipt and hides

@@ -68,10 +68,16 @@ fn err_standing_unavailable(did: &Did, domain_id: &str) -> ApiError {
 /// Client-facing refusal when dispatch evidence for an effect record could
 /// not be read. A fixed message: the backend error is logged, never returned.
 fn err_evidence_read_unavailable() -> ApiError {
-    ApiError::ServiceUnavailable(
-        "dispatch evidence could not be read; the request was not carried out".to_string(),
-    )
+    ApiError::ServiceUnavailableWithReason {
+        message: "dispatch evidence could not be read; the request was not carried out".to_string(),
+        reason: EVIDENCE_READ_FAILED_REASON,
+    }
 }
+
+/// Stable machine-readable `reason` carried by every 503 that refuses a read
+/// because required evidence (receipt, effect index, dispatch evidence) could
+/// not be read. Distinct from the write-path `pending` / `failed` reasons.
+const EVIDENCE_READ_FAILED_REASON: &str = "evidence_read_failed";
 
 /// The HTTP refusal for a write refused by the shared suspension rule
 /// (`icn_governance::suspension`): 403 when `role` is suspended, 503 when a
@@ -128,7 +134,10 @@ fn anyhow_to_api(e: anyhow::Error) -> ApiError {
     if e.downcast_ref::<crate::manager::DeliberationEvidenceUnavailable>()
         .is_some()
     {
-        return ApiError::ServiceUnavailable(DELIBERATION_EVIDENCE_UNAVAILABLE_MESSAGE.to_string());
+        return ApiError::ServiceUnavailableWithReason {
+            message: DELIBERATION_EVIDENCE_UNAVAILABLE_MESSAGE.to_string(),
+            reason: EVIDENCE_READ_FAILED_REASON,
+        };
     }
     match e.downcast_ref::<G>() {
         Some(G::ProposalNotFound(_)) => ApiError::NotFound(e.to_string()),
@@ -2250,10 +2259,19 @@ pub async fn list_proposal_effects<E: GovernanceEventEmitter + Clone + 'static>(
         .map_err(anyhow_to_api)?
         .ok_or_else(|| err_not_found(format!("Proposal not found: {}", id.0)))?;
 
-    let records = ctx
-        .manager
-        .list_institutional_effects(&id)
-        .map_err(anyhow_to_api)?;
+    // A failed effect-index read is unavailable evidence, exactly like a failed
+    // evidence read below: the same 503, the same fixed message, no backend text.
+    let records = match ctx.manager.list_institutional_effects(&id) {
+        Ok(records) => records,
+        Err(e) => {
+            tracing::warn!(
+                proposal_id = %id.0,
+                error = %e,
+                "list_proposal_effects: effect index read failed; refusing request",
+            );
+            return Err(err_evidence_read_unavailable());
+        }
+    };
 
     // An evidence read that fails is unavailable evidence, not absence of
     // evidence: the whole request is refused (fail-fast on the first
@@ -6596,6 +6614,9 @@ mod tests {
         corrupt_rows: Mutex<std::collections::HashSet<String>>,
         fail_effect_index: std::sync::atomic::AtomicBool,
         fail_decision_receipt: std::sync::atomic::AtomicBool,
+        /// Fails only the STRICT receipt read, modelling a damaged receipt
+        /// index that the lenient lookup silently skips.
+        fail_strict_receipt: std::sync::atomic::AtomicBool,
     }
 
     impl HandlerTestReceiptBackend {
@@ -6607,6 +6628,7 @@ mod tests {
                 corrupt_rows: Mutex::new(std::collections::HashSet::new()),
                 fail_effect_index: std::sync::atomic::AtomicBool::new(false),
                 fail_decision_receipt: std::sync::atomic::AtomicBool::new(false),
+                fail_strict_receipt: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -6632,6 +6654,18 @@ mod tests {
                 ));
             }
             Ok(None)
+        }
+        fn get_governance_by_proposal_strict(
+            &self,
+            proposal_id: &str,
+        ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
+            if self
+                .fail_strict_receipt
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(format!("injected damaged receipt index {}", LEAK_MARKER));
+            }
+            self.get_governance_by_proposal(proposal_id)
         }
         fn put_allocation(
             &self,
@@ -11443,6 +11477,11 @@ mod tests {
                 Some(FIXED_MESSAGE),
                 "the refusal carries the fixed message; body={body}"
             );
+            assert_eq!(
+                v["reason"].as_str(),
+                Some("evidence_read_failed"),
+                "the refusal carries the stable reason; body={body}"
+            );
         }
 
         /// Property over the failure fixtures: whatever is stored next to
@@ -11613,7 +11652,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn effects_records_read_failure_stays_an_error() {
+        async fn effects_effect_index_read_failure_is_503_with_the_same_stable_reason() {
             let backend = Arc::new(HandlerTestReceiptBackend::new());
             let (mgr, pid, member) = fixture(&backend).await;
             seed_record(&mgr, 10);
@@ -11621,10 +11660,22 @@ mod tests {
                 .fail_effect_index
                 .store(true, std::sync::atomic::Ordering::SeqCst);
 
-            // Characterization of today's status only; the message text is
-            // not pinned as desirable.
-            let (status, _body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
-            assert_eq!(status, 500);
+            // A failed effect-index read is the same unavailable-evidence
+            // refusal as a failed evidence read: 503, the fixed message, the
+            // stable machine-readable reason, and no backend text.
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 503, "body={body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            assert_eq!(v["error"].as_str(), Some(FIXED_MESSAGE), "body={body}");
+            assert_eq!(
+                v["reason"].as_str(),
+                Some("evidence_read_failed"),
+                "body={body}"
+            );
+            assert!(
+                !body.contains("injected") && !body.contains("Failed to list"),
+                "backend error text must never reach the client: {body}"
+            );
         }
 
         #[tokio::test]
@@ -12045,6 +12096,34 @@ mod tests {
                 assert_eq!(status, 403, "the read route requires governance:read");
             }
 
+            /// A damaged receipt index (malformed hash or dangling entry) is
+            /// invisible to the lenient lookup, which reports "no receipt". The
+            /// deliberation trail must read strictly and refuse instead.
+            #[tokio::test]
+            async fn deliberation_damaged_receipt_index_refuses_instead_of_no_decision() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                seed_record(&mgr, 10);
+                backend
+                    .fail_strict_receipt
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 503, "body={body}");
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                assert_eq!(v["reason"].as_str(), Some("evidence_read_failed"), "{body}");
+                assert!(!body.contains(LEAK_MARKER), "no backend text: {body}");
+
+                // Control: with the damage cleared the trail is served (no sticky refusal).
+                backend
+                    .fail_strict_receipt
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "{body}");
+            }
+
             // ---- typed error and the one mapping arm (GREEN commit) ----
 
             #[tokio::test]
@@ -12062,6 +12141,14 @@ mod tests {
                     .context("while assembling the trail");
                 let api = anyhow_to_api(typed);
                 assert_eq!(api.status_code().as_u16(), 503);
+                assert!(
+                    matches!(
+                        &api,
+                        ApiError::ServiceUnavailableWithReason { reason, .. }
+                            if *reason == "evidence_read_failed"
+                    ),
+                    "the typed error carries the same stable reason as the effects route"
+                );
                 assert_eq!(
                     api.to_string(),
                     "service unavailable: deliberation evidence could not be read; \

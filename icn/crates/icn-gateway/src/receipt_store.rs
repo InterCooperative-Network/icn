@@ -972,14 +972,18 @@ impl ReceiptStore {
                 .map_err(|e| format!("sled get primary: {e}"))?
             else {
                 // Index points to a missing primary record — index/primary skew.
-                // Skip rather than hard-fail the read, but warn so operators can
-                // detect on-disk corruption or partial writes.
+                // The index is the only statement that this evidence exists, so
+                // a missing primary is unreadable evidence, not absent evidence:
+                // refuse the read rather than return an apparently complete list.
                 tracing::warn!(
                     effect_record_id = %effect_record_id,
                     evidence_id = %evidence_id,
                     "dispatch evidence index skew: primary record missing"
                 );
-                continue;
+                return Err(format!(
+                    "dispatch evidence index skew for record '{effect_record_id}': \
+                     evidence {evidence_id} is indexed but its primary record is missing"
+                ));
             };
             let e: EffectDispatchEvidence = serde_json::from_slice(&bytes)
                 .map_err(|err| format!("deserialize EffectDispatchEvidence: {err}"))?;
@@ -1022,7 +1026,10 @@ impl ReceiptStore {
                     record_id = %record_id,
                     "institutional effect index skew: primary record missing"
                 );
-                continue;
+                return Err(format!(
+                    "institutional effect index skew for proposal '{proposal_id}': \
+                     record {record_id} is indexed but its primary record is missing"
+                ));
             };
             let record: InstitutionalEffectRecord = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("deserialize InstitutionalEffectRecord: {e}"))?;
@@ -2865,6 +2872,18 @@ impl GovernanceReceiptBackend for ReceiptStore {
         self.get_governance_by_proposal(proposal_id)
     }
 
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // Every indexed receipt must resolve; the first (oldest index entry)
+        // is the one the lenient lookup would have returned.
+        Ok(self
+            .list_governance_by_proposal(proposal_id)?
+            .into_iter()
+            .next())
+    }
+
     fn list_governance_by_proposal(
         &self,
         proposal_id: &str,
@@ -3428,6 +3447,117 @@ mod tests {
             .unwrap();
         let err = store.list_governance_by_proposal("prop-b").unwrap_err();
         assert!(err.contains("malformed"), "{err}");
+    }
+
+    // ---- Evidence reads: unreadable is never reported as empty ----
+
+    #[test]
+    fn dispatch_evidence_with_a_dangling_index_entry_is_an_error_not_a_shorter_list() {
+        let store = ReceiptStore::new(temp_db());
+        let kept =
+            EffectDispatchEvidence::new("rec-a", "prop-1", "sdis", None, true, None, None, 100);
+        let lost =
+            EffectDispatchEvidence::new("rec-a", "prop-1", "sdis", None, true, None, None, 200);
+        store.put_effect_dispatch_evidence(&kept).unwrap();
+        store.put_effect_dispatch_evidence(&lost).unwrap();
+        // Empty control: a record with no evidence at all is a verified empty list.
+        assert!(store
+            .list_effect_dispatch_evidence_by_record("rec-none")
+            .unwrap()
+            .is_empty());
+        // Damage: the primary row disappears but the index entry remains.
+        let mut primary = DISPATCH_EVIDENCE_PREFIX.to_vec();
+        primary.extend_from_slice(lost.evidence_id.as_bytes());
+        store.db.remove(&primary).unwrap();
+        let err = store
+            .list_effect_dispatch_evidence_by_record("rec-a")
+            .unwrap_err();
+        assert!(err.contains("index skew"), "{err}");
+    }
+
+    #[test]
+    fn institutional_effects_with_a_dangling_index_entry_is_an_error_not_a_shorter_list() {
+        let store = ReceiptStore::new(temp_db());
+        let rec = |pid: &str, kind: &str, at: u64| {
+            InstitutionalEffectRecord::new(
+                pid,
+                "coop-a",
+                Some([1u8; 32]),
+                kind,
+                Some("did:icn:x".into()),
+                None,
+                None,
+                at,
+                serde_json::json!({}),
+            )
+        };
+        let kept = rec("prop-1", "freeze_member", 100);
+        let lost = rec("prop-1", "unfreeze_member", 200);
+        store.put_institutional_effect(&kept).unwrap();
+        store.put_institutional_effect(&lost).unwrap();
+        // Empty control: a proposal with no effects is a verified empty list.
+        assert!(store
+            .list_institutional_effects_by_proposal("prop-none")
+            .unwrap()
+            .is_empty());
+        let mut primary = INSTITUTIONAL_EFFECT_PREFIX.to_vec();
+        primary.extend_from_slice(lost.record_id.as_bytes());
+        store.db.remove(&primary).unwrap();
+        let err = store
+            .list_institutional_effects_by_proposal("prop-1")
+            .unwrap_err();
+        assert!(err.contains("index skew"), "{err}");
+    }
+
+    #[test]
+    fn strict_receipt_read_distinguishes_absent_from_unreadable() {
+        // Absent: the index holds nothing -> a verified Ok(None).
+        let store = ReceiptStore::new(temp_db());
+        assert!(store
+            .get_governance_by_proposal_strict("prop-none")
+            .unwrap()
+            .is_none());
+        // Present and readable -> Some.
+        let receipt = make_test_governance_receipt("prop-a");
+        store.put_governance(&receipt).unwrap();
+        assert!(store
+            .get_governance_by_proposal_strict("prop-a")
+            .unwrap()
+            .is_some());
+        // Dangling entry next to a good one: lenient answers, strict refuses.
+        let dangling = [0xCD; 32];
+        store
+            .db
+            .insert(
+                ReceiptStore::make_proposal_index_key("prop-a", &dangling),
+                &dangling[..],
+            )
+            .unwrap();
+        assert!(store
+            .get_governance_by_proposal("prop-a")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_governance_by_proposal_strict("prop-a")
+            .unwrap_err()
+            .contains("index skew"));
+        // Malformed hash: lenient says "none", strict refuses.
+        let store = ReceiptStore::new(temp_db());
+        store
+            .db
+            .insert(
+                ReceiptStore::make_proposal_index_key("prop-b", &[0xEE; 32]),
+                &b"short"[..],
+            )
+            .unwrap();
+        assert!(store
+            .get_governance_by_proposal("prop-b")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_governance_by_proposal_strict("prop-b")
+            .unwrap_err()
+            .contains("malformed"));
     }
 
     #[test]

@@ -4999,7 +4999,7 @@ impl GovernanceManager {
         });
 
         let governance_receipt = if let Some(ref store) = self.receipt_store {
-            match store.get_governance_by_proposal(&proposal_id.0) {
+            match store.get_governance_by_proposal_strict(&proposal_id.0) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!(
