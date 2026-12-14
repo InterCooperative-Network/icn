@@ -2876,8 +2876,9 @@ impl GovernanceReceiptBackend for ReceiptStore {
         &self,
         proposal_id: &str,
     ) -> Result<Option<GovernanceDecisionReceipt>, String> {
-        // Every indexed receipt must resolve; the first (oldest index entry)
-        // is the one the lenient lookup would have returned.
+        // Every indexed receipt must resolve. The first in index order (the
+        // index is ordered by receipt hash, not by time) is the one the lenient
+        // lookup would have returned.
         Ok(self
             .list_governance_by_proposal(proposal_id)?
             .into_iter()

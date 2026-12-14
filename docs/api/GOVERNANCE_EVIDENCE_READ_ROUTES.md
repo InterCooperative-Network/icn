@@ -13,11 +13,11 @@ Status: living reference for two read routes that are not described in `openapi.
 
 - `200` with an empty `effects` list means the effect index was read and holds no record for the proposal. A proposal with no receipt store wired also returns an empty list.
 - `reconciliation_status: "emitted_only"` means an effect record exists and its dispatch evidence was read and is empty. It is never produced because a read failed.
-- On the deliberation route, an absent `decision_receipt` means the receipt index was read and holds no receipt for the proposal.
+- On the deliberation route, an absent `governance_decision` field means the receipt index was read and holds no receipt for the proposal; the field is also omitted when the proposal has no recorded `decided_at`, so absence there is not evidence of a missing receipt either.
 
 ## Unavailable evidence
 
-If any evidence required to answer the request cannot be read, the route returns no partial result:
+If the decision receipt, the effect index or dispatch evidence required to answer the request cannot be read, the route returns no partial result (meeting records: see the known gap below):
 
 ```
 HTTP 503
@@ -30,7 +30,10 @@ HTTP 503
 - `Retry-After` is not sent. Nothing in the service can give a defensible retry expectation for storage damage; a transient fault and a persistent corruption look the same to the caller.
 - A client must treat this 503 as "evidence could not be established", never as "no evidence", and must not render it as an empty or `emitted_only` result.
 
-Other statuses: `401`/`403` for missing authentication or scope, `404` when the proposal is unknown, `500` only for faults unrelated to evidence reads.
+Other statuses: `401`/`403` for missing authentication or scope, `404` when the proposal is unknown.
+
+## Known gap: meeting records on the deliberation route (independent review, 2026-12-14)
+The 503 above covers the decision receipt, the effect index and dispatch evidence. It does NOT yet cover the meeting records that make up the rest of the trail: the meeting store silently skips an index entry whose record is missing (the trail is then a 200 with fewer meetings), and other meeting read errors return a 500 whose body can carry backend text. A client therefore must not treat a 200 deliberation trail as proof that every meeting was read. Closing this is a separate change to the meeting store.
 
 ## Related, unchanged behavior
 
