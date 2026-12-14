@@ -154,6 +154,14 @@ test('standing: well-formed standing without this institution -> ineligible (not
   const susp = mod().classifyStanding(okRead({ did: 'did:icn:x', domains: [{ domain_id: DOM, status: 'suspended' }] }), DOM);
   eq([susp.state, susp.reason, susp.status], ['ineligible', 'membership_status', 'suspended']);
 });
+test('standing: an entry for this institution with no usable status is unavailable, never a non-member', () => {
+  for (const bad of [undefined, null, '', 7, {}, []]) {
+    const entry = { domain_id: DOM };
+    if (bad !== undefined) { entry.status = bad; }
+    const s = mod().classifyStanding(okRead({ did: 'did:icn:x', domains: [entry] }), DOM);
+    eq([s.state, s.reason], ['unavailable', 'not_a_standing_response']);
+  }
+});
 test('standing: failed or malformed read -> unavailable, NEVER ineligible', () => {
   const c = (read, d) => mod().classifyStanding(read, d === undefined ? DOM : d);
   eq([c({ ok: false, error: 'HTTP 503' }).state, c({ ok: false, error: 'HTTP 503' }).reason], ['unavailable', 'read_failed']);

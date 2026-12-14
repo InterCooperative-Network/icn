@@ -148,6 +148,7 @@
     }
     var mine = body.domains.filter(function (d) { return d.domain_id === domainId; })[0];
     if (!mine) { return { state: "ineligible", reason: "not_member" }; }
+    if (typeof mine.status !== "string" || mine.status === "") { return { state: "unavailable", reason: "not_a_standing_response" }; }
     if (mine.status === "member") { return { state: "eligible", reason: null, status: "member" }; }
     return { state: "ineligible", reason: "membership_status", status: String(mine.status) };
   }
