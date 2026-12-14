@@ -171,8 +171,11 @@ What it shows, plain language first (ids, DIDs and fixture paths only under
   **unresolved, not rejected**. Times follow the fixture's own clock (`as_of`).
   Every one of these (tie handling, withheld votes, the quorum fraction,
   early closure) is a property of THIS fictional, fixture-defined rule, and
-  the page says so wherever it shows the rule or an outcome; none of it is
-  presented as a general governance rule.
+  the page says so in the rule block and the outcome lines; three early-closure
+  strings (`decision.time.closedEarly`, `decision.voting.closedAll`,
+  `decision.refusal.votingClosedEarly`) describe the closure without repeating
+  the label (independent review, LOW, open); none of it is presented as a
+  general governance rule.
 - **One closure rule** (`closure()` in `decision-walkthrough.js`): open;
   closed at the deadline (the only case that shows a closing date, which is
   then never after `as_of`); or closed early because every eligible member
