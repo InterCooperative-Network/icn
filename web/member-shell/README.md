@@ -246,7 +246,7 @@ by "authorized").
   test on another branch lineage (not on `main`):
   `fixtures/effect-evidence/kernel-export.json`, pinned by SHA-256 in
   `effect-evidence.js` and, independently, in `effect-evidence.test.cjs`. The
-  page computes the file's SHA-256 itself and refuses any other bytes. See
+  page computes the SHA-256 of the file's decoded text (`resp.text()`) itself and refuses any other decoded text. A leading byte-order mark is stripped by decoding, so a BOM-prefixed copy of the pinned bytes would also pass, and invalid UTF-8 becomes U+FFFD and changes the hash. See
   `fixtures/effect-evidence/README.md` for the producer, both hashes and the
   manual regenerate-and-copy step.
 - **What it says about itself:** "You took no part in this decision. The votes
@@ -260,7 +260,7 @@ by "authorized").
   altered "did not establish" list, any disclosure flag not false, a long
   hexadecimal value (only 8-hex hashes are allowed), any of the producer's
   forbidden words, an empty export, numbers or step order that disagree, or any
-  file that is not the pinned bytes.
+  file whose decoded text is not the pinned text.
 - **No control of any kind:** no approve, accept or consent state, no button,
   input, form or link, no gateway call, no credential, no key, no storage. The
   only network use is one `GET` of the pinned fixture (a guard accepts exactly

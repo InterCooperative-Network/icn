@@ -16,7 +16,7 @@ file that is not exactly this one.
 | Consumer pins | `PINNED_SHA256` in `../../effect-evidence.js` and `PIN` in `../../effect-evidence.test.cjs` (two independent literals) |
 | SHA-256 (both ends) | `bdcc295bd0881e34369c4af26f2a02693a195b6733f5076b4df33a1571e1ee7a` |
 
-The hash proves **only** that this is the pinned file. It does not make the
+The page hashes the **decoded text** of the response (`resp.text()`), not the raw bytes: a leading BOM is stripped by decoding, so a BOM-prefixed copy would also pass, and invalid UTF-8 becomes U+FFFD and changes the hash. The hash proves **only** that this is the pinned text. It does not make the
 export true, signed or verifiable from here.
 
 ## Regenerate and copy (manual, coordinator-run)

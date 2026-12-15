@@ -48,6 +48,12 @@ const NOT_ESTABLISHED_LITERAL = [
 const DECLARED_BASE = 's47-accepted-m3c (declared constant, not measured)';
 const PROVENANCE_PRODUCER = 'This file was written by a test on a separate branch that is not on main. That test is feature-gated and is not run by default CI; nothing on this page re-checks the file against it.';
 const OPAQUE_NOTE = 'The request commitment is opaque: nothing readable about this request is bound by this record.';
+const LABEL_NO_NOTE = 'A "No" on a label row is only the rehearsal\'s own assertion about how this step was produced. It is not evidence that anything is real, live or independently checked.';
+const BASE_NOTE = 'That is the name of a code tag written into the file. It is not a status of anything shown on this page.';
+const REFUSED_HEADING = 'The recorded rehearsal output could not be shown';
+const REFUSED_LEAD = 'This page is read-only and has no control that sends anything. Nothing on it is live.';
+const NOTHING_SHOWN = 'No part of the file is shown. One read of the pinned file was made; nothing was sent.';
+const SHOWN_HEADING = 'What the custodian\'s library returned in one rehearsal run';
 const NO_PART = 'You took no part in this decision. The votes shown were cast with synthetic keys held by the test that produced this file.';
 const RECORDED = 'Recorded output of a local library run. Not live. Unsigned. Custodian-local; you cannot verify it from here.';
 const SYNTH_REFUSAL = 'This viewer only shows synthetic rehearsals.';
@@ -513,6 +519,26 @@ const polite = (page) => page.byId('effect-announce').textContent;
 const assertive = (page) => page.byId('effect-alert').textContent;
 const refusal = (page) => q(page, '#effect-refusal');
 
+function refusalCases() {
+  return {
+    not_json: 'this is not json',
+    empty_export: '{}',
+    not_synthetic: JSON.stringify(mutated((m) => { m.provenance.synthetic = false; })),
+    unknown_format: JSON.stringify(mutated((m) => { m.format = 'icn.other.v9'; })),
+    long_hex: JSON.stringify(mutated((m) => { stepFacts(m, 2).operation = 'f'.repeat(64); })),
+    forbidden_word: JSON.stringify(mutated((m) => { m.steps[0].name = 'a consent step'; })),
+    unknown_key: JSON.stringify(mutated((m) => { m.steps[2].facts.note = 7; })),
+    schema: JSON.stringify(mutated((m) => { stepFacts(m, 2).quantity = -4; })),
+    provenance_values: JSON.stringify(mutated((m) => { m.provenance.run_mode = 'somewhere else'; })),
+    labels_incomplete: JSON.stringify(mutated((m) => { delete m.steps[1].asserted_labels.simulated; })),
+    remote_not_never: JSON.stringify(mutated((m) => { m.steps[4].asserted_labels.remotely_executed = 'YES'; })),
+    not_established: JSON.stringify(mutated((m) => { m.not_established.pop(); })),
+    disclosure: JSON.stringify(mutated((m) => { m.disclosure.contains_full_context_log = true; })),
+    inconsistent_export: JSON.stringify(mutated((m) => { stepFacts(m, 2).available_after = 15; })),
+    not_pinned_file: JSON.stringify(pristine(), null, 4) + '\n'
+  };
+}
+
 const ANNOUNCE_SHOWN = 'Recorded rehearsal output shown: 7 steps from a synthetic run. Not live, unsigned. You took no part in this decision.';
 
 test('surface: the pinned file is shown after exactly one same-origin GET of its own fixture', async () => {
@@ -557,7 +583,7 @@ test('surface: provenance — synthetic, declared base (exempt element), the com
 const EXPECTED_WORDS = ['Decided', 'Authorized', 'Reserved', 'Read back', 'Reconciled', 'Refused (pool changed)', 'Reserved after a new decision'];
 const EXPECTED_SENTENCES = [
   'In this synthetic run, 2 of 3 synthetic deciders voted, and the custodian\'s library re-derived the verdict from the recorded votes: Pass.',
-  'An authorization the custodian\'s library checked permits ONE specific reservation attempt, once, before time 1500 on the run\'s own clock, at pool revision 0.',
+  'As recorded by the run, the authorization the custodian\'s library checked permitted ONE specific reservation attempt, once, before time 1500 on the run\'s own clock, at pool revision 0.',
   'The custodian\'s local store recorded the reservation: 4 units. Available went from 20 to 16, and the pool revision from 0 to 1. Capacity was reduced and the operation was used up, in one local transaction.',
   'The same store, read again after a clean close and reopen in one process, shows that record: 4 units, pool available 16, pool revision 1.',
   'On the reopened store, the reconcile step reports the record as committed and consistent with the pool (pool available 16).',
@@ -722,7 +748,7 @@ test('words: no completion, fulfilment, delivery, acceptance, consent, approval 
   // "settlement: not represented" is a closed not_established line (it is allowed there, verbatim); everything else is clean.
   ok(/settlement: not represented/.test(page.byId('effect-section').textContent), 'the not_established line is shown');
   // Live claims: "Not live" is the only place the word appears, and it is negated.
-  (text.match(/[^.]*\blive\b[^.]*\./gi) || []).forEach((s) => ok(/not live|nothing on it is live|nothing here is live/i.test(s), 'live is only ever negated: ' + s));
+  (text.match(/[^.]*\blive\b[^.]*\./gi) || []).forEach((s) => ok(/not live|nothing on it is live|nothing here is live|not evidence that anything is real, live/i.test(s), 'live is only ever negated: ' + s));
   const section = page.byId('effect-section');
   eq(section.querySelectorAll('button, input, select, textarea, form, a, [role="button"], [onclick], [data-action]').length, 0, 'no control of any kind');
   eq(section.querySelectorAll('[tabindex]').length, 0, 'nothing focusable by tabindex');
@@ -782,23 +808,7 @@ test('announce: persistent regions exist in the static page; exactly one message
 
 test('refusals: every refusal code, rendered — exact code, exact reason, nothing from the file shown, one assertive message, a visible positive control', async () => {
   const en = (await open()).window.ICNI18n.MESSAGES.en;
-  const cases = {
-    not_json: 'this is not json',
-    empty_export: '{}',
-    not_synthetic: JSON.stringify(mutated((m) => { m.provenance.synthetic = false; })),
-    unknown_format: JSON.stringify(mutated((m) => { m.format = 'icn.other.v9'; })),
-    long_hex: JSON.stringify(mutated((m) => { stepFacts(m, 2).operation = 'f'.repeat(64); })),
-    forbidden_word: JSON.stringify(mutated((m) => { m.steps[0].name = 'a consent step'; })),
-    unknown_key: JSON.stringify(mutated((m) => { m.steps[2].facts.note = 7; })),
-    schema: JSON.stringify(mutated((m) => { stepFacts(m, 2).quantity = -4; })),
-    provenance_values: JSON.stringify(mutated((m) => { m.provenance.run_mode = 'somewhere else'; })),
-    labels_incomplete: JSON.stringify(mutated((m) => { delete m.steps[1].asserted_labels.simulated; })),
-    remote_not_never: JSON.stringify(mutated((m) => { m.steps[4].asserted_labels.remotely_executed = 'YES'; })),
-    not_established: JSON.stringify(mutated((m) => { m.not_established.pop(); })),
-    disclosure: JSON.stringify(mutated((m) => { m.disclosure.contains_full_context_log = true; })),
-    inconsistent_export: JSON.stringify(mutated((m) => { stepFacts(m, 2).available_after = 15; })),
-    not_pinned_file: JSON.stringify(pristine(), null, 4) + '\n'
-  };
+  const cases = refusalCases();
   eq(Object.keys(cases).sort(), mod().REFUSAL_CODES.filter((c) => c !== 'load_failed').sort(), 'every refusal code has a rendered case');
   const secret = ['e402fa74', '408ad2bb', '99eb4a06', 'Decided', 'Reconciled', PIN, DECLARED_BASE];
   for (const c of Object.keys(cases)) {
@@ -928,6 +938,139 @@ test('regression: the decision walkthrough and ordinary demo are untouched in st
   ok(i !== -1 && j !== -1 && k !== -1 && i < k && j < k, 'both pure modules load before shell.js: ' + page.scripts.join(','));
   ok(page.byId('decision-announce') && page.byId('decision-alert') && page.byId('decision-status'), 'decision regions intact');
   eq(qa(page, 'h1').length, 1);
+});
+
+
+// ---------------------------------------------------------------------------
+// Follow-up (independent review F1-F5)
+// ---------------------------------------------------------------------------
+const prevSib = (n) => { const k = n.parentNode.childNodes; return k[k.indexOf(n) - 1] || null; };
+const AFFORDANCE = /\b(retry|re-?try|refresh|try again|reload|resubmit|update|resend|submit)\b/i;
+const STALE_SENTENCE_TAIL = 'this page offers no retry and no refresh.';
+const INTERACTIVE = 'button, input, select, textarea, form, a, area, summary, details, [role="button"], [role="link"], [tabindex], [onclick], [data-action], [contenteditable]';
+
+// Every rendered state of the surface: shown, every refusal, load failures, empty, and loading.
+async function everyState() {
+  const out = [];
+  out.push(['shown', await open()]);
+  const cases = refusalCases();
+  for (const c of Object.keys(cases)) { out.push(['refused:' + c, await open(serve(cases[c]))]); }
+  out.push(['refused:zero-byte', await open(serve(''))]);
+  for (const [name, route] of [['404', { status: 404, body: 'Not Found' }], ['500', { status: 500, body: 'x' }], ['reject', 'reject']]) {
+    out.push(['load:' + name, await open({ routes: (url) => (url.pathname.endsWith('/kernel-export.json') ? route : null) })]);
+  }
+  // loading: a fetch that never resolves, driven through run() on a fresh document
+  const live = await open({ query: '?mode=live' });
+  const doc = live.document;
+  const body = doc.createElement('div'), announce = doc.createElement('p'), alert = doc.createElement('p');
+  doc.body.appendChild(body);
+  live.window.ICNEffectEvidence.run({ document: doc, t: live.window.ICNI18n.t, body, announce, alert, path: FIXTURE_REL, fetch: () => new Promise(() => {}) });
+  out.push(['loading', { loading: body, document: doc, requests: [], serialize: (n) => live.serialize(n) }]);
+  return out;
+}
+
+test('F1 no control in ANY state: only a bare native details/summary is allowed (refusal states), no handler attribute, no retry/refresh/update affordance or wording', async () => {
+  const states = await everyState();
+  eq(states.length, 1 + 15 + 1 + 3 + 1, 'every state was exercised');
+  for (const [name, page] of states) {
+    const root = page.loading || page.byId('effect-section');
+    const els = [];
+    walk(root, (e) => els.push(e));
+    // 1. interactive elements: none, except exactly one details with exactly one leading summary, both attribute-free, in refusal/load states only.
+    const inter = els.filter((e) => e.matches(INTERACTIVE));
+    const refusedState = /^(refused|load):/.test(name);
+    if (refusedState) {
+      eq(inter.map((e) => e.localName), ['details', 'summary'], name + ': only the native details + summary');
+      const [det, sum] = inter;
+      eq([det.attrs.size, sum.attrs.size], [0, 0], name + ': details and summary carry no attribute (no open, no handler)');
+      ok(det.children[0] === sum, name + ': the summary is the details\' first child');
+      ok(sum.textContent === 'Show technical detail' && sum.children.length === 0, name + ': summary is plain text');
+      eq(det.querySelectorAll(INTERACTIVE).length, 1, name + ': nothing interactive inside the details besides the summary');
+    } else {
+      eq(inter.map((e) => e.localName), [], name + ': no interactive element at all');
+    }
+    // 2. no inline handler of any kind and no script/style/img/iframe/object/embed/link element anywhere in the surface
+    els.forEach((e) => {
+      e.attrs.forEach((v, k) => ok(!/^on/i.test(k), name + ': handler attribute ' + k + ' on <' + e.localName + '>'));
+      ok(!/^(script|style|img|iframe|object|embed|link|video|audio|canvas|svg)$/.test(e.localName), name + ': <' + e.localName + '> in the surface');
+    });
+    // 3. no retry / refresh / update wording or affordance (D-INT-8), in the rendered text outside the exempt catalog;
+    //    the only allowed occurrence is the pinned negation in the stale-pool step.
+    let text = textExcludingExempt(root);
+    text = text.split(STALE_SENTENCE_TAIL).join(' ');
+    ok(!AFFORDANCE.test(text), name + ': affordance wording: ' + (text.match(AFFORDANCE) || [])[0]);
+    // 4. the surface sends nothing and clicking every element changes nothing
+    if (page.byId) {
+      const before = page.serialize(root), n = page.requests.length;
+      for (const e of els) { await page.click(e); }
+      eq(page.requests.length, n, name + ': click-everything made no request');
+      eq(page.serialize(root), before, name + ': click-everything changed nothing');
+      eq(page.violations, [], name + ': no violations');
+    }
+  }
+  // positive controls for the scan itself
+  ok(AFFORDANCE.test('Try again') && AFFORDANCE.test('please refresh') && AFFORDANCE.test('Retry'), 'the wording scan fires on the words');
+  const shown = states[0][1];
+  ok(shown.byId('effect-section').matches('section') && shown.byId('effect-body').querySelectorAll('li[data-step]').length === 7, 'the shown state really is the full state');
+});
+
+test('F1 the allowance is pinned: a refusal contains exactly one details, and the shown state none', async () => {
+  const states = await everyState();
+  states.forEach(([name, page]) => {
+    if (page.loading) { eq(page.loading.querySelectorAll('details, summary').length, 0, name); return; }
+    eq(page.byId('effect-section').querySelectorAll('details').length, /^(refused|load):/.test(name) ? 1 : 0, name + ': details count');
+  });
+});
+
+test('F2 the "No" label rows carry one fixed plain sentence on every step, pinned verbatim in the page and the catalog', async () => {
+  const page = await open();
+  const notes = qa(page, '[data-note="label-no"]');
+  eq(notes.map((n) => n.textContent), new Array(7).fill(LABEL_NO_NOTE), 'one per step');
+  notes.forEach((n) => { eq(n.parentNode.getAttribute('data-step') !== null, true); eq(prevSib(n).textContent, 'Five-way label for this step', 'directly under the label heading'); eq(n.nextSibling.getAttribute('data-labels'), '', 'directly above the label rows'); });
+  eq(page.window.ICNI18n.MESSAGES.en['effect.labels.noMeaning'], LABEL_NO_NOTE);
+  eq(mod().forbiddenInText(LABEL_NO_NOTE), [], 'inside the word scan rules');
+  // it must not use the exempt catalog's words
+  ok(!/verified/i.test(LABEL_NO_NOTE), 'no "verified"');
+});
+
+test('F3 refusal states say nothing was shown: heading, lead-in and the read/sent wording; the shown state keeps its own', async () => {
+  const shown = await open();
+  eq(shown.byId('effect-h').textContent, SHOWN_HEADING);
+  eq(shown.byId('effect-explain').textContent, "This page shows the recorded output of one local run with synthetic keys. It is read-only: it has no control that sends anything, and nothing on it is live.");
+  const cases = refusalCases();
+  for (const c of Object.keys(cases)) {
+    const page = await open(serve(cases[c]));
+    eq(page.byId('effect-h').textContent, REFUSED_HEADING, c + ': heading');
+    eq(page.byId('effect-explain').textContent, REFUSED_LEAD, c + ': lead-in');
+    eq(q(page, '#effect-refusal').nextSibling.textContent, NOTHING_SHOWN, c + ': read/sent wording');
+    ok(!/returned|shows the recorded/i.test(page.byId('effect-section').textContent), c + ': no wording that implies content was shown');
+    ok(!/anywhere/.test(page.byId('effect-section').textContent), c + ': the loose "nowhere/anywhere" wording is gone');
+    // The fixed "no part" statement is NOT shown here: it says "The votes shown ...", which would imply a decision was displayed.
+    eq(qa(page, '#effect-no-part').length, 0, c + ': no "no part" statement in a refusal (truthfulness: no votes are shown)');
+  }
+  const failed = await open({ routes: (url) => (url.pathname.endsWith('/kernel-export.json') ? 'reject' : null) });
+  eq([failed.byId('effect-h').textContent, failed.byId('effect-explain').textContent], [REFUSED_HEADING, REFUSED_LEAD], 'load failure too');
+  const en = shown.window.ICNI18n.MESSAGES.en;
+  eq([en['effect.heading.refused'], en['effect.explain.refused'], en['effect.refuse.nothingShown']], [REFUSED_HEADING, REFUSED_LEAD, NOTHING_SHOWN]);
+});
+
+test('F4 the hash gate is described as covering the decoded text, in the page, the READMEs and the module', async () => {
+  const page = await open();
+  eq(q(page, '[data-provenance="sha256"] span').textContent, 'File SHA-256 (computed by this page from the decoded text of the file): ');
+  const r1 = fs.readFileSync(path.join(MS, 'README.md'), 'utf8'), r2 = fs.readFileSync(path.join(MS, 'fixtures', 'effect-evidence', 'README.md'), 'utf8');
+  ok(/decoded text/.test(r1) && /byte-order mark/.test(r1) && /invalid UTF-8/.test(r1), 'member-shell README states the decoding caveat');
+  ok(!/refuses any other bytes/.test(r1) && !/is not the pinned bytes/.test(r1), 'the byte claim is gone');
+  ok(/decoded text/.test(r2) && /BOM/.test(r2) && /U\+FFFD/.test(r2), 'fixture README states the caveat');
+});
+
+test('F5 step 2 reads as what the run recorded; the declared base sits beside a note saying it is a tag name, not a status', async () => {
+  const page = await open();
+  ok(/^As recorded by the run, the authorization .* permitted ONE specific reservation attempt/.test(q(stepEls(page)[1], 'p.explain').textContent), 'past, recorded sense');
+  ok(!/\bpermits\b/.test(secText(page)), 'no present-tense "permits" anywhere');
+  const note = q(page, '[data-provenance="basenote"]');
+  eq(note.textContent, BASE_NOTE);
+  eq(prevSib(note).getAttribute('data-provenance'), 'base', 'directly after the declared-base line');
+  eq(mod().forbiddenInText(BASE_NOTE), [], 'inside the word scan rules');
 });
 
 // ---------------------------------------------------------------------------

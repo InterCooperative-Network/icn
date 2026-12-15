@@ -41,7 +41,8 @@
   // The pinned file and its closed vocabulary (mirrors the producer).
   // ---------------------------------------------------------------------
   var FIXTURE_PATH = "fixtures/effect-evidence/kernel-export.json";
-  // SHA-256 of the exact bytes of FIXTURE_PATH. A second, independent literal
+  // SHA-256 of the exact bytes of FIXTURE_PATH (the page hashes the DECODED
+  // text of the response, see analyzeText). A second, independent literal
   // of the same value is pinned in effect-evidence.test.cjs and in the
   // producer's test (see fixtures/effect-evidence/README.md).
   var PINNED_SHA256 = "bdcc295bd0881e34369c4af26f2a02693a195b6733f5076b4df33a1571e1ee7a";
@@ -524,6 +525,7 @@
     li.appendChild(facts);
 
     li.appendChild(el("h4", { text: t("effect.labels.heading") }));
+    li.appendChild(el("p", { class: "muted", "data-note": "label-no", text: t("effect.labels.noMeaning") }));
     var labels = el("dl", { class: "kv", "data-labels": "" });
     LABEL_KEYS.forEach(function (lk) {
       labels.appendChild(el("dt", { text: t("effect.label." + lk) }));
@@ -551,6 +553,7 @@
     base.appendChild(el("span", { text: t("effect.prov.baseLabel") + " " }));
     base.appendChild(el("code", { "data-exempt": "declared-base", text: data.provenance.declared_base }));
     prov.appendChild(base);
+    prov.appendChild(el("p", { "data-provenance": "basenote", text: t("effect.prov.baseNote") }));
     var hash = el("p", { "data-provenance": "sha256" });
     hash.appendChild(el("span", { text: t("effect.prov.hashLabel") + " " }));
     hash.appendChild(el("code", { "data-sha256": "", text: analysis.sha256 }));
@@ -590,6 +593,11 @@
     var el = makeEl(env.document), t = env.t;
     clearNode(env.body);
     var reason = t("effect.refuse." + result.code, { error: result.error || "" });
+    // Nothing from the file is shown, so the page must not keep a heading or
+    // lead-in that says it shows what the library returned.
+    var heading = env.document.getElementById("effect-h"), lead = env.document.getElementById("effect-explain");
+    if (heading) { heading.textContent = t("effect.heading.refused"); }
+    if (lead) { lead.textContent = t("effect.explain.refused"); }
     env.body.appendChild(el("p", { id: "effect-refusal", class: "decision-state warn", "data-refusal-code": result.code, text: "⚠ " + reason }));
     env.body.appendChild(el("p", { class: "explain", text: t("effect.refuse.nothingShown") }));
     var det = el("details");
