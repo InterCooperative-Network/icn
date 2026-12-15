@@ -816,7 +816,7 @@
       // delivery, settlement, ...); they are exempt from the forbidden-word
       // scan, pinned verbatim by effect-evidence.test.cjs, and used nowhere
       // else. Never reuse them in a result, status or announcement string.
-      "banner.effect": "Fixture-backed demo — a recorded output of a synthetic rehearsal. Not live, unsigned, and nothing on this page can be sent.",
+      "banner.effect": "Demo — a recorded output of a synthetic rehearsal. Not live, unsigned, and nothing on this page can be sent.",
       "effect.heading": "What the custodian's library returned in one rehearsal run",
       "effect.explain": "This page shows the recorded output of one local run with synthetic keys. It is read-only: it has no control that sends anything, and nothing on it is live.",
       "effect.loading": "Loading the recorded output…",
@@ -834,6 +834,7 @@
       "effect.prov.baseLabel": "Declared base (a name written into the file, not measured):",
       "effect.prov.hashLabel": "File SHA-256 (computed by this page):",
       "effect.prov.hashMeaning": "This hash proves only that this is the pinned file. It says nothing about whether what the file describes happened.",
+      "effect.prov.producer": "This file was written by a test on a separate branch that is not on main. That test is feature-gated and is not run by default CI; nothing on this page re-checks the file against it.",
       "effect.prov.disclosure": "The file states that it holds no full context log, no vote bundles and no keys. That is the producer's statement; this page cannot check it, and refuses any file with a long hexadecimal value or a field outside the closed schema.",
 
       "effect.steps.heading": "The seven steps, in order",
@@ -859,6 +860,7 @@
       "effect.step.decision.word": "Decided",
       "effect.step.decision.meaning": "In this synthetic run, {voted} of {eligible} synthetic deciders voted, and the custodian's library re-derived the verdict from the recorded votes: {verdict}.",
       "effect.step.authorization.word": "Authorized",
+      "effect.step.authorization.opaque": "The request commitment is opaque: nothing readable about this request is bound by this record.",
       "effect.step.authorization.meaning": "An authorization the custodian's library checked permits ONE specific reservation attempt, once, before time {notAfter} on the run's own clock, at pool revision {revision}.",
       "effect.step.reservation.word": "Reserved",
       "effect.step.reservation.meaning": "The custodian's local store recorded the reservation: {quantity} {unit}. Available went from {before} to {after}, and the pool revision from {revBefore} to {revAfter}. Capacity was reduced and the operation was used up, in one local transaction.",

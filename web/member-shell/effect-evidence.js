@@ -236,8 +236,19 @@
     return out;
   }
 
+  // Every JSON number in the value (digits are hex digits: a 9+ digit number is
+  // as key-like as a 9+ hex string, and "anywhere in the export" includes numbers).
+  function collectNumbers(v, out) {
+    if (typeof v === "number") { out.push(v); }
+    else if (Array.isArray(v)) { v.forEach(function (x) { collectNumbers(x, out); }); }
+    else if (isObj(v)) { Object.keys(v).forEach(function (k) { collectNumbers(v[k], out); }); }
+    return out;
+  }
+
   function longHexInValue(v, min) {
-    return collectStrings(v, [], []).some(function (s) { return hasLongHexRun(s.text, min === undefined ? HEX_RUN_MIN : min); });
+    var m = min === undefined ? HEX_RUN_MIN : min;
+    return collectStrings(v, [], []).some(function (s) { return hasLongHexRun(s.text, m); }) ||
+      collectNumbers(v, []).some(function (n) { return hasLongHexRun(String(n), m); });
   }
 
   // ---------------------------------------------------------------------
@@ -497,6 +508,10 @@
     var word = t("effect.step." + spec.vocab + ".word");
     li.appendChild(el("p", { class: "decision-state " + spec.tone, "data-result-word": spec.vocab, text: GLYPH[spec.tone] + " " + word }));
     li.appendChild(el("p", { class: "explain", text: t("effect.step." + spec.vocab + ".meaning", meaningParams(t, spec, step.facts)) }));
+    if (spec.vocab === "authorization") {
+      // The request is bound only as an opaque commitment; say so beside it.
+      li.appendChild(el("p", { class: "muted", "data-note": "opaque", text: t("effect.step.authorization.opaque") }));
+    }
 
     var facts = el("dl", { class: "kv", "data-facts": "" });
     spec.facts.forEach(function (fs) {
@@ -541,6 +556,7 @@
     hash.appendChild(el("code", { "data-sha256": "", text: analysis.sha256 }));
     prov.appendChild(hash);
     prov.appendChild(el("p", { "data-provenance": "hashmeaning", text: t("effect.prov.hashMeaning") }));
+    prov.appendChild(el("p", { "data-provenance": "producer", text: t("effect.prov.producer") }));
     prov.appendChild(el("p", { "data-provenance": "disclosure", text: t("effect.prov.disclosure") }));
     body.appendChild(prov);
 

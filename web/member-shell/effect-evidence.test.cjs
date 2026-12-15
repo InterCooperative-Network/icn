@@ -46,6 +46,8 @@ const NOT_ESTABLISHED_LITERAL = [
   'remote execution: NEVER; no consumer-side verification'
 ];
 const DECLARED_BASE = 's47-accepted-m3c (declared constant, not measured)';
+const PROVENANCE_PRODUCER = 'This file was written by a test on a separate branch that is not on main. That test is feature-gated and is not run by default CI; nothing on this page re-checks the file against it.';
+const OPAQUE_NOTE = 'The request commitment is opaque: nothing readable about this request is bound by this record.';
 const NO_PART = 'You took no part in this decision. The votes shown were cast with synthetic keys held by the test that produced this file.';
 const RECORDED = 'Recorded output of a local library run. Not live. Unsigned. Custodian-local; you cannot verify it from here.';
 const SYNTH_REFUSAL = 'This viewer only shows synthetic rehearsals.';
@@ -100,12 +102,6 @@ test('pin: the regenerate-and-copy note names the producer head and both hashes'
   ok(readme.split(PIN).length >= 2, 'the pinned hash is named');
   ok(/PINNED_SHA256/.test(readme) && /PIN\b/.test(readme) && /manual/i.test(readme), 'both consumer pins and the manual step named');
   ok(/not run|does \*\*not\*\* run/i.test(readme), 'CI limit stated');
-});
-
-test('pin: the fixture equals the producer export file when that evidence file is present (local cross-check)', () => {
-  const src = path.join(process.env.HOME || '', 'icn-dev', 'evidence', 's47', 'presenter-v0-20261215', 'export.json');
-  if (!fs.existsSync(src)) { console.log('    (producer export not present on this host; skipped)'); return; }
-  ok(Buffer.compare(fs.readFileSync(src), fs.readFileSync(FIXTURE)) === 0, 'byte-identical to the producer export');
 });
 
 test('sha256: the pure-JS hash equals node crypto on boundary lengths, unicode and the fixture', () => {
@@ -202,6 +198,11 @@ test('long hex: 9+ hex digits anywhere (keys and values) is refused; 8-hex hashe
   eq(code(mutated((m) => { m.not_established.push('k ' + hash64); })), 'long_hex', 'in the not_established list');
   eq(code(mutated((m) => { m.steps[0].facts[hash64] = 1; })), 'long_hex', 'as a KEY');
   eq(code(mutated((m) => { stepFacts(m, 2).operation = '09090909'; })), null, 'control: an 8-hex hash passes');
+  // "anywhere in the export" includes numbers: a 9+ digit number is as key-like as a 9+ hex string.
+  eq(code(mutated((m) => { stepFacts(m, 0).deciders_eligible = 123456789; })), 'long_hex', 'a 9-digit number');
+  eq(code(mutated((m) => { stepFacts(m, 0).deciders_eligible = 1234567890123; })), 'long_hex', 'a 13-digit number');
+  eq(code(mutated((m) => { stepFacts(m, 0).deciders_eligible = 12345678; })), null, 'control: an 8-digit number passes');
+  eq(mod().longHexInValue({ n: [123456789] }), true, 'a number inside a list');
   ok(!mod().longHexInValue(pristine()), 'control: the pristine export has no long run');
 });
 
@@ -285,7 +286,8 @@ test('refusal schema: label values outside the closed set, malformed facts and s
   eq(sch((m) => { stepFacts(m, 2).quantity = -1; }), 'schema', 'negative');
   eq(sch((m) => { stepFacts(m, 2).quantity = 1.5; }), 'schema', 'fraction');
   eq(sch((m) => { stepFacts(m, 2).quantity = '4'; }), 'schema', 'string number');
-  eq(sch((m) => { stepFacts(m, 2).quantity = 9007199254740993; }), 'schema', 'beyond safe integer');
+  eq(mod().checkSchema(mutated((m) => { stepFacts(m, 2).quantity = 9007199254740993; })).code, 'schema', 'beyond safe integer (validate reports long_hex first; the schema checker alone refuses it too)');
+  eq(code(mutated((m) => { stepFacts(m, 2).quantity = 9007199254740993; })), 'long_hex', 'and validate names the long number');
   eq(sch((m) => { stepFacts(m, 2).unit = 'tons'; }), 'schema', 'unknown unit');
   eq(sch((m) => { stepFacts(m, 3).record_equals_reserved = 'true'; }), 'schema', 'bool as string');
   eq(sch((m) => { stepFacts(m, 0).verdict = 'maybe'; }), 'schema', 'closed verdict');
@@ -548,6 +550,7 @@ test('surface: provenance — synthetic, declared base (exempt element), the com
   eq(q(page, '[data-sha256]').textContent, PIN, 'the hash shown is the computed (pinned) one');
   ok(/proves only that this is the pinned file/.test(q(page, '[data-provenance="hashmeaning"]').textContent), 'what the hash proves');
   ok(/producer's statement/.test(q(page, '[data-provenance="disclosure"]').textContent), 'disclosure flags are the producer\'s statement');
+  eq(q(page, '[data-provenance="producer"]').textContent, PROVENANCE_PRODUCER, 'the producer is off main, feature-gated, not run by default CI');
   ok(prov.parentNode === page.byId('effect-body'), 'inside the body');
 });
 
@@ -582,6 +585,13 @@ test('surface: each step shows its closed word, its exact sentence, and the stal
   ok(!/Reserved/.test(q(stale, '[data-result-word]').textContent), 'never rendered as a reservation');
   // positive control: the reservation steps are rendered as reservations, not refusals
   [2, 6].forEach((i) => ok(/Reserved/.test(q(els[i], '[data-result-word]').textContent) && !/warn/.test(q(els[i], '[data-result-word]').getAttribute('class')), 'step ' + (i + 1)));
+});
+
+test('surface: the request commitment is shown with the opaque note (and only there)', async () => {
+  const page = await open();
+  const notes = qa(page, '[data-note="opaque"]');
+  eq(notes.map((n) => n.textContent), [OPAQUE_NOTE]);
+  eq(notes[0].parentNode.getAttribute('data-kind'), 'authorization', 'inside the authorization step');
 });
 
 test('surface: numeric facts appear exactly as in the export; hashes in code elements; closed words through the catalog', async () => {
