@@ -127,9 +127,20 @@ bootstrap_peers = [
 ```toml
 [observability]
 metrics_port = 9100
+metrics_bind_addr = "127.0.0.1"   # optional; absent means 127.0.0.1
 health_port = 8080
 log_level = "info"
 ```
+
+**Metrics listener (`metrics_bind_addr`, `metrics_port`)**:
+- The Prometheus exporter is plain HTTP, unauthenticated, and answers every path. It listens on `metrics_bind_addr:metrics_port`.
+- `metrics_bind_addr` is optional and is an IP literal only (no host name such as `localhost`, no `IP:PORT`, no zone id); an invalid value fails config load. The port is always `metrics_port`.
+- When the key is absent the exporter binds `127.0.0.1` (IPv4 loopback), so metrics are reachable only from the same host or network namespace. Configs written before this key existed therefore stop being scrapeable from other hosts, pods or containers until they add one line.
+- To expose metrics to another host, pod or container, say so explicitly: `"::"` (all interfaces, dual-stack; identical to the previous hard-coded bind), `"0.0.0.0"` (all IPv4 interfaces), or one specific interface address. `::` and `::1` fail to bind on a host with IPv6 disabled; `0.0.0.0` and `127.0.0.1` do not. `icnd --validate-config` warns on an unspecified (wildcard) address.
+- A failed bind is logged as a warning and the node continues without a metrics recorder (existing behaviour). The effective address and where it came from are logged at startup ("metrics listener: ...").
+- Older `icnd` binaries ignore the key and keep binding the wildcard; a misspelt key name is ignored and the loopback default applies, so check the startup line.
+- There is no environment variable or flag for this address.
+- `health_port` is configured but has no listener today (`start_monitoring_server` has no caller).
 
 **Log Levels**:
 - `trace`: Very verbose (development only)

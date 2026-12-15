@@ -73,6 +73,13 @@
           "minimum": 1024,
           "maximum": 65535
         },
+        "metrics_bind_addr": {
+          "description": "IP literal the Prometheus metrics exporter binds (IPv4 or IPv6; no host names, no port, no zone id). Optional: when absent the exporter binds 127.0.0.1 (loopback only). \"::\" is the dual-stack wildcard (all interfaces), \"0.0.0.0\" the IPv4 wildcard. The exporter is unauthenticated plain HTTP.",
+          "anyOf": [
+            { "type": "string", "format": "ipv4" },
+            { "type": "string", "format": "ipv6" }
+          ]
+        },
         "health_port": {
           "type": "integer",
           "description": "Health check endpoint port (HTTP)",

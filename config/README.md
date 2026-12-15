@@ -67,7 +67,8 @@ Peer-to-peer networking configuration.
 
 ### `[observability]`
 Metrics and logging configuration.
-- `metrics_port`: Prometheus HTTP exporter
+- `metrics_port`: Prometheus HTTP exporter port
+- `metrics_bind_addr`: optional IP literal the exporter binds (absent = `127.0.0.1`, loopback only). Set `"::"` (dual-stack, the previous behaviour) or `"0.0.0.0"` to let another host, pod or container scrape it; the exporter is unauthenticated plain HTTP.
 - `health_port`: Health check endpoint
 - `log_level`: `trace` | `debug` | `info` | `warn` | `error`
 
