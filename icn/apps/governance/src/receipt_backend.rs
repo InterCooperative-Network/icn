@@ -465,15 +465,16 @@ pub trait GovernanceReceiptBackend: Send + Sync {
     /// (the deliberation trail) use this method: a damaged index entry is an
     /// `Err`, and `Ok(None)` means the index holds no receipt at all.
     ///
-    /// The default delegates to the lenient lookup, which is correct for
-    /// in-memory backends that have no index to damage. Backends with a
-    /// persistent index MUST override it (the gateway `ReceiptStore` does).
+    /// There is deliberately no default: a backend that inherited the lenient
+    /// lookup here would silently turn index damage back into "no receipt".
+    /// A backend with no persistent index (an in-memory map) may answer with
+    /// its lenient lookup; one that wraps another backend must forward to the
+    /// wrapped backend's strict read; one with a persistent index (the gateway
+    /// `ReceiptStore`) must refuse damaged entries.
     fn get_governance_by_proposal_strict(
         &self,
         proposal_id: &str,
-    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
-        self.get_governance_by_proposal(proposal_id)
-    }
+    ) -> Result<Option<GovernanceDecisionReceipt>, String>;
 
     /// Every governance decision receipt stored for `proposal_id`, strictly.
     ///

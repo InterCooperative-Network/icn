@@ -3561,6 +3561,115 @@ mod tests {
             .contains("malformed"));
     }
 
+    /// The strict read through `dyn GovernanceReceiptBackend`, the dispatch the
+    /// governance manager actually uses, with damage on either side of the
+    /// readable receipt in index (hash) order.
+    #[test]
+    fn strict_receipt_read_refuses_damage_through_the_trait_object() {
+        for dangling in [[0x00; 32], [0xFF; 32]] {
+            let store = ReceiptStore::new(temp_db());
+            let db = store.db.clone();
+            let backend: std::sync::Arc<dyn GovernanceReceiptBackend> = std::sync::Arc::new(store);
+            assert!(backend
+                .get_governance_by_proposal_strict("prop-a")
+                .unwrap()
+                .is_none());
+            backend
+                .put_governance(&make_test_governance_receipt("prop-a"))
+                .unwrap();
+            assert!(backend
+                .get_governance_by_proposal_strict("prop-a")
+                .unwrap()
+                .is_some());
+            db.insert(
+                ReceiptStore::make_proposal_index_key("prop-a", &dangling),
+                &dangling[..],
+            )
+            .unwrap();
+            let err = backend
+                .get_governance_by_proposal_strict("prop-a")
+                .unwrap_err();
+            assert!(
+                err.contains("index skew"),
+                "dangling {:02x}: {err}",
+                dangling[0]
+            );
+        }
+        let store = ReceiptStore::new(temp_db());
+        let db = store.db.clone();
+        let backend: std::sync::Arc<dyn GovernanceReceiptBackend> = std::sync::Arc::new(store);
+        db.insert(
+            ReceiptStore::make_proposal_index_key("prop-b", &[0xEE; 32]),
+            &b"short"[..],
+        )
+        .unwrap();
+        assert!(backend
+            .get_governance_by_proposal_strict("prop-b")
+            .unwrap_err()
+            .contains("malformed"));
+    }
+
+    /// End to end through the production pieces: a real `ReceiptStore` wired
+    /// into a `GovernanceManager`, whose deliberation trail must refuse (the
+    /// typed unavailable-evidence error) rather than report "no decision".
+    #[tokio::test]
+    async fn deliberation_over_a_real_store_refuses_a_damaged_receipt_index() {
+        use icn_governance::{
+            GovernanceDomainId, GovernanceParams, MembershipConfig, MembershipSource, ProposalId,
+            ProposalPayload, ProposalScope,
+        };
+        let store = ReceiptStore::new(temp_db());
+        let db = store.db.clone();
+        let backend: std::sync::Arc<dyn GovernanceReceiptBackend> = std::sync::Arc::new(store);
+        let mgr =
+            icn_governance_actor::GovernanceManager::new().with_receipt_store(backend.clone());
+        let member = icn_identity::KeyPair::generate().unwrap().did().clone();
+        let domain = GovernanceDomainId::new("strict-coop");
+        mgr.create_domain(
+            domain.clone(),
+            "strict coop".to_string(),
+            "default".to_string(),
+            GovernanceParams::new(0, 0, 86_400),
+            MembershipConfig {
+                source: MembershipSource::StaticList(vec![member.clone()]),
+            },
+        )
+        .await
+        .unwrap();
+        let pid = mgr
+            .create_proposal(
+                ProposalId("strict-prop".to_string()),
+                domain,
+                member,
+                "t".to_string(),
+                "d".to_string(),
+                ProposalPayload::Text {
+                    body: "b".to_string(),
+                },
+                ProposalScope::Local,
+            )
+            .await
+            .unwrap();
+        backend
+            .put_governance(&make_test_governance_receipt(&pid.0))
+            .unwrap();
+        // Control: a readable index serves the trail with the receipt.
+        let trail = mgr.get_deliberation(&pid).await.unwrap().unwrap();
+        assert!(trail.governance_receipt.is_some());
+
+        db.insert(
+            ReceiptStore::make_proposal_index_key(&pid.0, &[0xFF; 32]),
+            &[0xFF; 32][..],
+        )
+        .unwrap();
+        let err = mgr.get_deliberation(&pid).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<icn_governance_actor::manager::DeliberationEvidenceUnavailable>()
+                .is_some(),
+            "{err:#}"
+        );
+    }
+
     #[test]
     fn test_put_get_governance() {
         let store = ReceiptStore::new(temp_db());
@@ -7073,6 +7182,13 @@ mod tests {
                 p: &str,
             ) -> Result<Option<GovernanceDecisionReceipt>, String> {
                 GovernanceReceiptBackend::get_governance_by_proposal(&self.inner, p)
+            }
+            fn get_governance_by_proposal_strict(
+                &self,
+                p: &str,
+            ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+                // A wrapper forwards the strict read, never its own lenient one.
+                GovernanceReceiptBackend::get_governance_by_proposal_strict(&self.inner, p)
             }
             fn put_allocation(&self, r: &AllocationReceipt) -> Result<Hash, String> {
                 GovernanceReceiptBackend::put_allocation(&self.inner, r)

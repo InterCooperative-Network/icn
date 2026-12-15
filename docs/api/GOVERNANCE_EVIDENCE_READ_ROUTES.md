@@ -13,18 +13,19 @@ Status: living reference for two read routes that are not described in `openapi.
 
 - `200` with an empty `effects` list means the effect index was read and holds no record for the proposal. A proposal with no receipt store wired also returns an empty list.
 - `reconciliation_status: "emitted_only"` means an effect record exists and its dispatch evidence was read and is empty. It is never produced because a read failed.
+- On the deliberation route, the `deliberations` list holds every meeting in the proposal's domain whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none links the proposal, not that some could not be read.
 - On the deliberation route, an absent `governance_decision` field means the receipt index was read and holds no receipt for the proposal; the field is also omitted when the proposal has no recorded `decided_at`, so absence there is not evidence of a missing receipt either.
 
 ## Unavailable evidence
 
-If the decision receipt, the effect index or dispatch evidence required to answer the request cannot be read, the route returns no partial result (meeting records: see the known gap below):
+If any evidence required to answer the request cannot be read — on the deliberation route a linked meeting record, the decision receipt, the effect index or dispatch evidence; on the effects route the effect index or dispatch evidence — the route returns no partial result:
 
 ```
 HTTP 503
 {"error": "<fixed message>", "reason": "evidence_read_failed"}
 ```
 
-- Unreadable means any of: a storage read error, an undecodable stored row, an index entry whose primary record is missing (a dangling reference), or a decision-receipt index value that is not a 32-byte hash.
+- Unreadable means any of: a storage read error, an undecodable stored row (including a meeting record), an index entry whose primary record is missing (a dangling reference, including a meeting domain-index entry whose meeting is gone), or a decision-receipt index value that is not a 32-byte hash. Damage is refused wherever it sits in index order.
 - `reason` is the stable, machine-readable value `evidence_read_failed`. Clients may branch on it. The `error` text is fixed per route and may be shown to a person; it never contains backend error text, record identifiers or paths.
 - The first unreadable item refuses the whole request. The service does not say which record failed; the cause is in the server log only.
 - `Retry-After` is not sent. Nothing in the service can give a defensible retry expectation for storage damage; a transient fault and a persistent corruption look the same to the caller.
@@ -32,8 +33,13 @@ HTTP 503
 
 Other statuses: `401`/`403` for missing authentication or scope, `404` when the proposal is unknown.
 
-## Known gap: meeting records on the deliberation route (independent review, 2026-12-14)
-The 503 above covers the decision receipt, the effect index and dispatch evidence. It does NOT yet cover the meeting records that make up the rest of the trail: the meeting store silently skips an index entry whose record is missing (the trail is then a 200 with fewer meetings), and other meeting read errors return a 500 whose body can carry backend text. A client therefore must not treat a 200 deliberation trail as proof that every meeting was read. Closing this is a separate change to the meeting store.
+## Remaining gaps (not changed by this contract)
+
+- Reading the proposal itself: if the proposal record cannot be read, both routes still return `500`, and the body can carry backend text. This is the general proposal-read error path, not an evidence read.
+- The meeting-list route keeps its lenient listing: it skips a dangling meeting index entry. Only the deliberation trail reads meetings strictly.
+- Several decision receipts for one proposal: the trail shows one of them (the first in receipt-hash order) and does not report that there are several. Decision-commitment verification is what detects contradictory receipts.
+- A receipt with no recorded `decided_at` on the proposal: `governance_decision` is omitted (see above). The receipt was read; the trail does not show it.
+- A receipt backend without effect storage keeps the trait defaults: it stores no effect records or dispatch evidence and lists none. The empty result then matches what that backend holds; it is not a failed read. The production receipt store implements effect storage.
 
 ## Related, unchanged behavior
 
@@ -41,4 +47,4 @@ The write-path evidence refusal (`pending` or `failed` reasons for a terminal tr
 
 ## Not covered here
 
-These routes are not yet in the generated OpenAPI file, so no drift gate checks this document against the handlers. Adding them to the generated specification, and deciding whether `Retry-After` or a different status is wanted for storage damage, are API-owner decisions.
+These routes are not in the generated OpenAPI file, so no drift gate checks this document against the handlers. The generated file is a curated member-shell subset (seven paths are listed explicitly in the gateway's OpenAPI definition). Adding these two routes would mean adding schemas for their response models and regenerating the TypeScript SDK types. Doing that, and deciding whether `Retry-After` or a different status is wanted for storage damage, are API-owner decisions. The `evidence_read_failed` reason is not part of the typed OpenAPI reason enum (`pending`, `failed`) used by the close route.

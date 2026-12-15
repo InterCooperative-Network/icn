@@ -2417,7 +2417,7 @@ category = "reference"
 status = "living"
 title = "Governance evidence read routes: contract"
 description = "Status, reason and emptiness semantics of the proposal effects and deliberation read routes"
-last_updated = "2026-12-14"
+last_updated = "2026-12-15"
 owner = "matt"
 audiences = ["developers", "integrators"]
 

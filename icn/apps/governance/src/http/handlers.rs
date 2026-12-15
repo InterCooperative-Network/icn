@@ -118,7 +118,7 @@ const EVIDENCE_UNAVAILABLE_MESSAGE: &str =
     "governance decision evidence is unavailable on this node; the transition was not carried out";
 
 /// Client-facing refusal when a deliberation trail cannot be assembled
-/// because a receipt, effect-index or dispatch-evidence read failed.
+/// because a meeting, receipt, effect-index or dispatch-evidence read failed.
 const DELIBERATION_EVIDENCE_UNAVAILABLE_MESSAGE: &str =
     "deliberation evidence could not be read; the request was not carried out";
 
@@ -129,7 +129,7 @@ const DELIBERATION_EVIDENCE_UNAVAILABLE_MESSAGE: &str =
 /// not an eligible voter is 403. Every other error stays 500 Internal.
 fn anyhow_to_api(e: anyhow::Error) -> ApiError {
     use icn_governance::GovernanceError as G;
-    // A deliberation trail whose receipt, effect-index or evidence read failed
+    // A deliberation trail whose meeting, receipt, effect-index or evidence read failed
     // is refused with a fixed message; the backend cause is only logged.
     if e.downcast_ref::<crate::manager::DeliberationEvidenceUnavailable>()
         .is_some()
@@ -2095,10 +2095,10 @@ async fn record_hook_dispatch_evidence<E: GovernanceEventEmitter + Clone + 'stat
 /// `"unhandled"`). It is a shape label only — dispatch evidence lives in
 /// `.../chain`, and cryptographic evidence in `.../proof`.
 ///
-/// If the decision receipt, the effect index or any record's dispatch
-/// evidence cannot be read, the whole request is refused with 503: an
-/// unreadable read is never rendered as an undecided proposal, an empty
-/// effect list or `emitted_only`.
+/// If a linked meeting record, the decision receipt, the effect index or any
+/// record's dispatch evidence cannot be read, the whole request is refused
+/// with 503: an unreadable read is never rendered as a shorter meeting list,
+/// an undecided proposal, an empty effect list or `emitted_only`.
 ///
 /// This endpoint is NOT an activity/progress tracker. It answers:
 /// "what deliberation produced the institutional decision on this proposal?"
@@ -12122,6 +12122,126 @@ mod tests {
                 let (status, body) =
                     get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
                 assert_eq!(status, 200, "{body}");
+            }
+
+            // ---- meeting records: real sled damage behind the route ----
+
+            /// The seeded proposal plus two meetings whose agendas link it,
+            /// stored in the production sled meeting store, so damage below is
+            /// a real removed or overwritten row, not an injected fault.
+            async fn sled_meeting_fixture() -> (
+                Arc<GovernanceManager>,
+                ProposalId,
+                Did,
+                Arc<sled::Db>,
+                tempfile::TempDir,
+                [icn_governance::Meeting; 2],
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let db = Arc::new(
+                    sled::Config::new()
+                        .path(dir.path())
+                        .temporary(true)
+                        .open()
+                        .expect("sled open"),
+                );
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let mgr = GovernanceManager::new()
+                    .with_receipt_store(backend)
+                    .with_meeting_store(Arc::new(crate::manager::SledMeetingStore::new(
+                        db.clone(),
+                    )));
+                let (mgr, pid, member) = seeded_proposal(Arc::new(mgr)).await;
+                let domain = mgr.get_proposal(&pid).await.unwrap().unwrap().domain_id;
+                let mut meetings = Vec::new();
+                for title in ["MEETING-KEPT-TITLE", "MEETING-DAMAGED-TITLE"] {
+                    let mut m = mgr
+                        .create_meeting(
+                            domain.0.clone(),
+                            title.to_string(),
+                            None,
+                            None,
+                            member.to_string(),
+                        )
+                        .unwrap();
+                    let mut item = icn_governance::AgendaItem::new(title);
+                    item.linked_proposal = Some(pid.clone());
+                    m.agenda.push(item);
+                    mgr.update_meeting(&m).unwrap();
+                    meetings.push(m);
+                }
+                let meetings: [icn_governance::Meeting; 2] = meetings.try_into().unwrap();
+                (mgr, pid, member, db, dir, meetings)
+            }
+
+            fn assert_meeting_refusal(status: u16, body: &str) {
+                assert_eq!(
+                    status, 503,
+                    "damaged meeting records must refuse the trail; body={body}"
+                );
+                let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                assert_eq!(
+                    v["error"].as_str(),
+                    Some(DELIBERATION_FIXED_MESSAGE),
+                    "{body}"
+                );
+                assert_eq!(v["reason"].as_str(), Some("evidence_read_failed"), "{body}");
+                assert!(
+                    !body.contains("MEETING-KEPT-TITLE"),
+                    "no partial trail may be served: {body}"
+                );
+                for leak in ["Sled", "sled", "decode", "Failed to list", "meeting:"] {
+                    assert!(!body.contains(leak), "backend text {leak:?} leaked: {body}");
+                }
+            }
+
+            /// A domain-index entry whose meeting record is missing used to be
+            /// skipped, serving a 200 trail with fewer meetings.
+            #[tokio::test]
+            async fn deliberation_dangling_meeting_index_refuses_instead_of_partial_trail() {
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) = sled_meeting_fixture().await;
+
+                // Control: both linked meetings are served while the store is intact.
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "{body}");
+                assert!(
+                    body.contains("MEETING-KEPT-TITLE") && body.contains("MEETING-DAMAGED-TITLE")
+                );
+
+                db.remove(format!("meeting:{}", damaged.id.0).as_bytes())
+                    .unwrap();
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_meeting_refusal(status, &body);
+                let err = mgr.get_deliberation(&pid).await.unwrap_err();
+                assert!(
+                    err.downcast_ref::<crate::manager::DeliberationEvidenceUnavailable>()
+                        .is_some(),
+                    "the manager refuses with the typed error: {err:#}"
+                );
+
+                // Unrelated route behaviour is unchanged: the meeting list still
+                // reads the domain leniently.
+                let domain = mgr.get_proposal(&pid).await.unwrap().unwrap().domain_id;
+                assert_eq!(mgr.list_meetings(&domain.0).unwrap().len(), 1);
+            }
+
+            /// An undecodable meeting record used to surface as a 500 whose body
+            /// carried the decode error.
+            #[tokio::test]
+            async fn deliberation_undecodable_meeting_record_is_503_not_500() {
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) = sled_meeting_fixture().await;
+                db.insert(
+                    format!("meeting:{}", damaged.id.0).as_bytes(),
+                    &b"\xFFnot-a-meeting"[..],
+                )
+                .unwrap();
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_meeting_refusal(status, &body);
             }
 
             // ---- typed error and the one mapping arm (GREEN commit) ----

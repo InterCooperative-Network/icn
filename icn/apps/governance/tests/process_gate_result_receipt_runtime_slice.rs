@@ -74,6 +74,14 @@ impl GovernanceReceiptBackend for TestReceiptStore {
     ) -> Result<Option<GovernanceDecisionReceipt>, String> {
         Ok(None)
     }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        p: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(p)
+    }
     fn put_allocation(&self, _r: &AllocationReceipt) -> Result<Hash, String> {
         Ok([0u8; 32])
     }
@@ -163,6 +171,14 @@ impl GovernanceReceiptBackend for FailingProcessGateStore {
     ) -> Result<Option<GovernanceDecisionReceipt>, String> {
         Ok(None)
     }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        p: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(p)
+    }
     fn put_allocation(&self, _r: &AllocationReceipt) -> Result<Hash, String> {
         Ok([0u8; 32])
     }
@@ -203,6 +219,14 @@ impl GovernanceReceiptBackend for DefaultInheritingBackend {
         _p: &str,
     ) -> Result<Option<GovernanceDecisionReceipt>, String> {
         Ok(None)
+    }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        p: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(p)
     }
     fn put_allocation(&self, _r: &AllocationReceipt) -> Result<Hash, String> {
         Ok([0u8; 32])
@@ -256,6 +280,14 @@ impl GovernanceReceiptBackend for OpaqueOnlyBackend {
         _p: &str,
     ) -> Result<Option<GovernanceDecisionReceipt>, String> {
         Ok(None)
+    }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        p: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(p)
     }
     fn put_allocation(&self, _r: &AllocationReceipt) -> Result<Hash, String> {
         Ok([0u8; 32])
