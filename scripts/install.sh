@@ -266,8 +266,8 @@ create_config() {
 data_dir = "~/.icn"
 
 [network]
-# Enable local network discovery
-mdns_enabled = true
+# Local network (link-local multicast) discovery: off by default; set true only on a trusted LAN.
+mdns_enabled = false
 
 # Port for QUIC connections
 listen_addr = "0.0.0.0:7777"

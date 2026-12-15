@@ -5,7 +5,14 @@ use serde::{Deserialize, Serialize};
 /// Network layer configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkConfig {
-    /// Enable mDNS discovery
+    /// Enable mDNS (link-local multicast) peer discovery.
+    ///
+    /// When `true` the node binds UDP 5353, joins the mDNS multicast groups, announces its DID,
+    /// host name and QUIC port on the local link, and accepts unauthenticated advertisements
+    /// into its discovered-peer list. When `false` no mDNS daemon is constructed at all (no
+    /// socket, no multicast join, no announcement); `GetPeers` is then empty and
+    /// `peers_discovered` is 0. Required key; `Config::default()` (used by `icnd --init` and by
+    /// a start without a config file) sets it to `false`.
     pub mdns_enabled: bool,
 
     /// QUIC listen address (format: "IP:PORT")

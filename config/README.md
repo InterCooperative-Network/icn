@@ -62,7 +62,7 @@ Directory for node state, keystore, and databases.
 ### `[network]`
 Peer-to-peer networking configuration.
 - `listen_addr`: QUIC listener (UDP port)
-- `mdns_enabled`: Automatic local peer discovery
+- `mdns_enabled`: Automatic local peer discovery over link-local multicast (UDP 5353). `false` (the default for generated configs) constructs no mDNS daemon: no socket, no multicast join, no announcement; the discovered-peer list stays empty. Enable it explicitly on a trusted local link only. See `docs/reference/config/CONFIGURATION.md`.
 - `bootstrap_peers`: WAN seed nodes (optional)
 
 ### `[observability]`

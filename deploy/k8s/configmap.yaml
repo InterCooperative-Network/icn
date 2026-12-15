@@ -38,7 +38,7 @@ data:
     [network]
     listen_addr = "[::]:7777"
     rpc_port = 5601
-    mdns_enabled = true
+    mdns_enabled = false
     bootstrap_peers = []
     stun_servers = []
 

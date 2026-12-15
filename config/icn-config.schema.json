@@ -37,8 +37,8 @@
         },
         "mdns_enabled": {
           "type": "boolean",
-          "description": "Enable mDNS for automatic local network peer discovery",
-          "default": true
+          "description": "Enable mDNS (link-local multicast) peer discovery: binds UDP 5353, joins the mDNS multicast groups and announces this node's DID, host name and QUIC port on the local link. false constructs no mDNS daemon at all. The key is required in a config file; generated configs (icnd --init) and a start without a config use false.",
+          "default": false
         },
         "bootstrap_peers": {
           "type": "array",

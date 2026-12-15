@@ -35,13 +35,20 @@ fn node_config(dir: &Path, mdns_enabled: bool) -> PathBuf {
     );
     let path = icn_core::config::config_file_path(dir);
     let generated = std::fs::read_to_string(&path).unwrap();
+    // The generated config states the key, and (since the safe-default change) as `false`.
     assert!(
-        generated.contains("mdns_enabled = true"),
-        "fixture: the generated config states mdns_enabled"
+        generated.contains("mdns_enabled = false"),
+        "fixture: `--init` must write an explicit mdns_enabled = false:\n{generated}"
     );
     let edited = generated.replace("0.0.0.0:", "127.0.0.1:").replace(
-        "mdns_enabled = true",
+        "mdns_enabled = false",
         &format!("mdns_enabled = {mdns_enabled}"),
+    );
+    // The replace above must have produced the requested value; a silent no-op here would turn
+    // the positive control into a vacuous pass of the negative one.
+    assert!(
+        edited.contains(&format!("mdns_enabled = {mdns_enabled}")),
+        "fixture: the config must carry mdns_enabled = {mdns_enabled}"
     );
     std::fs::write(&path, edited).unwrap();
     path

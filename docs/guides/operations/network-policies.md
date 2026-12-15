@@ -34,7 +34,7 @@ All other namespaces (`icn-coop-*`, `monitoring`, `registry`) have **no policies
 
 Each coop also has a NodePort service exposing QUIC and RPC externally for P2P federation.
 
-**mDNS note**: All coop configs have `mdns_enabled = true`. mDNS uses multicast UDP to the mDNS multicast group (UDP 5353). Kubernetes NetworkPolicies operate on unicast only — multicast bypasses them entirely. Do not rely on NetworkPolicy to control mDNS; it will still broadcast within the node's subnet regardless.
+**mDNS note**: All coop configs have `mdns_enabled = true`. mDNS uses multicast UDP to the mDNS multicast group (UDP 5353). Kubernetes NetworkPolicies operate on unicast only — multicast bypasses them entirely. Do not rely on NetworkPolicy to control mDNS; it will still broadcast within the node's subnet regardless. The control is the node's own `network.mdns_enabled` setting: `false` makes the node construct no mDNS daemon at all (no socket, no multicast join, no announcement).
 
 ---
 

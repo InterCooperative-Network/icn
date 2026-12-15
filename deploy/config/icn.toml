@@ -4,8 +4,9 @@
 data_dir = "/root/.icn"
 
 [network]
-# Enable local network discovery
-mdns_enabled = true
+# Local network (link-local multicast) discovery: off for deployments.
+# Peers are reached through bootstrap_peers.
+mdns_enabled = false
 
 # Listen on all interfaces
 listen_addr = "[::]:7777"

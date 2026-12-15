@@ -124,7 +124,8 @@ impl Default for Config {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("icn"),
             network: NetworkConfig {
-                mdns_enabled: true,
+                // Discovery announces the node on the local link: opt in, never by default.
+                mdns_enabled: false,
                 listen_addr: "[::]:7777".to_string(),
                 rpc_port: 5601,
                 bootstrap_peers: vec![],
@@ -1177,6 +1178,33 @@ min_replica_trust = -0.5
         assert!(result.is_err());
         let errors = result.unwrap_err();
         assert!(errors.iter().any(|e| e.contains("consensus_threshold")));
+    }
+
+    // Safe default: link-local discovery is opt-in.
+
+    #[test]
+    fn default_config_disables_mdns_discovery() {
+        let config = Config::default();
+        assert!(
+            !config.network.mdns_enabled,
+            "a generated or no-config node must not announce itself by default"
+        );
+        // The key is still required and still round-trips through the generated TOML, so
+        // `icnd --init` states the value explicitly rather than relying on a serde default.
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("mdns_enabled = false"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(!back.network.mdns_enabled);
+    }
+
+    #[test]
+    fn explicit_mdns_enabled_true_still_parses_true() {
+        let mut config = Config::default();
+        config.network.mdns_enabled = true;
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("mdns_enabled = true"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(back.network.mdns_enabled);
     }
 
     // #2920: operator-configured compute region.
