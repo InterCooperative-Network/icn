@@ -40,6 +40,11 @@ fn node_config(dir: &Path, mdns_enabled: bool) -> PathBuf {
         generated.contains("mdns_enabled = false"),
         "fixture: `--init` must write an explicit mdns_enabled = false:\n{generated}"
     );
+    // Likewise the generated metrics posture is explicit loopback (the in-code default).
+    assert!(
+        generated.contains("metrics_bind_addr = \"127.0.0.1\""),
+        "fixture: `--init` must write an explicit metrics_bind_addr = \"127.0.0.1\":\n{generated}"
+    );
     let edited = generated.replace("0.0.0.0:", "127.0.0.1:").replace(
         "mdns_enabled = false",
         &format!("mdns_enabled = {mdns_enabled}"),
