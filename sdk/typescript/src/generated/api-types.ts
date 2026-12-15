@@ -992,9 +992,8 @@ export interface components {
         /**
          * @description A persisted institutional effect record, shaped for the HTTP wire.
          *
-         *     Mirrors [`crate::institutional_effect::InstitutionalEffectRecord`] with
-         *     the binary `decision_hash` rendered as a lowercase hex string. See the
-         *     record module docs for semantics.
+         *     Mirrors the stored institutional effect record, with the binary
+         *     `decision_hash` rendered as a lowercase hex string.
          */
         InstitutionalEffectResponse: {
             decision_hash?: string | null;
@@ -1256,7 +1255,7 @@ export interface components {
             deliberations: components["schemas"]["DeliberationMeetingResponse"][];
             domain_id: string;
             /**
-             * @description Translated [`crate::http::configure::GovernanceEffect`] shape for this
+             * @description Translated governance effect shape for this
              *     proposal payload. `"unhandled"` indicates no structured institutional
              *     effect is wired for this payload type — the acceptance would still be
              *     recorded but no gateway dispatch would occur beyond action items.
@@ -2037,7 +2036,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The proposal's deliberation trail. `deliberations` lists every meeting in the proposal's domain whose agenda links the proposal; an empty list means none of the meetings that could be listed links it. `governance_decision` is omitted when the receipt index holds no receipt for the proposal and also when the proposal has no recorded `decided_at`. `emitted_effects` is empty when the proposal was not accepted, the payload is unhandled, or no receipt store is wired. */
+            /** @description The proposal's deliberation trail. `deliberations` lists every meeting found through the proposal's domain meeting index whose agenda links the proposal; an empty list means none of the meetings found links it. A meeting can still be absent from a 200 trail without any refusal: a meeting id containing `:` and a meeting whose index entry was never written are invisible to this route. `governance_decision` is omitted when the receipt index holds no receipt for the proposal and also when the proposal has no recorded `decided_at`. `emitted_effects` is empty when the proposal was not accepted, the payload is unhandled, or no receipt store is wired. */
             200: {
                 headers: {
                     [name: string]: unknown;

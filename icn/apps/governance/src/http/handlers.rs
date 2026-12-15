@@ -2111,8 +2111,11 @@ async fn record_hook_dispatch_evidence<E: GovernanceEventEmitter + Clone + 'stat
     responses(
         (status = 200,
             description = "The proposal's deliberation trail. `deliberations` lists every \
-                meeting in the proposal's domain whose agenda links the proposal; an empty list \
-                means none of the meetings that could be listed links it. \
+                meeting found through the proposal's domain meeting index whose agenda links the \
+                proposal; an empty list means none of the meetings found links it. A meeting can \
+                still be absent from a 200 trail without any refusal: a meeting id containing \
+                `:` and a meeting whose index entry was never written are invisible to this \
+                route. \
                 `governance_decision` is omitted when the receipt index holds no receipt for \
                 the proposal and also when the proposal has no recorded `decided_at`. \
                 `emitted_effects` is empty when the proposal was not accepted, the payload is \

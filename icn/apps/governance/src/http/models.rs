@@ -1914,9 +1914,8 @@ pub struct DeliberationMeetingResponse {
 
 /// A persisted institutional effect record, shaped for the HTTP wire.
 ///
-/// Mirrors [`crate::institutional_effect::InstitutionalEffectRecord`] with
-/// the binary `decision_hash` rendered as a lowercase hex string. See the
-/// record module docs for semantics.
+/// Mirrors the stored institutional effect record, with the binary
+/// `decision_hash` rendered as a lowercase hex string.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct InstitutionalEffectResponse {
     pub record_id: String,
@@ -2013,7 +2012,7 @@ pub struct ProposalDeliberationResponse {
     /// (`"draft"`, `"deliberation"`, `"open"`, `"accepted"`, `"rejected"`,
     /// `"no_quorum"`, `"cancelled"`, `"vetoed"`, `"force_closed"`).
     pub state: String,
-    /// Translated [`crate::http::configure::GovernanceEffect`] shape for this
+    /// Translated governance effect shape for this
     /// proposal payload. `"unhandled"` indicates no structured institutional
     /// effect is wired for this payload type — the acceptance would still be
     /// recorded but no gateway dispatch would occur beyond action items.

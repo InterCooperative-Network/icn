@@ -13,7 +13,7 @@ Status: living reference for two read routes. Both are described in the generate
 
 - `200` with an empty `effects` list means the effect index was read and holds no record for the proposal. A proposal with no receipt store wired also returns an empty list.
 - `reconciliation_status: "emitted_only"` means an effect record exists and its dispatch evidence was read and is empty. It is never produced because a read failed.
-- On the deliberation route, the `deliberations` list holds every meeting in the proposal's domain whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none of the meetings that could be listed links the proposal, not that some could not be read; a meeting can still be invisible with a `200` (a meeting id containing `:`, or an index entry that was never written — see the gaps below).
+- On the deliberation route, the `deliberations` list holds every meeting found through the proposal's domain meeting index whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none of the meetings found links the proposal, not that some could not be read; a meeting can still be invisible with a `200` and no refusal (a meeting id containing `:`, or an index entry that was never written — see the gaps below).
 - On the deliberation route, an absent `governance_decision` field means the receipt index was read and holds no receipt for the proposal; the field is also omitted when the proposal has no recorded `decided_at`, so absence there is not evidence of a missing receipt either.
 
 ## Unavailable evidence
