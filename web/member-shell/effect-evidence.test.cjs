@@ -403,6 +403,38 @@ test('refusal inconsistent_export: every number rule, each on its own (shown as 
   eq(mod().checkNumbers(pristine()), null, 'control');
 });
 
+test('refusal inconsistent_export: each cross-step rule fires when it is the ONLY rule violated (named by its own detail)', () => {
+  // Each case edits every downstream number so that exactly one rule is left refusing.
+  const only = (name, want, fn) => {
+    const v = mutated(fn);
+    eq(mod().checkSchema(v), null, name + ': schema-valid');
+    const r = mod().checkNumbers(v);
+    ok(r && r.code === 'inconsistent_export', name + ': refused');
+    ok(want.test(r.detail), name + ': refused by the intended rule, not another: ' + r.detail);
+  };
+  const shiftStale = (m, expected) => { const s = stepFacts(m, 5), a = stepFacts(m, 6); s.expected_pool_revision = expected; s.actual_pool_revision = expected + 1; a.pool_revision_before = expected + 1; a.pool_revision_after = expected + 2; };
+  only('step 3 sum', /^step 3: available_after \+ quantity/, (m) => { const r = stepFacts(m, 2); r.available_after = 15; stepFacts(m, 3).pool_available = 15; stepFacts(m, 4).record_available_after = 15; stepFacts(m, 4).pool_available = 15; });
+  only('step 3 revision', /^step 3: pool_revision_after/, (m) => { stepFacts(m, 2).pool_revision_after = 2; stepFacts(m, 3).pool_revision = 2; shiftStale(m, 2); });
+  only('step 3 quantity zero', /^step 3: quantity is zero/, (m) => { const r = stepFacts(m, 2); r.quantity = 0; r.available_after = 20; stepFacts(m, 3).quantity = 0; stepFacts(m, 3).pool_available = 20; stepFacts(m, 4).record_available_after = 20; stepFacts(m, 4).pool_available = 20; });
+  only('step 7 sum', /^step 7: available_after \+ quantity/, (m) => { stepFacts(m, 6).available_after = 12; });
+  only('step 7 revision', /^step 7: pool_revision_after/, (m) => { stepFacts(m, 6).pool_revision_after = 5; });
+  only('step 7 quantity zero', /^step 7: quantity is zero/, (m) => { const r = stepFacts(m, 6); r.quantity = 0; r.available_after = r.available_before; });
+  only('read back pool_available', /^step 4:/, (m) => { stepFacts(m, 3).pool_available = 17; stepFacts(m, 4).pool_available = 17; });
+  only('read back pool_revision', /^step 4:/, (m) => { stepFacts(m, 3).pool_revision = 2; shiftStale(m, 2); });
+  only('stale expected is not the read back revision', /^step 6: stale numbers/, (m) => { shiftStale(m, 0); });
+  only('stale actual is not expected + 1', /^step 6: stale numbers/, (m) => { const s = stepFacts(m, 5), a = stepFacts(m, 6); s.actual_pool_revision = 5; a.pool_revision_before = 5; a.pool_revision_after = 6; });
+  only('step 7 starts elsewhere', /^step 7:/, (m) => { const a = stepFacts(m, 6); a.pool_revision_before = 3; a.pool_revision_after = 4; });
+  only('step 2 authorized revision', /^step 2:/, (m) => { stepFacts(m, 1).authorized_pool_revision = 3; });
+  only('stale flags', /^step 6: the refusal is not described/, (m) => { stepFacts(m, 5).new_decision_required = false; });
+  only('durability label on the wrong step', /durability label/, (m) => { m.steps[0].asserted_labels.durably_verified = 'narrow (clean close/reopen, one process)'; });
+  only('durability label missing on the reconciliation step', /^step 5: durability/, (m) => { m.steps[4].asserted_labels.durably_verified = 'no'; });
+  only('durability label missing on the read back step', /^step 4: durability/, (m) => { m.steps[3].asserted_labels.durably_verified = 'no'; });
+  // Redundancy note (pinned so it is not mistaken for a gap): "expected == actual" is also an
+  // "actual != expected + 1" violation, so the dedicated rule can never be the only one refusing.
+  eq(mod().checkNumbers(mutated((m) => { const s = stepFacts(m, 5); s.actual_pool_revision = s.expected_pool_revision; })).code, 'inconsistent_export');
+  eq(mod().checkNumbers(pristine()), null, 'control');
+});
+
 test('order of checks: the first refusing checker names the file (synthetic, then format, then long hex, then words, then schema)', () => {
   const both = (fn) => code(mutated(fn));
   eq(both((m) => { m.provenance.synthetic = false; m.format = 'x'; m.extra = 1; }), 'not_synthetic');

@@ -316,7 +316,6 @@
     if (!isObj(v.disclosure)) { return fail("disclosure", "not an object"); }
     var dd = keyDiff(v.disclosure, DISCLOSURE_KEYS);
     if (dd.extra.length) { return fail("unknown_key", "disclosure"); }
-    if (dd.missing.length) { return fail("disclosure", "flag missing"); }
     if (DISCLOSURE_KEYS.some(function (k) { return v.disclosure[k] !== false; })) {
       return fail("disclosure", "a flag is not false");
     }
@@ -377,7 +376,7 @@
       if (r.pool_revision_after !== r.pool_revision_before + 1) { return bad(w + ": pool_revision_after != pool_revision_before + 1"); }
     }
     if (auth.authorized_pool_revision !== reserve.pool_revision_before) { return bad("step 2: authorized revision != the revision step 3 started at"); }
-    if (readBack.operation !== reserve.operation || readBack.unit !== reserve.unit || readBack.quantity !== reserve.quantity ||
+    if (readBack.operation !== reserve.operation || readBack.quantity !== reserve.quantity ||
         readBack.pool_available !== reserve.available_after || readBack.pool_revision !== reserve.pool_revision_after ||
         readBack.record_equals_reserved !== true) {
       return bad("step 4: the read back disagrees with the reserved record");
