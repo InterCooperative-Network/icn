@@ -858,6 +858,301 @@ test('fixture notice: identities, votes and the completion receipt are said to b
 });
 
 // ---------------------------------------------------------------------------
+// r3 (S47): close the delta-review C1 conditions
+// ---------------------------------------------------------------------------
+// (a) Every string that states a rule outcome or a closure carries the
+// fictional-rule label itself. Structural, two ways: over the whole decision.*
+// catalog (so a NEW unlabelled outcome/closure string fails by default), and
+// over every rendered state plus both live regions (spoken without their
+// surroundings, so the label cannot be borrowed from a nearby block).
+const RULE_STATEMENT = /\b(clos(e|es|ed|ing|ure)|carried|unresolved|quorum|tie|tied|majority)\b/i;
+const RULE_LABEL = /this fictional (co-op's )?(fixture-defined )?rule/i;
+// Not rule statements, each with its reason. Kept deliberately short.
+const RULE_LABEL_EXEMPT = {
+  'decision.outcomeWord.carried': 'a one-word fragment interpolated into decision.stage.decided.present, which carries the label',
+  'decision.outcomeWord.notCarried': 'a one-word fragment interpolated into decision.stage.decided.present, which carries the label',
+  'decision.stage.authorized.means': 'explains the evidence-stage model (authorization), not a voting-rule outcome'
+};
+const RULE_LABEL_EXEMPT_PREFIX = { 'decision.invalid.': 'reports what an inconsistent fixture claims; no rule outcome is shown in that state' };
+
+test('label (a): every catalog string that states a rule outcome or closure carries the fictional-rule label', async () => {
+  const page = await open();
+  const en = page.window.ICNI18n.MESSAGES.en;
+  const keys = Object.keys(en).filter((k) => k.indexOf('decision.') === 0);
+  ok(keys.length > 50, 'decision catalog found');
+  const unlabelled = keys.filter((k) => RULE_STATEMENT.test(en[k]) && !RULE_LABEL.test(en[k]) &&
+    !RULE_LABEL_EXEMPT[k] && !Object.keys(RULE_LABEL_EXEMPT_PREFIX).some((p) => k.indexOf(p) === 0));
+  eq(unlabelled, [], 'unlabelled rule-outcome/closure strings');
+  // Exemptions must stay real catalog keys (a stale exemption hides nothing).
+  Object.keys(RULE_LABEL_EXEMPT).forEach((k) => ok(typeof en[k] === 'string', 'exempt key exists: ' + k));
+  // The three early-closure strings the review named are covered by the predicate.
+  ['decision.voting.closedAll', 'decision.time.closedEarly', 'decision.refusal.votingClosedEarly'].forEach((k) => ok(RULE_STATEMENT.test(en[k]), k + ' is a closure statement'));
+});
+
+// Text the page renders verbatim from fixtures (titles, labels, descriptions):
+// fixture data, not the page's rule statements.
+function fixtureStrings() {
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8'));
+  const out = new Set();
+  pack.scenarios.forEach((s) => { [s.label, s.description, s.proposal && s.proposal.title, s.proposal && s.proposal.summary].forEach((x) => { if (x) { out.add(String(x).trim()); } }); });
+  return out;
+}
+function leafTexts(page) {
+  // Visible leaf blocks only: <details> (technical ids / raw enum codes) is skipped.
+  const out = [];
+  page.byId('decision-body').querySelectorAll('p, li, h3, h4').forEach((n) => {
+    for (let a = n; a; a = a.parentNode) { if (a.localName === 'details') { return; } }
+    if (n.querySelectorAll('p, li').length) { return; }
+    if (n.hasAttribute && n.hasAttribute('data-invalid-reason')) { return; }
+    out.push(n.textContent.replace(/\s+/g, ' ').trim());
+  });
+  return out;
+}
+const unquote = (s) => s.replace(/“[^”]*”/g, '“…”');
+
+test('label (a): in every rendered state and in both live regions, a rule outcome or closure is stated with the label', async () => {
+  const fx = fixtureStrings();
+  const page = await open();
+  const en = page.window.ICNI18n.MESSAGES.en;
+  Object.keys(RULE_LABEL_EXEMPT).forEach((k) => fx.add(en[k]));   // exempt catalog strings, rendered verbatim
+  const personas = page.document.querySelectorAll('[data-persona-id]').map((b) => b.getAttribute('data-persona-id'));
+  const scens = page.document.querySelectorAll('[data-scenario-id]').map((b) => b.getAttribute('data-scenario-id'));
+  const bad = [];
+  let statements = 0, spoken = 0;
+  const check = (where) => {
+    leafTexts(page).forEach((txt) => {
+      if (fx.has(txt) || !RULE_STATEMENT.test(txt)) { return; }
+      statements++;
+      if (!RULE_LABEL.test(txt)) { bad.push(where + ': ' + txt); }
+    });
+    [politeText(page), alertText(page)].forEach((a) => {
+      const s = unquote(a);   // the quoted situation name is fixture text
+      if (!s || !RULE_STATEMENT.test(s)) { return; }
+      spoken++;
+      if (!RULE_LABEL.test(s)) { bad.push(where + ' [announced]: ' + a); }
+    });
+  };
+  for (const p of personas) {
+    await persona(page, p);
+    for (const s of scens) {
+      await scenario(page, s);
+      check(p + '/' + s);
+      if (voteButtons(page).length) {
+        for (const v of ['yes', 'no', 'withhold']) {
+          await page.click(q(page, '[data-vote="' + v + '"]'));
+          check(p + '/' + s + '/' + v);
+          await page.click(q(page, '#decision-vote-reset'));
+        }
+      }
+    }
+  }
+  ok(statements >= 20 && spoken >= 3, 'statements were actually checked (' + statements + ' rendered, ' + spoken + ' spoken)');
+  eq(bad.slice(0, 8), [], 'unlabelled rule statements (' + bad.length + ')');
+});
+
+// (b) voting_status is REQUIRED by the page: a scenario that does not declare
+// it renders an explicit "status unknown" refusal state, never open/closed.
+function sansStatus(id, futureDeadline) {
+  return withScenarios((list) => {
+    const s = list.filter((x) => x.id === id)[0];
+    delete s.voting_status;
+    if (futureDeadline) { s.deadline = s.as_of + 86400; }
+  });
+}
+
+test('status (b): the page-level evaluator refuses a scenario without voting_status; null stays an invalid declaration', () => {
+  const m = mod();
+  ok(typeof m.evaluateScenario === 'function', 'evaluateScenario exported');
+  const r = m.evaluateScenario(RULE, sc(5, 2, 1, 1, true), null);
+  eq([r.valid, r.outcome, r.reason, r.voting], [false, 'invalid', 'voting_status_missing', 'closed']);
+  eq(m.canVote({ state: 'eligible' }, r), { allowed: false, reason: 'voting_status_unknown' });
+  eq(m.closure(r, sc(5, 2, 1, 1, true)).state, 'invalid', 'never open or closed');
+  // Standing refusals keep their precedence over an unknown status.
+  eq(m.canVote({ state: 'ineligible' }, r).reason, 'not_member');
+  eq(m.canVote({ state: 'unavailable' }, r).reason, 'standing_unavailable');
+  // A declared status still goes through the full rule.
+  eq(m.evaluateScenario(RULE, Object.assign(sc(5, 2, 1, 1, true), { voting_status: 'open' }), 'yes').outcome, 'carried');
+  eq(m.evaluateScenario(RULE, Object.assign(sc(5, 2, 1, 0, true), { voting_status: 'closed' }), null).reason, 'closed_before_deadline');
+  // null is a present-but-invalid declaration (RM5 lock), in both evaluators.
+  eq(ev(null, Object.assign(sc(5, 2, 1, 1, true), { voting_status: null })).reason, 'invalid_voting_status');
+  eq(m.evaluateScenario(RULE, Object.assign(sc(5, 2, 1, 1, true), { voting_status: null }), null).reason, 'invalid_voting_status');
+  eq(m.evaluateScenario(RULE, null, null).valid, false);
+});
+
+test('status (b): a "Closed" scenario missing voting_status (future deadline) renders "status unknown", offers no action', async () => {
+  const page = await open(sansStatus('closed-quorum-not-met', true));
+  await scenario(page, 'closed-quorum-not-met');
+  const p = q(page, '#decision-proposal');
+  eq(p.getAttribute('data-closure'), 'invalid', 'never rendered as open');
+  const inv = q(page, '[data-invalid-reason]');
+  ok(inv && inv.getAttribute('data-invalid-reason') === 'voting_status_missing', 'explicit invalid reason');
+  ok(/voting status is unknown/i.test(inv.textContent), 'status-unknown wording: ' + inv.textContent);
+  eq(voteButtons(page).length, 0, 'no vote controls');
+  eq(q(page, '[data-refusal-reason]').getAttribute('data-refusal-reason'), 'voting_status_unknown');
+  ok(/voting status is unknown/i.test(q(page, '[data-refusal-reason]').textContent), 'refusal says status unknown');
+  eq(q(page, '#decision-outcome').getAttribute('data-outcome'), 'invalid');
+  ok(!/Voting is open|Tally so far|Final tally/.test(sectionText(page)), 'no open state and no tally');
+  const a = alertText(page);
+  ok(/voting status is unknown/i.test(a) && !GLYPHS.test(a), 'announced assertively in words: ' + a);
+  eq(politeText(page), '', 'not in the polite region');
+});
+
+test('status (b): the open scenario without voting_status is also "status unknown", and a stale vote control cannot vote on it', async () => {
+  const page = await open(sansStatus('open-your-vote-counts', false));
+  eq(q(page, '#decision-proposal').getAttribute('data-closure'), 'invalid', 'boot render: not open');
+  eq(voteButtons(page).length, 0, 'no controls on first render');
+  // closed-quorum-not-met with a future deadline: by the tally alone it would be OPEN.
+  const p2 = await open(sansStatus('closed-quorum-not-met', true));
+  const stale = q(p2, '[data-vote="yes"]');
+  ok(stale, 'open scenario offers controls');
+  await scenario(p2, 'closed-quorum-not-met');
+  stale.click();
+  await p2.settle();
+  eq(p2.byId('decision-status').textContent, '', 'stale control recorded nothing');
+  ok(!/Your practice vote/.test(sectionText(p2)), 'no practice vote shown');
+  eq(q(p2, '#decision-outcome').getAttribute('data-outcome'), 'invalid');
+});
+
+// (c) Discriminating lock for the old future-date bug (C1-F2 / reviewer RM12):
+// no sentence that says voting CLOSED, anywhere on the page or in either live
+// region, names a time after the fixture clock.
+const DATE_TOKEN = /\d{1,2}\/\d{1,2}\/\d{4}, \d{1,2}:\d{2}:\d{2}\s?[AP]M/g;
+function closedSentenceDates(text) {
+  const out = [];
+  String(text).split(/(?<=\.)\s+/).forEach((sent) => {
+    if (!/\bclosed\b/i.test(sent)) { return; }
+    (sent.match(DATE_TOKEN) || []).forEach((tok) => out.push({ sent, sec: Math.floor(new Date(tok).getTime() / 1000) }));
+  });
+  return out;
+}
+
+test('date (c): the formatter used by the page yields date strings this lock can read', async () => {
+  const page = await open();
+  await scenario(page, 'closed-quorum-not-met');
+  const found = closedSentenceDates(leafTexts(page).join(' '));
+  ok(found.length >= 1, 'a deadline closure names its date in a "closed" sentence');
+  const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8')).scenarios;
+  const s = pack.filter((x) => x.id === 'closed-quorum-not-met')[0];
+  ok(found.every((f) => f.sec === s.deadline), 'parsed back to the deadline: ' + JSON.stringify(found));
+});
+
+test('date (c): no "closed" sentence in the page or either live region names a time after the fixture clock', async () => {
+  const early = withScenarios((list) => {
+    const s = list.filter((x) => x.id === 'open-your-vote-counts')[0];
+    s.tally_from_others = { yes: 2, no: 2, withheld: 1 };   // closed early, deadline in the future
+    s.voting_status = 'closed';
+  });
+  const runs = [{ opts: {}, votes: true }, { opts: early, votes: false }];
+  let checked = 0;
+  const bad = [];
+  for (const run of runs) {
+    const page = await open(run.opts);
+    const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8')).scenarios;
+    const scens = page.document.querySelectorAll('[data-scenario-id]').map((b) => b.getAttribute('data-scenario-id'));
+    for (const p of ['not-a-member', 'member']) {
+      await persona(page, p);
+      for (const id of scens) {
+        await scenario(page, id);
+        const asOf = pack.filter((x) => x.id === id)[0].as_of;
+        const look = () => {
+          const texts = [leafTexts(page).join(' '), politeText(page), alertText(page)];
+          texts.forEach((tx) => closedSentenceDates(tx).forEach((f) => { checked++; if (f.sec > asOf) { bad.push(p + '/' + id + ': ' + f.sent); } }));
+        };
+        look();
+        if (run.votes && voteButtons(page).length) {
+          await page.click(q(page, '[data-vote="yes"]'));   // the last seat: closes early
+          look();
+          await page.click(q(page, '#decision-vote-reset'));
+        }
+      }
+    }
+    // The early-closure states must actually have been reached and read.
+    if (!run.votes) {
+      await persona(page, 'member');
+      await scenario(page, 'open-your-vote-counts');
+      eq(q(page, '#decision-proposal').getAttribute('data-closure'), 'closed_early', 'injected early closure reached');
+      ok(/closed early/i.test(q(page, '[data-refusal-reason]').textContent + politeText(page)), 'early-closure refusal present');
+    }
+  }
+  ok(checked >= 8, 'closing dates were checked (' + checked + ')');
+  eq(bad.slice(0, 5), [], 'future dates in "closed" sentences (' + bad.length + ')');
+});
+
+// (d) Fixture consistency: standing identity, duplicate entries, evidence dates.
+test('standing (d): an empty network identity or a duplicated institution entry is unavailable, never eligible or first-wins', () => {
+  const c = (body) => mod().classifyStanding(okRead(body), DOM);
+  const empty = c({ did: '', domains: [{ domain_id: DOM, status: 'member' }] });
+  eq([empty.state, empty.reason], ['unavailable', 'missing_did']);
+  eq(c({ did: '   ', domains: [{ domain_id: DOM, status: 'member' }] }).state, 'unavailable');
+  for (const pair of [['suspended', 'member'], ['member', 'suspended'], ['member', 'member']]) {
+    const d = c({ did: 'did:icn:x', domains: [{ domain_id: DOM, status: pair[0] }, { domain_id: 'other', status: 'member' }, { domain_id: DOM, status: pair[1] }] });
+    eq([d.state, d.reason], ['unavailable', 'duplicate_entries'], pair.join('+'));
+  }
+  // A duplicate for ANOTHER institution does not matter here.
+  eq(c({ did: 'did:icn:x', domains: [{ domain_id: DOM, status: 'member' }, { domain_id: 'o', status: 'member' }, { domain_id: 'o', status: 'left' }] }).state, 'eligible');
+});
+
+test('standing (d): the page shows an inconsistent standing fixture as unavailable, with no vote and an assertive announcement', async () => {
+  for (const [label, body] of [
+    ['empty did', { did: '', domains: [{ domain_id: 'coop.juniper-row-tool-cooperative-example-not-live', status: 'member' }] }],
+    ['duplicate entries', { did: 'did:icn:example-dup-not-live', domains: [
+      { domain_id: 'coop.juniper-row-tool-cooperative-example-not-live', status: 'suspended' },
+      { domain_id: 'coop.juniper-row-tool-cooperative-example-not-live', status: 'member' }] }]
+  ]) {
+    const page = await open({ routes: (url) => (url.pathname.endsWith('/standing-nonmember.json') ? { status: 200, body } : null) });
+    await persona(page, 'not-a-member');
+    eq(q(page, '#decision-standing').getAttribute('data-standing-state'), 'unavailable', label);
+    const st = page.visibleText(q(page, '#decision-standing'));
+    ok(/inconsistent/i.test(st) && /does not mean you are not a member/i.test(st), label + ': visible inconsistency: ' + st);
+    eq(voteButtons(page).length, 0, label + ': no controls');
+    eq(q(page, '[data-refusal-reason]').getAttribute('data-refusal-reason'), 'standing_unavailable', label);
+    ok(/inconsistent/i.test(alertText(page)) && politeText(page) === '', label + ': assertive: ' + alertText(page));
+  }
+});
+
+const AT = 1000000;
+test('stages (d): with the fixture clock given, evidence dated after it or out of order is inconsistent, never present', () => {
+  const S = (evd) => mod().evidenceStages(carried(), evd, PROP, AT).map((s) => s.stage + ':' + s.status + (s.status === 'inconsistent' ? '/' + s.reason : ''));
+  const item = Object.assign({}, AI, { created_at: AT - 300 });
+  const att = Object.assign({}, ATT, { started_at: AT - 200 });
+  const rc = Object.assign({}, RCPT, { completed_at: AT - 100 });
+  eq(S({ action_item: item, execution_attempt: att, completion_receipt: rc }), ['decided:present', 'authorized:present', 'attempted:present', 'completed:present']);
+  eq(S({ action_item: item, execution_attempt: att, completion_receipt: Object.assign({}, rc, { completed_at: AT }) })[3], 'completed:present', 'at the clock is fine');
+  eq(S({ action_item: item, execution_attempt: att, completion_receipt: Object.assign({}, rc, { completed_at: AT + 1 }) })[3], 'completed:inconsistent/dated_after_clock');
+  eq(S({ action_item: item, execution_attempt: Object.assign({}, att, { started_at: AT + 1 }), completion_receipt: rc }).slice(2),
+    ['attempted:inconsistent/dated_after_clock', 'completed:inconsistent/prerequisite']);
+  eq(S({ action_item: Object.assign({}, item, { created_at: AT + 1 }), execution_attempt: att, completion_receipt: rc }).slice(1),
+    ['authorized:inconsistent/dated_after_clock', 'attempted:inconsistent/prerequisite', 'completed:inconsistent/prerequisite']);
+  eq(S({ action_item: item, execution_attempt: Object.assign({}, att, { started_at: AT - 400 }) })[2], 'attempted:inconsistent/dated_out_of_order');
+  eq(S({ action_item: item, execution_attempt: att, completion_receipt: Object.assign({}, rc, { completed_at: AT - 250 }) })[3], 'completed:inconsistent/dated_out_of_order');
+  eq(S({ action_item: Object.assign({}, item, { created_at: 'yesterday' }) })[1], 'authorized:inconsistent/unusable_date', 'a present non-numeric date is not usable');
+  // Undated evidence (the pure fixtures above) is judged on its links only.
+  eq(S({ action_item: AI, execution_attempt: ATT }).slice(1, 3), ['authorized:present', 'attempted:present']);
+});
+
+test('stages (d): the page passes its fixture clock; a future-dated receipt or attempt renders as a visible inconsistency', async () => {
+  const shift = (field, which) => withScenarios((list) => {
+    const s = list.filter((x) => x.id === 'fully-evidenced')[0];
+    s.evidence[which][field] = s.as_of + 365 * 86400;
+  });
+  const cases = [
+    ['completed_at', 'completion_receipt', { authorized: 'present', attempted: 'present', completed: 'inconsistent' }],
+    ['started_at', 'execution_attempt', { authorized: 'present', attempted: 'inconsistent', completed: 'inconsistent' }],
+    ['created_at', 'action_item', { authorized: 'inconsistent', attempted: 'inconsistent', completed: 'inconsistent' }]
+  ];
+  for (const [field, which, want] of cases) {
+    const page = await open(shift(field, which));
+    await scenario(page, 'fully-evidenced');
+    const m = stageMap(page);
+    eq({ authorized: m.authorized, attempted: m.attempted, completed: m.completed }, want, field);
+    ok(!q(page, '#decision-receipt'), field + ': no receipt rendered');
+    const t = page.visibleText(q(page, '#decision-stages'));
+    ok(/after the fixture clock/i.test(t), field + ': date inconsistency stated: ' + t);
+    ok(!/Completed \(receipt shown\)/.test(t), field + ': never shown as completed');
+  }
+});
+
+// ---------------------------------------------------------------------------
 (async () => {
   let pass = 0;
   const failures = [];

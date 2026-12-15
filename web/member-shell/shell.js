@@ -2443,7 +2443,8 @@
   var DW_REFUSAL = {
     not_member: "decision.refusal.notMember",
     standing_unavailable: "decision.refusal.standingUnavailable",
-    invalid_fixture: "decision.refusal.invalidFixture"
+    invalid_fixture: "decision.refusal.invalidFixture",
+    voting_status_unknown: "decision.refusal.votingStatusUnknown"
   };
   // Voting-closed wording follows DWLIB.closure(): a deadline closure names
   // its (past) date; an early closure names no date at all.
@@ -2454,8 +2455,14 @@
   var DW_INVALID = {
     closed_before_deadline: "decision.invalid.closedBeforeDeadline",
     open_after_close: "decision.invalid.openAfterClose",
-    invalid_voting_status: "decision.invalid.votingStatus"
+    invalid_voting_status: "decision.invalid.votingStatus",
+    voting_status_missing: "decision.invalid.votingStatusMissing"
   };
+  // Standing responses that are answered but internally inconsistent (no
+  // network identity; this institution listed more than once). They are
+  // "unavailable" (never eligible, never "not a member") with their own text.
+  var DW_STANDING_INCONSISTENT = { missing_did: true, duplicate_entries: true };
+  var DW_STAGE_DATE_REASON = { unusable_date: true, dated_after_clock: true, dated_out_of_order: true };
   var DW_STAGE_PRESENT = {
     authorized: "decision.stage.authorized.present",
     attempted: "decision.stage.attempted.present",
@@ -2560,7 +2567,7 @@
     var instName = String(inst.name || inst.domain_id || "");
     var persona = dw.personas[dw.personaIdx] || {};
     var scenario = dw.scenarios[dw.scenarioIdx] || {};
-    var before = DWLIB.evaluate(dw.ctx.rule, scenario, null);
+    var before = DWLIB.evaluateScenario(dw.ctx.rule, scenario, null);
     var gate = DWLIB.canVote(st, before);
     var text = t(kind === "persona" ? "decision.announce.persona" : "decision.announce.scenario", {
       persona: String(persona.label || persona.id || ""),
@@ -2568,7 +2575,7 @@
       standing: dwStandingText(st, instName),
       vote: gate.allowed ? t("decision.announce.voteOffered") : dwRefusalText(gate, scenario, before, instName)
     });
-    var assertive = st.state === "unavailable" || gate.reason === "invalid_fixture";
+    var assertive = st.state === "unavailable" || gate.reason === "invalid_fixture" || gate.reason === "voting_status_unknown";
     // Both regions were already cleared by the switch that led here.
     byId(assertive ? "decision-alert" : "decision-announce").textContent = text;
   }
@@ -2608,7 +2615,7 @@
   // no control is rendered when refused) and sends nothing anywhere.
   function castDecisionVote(choice) {
     var scenario = dw.scenarios[dw.scenarioIdx] || {};
-    var gate = DWLIB.canVote(dw.standing, DWLIB.evaluate(dw.ctx.rule, scenario, null));
+    var gate = DWLIB.canVote(dw.standing, DWLIB.evaluateScenario(dw.ctx.rule, scenario, null));
     if (!gate.allowed || DWLIB.VOTES.indexOf(choice) === -1) { return; }
     dw.vote = choice;
     byId("decision-status").textContent = choice === "withhold"
@@ -2630,10 +2637,10 @@
     var instName = String(inst.name || inst.domain_id || "");
     var scenario = dw.scenarios[dw.scenarioIdx] || {};
     var proposal = scenario.proposal && typeof scenario.proposal === "object" ? scenario.proposal : {};
-    var before = DWLIB.evaluate(dw.ctx.rule, scenario, null);
-    var result = DWLIB.evaluate(dw.ctx.rule, scenario, dw.vote);
+    var before = DWLIB.evaluateScenario(dw.ctx.rule, scenario, null);
+    var result = DWLIB.evaluateScenario(dw.ctx.rule, scenario, dw.vote);
     var gate = dw.standing ? DWLIB.canVote(dw.standing, before) : null;
-    var stages = DWLIB.evidenceStages(result, scenario.evidence, proposal.id);
+    var stages = DWLIB.evidenceStages(result, scenario.evidence, proposal.id, scenario.as_of);
 
     body.appendChild(dwContext(inst, instName));
     body.appendChild(dwChoices("persona", dw.personas, dw.personaIdx, selectDecisionPersona));
@@ -2641,9 +2648,9 @@
     body.appendChild(dwChoices("scenario", dw.scenarios, dw.scenarioIdx, selectDecisionScenario));
     body.appendChild(dwProposal(scenario, proposal, result, instName));
     body.appendChild(dwTally(result, gate));
-    body.appendChild(dwVote(gate, scenario, instName));
+    body.appendChild(dwVote(gate, scenario, before, instName));
     body.appendChild(dwOutcome(result));
-    body.appendChild(dwStages(stages, result, proposal));
+    body.appendChild(dwStages(stages, result, proposal, scenario.as_of));
     if (focusId) { dwFocus(focusId); }
   }
 
@@ -2691,6 +2698,7 @@
 
   function dwStandingText(st, instName) {
     if (st.state === "eligible") { return t("decision.standing.eligible", { institution: instName }); }
+    if (st.state === "unavailable" && DW_STANDING_INCONSISTENT[st.reason]) { return t("decision.standing.inconsistent"); }
     if (st.state === "ineligible") {
       return st.reason === "membership_status"
         ? t("decision.standing.membershipStatus", { institution: instName, status: st.status })
@@ -2816,7 +2824,7 @@
     return box;
   }
 
-  function dwVote(gate, scenario, instName) {
+  function dwVote(gate, scenario, before, instName) {
     var box = el("div", { id: "decision-vote", class: "decision-block" });
     box.appendChild(el("h3", { text: t("decision.vote.heading") }));
     if (!gate) {
@@ -2826,7 +2834,6 @@
     }
     if (!gate.allowed) {
       box.setAttribute("data-vote-state", "refused");
-      var before = DWLIB.evaluate(dw.ctx.rule, scenario, null);
       var closedAt = gate.reason === "voting_closed" ? DWLIB.closure(before, scenario).closedAt : null;
       box.appendChild(el("p", dwAttrs({
         class: "decision-state warn", "data-refusal-reason": gate.reason,
@@ -2881,7 +2888,7 @@
     return box;
   }
 
-  function dwStageLabel(s) {
+  function dwStageLabel(s, asOf) {
     if (s.stage === "decided") {
       if (s.status === "present") {
         return t("decision.stage.decided.present", {
@@ -2893,10 +2900,13 @@
     }
     if (s.status === "present") { return t(DW_STAGE_PRESENT[s.stage]); }
     if (s.status === "absent") { return t(DW_STAGE_ABSENT[s.stage]); }
+    if (DW_STAGE_DATE_REASON[s.reason]) {
+      return t("decision.stage.inconsistentDate", { stage: t("decision.stageName." + s.stage), asOf: fmtAbs(asOf) });
+    }
     return t("decision.stage.inconsistent", { stage: t("decision.stageName." + s.stage) });
   }
 
-  function dwStages(stages, result, proposal) {
+  function dwStages(stages, result, proposal, asOf) {
     var box = el("div", { id: "decision-stages", class: "decision-block" });
     box.appendChild(el("h3", { text: t("decision.stages.heading") }));
     box.appendChild(el("p", { class: "explain", text: t("decision.stages.explain") }));
@@ -2906,7 +2916,7 @@
       if (s.stage === "authorized" && s.status === "present") { item = s.evidence; }
       var li = el("li", { "data-stage": s.stage, "data-stage-status": s.status });
       var look = DW_STAGE_LOOK[s.status] || DW_STAGE_LOOK.inconsistent;
-      li.appendChild(el("p", { class: "decision-state " + look.tone, text: look.glyph + " " + dwStageLabel(s) }));
+      li.appendChild(el("p", { class: "decision-state " + look.tone, text: look.glyph + " " + dwStageLabel(s, asOf) }));
       li.appendChild(el("p", { class: "explain", text: t("decision.stage." + s.stage + ".means") }));
       var prov;
       if (s.stage === "decided") {

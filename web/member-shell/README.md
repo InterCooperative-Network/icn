@@ -161,7 +161,10 @@ What it shows, plain language first (ids, DIDs and fixture paths only under
   file when you switch: a member (eligible), a member of a different co-op
   (not a member here → refused), and a person whose standing read fails
   (standing unavailable → refused). A failed or malformed read is always
-  "standing unavailable" — never "not a member", never eligible.
+  "standing unavailable" — never "not a member", never eligible. So is an
+  answered but inconsistent standing fixture (an empty network identity, or
+  this institution listed more than once — never resolved first-wins), which
+  the page names as an inconsistent standing fixture.
 - **Proposal and decision rule**, written out and applied by code
   (`decision-walkthrough.js`): carried when Yes > No among votes cast (a tie
   is not carried); quorum = at least half of eligible members take part;
@@ -170,27 +173,34 @@ What it shows, plain language first (ids, DIDs and fixture paths only under
   member has taken part; closing without quorum (or with no Yes/No votes) is
   **unresolved, not rejected**. Times follow the fixture's own clock (`as_of`).
   Every one of these (tie handling, withheld votes, the quorum fraction,
-  early closure) is a property of THIS fictional, fixture-defined rule, and
-  the page says so in the rule block and the outcome lines; three early-closure
-  strings (`decision.time.closedEarly`, `decision.voting.closedAll`,
-  `decision.refusal.votingClosedEarly`) describe the closure without repeating
-  the label (independent review, LOW, open); none of it is presented as a
-  general governance rule.
+  early closure) is a property of THIS fictional, fixture-defined rule. Every
+  catalog string that states a rule outcome or a closure (closing lines,
+  refusals, tally quorum lines, outcomes, the "decided" stage) carries the
+  label "this fictional rule" itself, so it holds where the text is read out
+  alone (the live regions). A test enforces this over the whole `decision.*`
+  catalog and over every rendered state and announcement; its short exemption
+  list (with reasons) covers only non-rule text such as the invalid-fixture
+  explanations. None of it is presented as a general governance rule.
 - **One closure rule** (`closure()` in `decision-walkthrough.js`): open;
   closed at the deadline (the only case that shows a closing date, which is
   then never after `as_of`); or closed early because every eligible member
   took part (no closing date shown; the deadline is labelled "not reached").
-  A scenario may declare `voting_status: "open" | "closed"` for the others'
+  A scenario declares `voting_status: "open" | "closed"` for the others'
   tally; a declaration that disagrees with the computed state (e.g. "closed"
   while the deadline is after `as_of` and not everyone has taken part) makes
   the scenario an **invalid fixture** with an explicit explanation, no tally,
-  no outcome and no vote. All committed scenarios declare it.
+  no outcome and no vote. The page **requires** the declaration
+  (`evaluateScenario`): a scenario without it is shown as "voting status
+  unknown" — never open or closed — with no tally, no outcome and no action
+  offered, announced assertively. All committed scenarios declare it. No
+  sentence that says voting closed ever names a time after `as_of` (tested
+  over every rendered state and both live regions).
 - **Announcements** — two persistent live regions (`#decision-announce`,
   polite; `#decision-alert`, assertive) are empty on first render and are
   filled only after a user-initiated person or situation switch has
   rendered: standing and vote availability (or the refusal) in words. Failure
-  states (standing could not be read, inconsistent fixture) use the assertive
-  region; expected rule-based states use the polite one. `#decision-status`
+  states (standing could not be read or inconsistent, inconsistent fixture,
+  voting status unknown) use the assertive region; expected rule-based states use the polite one. `#decision-status`
   stays reserved for practice-vote messages.
 - **Eligibility or an explicit refusal** ("Action unavailable. …" with the
   reason). Refused personas get no vote control.
@@ -201,7 +211,10 @@ What it shows, plain language first (ids, DIDs and fixture paths only under
   authorized (an action item for this proposal exists), attempted (an
   execution attempt is recorded), completed (a completion receipt is shown).
   Stages ii–iv come only from fixture evidence and each needs the one before
-  it; evidence out of order is shown as not evidenced. A decision never
+  it; evidence out of order is shown as not evidenced. Evidence dates are
+  checked against the fixture clock: an action item, attempt or receipt dated
+  after `as_of` (or before the stage it follows, or with an unusable date) is
+  shown as a visible inconsistency, not as evidence. A decision never
   renders as completion. The receipt is an illustrative, unsigned
   `ActionItemCompletionReceipt`-shaped fixture. The page states that the
   people, their standing, the other members' votes and the completion receipt

@@ -29,11 +29,15 @@
  * deadline (the closing date shown is the deadline, never after as_of);
  * "closed_early" once every eligible member has taken part before the
  * deadline (no closing date is shown: the deadline was not reached, and the
- * fixture does not record when the last member took part). A scenario MAY
- * declare `voting_status: "open" | "closed"` for the OTHERS' tally; a
+ * fixture does not record when the last member took part). A scenario
+ * declares `voting_status: "open" | "closed"` for the OTHERS' tally; a
  * declaration that disagrees with the computed state is an invalid fixture
  * (e.g. declared closed while the deadline is after as_of and not everyone has
  * taken part -> "closed_before_deadline"), never silently trusted or ignored.
+ * The pure rule (evaluate) treats an absent declaration as "not declared"; the
+ * PAGE evaluates through evaluateScenario, which REQUIRES it: a scenario
+ * without voting_status is "voting_status_missing" (status unknown, no action
+ * offered), never rendered as open or closed.
  *
  * Evidence stages are four separate facts, each needing its own evidence; none
  * is ever inferred from another:
@@ -45,7 +49,9 @@
  *  (iv)  completed  — a completion receipt for that action item is shown
  *                     (fixture evidence)
  * A later stage whose prerequisite is missing is "inconsistent", never
- * "present".
+ * "present". Given the fixture clock (the page always passes it), a stage's
+ * evidence dated after that clock, or before the stage it follows, is also
+ * "inconsistent" (created_at <= started_at <= completed_at <= as_of).
  */
 (function (root, factory) {
   "use strict";
@@ -147,6 +153,17 @@
     return result;
   }
 
+  // evaluateScenario(rule, scenario, personaVote): what the PAGE uses. Same as
+  // evaluate, except that a scenario which does not declare voting_status is
+  // refused ("voting_status_missing": its status is unknown) instead of being
+  // computed as open or closed from the tally alone. A present-but-invalid
+  // declaration (null, "", any other value) stays "invalid_voting_status".
+  function evaluateScenario(rule, scenario, personaVote) {
+    if (!isObj(scenario)) { return invalid("invalid_tally"); }
+    if (scenario.voting_status === undefined) { return invalid("voting_status_missing"); }
+    return evaluate(rule, scenario, personaVote);
+  }
+
   // closure(result, scenario) -> { state, deadline, asOf, closedAt, deadlinePassed }
   //   state: "open" | "closed_deadline" | "closed_early" | "invalid".
   //   closedAt is a timestamp ONLY for a deadline closure (and then equals the
@@ -177,12 +194,17 @@
     if (!isObj(body) || typeof body.did !== "string" || !Array.isArray(body.domains)) {
       return { state: "unavailable", reason: "not_a_standing_response" };
     }
+    // A standing response that names no network identity is inconsistent.
+    if (body.did.trim() === "") { return { state: "unavailable", reason: "missing_did" }; }
     for (var i = 0; i < body.domains.length; i++) {
       if (!isObj(body.domains[i]) || typeof body.domains[i].domain_id !== "string") {
         return { state: "unavailable", reason: "not_a_standing_response" };
       }
     }
-    var mine = body.domains.filter(function (d) { return d.domain_id === domainId; })[0];
+    var entries = body.domains.filter(function (d) { return d.domain_id === domainId; });
+    // More than one entry for this institution is ambiguous: never first-wins.
+    if (entries.length > 1) { return { state: "unavailable", reason: "duplicate_entries" }; }
+    var mine = entries[0];
     if (!mine) { return { state: "ineligible", reason: "not_member" }; }
     if (typeof mine.status !== "string" || mine.status === "") { return { state: "unavailable", reason: "not_a_standing_response" }; }
     if (mine.status === "member") { return { state: "eligible", reason: null, status: "member" }; }
@@ -195,14 +217,31 @@
     var state = standing && standing.state;
     if (state !== "eligible" && state !== "ineligible") { return { allowed: false, reason: "standing_unavailable" }; }
     if (state === "ineligible") { return { allowed: false, reason: "not_member" }; }
-    if (!result || result.valid !== true) { return { allowed: false, reason: "invalid_fixture" }; }
+    if (!result || result.valid !== true) {
+      return { allowed: false, reason: result && result.reason === "voting_status_missing" ? "voting_status_unknown" : "invalid_fixture" };
+    }
     if (result.voting !== "open") { return { allowed: false, reason: "voting_closed" }; }
     return { allowed: true, reason: null };
   }
 
-  // evidenceStages(result, evidence, proposalId) -> four stage records.
-  //   status: "present" | "absent" | "inconsistent"
-  function evidenceStages(result, evidence, proposalId) {
+  // A stage's date check: an undated record (field absent) is judged on its
+  // links only; a present date must be a number, not after the fixture clock,
+  // and not before the date of the stage it follows.
+  function dateProblem(obj, field, asOf, notBefore) {
+    if (!isTime(asOf) || obj[field] === undefined) { return null; }
+    var v = obj[field];
+    if (!isTime(v)) { return "unusable_date"; }
+    if (v > asOf) { return "dated_after_clock"; }
+    if (isTime(notBefore) && v < notBefore) { return "dated_out_of_order"; }
+    return null;
+  }
+
+  // evidenceStages(result, evidence, proposalId, asOf) -> four stage records.
+  //   status: "present" | "absent" | "inconsistent" (with a reason:
+  //   "prerequisite" | "mismatch" | "unusable_date" | "dated_after_clock" |
+  //   "dated_out_of_order").
+  //   asOf (the fixture clock) enables the date checks; the page always passes it.
+  function evidenceStages(result, evidence, proposalId, asOf) {
     var ev = isObj(evidence) ? evidence : {};
     var outcome = result && result.valid ? result.outcome : "invalid";
     var decided = outcome === "carried" || outcome === "not_carried";
@@ -211,26 +250,31 @@
     var attempt = isObj(ev.execution_attempt) ? ev.execution_attempt : null;
     var receipt = isObj(ev.completion_receipt) ? ev.completion_receipt : null;
 
-    var authorized = "absent";
+    var authorized = "absent", authReason = null;
     if (item) {
       var forThis = typeof item.id === "string" && item.id !== "" &&
         typeof proposalId === "string" && item.proposal_id === proposalId;
-      authorized = forThis && outcome === "carried" ? "present" : "inconsistent";
+      authReason = outcome !== "carried" ? "prerequisite" : (!forThis ? "mismatch" : dateProblem(item, "created_at", asOf, null));
+      authorized = authReason ? "inconsistent" : "present";
     }
-    var attempted = "absent";
+    var attempted = "absent", attReason = null;
     if (attempt) {
-      attempted = authorized === "present" && attempt.action_item_id === item.id ? "present" : "inconsistent";
+      attReason = authorized !== "present" ? "prerequisite"
+        : (attempt.action_item_id !== item.id ? "mismatch" : dateProblem(attempt, "started_at", asOf, item.created_at));
+      attempted = attReason ? "inconsistent" : "present";
     }
-    var completed = "absent";
+    var completed = "absent", compReason = null;
     if (receipt) {
-      completed = attempted === "present" && receipt.item_id === item.id &&
-        receipt.transition === "completed" ? "present" : "inconsistent";
+      compReason = attempted !== "present" ? "prerequisite"
+        : (receipt.item_id !== item.id || receipt.transition !== "completed" ? "mismatch"
+          : dateProblem(receipt, "completed_at", asOf, isTime(attempt.started_at) ? attempt.started_at : item.created_at));
+      completed = compReason ? "inconsistent" : "present";
     }
     return [
       { stage: "decided", status: decided ? "present" : "absent", outcome: outcome },
-      { stage: "authorized", status: authorized, evidence: item },
-      { stage: "attempted", status: attempted, evidence: attempt },
-      { stage: "completed", status: completed, evidence: receipt }
+      { stage: "authorized", status: authorized, reason: authReason, evidence: item },
+      { stage: "attempted", status: attempted, reason: attReason, evidence: attempt },
+      { stage: "completed", status: completed, reason: compReason, evidence: receipt }
     ];
   }
 
@@ -241,6 +285,7 @@
     isDecisionFixturePath: isDecisionFixturePath,
     quorumRequired: quorumRequired,
     evaluate: evaluate,
+    evaluateScenario: evaluateScenario,
     closure: closure,
     classifyStanding: classifyStanding,
     canVote: canVote,
