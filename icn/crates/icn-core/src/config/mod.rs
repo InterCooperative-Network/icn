@@ -1241,7 +1241,9 @@ min_replica_trust = -0.5
     #[test]
     fn every_in_repo_template_resolves_its_intended_metrics_address() {
         let wildcard: std::net::SocketAddr = "[::]:0".parse().unwrap();
-        let loopback = DEFAULT_METRICS_BIND_ADDR;
+        // A literal, not DEFAULT_METRICS_BIND_ADDR: comparing the default with itself would
+        // pass whatever the default is.
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         // (path, expects the explicit dual-stack wildcard)
         let templates: [(&str, bool); 10] = [
             ("config/icn-alpha.toml", true),
