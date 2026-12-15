@@ -57,6 +57,19 @@ else
   printf '\n[gateway]\nenabled = true\nbind_addr = "0.0.0.0:%s"\n' "$GATEWAY_PORT" >> "$CONFIG_FILE"
 fi
 
+# Metrics: `icnd --init` writes metrics_bind_addr = "127.0.0.1" (loopback only), which Docker
+# cannot publish and Prometheus on the devnet network cannot scrape. Rebind it to the
+# dual-stack wildcard (exactly the pre-existing bind); compose publishes it on the host's
+# 127.0.0.1 only. Replace the key if present, else add it under [observability]. A second
+# `metrics_bind_addr` line would be a TOML duplicate-key error.
+if grep -q '^metrics_bind_addr' "$CONFIG_FILE" 2>/dev/null; then
+  sed -i 's|^metrics_bind_addr *=.*|metrics_bind_addr = "::"|' "$CONFIG_FILE"
+elif grep -q '^\[observability\]' "$CONFIG_FILE" 2>/dev/null; then
+  sed -i '/^\[observability\]/a metrics_bind_addr = "::"' "$CONFIG_FILE"
+else
+  printf '\n[observability]\nmetrics_bind_addr = "::"\n' >> "$CONFIG_FILE"
+fi
+
 # Set JWT secret for gateway (deterministic for devnet — NOT for production)
 export ICN_GATEWAY_JWT_SECRET="devnet-insecure-jwt-secret-32bytes!"
 

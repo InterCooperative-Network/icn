@@ -10,5 +10,6 @@ stun_servers = []  # Disabled for Docker testing
 
 [observability]
 metrics_port = 9100
+metrics_bind_addr = "::"  # published/scraped across containers; the default (key absent) is 127.0.0.1
 health_port = 8080
 log_level = "debug"  # More verbose for Byzantine attack analysis

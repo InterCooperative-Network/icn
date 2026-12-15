@@ -126,6 +126,8 @@ data:
 
     [observability]
     metrics_port = ${METRICS_PORT}
+    # Scraped by Prometheus from another pod: bind all interfaces (the default is loopback only).
+    metrics_bind_addr = "::"
     health_port = 8080
     log_level = "info"
 

@@ -14,4 +14,7 @@ mdns_enabled = true
 [observability]
 # All fields optional - shown with defaults
 metrics_port = 9100
+# Address the metrics exporter binds (IP literal). Absent = 127.0.0.1 (loopback only).
+# Use "::" or "0.0.0.0" only when another host/container must scrape it; the exporter is unauthenticated.
+# metrics_bind_addr = "127.0.0.1"
 log_level = "info"
