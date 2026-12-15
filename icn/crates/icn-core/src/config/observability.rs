@@ -1,14 +1,51 @@
 //! Observability and monitoring configuration
 
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::network::default_true;
+
+/// Address the metrics exporter binds when `observability.metrics_bind_addr` is absent.
+///
+/// IPv4 loopback rather than `::1`: it exists on every host, whereas binding `[::1]` fails
+/// where IPv6 is disabled and a failed bind installs no metrics recorder at all.
+pub const DEFAULT_METRICS_BIND_ADDR: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// Where the effective metrics listener address came from (logged at startup, so a misspelt
+/// key, which serde ignores, is visible as `AbsentKeyDefault`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsBindSource {
+    /// `observability.metrics_bind_addr` was set.
+    Explicit,
+    /// The key was absent; the loopback default applies.
+    AbsentKeyDefault,
+}
+
+impl std::fmt::Display for MetricsBindSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MetricsBindSource::Explicit => f.write_str("observability.metrics_bind_addr"),
+            MetricsBindSource::AbsentKeyDefault => {
+                f.write_str("default: observability.metrics_bind_addr is not set")
+            }
+        }
+    }
+}
 
 /// Observability and monitoring configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservabilityConfig {
     /// Metrics server port
     pub metrics_port: u16,
+
+    /// IP address the Prometheus exporter binds (an IP literal: no host names, no port, no
+    /// zone id; the port is `metrics_port`). Absent means `127.0.0.1`, loopback only.
+    ///
+    /// The exporter is unauthenticated plain HTTP. Set `"::"` (dual-stack wildcard, the
+    /// pre-existing behaviour), `"0.0.0.0"` or a specific interface address only when another
+    /// host, pod or container must scrape it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_bind_addr: Option<IpAddr>,
 
     /// Health check port
     pub health_port: u16,
@@ -19,6 +56,25 @@ pub struct ObservabilityConfig {
     /// Distributed tracing configuration
     #[serde(default)]
     pub tracing: TracingConfig,
+}
+
+impl ObservabilityConfig {
+    /// The socket address the metrics exporter listens on, and where it came from.
+    ///
+    /// Built with `SocketAddr::new`, never by string formatting, so IPv6 literals are bracketed
+    /// correctly.
+    pub fn metrics_listen_addr(&self) -> (SocketAddr, MetricsBindSource) {
+        match self.metrics_bind_addr {
+            Some(ip) => (
+                SocketAddr::new(ip, self.metrics_port),
+                MetricsBindSource::Explicit,
+            ),
+            None => (
+                SocketAddr::new(DEFAULT_METRICS_BIND_ADDR, self.metrics_port),
+                MetricsBindSource::AbsentKeyDefault,
+            ),
+        }
+    }
 }
 
 /// Distributed tracing configuration with OpenTelemetry
@@ -304,5 +360,117 @@ impl Default for AuditRetentionConfig {
             auto_prune_enabled: true,
             prune_batch_size: default_prune_batch_size(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obs_toml(extra: &str) -> Result<ObservabilityConfig, toml::de::Error> {
+        toml::from_str(&format!(
+            "metrics_port = 9100\nhealth_port = 8080\nlog_level = \"info\"\n{extra}"
+        ))
+    }
+
+    /// T-M2: accepted spellings.
+    #[test]
+    fn metrics_bind_addr_accepts_ip_literals() {
+        for (text, expected) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("::", "::"),
+            ("192.0.2.7", "192.0.2.7"),
+            ("2001:db8::7", "2001:db8::7"),
+        ] {
+            let cfg = obs_toml(&format!("metrics_bind_addr = \"{text}\"\n"))
+                .unwrap_or_else(|e| panic!("{text} must parse: {e}"));
+            assert_eq!(
+                cfg.metrics_bind_addr,
+                Some(expected.parse().unwrap()),
+                "{text}"
+            );
+        }
+    }
+
+    /// T-M2: rejected spellings, and the error names the offending value.
+    #[test]
+    fn metrics_bind_addr_rejects_everything_but_an_ip_literal() {
+        for bad in [
+            "localhost",
+            "127.0.0.1:9100",
+            "[::1]:9100",
+            "",
+            "1.2.3.4.5",
+            "fe80::1%eth0",
+            " 127.0.0.1",
+        ] {
+            let err = obs_toml(&format!("metrics_bind_addr = \"{bad}\"\n"))
+                .expect_err(&format!("{bad:?} must be rejected"));
+            assert!(
+                err.to_string().contains("invalid IP address syntax")
+                    || err.to_string().contains("metrics_bind_addr"),
+                "error for {bad:?} should be an IP parse error naming the key: {err}"
+            );
+        }
+        // A non-string is rejected too.
+        assert!(obs_toml("metrics_bind_addr = 1270001\n").is_err());
+    }
+
+    /// T-M3: the resolution table, including IPv6 bracket rendering and port 0.
+    #[test]
+    fn metrics_listen_addr_table() {
+        let cases: [(Option<&str>, u16, &str, MetricsBindSource); 7] = [
+            (
+                None,
+                9100,
+                "127.0.0.1:9100",
+                MetricsBindSource::AbsentKeyDefault,
+            ),
+            (
+                Some("127.0.0.1"),
+                9100,
+                "127.0.0.1:9100",
+                MetricsBindSource::Explicit,
+            ),
+            (Some("::1"), 9100, "[::1]:9100", MetricsBindSource::Explicit),
+            (Some("::"), 9100, "[::]:9100", MetricsBindSource::Explicit),
+            (
+                Some("0.0.0.0"),
+                9101,
+                "0.0.0.0:9101",
+                MetricsBindSource::Explicit,
+            ),
+            (
+                Some("192.0.2.7"),
+                9102,
+                "192.0.2.7:9102",
+                MetricsBindSource::Explicit,
+            ),
+            (None, 0, "127.0.0.1:0", MetricsBindSource::AbsentKeyDefault),
+        ];
+        for (ip, port, rendered, source) in cases {
+            let cfg = ObservabilityConfig {
+                metrics_port: port,
+                metrics_bind_addr: ip.map(|v| v.parse().unwrap()),
+                health_port: 8080,
+                log_level: "info".to_string(),
+                tracing: TracingConfig::default(),
+            };
+            let (addr, got_source) = cfg.metrics_listen_addr();
+            assert_eq!(addr.to_string(), rendered, "ip={ip:?} port={port}");
+            assert_eq!(addr.port(), port);
+            assert_eq!(got_source, source, "ip={ip:?}");
+        }
+    }
+
+    /// The absent key must stay absent in the serialized form (older binaries ignore the key).
+    #[test]
+    fn absent_metrics_bind_addr_is_not_serialized() {
+        let cfg = obs_toml("").unwrap();
+        assert_eq!(cfg.metrics_bind_addr, None);
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("metrics_bind_addr"), "{text}");
     }
 }

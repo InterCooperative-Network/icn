@@ -142,6 +142,8 @@ impl Default for Config {
             },
             observability: ObservabilityConfig {
                 metrics_port: 9100,
+                // Explicit so `icnd --init` writes the posture into the file it generates.
+                metrics_bind_addr: Some(DEFAULT_METRICS_BIND_ADDR),
                 health_port: 8080,
                 log_level: "info".to_string(),
                 tracing: TracingConfig::default(),
@@ -350,6 +352,16 @@ impl Config {
                     "Gateway binding to all interfaces - ensure proper firewall/reverse proxy in production"
                         .to_string(),
                 );
+            }
+        }
+
+        // Observability validation
+        if let Some(ip) = self.observability.metrics_bind_addr {
+            if ip.is_unspecified() {
+                warnings.push(format!(
+                    "observability.metrics_bind_addr = {ip} binds the unauthenticated metrics exporter to all interfaces - \
+                     restrict it with a firewall/NetworkPolicy, or bind a specific address"
+                ));
             }
         }
 
@@ -1205,6 +1217,168 @@ min_replica_trust = -0.5
         assert!(text.contains("mdns_enabled = true"), "{text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert!(back.network.mdns_enabled);
+    }
+
+    // Metrics listener address (T-M1, T-M4).
+
+    fn metrics_listen_of(text: &str) -> (std::net::SocketAddr, MetricsBindSource) {
+        let config: Config = toml::from_str(text).unwrap();
+        config.observability.metrics_listen_addr()
+    }
+
+    fn repo_root() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("icn/crates/icn-core has a repository root three levels up")
+            .to_path_buf()
+    }
+
+    /// T-M1: every in-repo template parses with and without the new key, and resolves to the
+    /// address its role needs. Cross-host/pod/container scrapers carry an explicit `::`
+    /// (exact parity with the previous hard-coded bind); examples and local-only templates
+    /// leave the key absent and get loopback. A missing file fails the test.
+    #[test]
+    fn every_in_repo_template_resolves_its_intended_metrics_address() {
+        let wildcard: std::net::SocketAddr = "[::]:0".parse().unwrap();
+        let loopback = DEFAULT_METRICS_BIND_ADDR;
+        // (path, expects the explicit dual-stack wildcard)
+        let templates: [(&str, bool); 10] = [
+            ("config/icn-alpha.toml", true),
+            ("config/icn-beta.toml", true),
+            ("config/node1.toml", true),
+            ("config/node2.toml", true),
+            ("config/node3.toml", true),
+            ("config/node4.toml", true),
+            ("deploy/config/icn.toml", true),
+            ("config/icn.toml.example", false),
+            ("icn.toml.example", false),
+            ("icn/config/icn.toml.example", false),
+        ];
+        for (rel, expects_wildcard) in templates {
+            let path = repo_root().join(rel);
+            assert!(path.exists(), "template {rel} must exist at {path:?}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let config: Config = toml::from_str(&text)
+                .unwrap_or_else(|e| panic!("{rel} must parse as a Config: {e}"));
+            let (addr, source) = config.observability.metrics_listen_addr();
+            if expects_wildcard {
+                assert_eq!(source, MetricsBindSource::Explicit, "{rel}");
+                assert_eq!(
+                    addr.ip(),
+                    wildcard.ip(),
+                    "{rel} must keep the previous `::` bind"
+                );
+            } else {
+                assert_eq!(source, MetricsBindSource::AbsentKeyDefault, "{rel}");
+                assert_eq!(addr.ip(), loopback, "{rel}");
+            }
+            assert_eq!(addr.port(), config.observability.metrics_port, "{rel}");
+        }
+    }
+
+    /// `config/icn-minimal.toml.example` does not parse as a full `Config` (it omits the
+    /// required `network.bootstrap_peers`; true on `origin/main` before this change), so it is
+    /// checked at the TOML level: it must not carry a wildcard metrics bind.
+    #[test]
+    fn minimal_example_does_not_opt_into_a_wildcard_metrics_bind() {
+        let text =
+            std::fs::read_to_string(repo_root().join("config/icn-minimal.toml.example")).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let observability = value
+            .get("observability")
+            .and_then(|v| v.as_table())
+            .expect("the minimal example has an [observability] table");
+        assert!(
+            observability.get("metrics_port").is_some(),
+            "fixture: observer must see the table's keys"
+        );
+        assert!(observability.get("metrics_bind_addr").is_none());
+    }
+
+    /// T-M1: the configuration embedded in the Kubernetes ConfigMap (the manifest that the
+    /// ServiceMonitor and NetworkPolicy depend on) parses and keeps the wildcard bind.
+    #[test]
+    fn k8s_configmap_icn_toml_keeps_the_wildcard_metrics_bind_and_disables_mdns() {
+        let text = std::fs::read_to_string(repo_root().join("deploy/k8s/configmap.yaml")).unwrap();
+        let start = text
+            .find("icn.toml: |")
+            .expect("ConfigMap carries icn.toml");
+        let mut toml_lines = Vec::new();
+        for line in text[start..].lines().skip(1) {
+            if line.is_empty() {
+                toml_lines.push(String::new());
+            } else if let Some(rest) = line.strip_prefix("    ") {
+                toml_lines.push(rest.to_string());
+            } else {
+                break;
+            }
+        }
+        let config: Config = toml::from_str(&toml_lines.join("\n")).unwrap();
+        let (addr, source) = config.observability.metrics_listen_addr();
+        assert_eq!(source, MetricsBindSource::Explicit);
+        assert_eq!(addr.to_string(), "[::]:9100");
+        assert!(!config.network.mdns_enabled, "production-labelled manifest");
+    }
+
+    #[test]
+    fn metrics_bind_addr_absent_in_a_minimal_file_means_loopback() {
+        let (addr, source) = metrics_listen_of(&issue2920_toml_text());
+        assert_eq!(addr.to_string(), "127.0.0.1:9100");
+        assert_eq!(source, MetricsBindSource::AbsentKeyDefault);
+    }
+
+    fn issue2920_toml_text() -> String {
+        r#"
+data_dir = "/tmp/icn"
+
+[network]
+mdns_enabled = false
+listen_addr = "127.0.0.1:7777"
+rpc_port = 5601
+bootstrap_peers = []
+
+[observability]
+metrics_port = 9100
+health_port = 8080
+log_level = "info"
+"#
+        .to_string()
+    }
+
+    #[test]
+    fn default_config_binds_metrics_to_explicit_loopback_and_init_writes_it() {
+        let config = Config::default();
+        assert_eq!(
+            config.observability.metrics_bind_addr,
+            Some(DEFAULT_METRICS_BIND_ADDR)
+        );
+        assert_eq!(
+            config.observability.metrics_listen_addr().0.to_string(),
+            "127.0.0.1:9100"
+        );
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("metrics_bind_addr = \"127.0.0.1\""), "{text}");
+    }
+
+    /// T-M4: wildcard warning present, loopback/absent/specific silent.
+    #[test]
+    fn validate_warns_when_metrics_bind_addr_is_a_wildcard_only() {
+        let warns = |bind: Option<&str>| -> bool {
+            let mut config = Config::default();
+            config.observability.metrics_bind_addr = bind.map(|b| b.parse().unwrap());
+            config
+                .validate()
+                .unwrap()
+                .iter()
+                .any(|w| w.contains("metrics_bind_addr"))
+        };
+        assert!(warns(Some("::")), "`::` is all interfaces");
+        assert!(warns(Some("0.0.0.0")), "`0.0.0.0` is all IPv4 interfaces");
+        assert!(!warns(Some("127.0.0.1")));
+        assert!(!warns(Some("::1")));
+        assert!(!warns(Some("192.0.2.7")));
+        assert!(!warns(None));
     }
 
     // #2920: operator-configured compute region.
