@@ -1015,13 +1015,22 @@ test('status (b): the open scenario without voting_status is also "status unknow
 
 // (c) Discriminating lock for the old future-date bug (C1-F2 / reviewer RM12):
 // no sentence that says voting CLOSED, anywhere on the page or in either live
-// region, names a time after the fixture clock.
-const DATE_TOKEN = /\d{1,2}\/\d{1,2}\/\d{4}, \d{1,2}:\d{2}:\d{2}\s?[AP]M/g;
-function closedSentenceDates(text) {
+// region, names a time after the fixture clock. Locale-independent: every
+// candidate time from the scenario is formatted exactly as the page formats it
+// (toLocaleString in this same process, same ICU locale, TZ pinned by the
+// harness) and searched for in each "closed" sentence.
+function scenarioStamps(s) {
+  const ev = (s && s.evidence) || {};
+  return [s.deadline, s.as_of,
+    ev.action_item && ev.action_item.created_at,
+    ev.execution_attempt && ev.execution_attempt.started_at,
+    ev.completion_receipt && ev.completion_receipt.completed_at].filter((x) => typeof x === 'number');
+}
+function closedSentenceDates(text, stamps) {
   const out = [];
   String(text).split(/(?<=\.)\s+/).forEach((sent) => {
     if (!/\bclosed\b/i.test(sent)) { return; }
-    (sent.match(DATE_TOKEN) || []).forEach((tok) => out.push({ sent, sec: Math.floor(new Date(tok).getTime() / 1000) }));
+    stamps.forEach((sec) => { if (sent.indexOf(new Date(sec * 1000).toLocaleString()) !== -1) { out.push({ sent, sec }); } });
   });
   return out;
 }
@@ -1029,11 +1038,11 @@ function closedSentenceDates(text) {
 test('date (c): the formatter used by the page yields date strings this lock can read', async () => {
   const page = await open();
   await scenario(page, 'closed-quorum-not-met');
-  const found = closedSentenceDates(leafTexts(page).join(' '));
-  ok(found.length >= 1, 'a deadline closure names its date in a "closed" sentence');
   const pack = JSON.parse(fs.readFileSync(path.join(FIX, 'scenarios.json'), 'utf8')).scenarios;
   const s = pack.filter((x) => x.id === 'closed-quorum-not-met')[0];
-  ok(found.every((f) => f.sec === s.deadline), 'parsed back to the deadline: ' + JSON.stringify(found));
+  const found = closedSentenceDates(leafTexts(page).join(' '), scenarioStamps(s));
+  ok(found.length >= 1, 'a deadline closure names its date in a "closed" sentence');
+  ok(found.every((f) => f.sec === s.deadline), 'found the deadline: ' + JSON.stringify(found));
 });
 
 test('date (c): no "closed" sentence in the page or either live region names a time after the fixture clock', async () => {
@@ -1053,10 +1062,11 @@ test('date (c): no "closed" sentence in the page or either live region names a t
       await persona(page, p);
       for (const id of scens) {
         await scenario(page, id);
-        const asOf = pack.filter((x) => x.id === id)[0].as_of;
+        const sc0 = pack.filter((x) => x.id === id)[0];
+        const asOf = sc0.as_of;
         const look = () => {
           const texts = [leafTexts(page).join(' '), politeText(page), alertText(page)];
-          texts.forEach((tx) => closedSentenceDates(tx).forEach((f) => { checked++; if (f.sec > asOf) { bad.push(p + '/' + id + ': ' + f.sent); } }));
+          texts.forEach((tx) => closedSentenceDates(tx, scenarioStamps(sc0)).forEach((f) => { checked++; if (f.sec > asOf) { bad.push(p + '/' + id + ': ' + f.sent); } }));
         };
         look();
         if (run.votes && voteButtons(page).length) {
