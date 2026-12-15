@@ -1,0 +1,175 @@
+{
+  "disclosure": {
+    "contains_device_or_founder_keys": false,
+    "contains_full_context_log": false,
+    "contains_vote_bundles": false
+  },
+  "format": "icn.m3c-presentation-export.v0-rehearsal",
+  "not_established": [
+    "provider acceptance: NOT REPRESENTED",
+    "pin consistency is not institutional identity",
+    "histories: SYNTHETIC only",
+    "this is not application integration",
+    "uniqueness: per custodian only",
+    "settlement: not represented",
+    "durability: clean close/reopen in one process; no crash or power-loss evidence",
+    "remote execution: NEVER; no consumer-side verification"
+  ],
+  "provenance": {
+    "declared_base": "s47-accepted-m3c (declared constant, not measured)",
+    "generator": "icn-governance tests/m3c_presentation_export.rs",
+    "hashes": "hashes are the first 8 hex characters of the full value",
+    "label_basis": "asserted_labels are asserted by the rehearsal that produced this file; a viewer verifies none of them",
+    "run_mode": "local rehearsal; test-held synthetic keys",
+    "synthetic": true
+  },
+  "steps": [
+    {
+      "asserted_labels": {
+        "durably_verified": "no",
+        "fixture_only": "no",
+        "locally_executed": "YES",
+        "remotely_executed": "NEVER",
+        "simulated": "YES"
+      },
+      "facts": {
+        "deciders_eligible": 3,
+        "deciders_voted": 2,
+        "verdict": "pass"
+      },
+      "kind": "decision",
+      "n": 1,
+      "name": "decide",
+      "result": "verdict_rederived"
+    },
+    {
+      "asserted_labels": {
+        "durably_verified": "no",
+        "fixture_only": "no",
+        "locally_executed": "YES",
+        "remotely_executed": "NEVER",
+        "simulated": "YES"
+      },
+      "facts": {
+        "authorized_pool_revision": 0,
+        "not_after": 1500,
+        "request_commitment": "e402fa74"
+      },
+      "kind": "authorization",
+      "n": 2,
+      "name": "authorize",
+      "result": "authorization_bound"
+    },
+    {
+      "asserted_labels": {
+        "durably_verified": "no",
+        "fixture_only": "no",
+        "locally_executed": "YES",
+        "remotely_executed": "NEVER",
+        "simulated": "no"
+      },
+      "facts": {
+        "authorization": "408ad2bb",
+        "available_after": 16,
+        "available_before": 20,
+        "custodian": "99eb4a06",
+        "operation": "09090909",
+        "pool_revision_after": 1,
+        "pool_revision_before": 0,
+        "quantity": 4,
+        "unit": "units"
+      },
+      "kind": "reservation",
+      "n": 3,
+      "name": "reserve",
+      "result": "reserved"
+    },
+    {
+      "asserted_labels": {
+        "durably_verified": "narrow (clean close/reopen, one process)",
+        "fixture_only": "no",
+        "locally_executed": "YES",
+        "remotely_executed": "NEVER",
+        "simulated": "no"
+      },
+      "facts": {
+        "operation": "09090909",
+        "pool_available": 16,
+        "pool_revision": 1,
+        "quantity": 4,
+        "record_equals_reserved": true,
+        "unit": "units"
+      },
+      "kind": "read_back",
+      "n": 4,
+      "name": "read back",
+      "result": "record_found"
+    },
+    {
+      "asserted_labels": {
+        "durably_verified": "narrow (clean close/reopen, one process)",
+        "fixture_only": "no",
+        "locally_executed": "YES",
+        "remotely_executed": "NEVER",
+        "simulated": "no"
+      },
+      "facts": {
+        "consumed_authentic": true,
+        "pool_available": 16,
+        "record_available_after": 16,
+        "record_equals_reserved": true
+      },
+      "kind": "reconciliation",
+      "n": 5,
+      "name": "reconcile",
+      "result": "committed"
+    },
+    {
+      "asserted_labels": {
+        "durably_verified": "no",
+        "fixture_only": "no",
+        "locally_executed": "YES",
+        "remotely_executed": "NEVER",
+        "simulated": "no"
+      },
+      "facts": {
+        "actual_pool_revision": 2,
+        "expected_pool_revision": 1,
+        "intervening_reservation_applied": true,
+        "new_decision_required": true,
+        "operation": "0b0b0b0b",
+        "operation_consumed": false,
+        "reconcile": "absent",
+        "store_unchanged": true
+      },
+      "kind": "refusal",
+      "n": 6,
+      "name": "stale pool refusal",
+      "result": "stale_pool"
+    },
+    {
+      "asserted_labels": {
+        "durably_verified": "no",
+        "fixture_only": "no",
+        "locally_executed": "YES",
+        "remotely_executed": "NEVER",
+        "simulated": "YES"
+      },
+      "facts": {
+        "authorization": "2eb859ab",
+        "available_after": 11,
+        "available_before": 13,
+        "custodian": "99eb4a06",
+        "operation": "0b0b0b0b",
+        "pool_revision_after": 3,
+        "pool_revision_before": 2,
+        "quantity": 2,
+        "unit": "units"
+      },
+      "kind": "new_decision",
+      "n": 7,
+      "name": "new decision",
+      "result": "reserved"
+    }
+  ]
+}

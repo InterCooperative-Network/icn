@@ -213,6 +213,15 @@
   var DECISION = MODE === "demo" && params.get("surface") === "decision";
   var DWLIB = window.ICNDecisionWalkthrough || null;
 
+  // Kernel-evidence presenter v0: `?mode=demo&surface=effect` is honoured ONLY
+  // in demo mode (in live mode the parameter is ignored; nothing links to it).
+  // Read-only recorded output of a synthetic rehearsal run; its sole network
+  // use is ONE GET of its own pinned fixture, guarded by
+  // ICNEffectEvidence.isEffectFixturePath. No gateway, credential, key, write
+  // path or storage. All validation and rendering is in effect-evidence.js.
+  var EFFECT = MODE === "demo" && params.get("surface") === "effect";
+  var EELIB = window.ICNEffectEvidence || null;
+
   // DEV/DEMO operator-link context. On the assembled appliance an operator
   // runs `sudo icn-demo-session-link [--role organizer]` INSIDE the VM; it
   // prints a link to this page with ?demo=launcher plus a short-lived session
@@ -301,6 +310,9 @@
   // Decision walkthrough fixture pack (member-shell-local, fictional). Each
   // persona's standing file is named inside personas.json and must also pass
   // the fixture-only guard before it is requested.
+  if (EFFECT) {
+    FIXTURES.effectEvidence = "fixtures/effect-evidence/kernel-export.json";
+  }
   if (DECISION) {
     FIXTURES.decisionContext = "fixtures/decision-walkthrough/context.json";
     FIXTURES.decisionPersonas = "fixtures/decision-walkthrough/personas.json";
@@ -2539,6 +2551,24 @@
     }).catch(failDecision);
   }
 
+  // Kernel-evidence presenter v0 (`?mode=demo&surface=effect`): reveal the
+  // section, hide the (irrelevant) records-status panel, and hand the one
+  // guarded GET + all validation/rendering to effect-evidence.js.
+  function loadEffectEvidence() {
+    show("effect-section");
+    hide("sync-section");
+    if (!EELIB) {
+      byId("effect-body").appendChild(el("p", { class: "decision-state warn", text: "⚠ " + t("effect.refuse.load_failed", { error: "effect-evidence.js is not loaded" }) }));
+      return;
+    }
+    EELIB.run({
+      document: document, t: t,
+      fetch: function (path) { return fetch(path); },
+      path: FIXTURES.effectEvidence,
+      body: byId("effect-body"), announce: byId("effect-announce"), alert: byId("effect-alert")
+    });
+  }
+
   function failDecision(err) {
     var msg = t("decision.loadFailed", { error: err && err.message ? err.message : String(err) });
     var body = byId("decision-body");
@@ -3000,7 +3030,12 @@
     }
 
     var banner = byId("honesty-banner");
-    if (MODE === "demo" && DECISION) {
+    if (MODE === "demo" && EFFECT) {
+      banner.textContent = t("banner.effect");
+      banner.className = "banner demo";
+      byId("nav-demo").setAttribute("aria-current", "true");
+      loadEffectEvidence();
+    } else if (MODE === "demo" && DECISION) {
       banner.textContent = t("banner.decision");
       banner.className = "banner demo";
       byId("nav-demo").setAttribute("aria-current", "true");

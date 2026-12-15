@@ -231,6 +231,55 @@ is `GET` of its own files under `fixtures/decision-walkthrough/` (a path guard
 refuses anything else before a request is made). It has not been rendered in a
 browser or checked with assistive technology yet (see "Node tests" below).
 
+## Kernel-evidence presenter v0 (`?mode=demo&surface=effect`)
+
+A separate, demo-only, **read-only** surface that shows one recorded output of
+a synthetic local rehearsal run: what a custodian's library returned for a
+decision, an authorization, a reservation, its read back and reconciliation, a
+refusal because the pool changed (nothing written; a **new** decision is
+required; no refresh or retry is offered), and a new decision. It is honoured
+only in demo mode, nothing links to it, and it shares no view with the decision
+walkthrough (whose practice vote and four-stage panel mean something different
+by "authorized").
+
+- **Source:** one committed, byte-identical copy of an export written by a Rust
+  test on another branch lineage (not on `main`):
+  `fixtures/effect-evidence/kernel-export.json`, pinned by SHA-256 in
+  `effect-evidence.js` and, independently, in `effect-evidence.test.cjs`. The
+  page computes the file's SHA-256 itself and refuses any other bytes. See
+  `fixtures/effect-evidence/README.md` for the producer, both hashes and the
+  manual regenerate-and-copy step.
+- **What it says about itself:** "You took no part in this decision. The votes
+  shown were cast with synthetic keys held by the test that produced this
+  file." It is a recorded, unsigned, custodian-local summary you cannot verify
+  from here; the five-way labels on every step are shown as "asserted by the
+  rehearsal", never as checked by the page.
+- **What it refuses (visible reason, nothing from the file shown):** not marked
+  synthetic, unknown format, any field outside the closed schema, a missing or
+  incomplete five-way label, remote execution other than "never", a missing or
+  altered "did not establish" list, any disclosure flag not false, a long
+  hexadecimal value (only 8-hex hashes are allowed), any of the producer's
+  forbidden words, an empty export, numbers or step order that disagree, or any
+  file that is not the pinned bytes.
+- **No control of any kind:** no approve, accept or consent state, no button,
+  input, form or link, no gateway call, no credential, no key, no storage. The
+  only network use is one `GET` of the pinned fixture (a guard accepts exactly
+  that path).
+- **"What this does not show"** is a fixed catalog that names the excluded
+  concepts (delivery, settlement, consent, provider acceptance, ...). It is the
+  only place those ideas are named; it is exempt from the word scan and pinned
+  verbatim by the tests.
+
+```bash
+node web/member-shell/effect-evidence.test.cjs   # validate, render, refusals, reachability (no browser)
+```
+
+Not claimed: browser rendering, axe, keyboard or screen-reader qualification
+(Node 20 has also not been run); that the recorded run is true; any application
+integration, provider acceptance, delivery, durability beyond a clean reopen, or
+remote execution. CI does **not** run `effect-evidence.test.cjs`: no workflow
+step runs it and `decision-walkthrough.test.cjs` does not require it.
+
 ## How to run
 
 Serve the **`web/` directory** as the root (the demo fixture fetch crosses

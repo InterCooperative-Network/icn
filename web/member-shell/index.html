@@ -254,6 +254,27 @@
     <p id="decision-status" class="muted" role="status" aria-live="polite"></p>
   </section>
 
+  <!-- Kernel-evidence presenter v0 (?mode=demo&surface=effect). Demo-only,
+       read-only, no control of any kind: shows ONE recorded output of a
+       synthetic local rehearsal run from its own fixture. The page makes one
+       GET (fixtures/effect-evidence/kernel-export.json) and nothing else; it
+       has no entry from live mode and no link from any other surface. Starts
+       hidden; shell.js reveals it. -->
+  <section id="effect-section" hidden aria-labelledby="effect-h">
+    <h2 id="effect-h" data-i18n="effect.heading">What the custodian's library returned in one rehearsal run</h2>
+    <p class="explain" data-i18n="effect.explain">
+      This page shows the recorded output of one local run with synthetic keys.
+      It is read-only: it has no control that sends anything, and nothing on it
+      is live.
+    </p>
+    <div id="effect-body"></div>
+    <!-- Persistent live regions (exist before their text changes; empty on
+         first render). One message per state: polite when the recorded output
+         is shown, assertive when the file is refused. -->
+    <p id="effect-announce" class="muted" role="status" aria-live="polite" aria-atomic="true"></p>
+    <p id="effect-alert" role="alert" aria-live="assertive" aria-atomic="true"></p>
+  </section>
+
   <!-- Help path: the spec requires a visible way to ask for help. -->
   <section id="help-section" aria-labelledby="help-h">
     <h2 id="help-h" data-i18n="help.heading">Need help?</h2>
@@ -283,6 +304,9 @@
 <!-- Pure, side-effect-free rule/evidence module for the decision walkthrough
      (defines window.ICNDecisionWalkthrough only). Loaded BEFORE shell.js. -->
 <script src="decision-walkthrough.js"></script>
+<!-- Pure validate + render module for the kernel-evidence presenter (defines
+     window.ICNEffectEvidence only). Loaded BEFORE shell.js. -->
+<script src="effect-evidence.js"></script>
 <script src="shell.js"></script>
 </body>
 </html>
