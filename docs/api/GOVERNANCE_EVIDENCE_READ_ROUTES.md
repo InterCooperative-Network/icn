@@ -13,12 +13,12 @@ Status: living reference for two read routes that are not described in `openapi.
 
 - `200` with an empty `effects` list means the effect index was read and holds no record for the proposal. A proposal with no receipt store wired also returns an empty list.
 - `reconciliation_status: "emitted_only"` means an effect record exists and its dispatch evidence was read and is empty. It is never produced because a read failed.
-- On the deliberation route, the `deliberations` list holds every meeting in the proposal's domain whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none links the proposal, not that some could not be read.
+- On the deliberation route, the `deliberations` list holds every meeting in the proposal's domain whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none of the meetings that could be listed links the proposal, not that some could not be read; a meeting can still be invisible with a `200` (a meeting id containing `:`, or an index entry that was never written — see the gaps below).
 - On the deliberation route, an absent `governance_decision` field means the receipt index was read and holds no receipt for the proposal; the field is also omitted when the proposal has no recorded `decided_at`, so absence there is not evidence of a missing receipt either.
 
 ## Unavailable evidence
 
-If any evidence required to answer the request cannot be read — on the deliberation route a linked meeting record, the decision receipt, the effect index or dispatch evidence; on the effects route the effect index or dispatch evidence — the route returns no partial result:
+If any evidence required to answer the request cannot be read — on the deliberation route a meeting record in the proposal's domain (linked or not), the decision receipt, the effect index or dispatch evidence; on the effects route the effect index or dispatch evidence — the route returns no partial result:
 
 ```
 HTTP 503
@@ -38,7 +38,7 @@ Other statuses: `401`/`403` for missing authentication or scope, `404` when the 
 
 - Reading the proposal itself: if the proposal record cannot be read, both routes still return `500`, and the body can carry backend text. This is the general proposal-read error path, not an evidence read.
 - A meeting record that decodes but does not match its index entry (a different meeting id or domain) is not refused; it is used as read. A meeting whose domain was changed keeps its old domain-index row, so it still appears in the old domain's listing. No HTTP path that changes a meeting's domain was found, but this was not checked exhaustively.
-- A meeting id containing `:` hides the meeting from the domain listing, because the index key is split at its last `:`. This is an existing hazard of the key spelling and is not changed here.
+- A meeting id containing `:` hides the meeting from the domain listing, so the deliberation trail also omits it, with no refusal and a `200`, because the index key is split at its last `:`. This is an existing hazard of the key spelling and is not changed here.
 - The meeting-list route keeps its lenient listing: it skips a dangling meeting index entry. Only the deliberation trail reads meetings strictly.
 - Several decision receipts for one proposal: the trail shows one of them (the first in receipt-hash order) and does not report that there are several. Decision-commitment verification is what detects contradictory receipts.
 - A receipt with no recorded `decided_at` on the proposal: `governance_decision` is omitted (see above). The receipt was read; the trail does not show it.
