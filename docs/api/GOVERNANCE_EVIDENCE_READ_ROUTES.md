@@ -39,7 +39,8 @@ Other statuses: `401`/`403` for missing authentication or scope, `404` when the 
 - The meeting-list route keeps its lenient listing: it skips a dangling meeting index entry. Only the deliberation trail reads meetings strictly.
 - Several decision receipts for one proposal: the trail shows one of them (the first in receipt-hash order) and does not report that there are several. Decision-commitment verification is what detects contradictory receipts.
 - A receipt with no recorded `decided_at` on the proposal: `governance_decision` is omitted (see above). The receipt was read; the trail does not show it.
-- A receipt backend without effect storage keeps the trait defaults: it stores no effect records or dispatch evidence and lists none. The empty result then matches what that backend holds; it is not a failed read. The production receipt store implements effect storage.
+- The receipt-backend trait still has default bodies for effect storage: writing an effect record or dispatch evidence does nothing, and listing returns an empty list. A backend that keeps both defaults holds nothing, so its empty result is accurate. A backend that implemented the writes but kept the listing default would answer "empty" for records it holds; nothing in the trait prevents that. The production receipt store implements both.
+- A record whose index entry was never written is invisible to these routes, which find records through their indexes. For example, the sled meeting store writes a meeting record and its domain-index entry as two separate writes; a save interrupted between them leaves a meeting the trail cannot see, and the route returns `200` without it. A missing index entry cannot be told apart from a record that never existed.
 
 ## Related, unchanged behavior
 
