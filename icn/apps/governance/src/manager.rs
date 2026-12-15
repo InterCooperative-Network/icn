@@ -2675,6 +2675,27 @@ mod sled_meeting_store_tests {
         assert_eq!(lenient[0].title, "kept");
     }
 
+    /// Fixed ids, so the damaged entry's position in the index scan is
+    /// explicit: `meeting:a` sorts before `meeting:b`, `meeting:c` after it.
+    #[test]
+    fn strict_domain_listing_refuses_dangling_entry_before_or_after_a_readable_one() {
+        for lost_id in ["a-lost", "c-lost"] {
+            let (db, _dir) = open_temp_db();
+            let store = SledMeetingStore::new(db.clone());
+            let mut kept = mk_meeting("dom-a", "kept");
+            kept.id = MeetingId::from_raw("b-kept");
+            let mut lost = mk_meeting("dom-a", "lost");
+            lost.id = MeetingId::from_raw(lost_id);
+            store.save(&kept).unwrap();
+            store.save(&lost).unwrap();
+            assert_eq!(store.list_by_domain_strict("dom-a").unwrap().len(), 2);
+            db.remove(format!("meeting:{lost_id}").as_bytes()).unwrap();
+            let err = store.list_by_domain_strict("dom-a").unwrap_err();
+            assert!(err.to_string().contains("index skew"), "{lost_id}: {err}");
+            assert_eq!(store.list_by_domain("dom-a").unwrap().len(), 1, "{lost_id}");
+        }
+    }
+
     #[test]
     fn strict_domain_listing_still_filters_colon_sibling_domains() {
         // `coop:` is a byte-prefix of `coop:nycn:`; the sibling domain's rows

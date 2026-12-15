@@ -27,6 +27,7 @@ HTTP 503
 
 - Unreadable means any of: a storage read error, an undecodable stored row (including a meeting record), an index entry whose primary record is missing (a dangling reference, including a meeting domain-index entry whose meeting is gone), or a decision-receipt index value that is not a 32-byte hash. Damage is refused wherever it sits in index order.
 - `reason` is the stable, machine-readable value `evidence_read_failed`. Clients may branch on it. The `error` text is fixed per route and may be shown to a person; it never contains backend error text, record identifiers or paths.
+- Meetings are found by reading every meeting in the proposal's domain, because an unreadable meeting's agenda cannot be checked for a link to the proposal. So the deliberation route refuses on ANY unreadable meeting in the domain, linked to the proposal or not. One damaged meeting therefore refuses the deliberation trail of EVERY proposal in that domain until the record or its index entry is repaired. Clients and operators must not read this 503 as a fault of the one proposal they asked about.
 - The first unreadable item refuses the whole request. The service does not say which record failed; the cause is in the server log only.
 - `Retry-After` is not sent. Nothing in the service can give a defensible retry expectation for storage damage; a transient fault and a persistent corruption look the same to the caller.
 - A client must treat this 503 as "evidence could not be established", never as "no evidence", and must not render it as an empty or `emitted_only` result.
@@ -36,6 +37,8 @@ Other statuses: `401`/`403` for missing authentication or scope, `404` when the 
 ## Remaining gaps (not changed by this contract)
 
 - Reading the proposal itself: if the proposal record cannot be read, both routes still return `500`, and the body can carry backend text. This is the general proposal-read error path, not an evidence read.
+- A meeting record that decodes but does not match its index entry (a different meeting id or domain) is not refused; it is used as read. A meeting whose domain was changed keeps its old domain-index row, so it still appears in the old domain's listing. No HTTP path that changes a meeting's domain was found, but this was not checked exhaustively.
+- A meeting id containing `:` hides the meeting from the domain listing, because the index key is split at its last `:`. This is an existing hazard of the key spelling and is not changed here.
 - The meeting-list route keeps its lenient listing: it skips a dangling meeting index entry. Only the deliberation trail reads meetings strictly.
 - Several decision receipts for one proposal: the trail shows one of them (the first in receipt-hash order) and does not report that there are several. Decision-commitment verification is what detects contradictory receipts.
 - A receipt with no recorded `decided_at` on the proposal: `governance_decision` is omitted (see above). The receipt was read; the trail does not show it.

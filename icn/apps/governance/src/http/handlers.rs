@@ -12129,7 +12129,13 @@ mod tests {
             /// The seeded proposal plus two meetings whose agendas link it,
             /// stored in the production sled meeting store, so damage below is
             /// a real removed or overwritten row, not an injected fault.
-            async fn sled_meeting_fixture() -> (
+            ///
+            /// Meeting ids are fixed so the damaged meeting's position in the
+            /// domain-index scan is explicit: before the kept meeting when
+            /// `damaged_sorts_first`, after it otherwise.
+            async fn sled_meeting_fixture(
+                damaged_sorts_first: bool,
+            ) -> (
                 Arc<GovernanceManager>,
                 ProposalId,
                 Did,
@@ -12153,17 +12159,23 @@ mod tests {
                     )));
                 let (mgr, pid, member) = seeded_proposal(Arc::new(mgr)).await;
                 let domain = mgr.get_proposal(&pid).await.unwrap().unwrap().domain_id;
+                let damaged_id = if damaged_sorts_first {
+                    "meeting-a-damaged"
+                } else {
+                    "meeting-c-damaged"
+                };
                 let mut meetings = Vec::new();
-                for title in ["MEETING-KEPT-TITLE", "MEETING-DAMAGED-TITLE"] {
-                    let mut m = mgr
-                        .create_meeting(
-                            domain.0.clone(),
-                            title.to_string(),
-                            None,
-                            None,
-                            member.to_string(),
-                        )
-                        .unwrap();
+                for (id, title) in [
+                    ("meeting-b-kept", "MEETING-KEPT-TITLE"),
+                    (damaged_id, "MEETING-DAMAGED-TITLE"),
+                ] {
+                    let mut m = icn_governance::Meeting::new(
+                        icn_governance::MeetingId::from_raw(id),
+                        domain.0.clone(),
+                        title.to_string(),
+                        member.to_string(),
+                        1_700_000_000,
+                    );
                     let mut item = icn_governance::AgendaItem::new(title);
                     item.linked_proposal = Some(pid.clone());
                     m.agenda.push(item);
@@ -12196,10 +12208,12 @@ mod tests {
             }
 
             /// A domain-index entry whose meeting record is missing used to be
-            /// skipped, serving a 200 trail with fewer meetings.
+            /// skipped, serving a 200 trail with fewer meetings. Here the
+            /// damaged entry is scanned AFTER the kept one.
             #[tokio::test]
             async fn deliberation_dangling_meeting_index_refuses_instead_of_partial_trail() {
-                let (mgr, pid, member, db, _dir, [_kept, damaged]) = sled_meeting_fixture().await;
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) =
+                    sled_meeting_fixture(false).await;
 
                 // Control: both linked meetings are served while the store is intact.
                 let (status, body) =
@@ -12232,13 +12246,27 @@ mod tests {
             /// carried the decode error.
             #[tokio::test]
             async fn deliberation_undecodable_meeting_record_is_503_not_500() {
-                let (mgr, pid, member, db, _dir, [_kept, damaged]) = sled_meeting_fixture().await;
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) =
+                    sled_meeting_fixture(false).await;
                 db.insert(
                     format!("meeting:{}", damaged.id.0).as_bytes(),
                     &b"\xFFnot-a-meeting"[..],
                 )
                 .unwrap();
 
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_meeting_refusal(status, &body);
+            }
+
+            /// The same dangling entry, scanned BEFORE the kept meeting: the
+            /// refusal does not depend on where the damage sits.
+            #[tokio::test]
+            async fn deliberation_dangling_meeting_sorted_first_refuses() {
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) =
+                    sled_meeting_fixture(true).await;
+                db.remove(format!("meeting:{}", damaged.id.0).as_bytes())
+                    .unwrap();
                 let (status, body) =
                     get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
                 assert_meeting_refusal(status, &body);
