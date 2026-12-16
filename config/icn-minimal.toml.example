@@ -1,22 +1,27 @@
 # Minimal ICN Configuration
 # Copy to ~/.icn/icn.toml or specify with --config flag.
-# All values shown are defaults and can be omitted.
+# Keys with a built-in default can be omitted. These have NONE and must be present or the file
+# does not load: data_dir, network.listen_addr, network.mdns_enabled, network.bootstrap_peers,
+# observability.metrics_port, observability.health_port, observability.log_level.
 
-# Optional: Override default data directory (~/.icn)
-# data_dir = "/custom/path"
+# Data directory (required; no built-in default in a file). Pick your own path.
+data_dir = "~/.icn"
 
 [network]
-# All fields optional - shown with defaults
+# listen_addr, mdns_enabled and bootstrap_peers are required; rpc_port is optional (default shown)
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
+# Empty = isolated node; add icn://DID@IP:PORT endpoints to peer.
+bootstrap_peers = []
 # LAN demo only: advertises and browses on the local multicast group (UDP 5353).
 # Off unless you set it to true on a trusted LAN.
 mdns_enabled = false
 
 [observability]
-# All fields optional - shown with defaults
+# metrics_port, health_port and log_level are required
 metrics_port = 9100
 # Address the metrics exporter binds (IP literal). Absent = 127.0.0.1 (loopback only).
 # Use "::" or "0.0.0.0" only when another host/container must scrape it; the exporter is unauthenticated.
 # metrics_bind_addr = "127.0.0.1"
+health_port = 8080
 log_level = "info"

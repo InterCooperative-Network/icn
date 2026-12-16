@@ -104,16 +104,11 @@ docker-compose -f docker/docker-compose.dev.yml down -v
 
 ### Environment Variables
 
-Override configuration via environment variables in your compose file:
-
-```yaml
-environment:
-  - ICN_DATA_DIR=/data
-  - ICN_NETWORK_LISTEN_ADDR=0.0.0.0:4433
-  - ICN_NETWORK_MDNS_ENABLED=false
-  - ICN_OBSERVABILITY_LOG_LEVEL=info
-  - ICN_OBSERVABILITY_METRICS_PORT=9100
-```
+`icnd` does not override its configuration from `ICN_NETWORK_*`, `ICN_OBSERVABILITY_*` or
+`ICN_DATA_DIR` environment variables (checked: it reads only `ICN_GATEWAY_JWT_SECRET`,
+`ICN_KEYSTORE_PASSPHRASE`/`ICN_PASSPHRASE` and a few others). Set options in a config file and
+mount it, or use CLI flags such as `--data-dir`. Without a config file the node runs on built-in
+defaults: mDNS off, metrics exporter on the container's loopback only.
 
 ### Custom Configuration
 

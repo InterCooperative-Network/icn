@@ -117,11 +117,13 @@ Edit `configs/coop-<name>/icn.toml` before deployment or modify the ConfigMap af
 
 ## Discovery
 
-Nodes discover each other via:
-1. **mDNS** - Automatic discovery on same network
-2. **Bootstrap peers** - Configure in ConfigMap if needed
-
-For multi-coop testing, mDNS should work automatically since they're on the same cluster network.
+The configs these scripts generate have `mdns_enabled = false` and `bootstrap_peers = []`:
+mDNS is a link-local multicast protocol and a pod network does not carry it, so it is off here
+and generated coop nodes do NOT discover each other automatically. To connect coops, set
+`bootstrap_peers` in each coop's ConfigMap (`icn://<DID>@<host>:<quic-port>`, using the other
+coop's Service or NodePort address) and restart the pod. Turning `mdns_enabled` on is a
+LAN-demo setting and is not expected to help on a CNI that does not forward multicast (not
+verified on every CNI).
 
 ## Management
 
@@ -159,7 +161,8 @@ kubectl -n icn-coop-alpha exec deployment/icn-coop-alpha -- icnctl id show
 ./scripts/deploy-coop.sh alpha "Alpha Cooperative"
 ./scripts/deploy-coop.sh beta "Beta Timebank"
 
-# They'll discover each other via mDNS
+# They do not discover each other automatically (mDNS is off on the pod network):
+# set bootstrap_peers in each coop's ConfigMap, see "Discovery" above.
 ```
 
 ### Scenario 2: Multi-Device Coop

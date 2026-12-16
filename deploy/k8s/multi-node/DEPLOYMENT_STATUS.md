@@ -44,10 +44,12 @@ kubectl -n icn-coop-gamma exec deployment/icn-gamma -- icnctl id show
 
 ## Network Discovery
 
-All nodes have mDNS enabled and should automatically discover each other on the cluster network. They're configured to use:
-- **mDNS**: Enabled for automatic peer discovery
-- **Bootstrap peers**: Empty (using mDNS only)
+Generated coop configs have mDNS off (a pod network does not carry link-local multicast), so nodes do NOT discover each other automatically. They're configured with:
+- **mDNS**: Disabled (`mdns_enabled = false`)
+- **Bootstrap peers**: Empty by default; set `bootstrap_peers` in each coop's ConfigMap to connect coops
 - **Network**: Same cluster network (10.42.0.0/16)
+
+(Earlier revisions of this note described mDNS discovery; this was updated when the generators set `mdns_enabled = false`. The earlier claim was not verified against the CNI.)
 
 ## Port Allocation
 
@@ -72,7 +74,7 @@ Each coop has its own 10Gi PVC on the `atlas-nfs` storage class:
 
 ### Testing Multi-Coop Scenarios
 
-1. **Peer Discovery**: Check if nodes discover each other via mDNS
+1. **Peer Discovery**: Set `bootstrap_peers` and check that nodes connect (mDNS is off)
 2. **Network Communication**: Test P2P messaging between coops
 3. **Ledger Transactions**: Test mutual credit between different coops
 4. **Trust Graph**: Test trust relationships across coops
@@ -97,7 +99,7 @@ See [README.md](README.md) for more details.
 
 - All coops are in separate namespaces for isolation
 - Each coop has its own identity (unique DID)
-- All coops share the same cluster network for mDNS discovery
+- All coops share the same cluster network; peers must be configured through `bootstrap_peers` (mDNS is off)
 - Original single-node deployment is still running in `icn` namespace
 
 ## Original Single-Node Deployment
