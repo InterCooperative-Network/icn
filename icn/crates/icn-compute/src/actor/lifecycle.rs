@@ -867,6 +867,12 @@ impl ComputeActor {
             pending
                 .into_iter()
                 .find(|(h, t)| {
+                    // Provider consent applies to the task actually CLAIMED, which is not
+                    // necessarily the one just received: without consent only the owner's own
+                    // work is a candidate, so a peer's task already held stays Pending.
+                    if !self.accept_tasks && t.submitter != self.own_did {
+                        return false;
+                    }
                     if !executor.can_execute(t) {
                         return false;
                     }

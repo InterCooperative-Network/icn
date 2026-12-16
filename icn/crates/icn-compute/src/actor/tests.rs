@@ -3719,6 +3719,44 @@ async fn d3_owner_work_runs_without_provider_consent() {
     );
 }
 
+/// The task the submit path CLAIMS is not necessarily the one just received: it is the highest
+/// priority pending task. So a peer's task already held (stored while consent was on, or by the
+/// local submit API) must not be claimed by an owner submission on a node without consent.
+#[tokio::test]
+async fn d3_owner_submission_does_not_claim_a_held_peer_task() {
+    let mut node = policy_node(2).await;
+    node.actor.set_accept_tasks(false);
+
+    // A peer's task is already held Pending, at a HIGHER priority than the owner's task.
+    let mut peer = policy_task(&node, "d3-held-peer", None);
+    peer.priority = crate::types::TaskPriority::High;
+    let peer_hash = peer.hash();
+    node.actor
+        .task_manager
+        .lock()
+        .await
+        .submit(peer)
+        .expect("held peer task");
+
+    let mut owner = policy_task(&node, "d3-owner-2", None);
+    owner.submitter = node.own.clone();
+    owner.priority = crate::types::TaskPriority::Normal;
+    let owner_hash = owner.hash();
+    node.actor.on_task_submitted(owner).await.unwrap();
+
+    let mgr = node.actor.task_manager.lock().await;
+    assert!(
+        matches!(mgr.status(&owner_hash), Some(TaskStatus::Completed { .. })),
+        "owner work runs: {:?}",
+        mgr.status(&owner_hash)
+    );
+    assert!(
+        matches!(mgr.status(&peer_hash), Some(TaskStatus::Pending)),
+        "a node without consent must leave the peer's task Pending: {:?}",
+        mgr.status(&peer_hash)
+    );
+}
+
 /// Positive control for the test above, same fixture, same trust: with consent the task runs.
 /// Without this the refusal test could pass because the fixture never executes anything.
 #[tokio::test]
