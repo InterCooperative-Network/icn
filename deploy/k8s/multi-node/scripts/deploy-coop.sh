@@ -47,6 +47,12 @@ echo ""
 # Check if namespace already exists
 if ssh "$K3S_HOST" "sudo kubectl get namespace $NAMESPACE" &>/dev/null; then
     echo "⚠️  Warning: Namespace $NAMESPACE already exists"
+    echo "    Continuing RE-APPLIES this coop's whole ConfigMap from this script's template:"
+    echo "    mdns_enabled = false, bootstrap_peers = [], metrics_bind_addr = \"::\" and the"
+    echo "    ports/topology below overwrite whatever is set in the live ConfigMap, then the"
+    echo "    deployment is applied. If the running coop has hand-set values (bootstrap_peers,"
+    echo "    mdns_enabled, ...), save them first (kubectl -n $NAMESPACE get configmap"
+    echo "    icn-${COOP_NAME}-config -o yaml) and edit the ConfigMap afterwards, or answer N."
     read -p "Continue anyway? (y/N) " -n 1 -r
     echo
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then

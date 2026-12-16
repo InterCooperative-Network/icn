@@ -56,7 +56,7 @@ data:
     [network]
     listen_addr = "0.0.0.0:${QUIC_PORT}"
     rpc_port = ${RPC_PORT}
-    # Kept at the value the live coops were deployed with: this script re-applies over RUNNING
+    # Kept at the value earlier deploy-coop.sh revisions wrote (true): this script re-applies over RUNNING
     # coops and must not flip their discovery setting (the daemon ran mDNS regardless of this key
     # before it was honoured). New coops come from deploy-coop.sh, which writes false.
     mdns_enabled = true

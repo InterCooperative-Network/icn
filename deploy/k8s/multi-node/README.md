@@ -117,7 +117,7 @@ Edit `configs/coop-<name>/icn.toml` before deployment or modify the ConfigMap af
 
 ## Discovery
 
-The configs `deploy-coop.sh` generates have `mdns_enabled = false` and `bootstrap_peers = []` (`update-trust-threshold.sh` re-applies over running coops and keeps `mdns_enabled = true`, the value they were deployed with, so it does not flip them):
+The configs `deploy-coop.sh` generates have `mdns_enabled = false` and `bootstrap_peers = []` (`update-trust-threshold.sh` re-applies over running coops and keeps `mdns_enabled = true`, the value earlier `deploy-coop.sh` revisions wrote, so it does not flip them; re-running `deploy-coop.sh` over an existing coop re-applies the whole ConfigMap with `false`, and the script warns before it asks to continue):
 mDNS is a link-local multicast protocol and a pod network does not carry it, so it is off here
 and generated coop nodes do NOT discover each other automatically. To connect coops, set
 `bootstrap_peers` in each coop's ConfigMap (`icn://<DID>@<host>:<quic-port>`, using the other
