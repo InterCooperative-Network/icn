@@ -56,11 +56,14 @@ mutated exports straight to it:
 |---|---|---|
 | raw-byte scan | `duplicate_key`, `bad_number`, `number_out_of_range` | a key twice (after escape decoding); `4.0`, `4e0`, `-0`, `-4`, `00`, `01`; an integer above 2^53-1 (a quantity cannot be a JSON number above that: deliberate and named, a larger value would need a decimal string) |
 | structure | `unexpected_key`, `missing_key`, `bad_field`, `bad_hex`, ... | the closed schema at every depth |
-| outcomes | `outcomes_no_accepted`, `outcomes_multiple_accepted`, `outcome_name_duplicate`, `outcome_unknown_name`, `outcome_unknown_code`, `outcome_classification`, `outcomes_inconsistent` | exactly one accepted; closed names and codes; result class = code = scenario; accepted carries the state change, refusals do not |
+| outcomes | `outcomes_no_accepted`, `outcomes_multiple_accepted`, `outcomes_incomplete`, `outcome_name_duplicate`, `outcome_unknown_name`, `outcome_unknown_code`, `outcome_classification`, `outcomes_inconsistent` | exactly one accepted; the scenario set is the closed v0 list of 19 (1 accepted, 12 kernel refusals, 6 holder refusals), each once, so a file with only the accepted outcome or without the holder family is refused; closed names and codes; result class = code = scenario; accepted carries the state change, refusals do not |
+| context labels | `context_label_changed` | `institution_label` and `domain_label` must be exactly the one known rehearsal pair; the page then shows its own catalog copy (`requirement.ctxlabel.*`) and never the file's text there |
 | messages | `outcome_message_unrecognised`, `outcome_message_inconsistent` | free text such as "approved" is outside the closed wording; the accepted message's quantity, unit and revision step, a stale-pool message's actual revision, a holder message's hashes and quantities must agree with the file's own values |
 | provenance | `provenance_changed`, `bad_declared_base` | the closed provenance wording |
 | effect commitment | `effect_commitment_invalid` | all zero, one repeated byte, or equal to another 32-byte value in the file |
 | limits | `limits_missing`, `limits_changed` | exactly the five closed limitations, once each, in order; the dishonest-holder limit is `holder_not_defended` |
+
+**The scenario set is a closed v0 list.** `OUTCOME_NAMES` is the 19 scenarios the IA-R0 rehearsal runs, and the page refuses a file that carries fewer, more or other names. A v1 producer that adds, removes or renames a scenario (or a detail code, message wording or label pair) is therefore refused by name until `OUTCOME_NAMES`, `OUTCOME_CODES`, `MSG`, `CONTEXT_LABELS` and their `i18n.js` readings are extended in one reviewed change, the independent literals in `requirement-evidence.test.cjs` are re-derived, and the export is re-pinned.
 
 **Stated limit (effect commitment).** The effect commitment is the value the signed acts
 commit to: `SHA-256(lp(subject-matter domain) || context || custodian target || lp(action) ||
@@ -82,7 +85,7 @@ kernel output (it says so on the page).
 | SHA-256 (raw bytes) | `238045273d1d56e0f4215168580b27e18c2861751ab177ad64082502a4dbebc1` (a literal in the test) |
 | Status | **placeholders, not run results** for `outcomes`: Rust variant names with illustrative messages. It is NOT a producer export and says nothing about the rehearsal's behaviour |
 | Use | the tests recompute RH and the request commitment from it and check them against the IA-R0 pinned vector literals (an independent cross-check of the consumer's preimage framing against the kernel's pinned vector) |
-| Location | it stays inside `fixtures/` because the whole of `web/member-shell` is served (serve root `web/`) and is copied as a directory by the appliance image build (`cp -r`), so there is no unserved location below it to move it to: it is URL-reachable but never linked or requested by the page, self-labelled by `provenance.run_mode`, refused by the guard, refused as `not_pinned_file` at the pinned path, and refused by the semantic layer (its placeholder outcomes are outside the closed catalog) |
+| Location | it stays inside `fixtures/`. (Correction: an earlier version of this row said no unserved location exists; one does, anywhere outside `web/`, since the page does not need this file.) It was not moved because a home outside `web/` is outside the `member_shell_relevant` path filter in `.github/workflows/ci.yml` and outside `docs/scripts/check-member-shell-fixture-binding.py`'s scope, so edits to it would silently skip the member-shell CI gate unless that workflow is changed too, which is out of scope here. Consequence: it is URL-reachable but never linked or requested by the page, self-labelled by `provenance.run_mode`, refused by the guard, refused as `not_pinned_file` at the pinned path, and refused by the semantic layer (its placeholder outcomes are outside the closed catalog) |
 | Not used by | the page: the guard refuses its path before any request; served at the pinned path it is refused as `not_pinned_file`; nothing in `index.html`, `shell.js` or the module names it |
 
 `node web/member-shell/fixtures/requirement-evidence/build-spec-fixture.cjs`
@@ -121,7 +124,7 @@ producer export is regenerated:
      comparisons AGREE); a producer that exports a different object's
      commitment would see a DISAGREE, which is then a finding;
    - the closed catalogs in `requirement-evidence.js`: `PROVENANCE_CLOSED`,
-     `LIMITS` (ids and the file's exact strings, used only to validate; the page shows its own `requirement.limit.*` sentences), `OUTCOME_CODES`, `OUTCOME_NAMES` and the
+     `LIMITS` (ids and the file's exact strings, used only to validate; the page shows its own `requirement.limit.*` sentences), `CONTEXT_LABELS` (the one accepted label pair; the page shows `requirement.ctxlabel.*`), `OUTCOME_CODES`, `OUTCOME_NAMES` and the
      message templates `MSG`, plus the readings `requirement.olabel.*` in
      `i18n.js`. A producer that adds a scenario, a code, a limitation or a new
      wording is refused by name until these are extended and the independent

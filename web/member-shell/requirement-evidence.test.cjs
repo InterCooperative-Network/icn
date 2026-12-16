@@ -91,7 +91,7 @@ const OLABEL = {
 const LIMIT_PAGE = [
   'No person is shown to have read this requirement or to have made any choice about it: no human took part and the deciders are synthetic keys.',
   'Not defended: a holder that does not apply the holder rule may show its user one thing and put its signature on another, and the kernel takes what was signed.',
-  'Hash agreement shows that the displayed bytes are the bytes the request commits to. It does not show that anyone grasped them.',
+  'A matching hash shows only that the commitment recomputed here agrees with the value the file says the kernel returned for the displayed bytes. It does not show that anyone grasped them.',
   'Not shown here: device custody, how enrollment reached a device, the evaluation position, application identity, or any receipt. The reservation record is unsigned and local to the custodian.',
   'Only plain printable characters are allowed, which avoids rendering tricks with normalisation, bidirectional text, look-alike characters and invisible characters. It does not solve them for real text.'
 ];
@@ -123,7 +123,7 @@ const S = {
   explain: 'This is a synthetic rehearsal. The page decodes one requirement from recorded bytes and compares those bytes with the hash a kernel record carries. It is read-only: it has no control that sends anything, and nothing on it is live.',
   syntheticNote: 'Synthetic rehearsal: every name, id and number below was invented for the rehearsal. This is a derived, unsigned, custodian-local summary.',
   noPerson: 'This page says nothing about any person. Nothing here records that anyone read this requirement or made any choice about it.',
-  canonHeading: 'Canonical requirement, decoded from the exact bytes the kernel record commits to',
+  canonHeading: 'Canonical requirement, decoded from the bytes the file says the kernel record commits to',
   explHeading: 'Explanation, not part of what was committed',
   explLead: 'The sentence below was written by this page from the decoded values above. It is not in the committed bytes, and no hash covers it.',
   explSentence: 'In plain words: a request to reserve 4 units from the pool whose id begins 71717171.',
@@ -928,7 +928,7 @@ function refusalCases() {
   };
 }
 
-const EXPECTED_CODES = ['empty_file', 'bom_present', 'not_ascii', 'not_json', 'not_object', 'unknown_format', 'not_synthetic', 'bad_banner', 'unexpected_key', 'missing_key', 'bad_field', 'bad_hex', 'unknown_layout_version', 'unknown_domain', 'bad_declared_base', 'requirement_bytes', 'operation_revision', 'outcomes_inconsistent', 'digest_unavailable', 'digest_failed', 'not_pinned_file', 'binding_mismatch', 'load_failed', 'duplicate_key', 'bad_number', 'number_out_of_range', 'provenance_changed', 'outcomes_no_accepted', 'outcomes_multiple_accepted', 'outcome_name_duplicate', 'outcome_unknown_name', 'outcome_unknown_code', 'outcome_classification', 'outcome_message_unrecognised', 'outcome_message_inconsistent', 'effect_commitment_invalid', 'limits_missing', 'limits_changed'];
+const EXPECTED_CODES = ['empty_file', 'bom_present', 'not_ascii', 'not_json', 'not_object', 'unknown_format', 'not_synthetic', 'bad_banner', 'unexpected_key', 'missing_key', 'bad_field', 'bad_hex', 'unknown_layout_version', 'unknown_domain', 'bad_declared_base', 'requirement_bytes', 'operation_revision', 'outcomes_inconsistent', 'digest_unavailable', 'digest_failed', 'not_pinned_file', 'binding_mismatch', 'load_failed', 'duplicate_key', 'bad_number', 'number_out_of_range', 'provenance_changed', 'outcomes_no_accepted', 'outcomes_multiple_accepted', 'outcome_name_duplicate', 'outcome_unknown_name', 'outcome_unknown_code', 'outcome_classification', 'outcome_message_unrecognised', 'outcome_message_inconsistent', 'effect_commitment_invalid', 'limits_missing', 'limits_changed', 'outcomes_incomplete', 'context_label_changed'];
 
 test('surface: the pinned file is shown after exactly one same-origin GET of its own fixture', async () => {
   const page = await open();
@@ -993,8 +993,8 @@ test('surface: context, operation, recomputed hash, kernel values and the effect
   const f = pristine();
   eq(qa(page, '#req-context dd').map((d) => d.textContent), [REAL_CTX, 'synthetic-consumer-coop', 'synthetic-consumer-domain', H(0x09), '0', '1']);
   eq([f.context.context_id_hex, f.context.institution_label, f.context.domain_label, f.operation.operation_id_hex], [REAL_CTX, 'synthetic-consumer-coop', 'synthetic-consumer-domain', H(0x09)], 'independent literals equal the file');
-  eq(qa(page, '#req-context dt').map((d) => d.textContent), ['Context id', 'Institution label (as written in the file)', 'Domain label (as written in the file)', 'Operation id', 'Pool revision before', 'Pool revision after']);
-  eq(qa(page, '#req-context p').pop().textContent, 'The two labels are rehearsal strings inherited from an earlier rehearsal. They are not a claim about what kind of institution this is.');
+  eq(qa(page, '#req-context dt').map((d) => d.textContent), ['Context id', 'Institution label (written by this page for the closed label pair)', 'Domain label (written by this page for the closed label pair)', 'Operation id', 'Pool revision before', 'Pool revision after']);
+  eq(qa(page, '#req-context p').pop().textContent, 'This page knows exactly one pair of rehearsal labels and shows its own copy of them; a file that carries any other text there is refused. They are not a claim about what kind of institution this is.');
   eq(q(page, '[data-hash="recomputed"]').textContent, REAL_RH);
   eq(q(page, '[data-hash="asserted"]').textContent, REAL_RH);
   eq(q(page, '#req-hash [data-export="domain"]').textContent, REQ_DOMAIN);
@@ -1391,7 +1391,7 @@ test('i18n: every catalog key the module can ask for exists in English (placehol
   const literal = []; src.replace(/\bt\(\s*"(requirement\.[A-Za-z_.\-]+)"/g, (m, k) => { literal.push(k); return m; });
   ok(literal.length > 60, 'keys referenced literally: ' + literal.length);
   const fixedKeys = literal.filter((k) => !/\.$/.test(k));
-  literal.filter((k) => /\.$/.test(k)).forEach((k) => ok(['requirement.expl.', 'requirement.okind.', 'requirement.check.', 'requirement.refuse.', 'requirement.olabel.', 'requirement.limit.'].indexOf(k) !== -1, 'unexpected key prefix ' + k));
+  literal.filter((k) => /\.$/.test(k)).forEach((k) => ok(['requirement.expl.', 'requirement.okind.', 'requirement.check.', 'requirement.refuse.', 'requirement.olabel.', 'requirement.limit.', 'requirement.ctxlabel.'].indexOf(k) !== -1, 'unexpected key prefix ' + k));
   fixedKeys.forEach((k) => ok(typeof en[k] === 'string', 'missing key ' + k));
   ['reserve-capacity', 'release-capacity'].forEach((k) => ok(en['requirement.expl.' + k], 'expl ' + k));
   mod().OUTCOME_KINDS.forEach((k) => ok(en['requirement.okind.' + k], 'okind ' + k));
@@ -1562,7 +1562,7 @@ test('real export: the page shows reserve-capacity decoded from the bytes; the e
   eq(q(expl, '[data-explanation]').textContent, 'In plain words: a request to reserve 4 units from the pool whose id begins 71717171.');
   ok(q(expl, 'h3').textContent !== q(canon, 'h3').textContent, 'different headings (also the accessible names)');
   eq([canon.getAttribute('data-provenance'), expl.getAttribute('data-provenance')], ['canonical', 'explanation']);
-  ok(/not part of what was committed/.test(q(expl, 'h3').textContent) && /decoded from the exact bytes/.test(q(canon, 'h3').textContent), 'labels say which is which');
+  ok(/not part of what was committed/.test(q(expl, 'h3').textContent) && /decoded from the bytes the file says/.test(q(canon, 'h3').textContent), 'labels say which is which');
   eq(qa(expl, '[data-canonical]').length + qa(canon, '[data-explanation]').length, 0, 'no node of one block inside the other');
   // decoded from the bytes, not copied from anywhere else: a consistently re-hashed file whose bytes say release-capacity is shown as release-capacity
   const rel = rebind(mutated((m) => { m.requirement.bytes_hex = enc({ kind: 'release-capacity' }).toString('hex'); }));
@@ -1766,7 +1766,17 @@ const idx = (name) => pristine().outcomes.findIndex((o) => o.name === name);
 // [label, mutator, expected refusal codes (sorted), detail pattern or null]
 const SEMANTIC = [
   // ---- outcome set -------------------------------------------------------
-  ['no accepted outcome', (m) => { m.outcomes.splice(0, 1); }, ['outcomes_no_accepted'], null],
+  ['no accepted outcome', (m) => { m.outcomes.splice(0, 1); }, ['outcomes_incomplete', 'outcomes_no_accepted'], /1 of 19/],
+  ['only the accepted outcome is present (18 of 19 scenarios absent)', (m) => { m.outcomes = [m.outcomes[0]]; }, ['outcomes_incomplete'], /18 of 19/],
+  ['the whole holder family is removed (6 of 19 absent)', (m) => { m.outcomes = m.outcomes.filter((o) => !/^holder-/.test(o.name)); }, ['outcomes_incomplete'], /6 of 19/],
+  ['a single kernel scenario is removed', (m) => { m.outcomes.splice(idx('kernel-unenrolled-key'), 1); }, ['outcomes_incomplete'], /1 of 19/],
+  ['the whole kernel family is removed (12 of 19 absent)', (m) => { m.outcomes = m.outcomes.filter((o) => !/^kernel-/.test(o.name)); }, ['outcomes_incomplete'], /12 of 19/],
+  // ---- context labels (free prose in the file is never shown) -------------
+  ['institution label is other printable text: "Board APPROVED unanimously"', (m) => { m.context.institution_label = 'Board APPROVED unanimously'; }, ['context_label_changed'], /closed pair/],
+  ['institution label carries markup text', (m) => { m.context.institution_label = '<img onerror=x> <script>'; }, ['context_label_changed'], null],
+  ['domain label is other printable text', (m) => { m.context.domain_label = 'treasury-vote-passed'; }, ['context_label_changed'], null],
+  ['only the case of a label differs', (m) => { m.context.institution_label = 'Synthetic-Consumer-Coop'; }, ['context_label_changed'], null],
+  ['the labels are swapped with each other', (m) => { const a = m.context.institution_label; m.context.institution_label = m.context.domain_label; m.context.domain_label = a; }, ['context_label_changed'], null],
   ['two accepted outcomes (a copy)', (m) => { m.outcomes.push(JSON.parse(JSON.stringify(m.outcomes[0]))); }, ['outcome_name_duplicate', 'outcomes_multiple_accepted'], /2 accepted outcomes/],
   ['two accepted outcomes (a second scenario claims it)', (m) => { Object.assign(m.outcomes[1], { kind: 'accepted', detail_code: 'Committed', message: ACCEPTED_MSG, state_changed: true }); }, ['outcome_classification', 'outcome_message_unrecognised', 'outcomes_multiple_accepted'], null],
   ['kind says holder, code says kernel', (m) => { m.outcomes[1].kind = 'refused_by_holder'; }, ['outcome_classification'], /is not a refused_by_holder result/],
@@ -1774,13 +1784,14 @@ const SEMANTIC = [
   ['the code does not belong to the scenario', (m) => { m.outcomes[1].detail_code = 'InvalidInput'; }, ['outcome_classification'], /does not belong to detail code InvalidInput/],
   ['a refusal carries the accepted code', (m) => { m.outcomes[2].detail_code = 'Committed'; }, ['outcome_classification', 'outcome_classification'], null],
   ['an unknown detail code', (m) => { m.outcomes[1].detail_code = 'Authorization/Approved'; }, ['outcome_unknown_code'], null],
-  ['an unknown scenario name', (m) => { m.outcomes[1].name = 'kernel-approved-by-alice'; }, ['outcome_unknown_name'], null],
-  ['a duplicated scenario name', (m) => { m.outcomes[2].name = m.outcomes[1].name; }, ['outcome_message_inconsistent', 'outcome_name_duplicate'], null],
+  ['an unknown scenario name', (m) => { m.outcomes[1].name = 'kernel-approved-by-alice'; }, ['outcome_unknown_name', 'outcomes_incomplete'], null],
+  ['a duplicated scenario name', (m) => { m.outcomes[2].name = m.outcomes[1].name; }, ['outcome_message_inconsistent', 'outcome_name_duplicate', 'outcomes_incomplete'], null],
   // ---- messages ----------------------------------------------------------
   ['accepted message: "approved by member Alice"', (m) => { m.outcomes[0].message = 'reservation approved by member Alice'; }, ['outcome_message_unrecognised'], /approved by member/],
   ['accepted message empty', (m) => { m.outcomes[0].message = ''; }, ['outcome_message_unrecognised'], null],
   ['accepted message contradicts the record (quantity 400, revision 7 to 9)', (m) => { m.outcomes[0].message = 'reservation committed: quantity 400 units from pool revision 7 to 9'; }, ['outcome_message_inconsistent'], null],
   ['accepted message: only the quantity differs', (m) => { m.outcomes[0].message = 'reservation committed: quantity 5 units from pool revision 0 to 1'; }, ['outcome_message_inconsistent'], null],
+  ['accepted message: the unit is not one of the closed units', (m) => { m.outcomes[0].message = 'reservation committed: quantity 4 bananas from pool revision 0 to 1'; }, ['outcome_message_unrecognised'], null],
   ['accepted message: only the unit differs', (m) => { m.outcomes[0].message = 'reservation committed: quantity 4 hours from pool revision 0 to 1'; }, ['outcome_message_inconsistent'], null],
   ['accepted message: revision step 0 to 2', (m) => { m.outcomes[0].message = 'reservation committed: quantity 4 units from pool revision 0 to 2'; }, ['outcome_message_inconsistent'], null],
   ['accepted message: leading zero in a number', (m) => { m.outcomes[0].message = 'reservation committed: quantity 04 units from pool revision 0 to 1'; }, ['outcome_message_unrecognised'], null],
@@ -1883,7 +1894,7 @@ test('semantic layer: the same classes on the PAGE (file-hash gate satisfied by 
     eq(refusalEl(page).textContent, '\u26a0 ' + page.window.ICNI18n.MESSAGES.en['requirement.refuse.' + code], label + ': the exact catalog reason');
   }
   const covered = new Set(); SEMANTIC.forEach((c) => c[2].forEach((x) => covered.add(x)));
-  ['provenance_changed', 'outcomes_no_accepted', 'outcomes_multiple_accepted', 'outcome_name_duplicate', 'outcome_unknown_name', 'outcome_unknown_code', 'outcome_classification', 'outcome_message_unrecognised', 'outcome_message_inconsistent', 'effect_commitment_invalid', 'limits_missing', 'limits_changed']
+  ['provenance_changed', 'outcomes_no_accepted', 'outcomes_multiple_accepted', 'outcome_name_duplicate', 'outcome_unknown_name', 'outcome_unknown_code', 'outcome_classification', 'outcome_message_unrecognised', 'outcome_message_inconsistent', 'effect_commitment_invalid', 'limits_missing', 'limits_changed', 'outcomes_incomplete', 'context_label_changed']
     .forEach((c) => ok(covered.has(c), 'a semantic case reaches ' + c));
 });
 
@@ -1891,7 +1902,7 @@ test('semantic layer: a structural defect is reported as such and hides the sema
   const both = mutated((m) => { m.extra = 1; m.outcomes.splice(0, 1); });
   eq(codesOf(mod().validateExport(both).refusals), ['unexpected_key'], 'structure first');
   const many = mutated((m) => { m.outcomes.splice(0, 1); m.kernel.effect_commitment_hex = '0'.repeat(64); m.limits.splice(1, 1); m.provenance.run_mode = 'x'; });
-  eq(codesOf(mod().validateExport(many).refusals), ['effect_commitment_invalid', 'limits_missing', 'outcomes_no_accepted', 'provenance_changed'], 'every semantic refusal at once');
+  eq(codesOf(mod().validateExport(many).refusals), ['effect_commitment_invalid', 'limits_missing', 'outcomes_incomplete', 'outcomes_no_accepted', 'provenance_changed'], 'every semantic refusal at once');
 });
 
 test('semantic layer: validateExport is pure and independent of the pin and of hashing (no crypto, no state, same answer twice)', () => {
@@ -1911,7 +1922,7 @@ test('semantic layer: validateExport is pure and independent of the pin and of h
 
 test('semantic layer: every semantic checker is separately exposed and each refusal class is produced by exactly ONE checker', () => {
   const owner = {
-    provenance_changed: 'checkProvenanceClosed', outcomes_no_accepted: 'checkOutcomeCatalog', outcomes_multiple_accepted: 'checkOutcomeCatalog',
+    provenance_changed: 'checkProvenanceClosed', outcomes_no_accepted: 'checkOutcomeCatalog', outcomes_multiple_accepted: 'checkOutcomeCatalog', outcomes_incomplete: 'checkOutcomeCatalog', context_label_changed: 'checkContextLabels',
     outcome_name_duplicate: 'checkOutcomeCatalog', outcome_unknown_name: 'checkOutcomeCatalog', outcome_unknown_code: 'checkOutcomeCatalog', outcome_classification: 'checkOutcomeCatalog',
     outcome_message_unrecognised: 'checkOutcomeMessages', outcome_message_inconsistent: 'checkOutcomeMessages', effect_commitment_invalid: 'checkEffectCommitment',
     limits_missing: 'checkLimitsClosed', limits_changed: 'checkLimitsClosed'
@@ -1924,10 +1935,67 @@ test('semantic layer: every semantic checker is separately exposed and each refu
       ok(got.filter((c) => c !== code).every((c) => owner[c] === owner[code]), label + ': ' + owner[code] + ' reports foreign codes ' + JSON.stringify(got));
     });
     const union = []; Object.keys(owner).filter((c, i, a) => a.indexOf(c) === i).forEach(() => {});
-    ['checkProvenanceClosed', 'checkOutcomeCatalog', 'checkOutcomeMessages', 'checkEffectCommitment', 'checkLimitsClosed'].forEach((n) => run(n, e).forEach((x) => union.push(x.code)));
-    eq(union.sort(), want, label + ': the five checkers together report the same set as validateExport');
+    ['checkProvenanceClosed', 'checkOutcomeCatalog', 'checkOutcomeMessages', 'checkEffectCommitment', 'checkLimitsClosed', 'checkContextLabels'].forEach((n) => run(n, e).forEach((x) => union.push(x.code)));
+    eq(union.sort(), want, label + ': the six checkers together report the same set as validateExport');
   });
-  eq(Object.keys(owner).sort(), mod().REFUSAL_CODES.filter((c) => /^(provenance_changed|outcomes_|outcome_|effect_commitment_invalid|limits_)/.test(c) && c !== 'outcomes_inconsistent').sort(), 'every semantic code has an owner in this table');
+  eq(Object.keys(owner).sort(), mod().REFUSAL_CODES.filter((c) => /^(provenance_changed|outcomes_|outcome_|effect_commitment_invalid|limits_|context_label_changed)/.test(c) && c !== 'outcomes_inconsistent').sort(), 'every semantic code has an owner in this table');
+});
+
+// The fixture's context, operation, pool and policy ids are single repeated bytes, so "one repeated byte" pre-empts the
+// equality entries there. These tests give every id a DISTINCT non-repeating value (through the pure entry) so each
+// "effect commitment equals X" entry is exercised on its own, with the exact name in the detail.
+test('semantic layer: the effect commitment may equal NONE of the other 32-byte values in the file - each one separately, with non-repeating ids', () => {
+  const dh = (tag) => crypto.createHash('sha256').update('s47-distinct-' + tag).digest('hex');
+  const distinct = (m) => {
+    m.context.context_id_hex = dh('context'); m.operation.operation_id_hex = dh('operation');
+    m.kernel.decoded_request.pool_id_hex = dh('pool'); m.kernel.decoded_request.policy_hash_hex = dh('policy');
+    m.kernel.effect_commitment_hex = dh('effect');
+    m.requirement.asserted_rh_hex = dh('asserted-rh');          // differs from the params hash, so the two are separate entries
+  };
+  const base = mutated(distinct);
+  eq(codesOf(mod().validateExport(base).refusals), [], 'distinct non-repeating ids are accepted by the semantic layer (the same export refuses nothing)');
+  const cases = [
+    ['request commitment', (m) => m.kernel.request_commitment_hex],
+    ['request parameters hash', (m) => m.kernel.request_params_hash_hex],
+    ['asserted requirement hash', (m) => m.requirement.asserted_rh_hex],
+    ['context id', (m) => m.context.context_id_hex],
+    ['operation id', (m) => m.operation.operation_id_hex],
+    ['pool id', (m) => m.kernel.decoded_request.pool_id_hex],
+    ['policy hash', (m) => m.kernel.decoded_request.policy_hash_hex]
+  ];
+  cases.forEach(([name, get]) => {
+    const m = mutated((x) => { distinct(x); x.kernel.effect_commitment_hex = get(x); });
+    ok(!/^(..)\1{31}$/.test(m.kernel.effect_commitment_hex), name + ': the value under test is not a repeated byte');
+    const r = mod().validateExport(m);
+    eq(codesOf(r.refusals), ['effect_commitment_invalid'], name);
+    eq(r.refusals[0].detail, 'equal to the ' + name, name + ': named exactly (and only this one)');
+    eq(codesOf(mod().validateExport(new Uint8Array(Buffer.from(JSON.stringify(m)))).refusals), ['effect_commitment_invalid'], name + ': from bytes');
+  });
+  // the params hash and the asserted RH are the same value in the real export: both names are reported
+  const both = mutated((x) => { distinct(x); x.requirement.asserted_rh_hex = x.kernel.request_params_hash_hex; x.kernel.effect_commitment_hex = x.kernel.request_params_hash_hex; });
+  eq(mod().validateExport(both).refusals.map((x) => x.detail), ['equal to the request parameters hash and the asserted requirement hash'], 'both names when the two values coincide');
+});
+
+// C1: the two context labels are the page's own catalog text for a closed pair; file prose is never rendered there.
+test('context labels: rendered from the page catalog for the validated closed pair (data-label-id, not data-export); any other text is refused by name and never shown', async () => {
+  const page = await open();
+  const rows = qa(page, '#req-context [data-label-id]');
+  eq(rows.map((r) => r.getAttribute('data-label-id')), ['rehearsal_v0', 'rehearsal_v0'], 'both label rows are keyed by the validated catalog id');
+  eq(rows.map((r) => r.textContent), ['synthetic-consumer-coop', 'synthetic-consumer-domain']);
+  eq(qa(page, '#req-context [data-export="institution-label"], #req-context [data-export="domain-label"]').length, 0, 'the labels are no longer presented as file data');
+  const en = page.window.ICNI18n.MESSAGES.en;
+  eq(mod().CONTEXT_LABEL_IDS, ['rehearsal_v0']);
+  eq([en['requirement.ctxlabel.rehearsal_v0.institution'], en['requirement.ctxlabel.rehearsal_v0.domain']], ['synthetic-consumer-coop', 'synthetic-consumer-domain'], 'catalog values (independent literals)');
+  const PROSE = 'Board APPROVED unanimously';
+  const e = mutated((m) => { m.context.institution_label = PROSE; });
+  const sw = await analyzeSwapped(fileOf(e));
+  eq([sw.ok, sw.code], [false, 'context_label_changed'], 'swapped pin: refused by name');
+  const shown = await open(Object.assign(serve(fileOf(e)), { crypto: { subtle: pinSpoofSubtle() } }));
+  eq(state(shown), 'refused');
+  eq(refusalEl(shown).getAttribute('data-refusal-code'), 'context_label_changed');
+  ok(shown.document.documentElement.textContent.indexOf(PROSE) === -1, 'the file\'s label prose appears nowhere on the page');
+  // with the real pin the same file is just not the pinned file
+  await refusedOnPage(e, 'not_pinned_file', 'real pin');
 });
 
 // Classification rules that the STRUCTURAL layer already owns (state_changed vs kind, the revision step) are part of
@@ -2130,9 +2198,9 @@ test('seam: the served page cannot be made to accept another file - any other pa
 });
 
 // ---- F13: spec-vector.json stays where it is, and why ----------------------
-test('F13: spec-vector.json stays in the fixtures tree because the whole web/member-shell directory is served and staged; the guard still refuses it; the README says so', async () => {
+test('F13: spec-vector.json stays in the fixtures tree (moving it outside web/ would leave the member_shell_relevant CI path filter; the earlier "no unserved location" claim is corrected); the guard still refuses it; the README says so', async () => {
   const readme = fs.readFileSync(path.join(MS, 'fixtures', 'requirement-evidence', 'README.md'), 'utf8');
-  ok(/spec-vector\.json/.test(readme) && /whole[^.]*web\/member-shell/.test(readme) && /no unserved location/.test(readme), 'README states the reason it stays');
+  ok(/spec-vector\.json/.test(readme) && /member_shell_relevant/.test(readme) && /outside `web\/`/.test(readme) && /Correction/.test(readme) && !/no unserved location below it/.test(readme), 'README states the (corrected) reason it stays');
   eq(mod().isRequirementFixturePath('fixtures/requirement-evidence/spec-vector.json'), false, 'the guard refuses it');
   const page = await open(serve(fs.readFileSync(SPEC_FILE)));
   eq(refusalEl(page).getAttribute('data-refusal-code'), 'not_pinned_file', 'served at the pinned path it is refused');

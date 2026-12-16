@@ -379,6 +379,13 @@ function matchesSelectorList(el, sel, scope) {
 //              whitespace and `>`. A quoted value that is not followed by
 //              whitespace, `>` or `/` is read as an unquoted run instead (the
 //              former expression reached that reading by backtracking).
+//   KNOWN DIFFERENCE from the former expression, on MALFORMED input only: for a
+//   quote glued to the next character, e.g. `a="x"y` or `a=''b`, the former
+//   expression's two passes read it as `a="x"` plus a separate `y` attribute
+//   (browser-like) or `a=''` plus a separate `b`; this scanner reads ONE unquoted run
+//   (`a="x"y`, `a=''b`). Found by a 400000-case old-vs-new fuzz (192 differences,
+//   all in this class); index.html and the walkthrough snapshots are unaffected.
+//   Parser fidelity here is a test-harness property, not a security boundary.
 // Returns { name, attrs: [[name, rawValue]], selfClose, end } or null.
 // ---------------------------------------------------------------------------
 const WS = /\s/;

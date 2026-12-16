@@ -204,7 +204,8 @@
     "provenance_changed", "outcomes_no_accepted", "outcomes_multiple_accepted", "outcome_name_duplicate",
     "outcome_unknown_name", "outcome_unknown_code", "outcome_classification",
     "outcome_message_unrecognised", "outcome_message_inconsistent",
-    "effect_commitment_invalid", "limits_missing", "limits_changed"
+    "effect_commitment_invalid", "limits_missing", "limits_changed",
+    "outcomes_incomplete", "context_label_changed"
   ];
 
   // ---------------------------------------------------------------------
@@ -733,6 +734,11 @@
     });
     if (accepted === 0) { out.push(ref("outcomes_no_accepted")); }
     if (accepted > 1) { out.push(ref("outcomes_multiple_accepted", accepted + " accepted outcomes")); }
+    // The scenario set is a CLOSED v0 list: every one of the OUTCOME_NAMES, once each (duplicates and unknown names are
+    // refused above). A file that omits some of them (for example only the accepted outcome, or no holder refusals)
+    // would show a rosier picture than the rehearsal produced.
+    var absent = Object.keys(OUTCOME_NAMES).filter(function (n) { return seen[n] !== true; });
+    if (absent.length) { out.push(ref("outcomes_incomplete", absent.length + " of " + Object.keys(OUTCOME_NAMES).length + " closed scenarios absent")); }
     return out;
   }
 
@@ -805,6 +811,25 @@
     return out;
   }
 
+  // Context labels: free prose in the file is NOT shown. For this rehearsal export the pair of labels is closed to the
+  // known strings (the page then renders its own catalog sentences for the validated entry).
+  var CONTEXT_LABELS = [
+    { id: "rehearsal_v0", institution: "synthetic-consumer-coop", domain: "synthetic-consumer-domain" }
+  ];
+  function contextLabelEntry(c) {
+    if (!isObj(c)) { return null; }
+    for (var i = 0; i < CONTEXT_LABELS.length; i++) {
+      if (CONTEXT_LABELS[i].institution === c.institution_label && CONTEXT_LABELS[i].domain === c.domain_label) { return CONTEXT_LABELS[i]; }
+    }
+    return null;
+  }
+  function checkContextLabels(v) {
+    var out = [];
+    if (!isObj(v) || !isObj(v.context)) { return out; }
+    if (contextLabelEntry(v.context) === null) { out.push(ref("context_label_changed", "the institution and domain labels are not the closed pair")); }
+    return out;
+  }
+
   // The closed limitation set: exactly these, once each, in this order.
   function limitIdFor(text) {
     for (var i = 0; i < LIMITS.length; i++) { if (LIMITS[i].fileText === text) { return LIMITS[i].id; } }
@@ -864,7 +889,7 @@
     var refusals = c.refusals.slice();
     if (refusals.length === 0) {
       refusals = refusals.concat(checkProvenanceClosed(exp), checkOutcomeCatalog(exp), checkOutcomeMessages(exp, c.decoded),
-        checkEffectCommitment(exp), checkLimitsClosed(exp));
+        checkEffectCommitment(exp), checkLimitsClosed(exp), checkContextLabels(exp));
     }
     return { ok: refusals.length === 0, refusals: refusals, decoded: c.decoded };
   }
@@ -1058,8 +1083,10 @@
     ctx.appendChild(el("p", { class: "muted", text: t("requirement.ctx.lead") }));
     var xdl = el("dl", { class: "kv" });
     addRow(el, xdl, t("requirement.ctx.contextId"), el("code", { class: "req-hex", text: view.context.context_id_hex }), { "data-export": "context-id" });
-    addRow(el, xdl, t("requirement.ctx.institution"), el("span", { text: view.context.institution_label }), { "data-export": "institution-label" });
-    addRow(el, xdl, t("requirement.ctx.domain"), el("span", { text: view.context.domain_label }), { "data-export": "domain-label" });
+    var ctxEntry = contextLabelEntry(view.context);
+    if (ctxEntry === null) { throw new Error("context label outside the closed set"); }
+    addRow(el, xdl, t("requirement.ctx.institution"), el("span", { text: t("requirement.ctxlabel." + ctxEntry.id + ".institution") }), { "data-label-id": ctxEntry.id });
+    addRow(el, xdl, t("requirement.ctx.domain"), el("span", { text: t("requirement.ctxlabel." + ctxEntry.id + ".domain") }), { "data-label-id": ctxEntry.id });
     addRow(el, xdl, t("requirement.ctx.operationId"), el("code", { class: "req-hex", text: view.operation.operation_id_hex }), { "data-export": "operation-id" });
     addRow(el, xdl, t("requirement.ctx.revBefore"), el("span", { text: String(view.operation.pool_revision_before) }), { "data-export": "rev-before" });
     addRow(el, xdl, t("requirement.ctx.revAfter"), el("span", { text: String(view.operation.pool_revision_after) }), { "data-export": "rev-after" });
@@ -1241,6 +1268,7 @@
     UNITS: UNITS.slice(),
     OUTCOME_KINDS: OUTCOME_KINDS.slice(),
     CHECK_IDS: CHECK_IDS.slice(),
+    CONTEXT_LABEL_IDS: CONTEXT_LABELS.map(function (l) { return l.id; }),
     LIMIT_IDS: LIMITS.map(function (l) { return l.id; }),
     OUTCOME_CODE_NAMES: Object.keys(OUTCOME_CODES),
     OUTCOME_SCENARIO_NAMES: Object.keys(OUTCOME_NAMES),
@@ -1269,6 +1297,7 @@
     checkOutcomeMessages: checkOutcomeMessages,
     checkEffectCommitment: checkEffectCommitment,
     checkLimitsClosed: checkLimitsClosed,
+    checkContextLabels: checkContextLabels,
     validateExport: validateExport,
     check: check,
     evaluate: evaluate,

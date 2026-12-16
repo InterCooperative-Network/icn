@@ -292,7 +292,7 @@ carry (AGREE / DISAGREE as data), plus the request commitment recomputed from
 the export's own fields.
 
 - **Decoded vs explained:** the block "Canonical requirement, decoded from the
-  exact bytes the kernel record commits to" is set apart from the block
+  bytes the file says the kernel record commits to" is set apart from the block
   "Explanation, not part of what was committed" (heading, solid vs dashed rule).
 - **What AGREE means:** only that the displayed bytes hash to the value the
   kernel record carries. The page never says or implies that a person saw,
@@ -330,9 +330,16 @@ the export's own fields.
   running the scenarios; hash agreement only, not evidence that anyone saw or
   approved anything). `fixtures/requirement-evidence/spec-vector.json` is a
   test-only cross-check against the IA-R0 pinned vector; the page never links or
-  requests it and refuses it, but it sits in the served tree (the whole of
-  `web/member-shell` is served and staged by the appliance build, so no
-  unserved location exists below it).
+  requests it and refuses it, but it sits in the served tree. It could live
+  outside `web/` (the page does not need it); it was left in place because that
+  would move it outside the `member_shell_relevant` CI path filter (see the
+  fixtures README, Location).
+- **Closed v0 set:** the 19 scenarios, the detail codes, the message wording, the
+  limitations and the one context-label pair are closed lists. A file with fewer
+  scenarios (only the accepted outcome, or no holder family) is refused as
+  `outcomes_incomplete`; labels are shown from the page's own catalog, never from
+  file prose; a v1 producer change needs the reviewed extension described in the
+  fixtures README.
   See `fixtures/requirement-evidence/README.md` for provenance, the two pins and
   the replace procedure.
 
@@ -551,7 +558,12 @@ every fetch / XHR / beacon / WebSocket / form submit / navigation the page
 attempts. It is **not a browser**: it proves rendering logic, text, and request
 behaviour, but says nothing about layout, focus visibility, zoom, or
 assistive-technology behaviour, and it does not show that a live region is
-actually spoken. These tests are not yet wired into the CI `member-shell` job
+actually spoken. Its start-tag scanner is linear-time (no backtracking expression)
+and differs from the earlier one on one malformed shape only: a quote glued to the
+next character (`a="x"y`, `a=''b`) is one unquoted run, where the earlier two-pass
+reading split it into an attribute and a stray one (a fuzz found no other
+difference; `index.html` and the decision-walkthrough snapshots are identical).
+These tests are not yet wired into the CI `member-shell` job
 (a one-step addition is prepared but needs separate authorization for shared
 CI); the browser/axe drivers above do not cover this surface.
 
