@@ -38,6 +38,22 @@ use crate::task::TaskManager;
 use crate::types::{ComputeMessage, TaskHash};
 use crate::wasm_registry::WasmRegistry;
 
+/// The capacity announcement this node may broadcast, if any. Advertising capacity is an offer to
+/// peers, so it exists only when the node has consented to provide (`compute.accept_tasks`).
+/// A pure function so the consent gate is directly testable (the refresh loop is a spawned task).
+pub(crate) fn capacity_announcement(
+    accept_tasks: bool,
+    own_did: &str,
+    capacity: &crate::scheduler::NodeCapacity,
+) -> Option<crate::types::ComputeMessage> {
+    accept_tasks.then(|| crate::types::ComputeMessage::NodeCapacityAnnounce {
+        executor: own_did.to_string(),
+        capacity: capacity.clone(),
+        cell_id: None,
+        capacity_budget: None,
+    })
+}
+
 /// Actor managing distributed compute tasks
 pub struct ComputeActor {
     /// Our DID
@@ -717,13 +733,10 @@ impl ComputeActor {
                                 // Announce capacity via gossip only when changes detected, and
                                 // only if this node has consented to provide (compute.accept_tasks):
                                 // advertising capacity is an offer to peers.
-                                if let Some(send_cb) = send_callback_clone.as_ref().filter(|_| accept_tasks_clone) {
-                                    let msg = crate::types::ComputeMessage::NodeCapacityAnnounce {
-                                        executor: own_did.clone(),
-                                        capacity: new_capacity.clone(),
-                                        cell_id: None,
-                                        capacity_budget: None,
-                                    };
+                                if let (Some(send_cb), Some(msg)) = (
+                                    send_callback_clone.as_ref(),
+                                    capacity_announcement(accept_tasks_clone, &own_did, &new_capacity),
+                                ) {
                                     send_cb(msg);
                                 }
                             }

@@ -91,3 +91,31 @@ changes a node.
   peers before this change, whether or not anyone intended it.
 - Decide per node: keep it a provider (set `accept_tasks = true` deliberately and record who
   authorized it) or leave it unset. Do not set it fleet-wide.
+
+## What the owner exemption trusts, and what it does not
+
+Provider consent (`compute.accept_tasks`, default false) gates everything that takes on a *peer's*
+work: claiming and executing a peer task, answering placement requests, accepting federated
+workloads and migrated actors, and advertising capacity. Each of these is an offer to or from another
+participant, so none has an owner exemption. Only `on_task_submitted` lets a task whose submitter is
+this node's own DID run without consent, because that is the node's own work.
+
+The exemption is **not** evidence by itself. It is exactly as strong as whatever authenticated the
+`submitter` field:
+
+| Case | Who authenticated the submitter | Owner exemption |
+|---|---|---|
+| Local owner-authorized computation | The gateway/API layer: the JWT subject (a DID key-possession challenge) or the authenticated caller context | applies only when that authenticated principal is the node's own DID |
+| Authenticated remote submission on behalf of the owner | Not modelled: a remote caller authenticates as its own DID | does not apply |
+| Third-party consumption on this node | The same gateway path, as the third party's DID | does not apply; needs consent |
+| Peer workload admission (gossip) | The signed gossip entry (entry author must equal the task submitter, #1342) | applies only to the node's own signature |
+| Explicitly authorized provision | The operator, by setting `compute.accept_tasks = true` | not an exemption: consent |
+
+Consequences to act on before adopting this change:
+
+- A predictable gateway secret lets anyone mint a token naming the node's public DID. Gateway
+  credential hardening (#3023 and the credential-delivery change) must reach a node first.
+- An owner who works under a personal or household DID that differs from the node's DID is **not**
+  exempt: the exemption names the node, not "whoever owns the machine". Letting a configured set of
+  owner principals use their own node is a separate, deliberately unbuilt change (scoped, revocable
+  provision authority); do not infer it from this one.

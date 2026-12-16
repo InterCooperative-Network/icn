@@ -3898,3 +3898,117 @@ async fn d3_federated_task_request_is_accepted_only_with_consent() {
         "a node without consent must not take on another cooperative's task"
     );
 }
+
+/// Advertising capacity is an offer to peers: without `compute.accept_tasks` no announcement
+/// exists at all, whatever the node's capacity or send callback (D3, capacity-announce guard).
+#[test]
+fn d3_capacity_is_announced_only_with_consent() {
+    use crate::scheduler::NodeCapacity;
+    let capacity = NodeCapacity {
+        cpu_cores_total: 8.0,
+        cpu_cores_available: 7.5,
+        memory_mb_total: 16384,
+        memory_mb_available: 15000,
+        storage_mb_available: 100_000,
+        network_mbps: 1000.0,
+        gpu_devices: vec![],
+        updated_at: 0,
+    };
+    assert!(
+        super::capacity_announcement(false, "did:icn:d3-announcer", &capacity).is_none(),
+        "a node without consent must not advertise capacity"
+    );
+    match super::capacity_announcement(true, "did:icn:d3-announcer", &capacity) {
+        Some(ComputeMessage::NodeCapacityAnnounce { executor, .. }) => {
+            assert_eq!(executor, "did:icn:d3-announcer")
+        }
+        other => panic!("control: a consenting node announces its capacity, got {other:?}"),
+    }
+}
+
+/// A migrated actor is accepted (checkpoint stored, acceptance sent) only with consent. The same
+/// signed request is delivered to a consenting and a non-consenting target; ONLY consent differs.
+#[tokio::test]
+async fn d3_migration_request_is_accepted_only_with_consent() {
+    use crate::actor_model::{ActorCheckpoint, ActorId, MigrationReason};
+    use crate::checkpoint_store::{CheckpointStore, InMemoryBackend};
+    use crate::migration_manager::{ActorMigrationManager, MigrationSender};
+    use crate::migration_policy::DefaultMigrationPolicy;
+    use tokio::sync::Mutex as TokioMutex;
+
+    let source = icn_identity::KeyPair::generate().unwrap();
+    let source_did = source.did().to_string();
+    let actor_id: ActorId = [7u8; 32];
+    let state = vec![1u8, 2, 3];
+    let mut checkpoint = ActorCheckpoint {
+        actor_id,
+        sequence: 1,
+        state: state.clone(),
+        created_at: icn_time::current_timestamp_millis(),
+        executor: source_did.clone(),
+        state_hash: ActorCheckpoint::compute_state_hash(&state),
+        signature: vec![],
+    };
+    checkpoint.sign(&ed25519_dalek::SigningKey::from_bytes(
+        &source.to_signing_key_bytes(),
+    ));
+
+    async fn deliver(
+        accept: bool,
+        source_did: &str,
+        actor_id: ActorId,
+        checkpoint: &ActorCheckpoint,
+    ) -> (bool, usize) {
+        let target_did = "did:icn:d3-migration-target".to_string();
+        let sent: Arc<TokioMutex<usize>> = Arc::new(TokioMutex::new(0));
+        let counter = sent.clone();
+        let sender: MigrationSender = Arc::new(move |_msg| {
+            let c = counter.clone();
+            tokio::spawn(async move {
+                *c.lock().await += 1;
+            });
+            Ok(())
+        });
+        let store = Arc::new(CheckpointStore::new(Arc::new(InMemoryBackend::new())));
+        let manager = Arc::new(ActorMigrationManager::new(
+            Arc::new(DefaultMigrationPolicy::default()),
+            store.clone(),
+            sender,
+            target_did.clone(),
+        ));
+        let trust_cb: TrustCallback = Arc::new(|_| 0.9);
+        let mut actor = ComputeActor::new(target_did.clone(), trust_cb);
+        actor.set_accept_tasks(accept);
+        actor.set_checkpoint_store(store.clone());
+        actor.set_migration_manager(manager);
+        actor
+            .on_migration_request(
+                actor_id,
+                source_did.to_string(),
+                target_did,
+                checkpoint.clone(),
+                MigrationReason::LoadBalancing,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let stored = store.get(&actor_id).await.unwrap().is_some();
+        let messages = *sent.lock().await;
+        (stored, messages)
+    }
+
+    let (stored, messages) = deliver(true, &source_did, actor_id, &checkpoint).await;
+    assert!(
+        stored && messages >= 1,
+        "control: a consenting target accepts and stores"
+    );
+    let (stored, messages) = deliver(false, &source_did, actor_id, &checkpoint).await;
+    assert!(
+        !stored,
+        "a non-consenting node must not store a migrated actor's checkpoint"
+    );
+    assert_eq!(
+        messages, 0,
+        "a non-consenting node must not answer a migration request"
+    );
+}
