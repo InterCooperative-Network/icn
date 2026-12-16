@@ -16,17 +16,29 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { loadShell } = require('./dom-harness.cjs');
+const { loadShell, parseInto, Document } = require('./dom-harness.cjs');
 
-const outDir = path.resolve(process.argv[2] || 'decision-walkthrough-out');
-const css = fs.readFileSync(path.join(__dirname, 'shell.css'), 'utf8');
+const SNAPSHOT_NOTE = '<!-- STATIC SNAPSHOT from the node DOM harness (walkthrough-decision.cjs). Scripts removed; not interactive; not a browser rendering. -->';
+const isScriptElement = (n) => n.nodeType === 1 && n.localName === 'script';
 
-function snapshot(page, name) {
-  let html = '<!DOCTYPE html>\n' + page.serialize(page.document.documentElement);
-  html = html.replace(/<script[^>]*>[\s\S]*?<\/script>/g, '');
-  html = html.replace(/<link rel="stylesheet" href="shell.css">/, '<style>\n' + css + '\n</style>');
-  html = html.replace('<body>', '<body>\n<!-- STATIC SNAPSHOT from the node DOM harness (walkthrough-decision.cjs). Scripts removed; not interactive; not a browser rendering. -->');
-  fs.writeFileSync(path.join(outDir, name + '.html'), html);
+// The static snapshot of the page's current DOM: <script> elements are left out
+// of the serialization by STRUCTURE (an element test on the node, not a pattern
+// over the serialized text), the stylesheet link becomes an inline <style>, and
+// the result is then RE-PARSED to prove the property it is meant to have: no
+// <script> element, and no text that opens one in any letter case.
+function snapshotHtml(page, css) {
+  let html = '<!DOCTYPE html>\n' + page.serialize(page.document.documentElement, isScriptElement);
+  html = html.replace('<link rel="stylesheet" href="shell.css">', () => '<style>\n' + css + '\n</style>');
+  html = html.replace('<body>', () => '<body>\n' + SNAPSHOT_NOTE);
+  const check = new Document({ violations: [] });
+  parseInto(check, check, html);
+  if (check.documentElement.querySelectorAll('script').length !== 0) { throw new Error('snapshot still contains a <script> element'); }
+  if (/<script/i.test(html)) { throw new Error('snapshot still contains the text "<script"'); }
+  return html;
+}
+
+function snapshot(page, name, outDir, css) {
+  fs.writeFileSync(path.join(outDir, name + '.html'), snapshotHtml(page, css));
 }
 
 function attrs(page) {
@@ -39,7 +51,9 @@ function attrs(page) {
     ' outcome=' + g('#decision-outcome', 'data-outcome') + ' | ' + stages;
 }
 
-(async () => {
+async function main() {
+  const outDir = path.resolve(process.argv[2] || 'decision-walkthrough-out');
+  const css = fs.readFileSync(path.join(__dirname, 'shell.css'), 'utf8');
   fs.mkdirSync(outDir, { recursive: true });
   const page = await loadShell({ query: '?mode=demo&surface=decision' });
   if (page.errors.length) { throw new Error('script errors: ' + page.errors.join(' | ')); }
@@ -52,7 +66,7 @@ function attrs(page) {
     await actions();
     n++;
     const file = String(n).padStart(2, '0') + '-' + name;
-    snapshot(page, file);
+    snapshot(page, file, outDir, css);
     console.log('\n=== STEP ' + n + ': ' + title + ' (' + file + '.html)');
     console.log('[state] ' + attrs(page));
     console.log('[status region] ' + (page.byId('decision-status').textContent || '(empty)'));
@@ -78,4 +92,8 @@ function attrs(page) {
   console.log('harness violations (innerHTML/storage): ' + page.violations.length);
   console.log('snapshots written to ' + outDir);
   if (bad.length || page.violations.length) { process.exit(1); }
-})().catch((e) => { console.error(e); process.exit(1); });
+}
+
+if (require.main === module) { main().catch((e) => { console.error(e); process.exit(1); }); }
+
+module.exports = { snapshotHtml, isScriptElement };

@@ -235,7 +235,7 @@ class Element extends Node {
     return out;
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  get innerHTML() { return this.childNodes.map(serialize).join(''); }
+  get innerHTML() { return this.childNodes.map((c) => serialize(c)).join(''); }
   set innerHTML(html) {
     this.ownerDocument._harness.violations.push('innerHTML write on <' + this.localName + (this.id ? '#' + this.id : '') + '>');
     this.childNodes.slice().forEach((c) => this.removeChild(c));
@@ -366,6 +366,69 @@ function matchesSelectorList(el, sel, scope) {
 // ---------------------------------------------------------------------------
 // HTML parsing + serialization
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Start-tag scanner. One left-to-right pass over indexes: no regular
+// expression over the tag, no backtracking and no re-slicing of the remaining
+// input, so the cost is linear in the length of the tag. (The former single
+// regular expression had nested optional groups that could match the same text
+// in two ways and took exponential time on a start tag that never closes, for
+// example `<A !=` followed by many `"" !=`.)
+//   <name (ws+ attr-name [ws* = ws* value])* ws* [/] >
+//   attr-name  one or more characters other than whitespace, `=`, `>` and `/`
+//   value      "..." | '...' | an unquoted run of characters other than
+//              whitespace and `>`. A quoted value that is not followed by
+//              whitespace, `>` or `/` is read as an unquoted run instead (the
+//              former expression reached that reading by backtracking).
+// Returns { name, attrs: [[name, rawValue]], selfClose, end } or null.
+// ---------------------------------------------------------------------------
+const WS = /\s/;
+const isWs = (c) => WS.test(c);
+function scanStartTag(html, start) {
+  const n = html.length;
+  let p = start + 1;
+  const nameStart = p;
+  while (p < n && /[A-Za-z0-9-]/.test(html[p])) { p++; }
+  if (p === nameStart) { return null; }
+  const name = html.slice(nameStart, p);
+  const attrs = [];
+  for (;;) {
+    const wsStart = p;
+    while (p < n && isWs(html[p])) { p++; }
+    if (p >= n) { return null; }
+    if (html[p] === '>') { return { name, attrs, selfClose: false, end: p + 1 }; }
+    if (html[p] === '/' && html[p + 1] === '>') { return { name, attrs, selfClose: true, end: p + 2 }; }
+    if (p === wsStart) { return null; }                     // an attribute needs leading whitespace
+    const aStart = p;
+    while (p < n && !isWs(html[p]) && html[p] !== '=' && html[p] !== '>' && html[p] !== '/') { p++; }
+    if (p === aStart) { return null; }
+    const aName = html.slice(aStart, p);
+    let q = p;
+    while (q < n && isWs(html[q])) { q++; }
+    if (html[q] !== '=') { attrs.push([aName, '']); continue; }
+    q++;
+    while (q < n && isWs(html[q])) { q++; }
+    if (q >= n) { return null; }
+    let value = null;
+    const quote = html[q];
+    if (quote === '"' || quote === "'") {
+      const close = html.indexOf(quote, q + 1);
+      const after = close === -1 ? undefined : html[close + 1];
+      if (close !== -1 && after !== undefined && (isWs(after) || after === '>' || after === '/')) {
+        value = html.slice(q + 1, close);
+        q = close + 1;
+      }
+    }
+    if (value === null) {
+      const vStart = q;
+      while (q < n && !isWs(html[q]) && html[q] !== '>') { q++; }
+      if (q === vStart) { return null; }
+      value = html.slice(vStart, q);
+    }
+    attrs.push([aName, value]);
+    p = q;
+  }
+}
+
 function parseInto(doc, root, html) {
   const stack = [root];
   const top = () => stack[stack.length - 1];
@@ -377,32 +440,35 @@ function parseInto(doc, root, html) {
       top().appendChild(new Comment(doc, html.slice(i + 4, end)));
       i = end + 3;
     } else if (html.startsWith('<!', i)) {
-      i = html.indexOf('>', i) + 1;
+      const gt = html.indexOf('>', i);
+      if (gt === -1) { throw new Error('dom-harness: unterminated declaration'); }
+      i = gt + 1;
     } else if (html.startsWith('</', i)) {
       const end = html.indexOf('>', i);
+      if (end === -1) { throw new Error('dom-harness: unterminated end tag'); }
       const tag = html.slice(i + 2, end).trim().toLowerCase();
       for (let k = stack.length - 1; k > 0; k--) {
         if (stack[k].localName === tag) { stack.length = k; break; }
       }
       i = end + 1;
     } else if (html[i] === '<' && /[A-Za-z]/.test(html[i + 1] || '')) {
-      const m = html.slice(i).match(/^<([A-Za-z][A-Za-z0-9-]*)((?:\s+[^\s=>\/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>/);
-      if (!m) { throw new Error('dom-harness: cannot parse tag at ' + i + ': ' + html.slice(i, i + 40)); }
-      const el = new Element(doc, m[1]);
-      const attrRe = /([^\s=>\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
-      let a;
-      while ((a = attrRe.exec(m[2])) !== null) {
-        const v = a[2] !== undefined ? a[2] : a[3] !== undefined ? a[3] : a[4] !== undefined ? a[4] : '';
-        el.setAttribute(a[1], decodeEntities(v));
-      }
+      const tag = scanStartTag(html, i);
+      if (!tag) { throw new Error('dom-harness: cannot parse tag at ' + i + ': ' + html.slice(i, i + 40)); }
+      const el = new Element(doc, tag.name);
+      tag.attrs.forEach((a) => { el.setAttribute(a[0], decodeEntities(a[1])); });
       top().appendChild(el);
-      i += m[0].length;
+      i = tag.end;
       if (RAW_TEXT.has(el.localName)) {
         const close = html.toLowerCase().indexOf('</' + el.localName, i);
         const end = close === -1 ? html.length : close;
         if (end > i) { el.appendChild(new Text(doc, html.slice(i, end))); }
-        i = close === -1 ? html.length : html.indexOf('>', close) + 1;
-      } else if (!VOID.has(el.localName) && !m[3]) {
+        if (close === -1) { i = html.length; }
+        else {
+          const gt = html.indexOf('>', close);
+          if (gt === -1) { throw new Error('dom-harness: unterminated end tag of <' + el.localName + '>'); }
+          i = gt + 1;
+        }
+      } else if (!VOID.has(el.localName) && !tag.selfClose) {
         stack.push(el);
       }
     } else {
@@ -415,18 +481,21 @@ function parseInto(doc, root, html) {
   }
 }
 
-function serialize(node) {
+// serialize(node, omit): `omit(child)` true leaves that child (and its subtree)
+// out of the output; it is how a snapshot drops <script> by STRUCTURE.
+function serialize(node, omit) {
+  const ser = (c) => serialize(c, omit);
   if (node.nodeType === 3) {
     const p = node.parentNode;
     return p && p.nodeType === 1 && RAW_TEXT.has(p.localName) ? node.data : escText(node.data);
   }
   if (node.nodeType === 8) { return '<!--' + node.data + '-->'; }
-  if (node.nodeType === 9 || node.nodeType === 11) { return node.childNodes.map(serialize).join(''); }
+  if (node.nodeType === 9 || node.nodeType === 11) { return node.childNodes.filter((c) => !(omit && omit(c))).map(ser).join(''); }
   let s = '<' + node.localName;
   node.attrs.forEach((v, k) => { s += v === '' ? ' ' + k : ' ' + k + '="' + escAttr(v) + '"'; });
   s += '>';
   if (VOID.has(node.localName)) { return s; }
-  return s + node.childNodes.map(serialize).join('') + '</' + node.localName + '>';
+  return s + node.childNodes.filter((c) => !(omit && omit(c))).map(ser).join('') + '</' + node.localName + '>';
 }
 
 // Default-view text: what a sighted reader sees without opening anything.
@@ -588,7 +657,7 @@ async function loadShell(opts) {
     },
     visibleText: (node) => visibleText(node || doc.body),
     allText: (node) => (node || doc.body).textContent.replace(/\s+/g, ' ').trim(),
-    serialize: (node) => serialize(node || doc),
+    serialize: (node, omit) => serialize(node || doc, omit),
     async click(node) {
       if (!node) { throw new Error('dom-harness: click on a missing element'); }
       node.click();
