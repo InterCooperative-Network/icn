@@ -4,6 +4,7 @@
 //!
 //! ```toml
 //! [compute]
+//! accept_tasks = false         # Provider consent: execute peer tasks only when true (default false)
 //! max_concurrent_tasks = 10    # Maximum parallel task execution
 //! actor_model_enabled = false  # Enable stateful compute actors
 //! max_actors = 100             # Maximum hosted actors
@@ -104,6 +105,21 @@ impl Default for ComputePolicyConfig {
 /// Distributed compute configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeConfig {
+    /// Provider consent: whether this node claims and executes tasks submitted by peers.
+    ///
+    /// **Default `false`.** Trust, membership, device ownership, institutional identity and
+    /// network participation never establish this consent; only an operator or institution
+    /// that actually authorizes provision sets it `true`, explicitly, in this file. A node
+    /// with the default does not claim, execute, offer placement for, accept migration of, or
+    /// advertise capacity for peer tasks, however high its trust score. It may still submit
+    /// its own tasks to other nodes. Applies to every node, including organization-operated
+    /// nodes. Revoke by setting it back to `false` and restarting the daemon.
+    ///
+    /// This is the minimum, node-wide mechanism. Scoped, revocable per-context provision
+    /// authority is a separate, later design and is not expressed here.
+    #[serde(default)]
+    pub accept_tasks: bool,
+
     /// Maximum concurrent tasks this node will execute
     #[serde(default = "default_max_concurrent_tasks")]
     pub max_concurrent_tasks: usize,
@@ -186,6 +202,7 @@ pub fn validate_compute_region(region: &str) -> Result<(), String> {
 impl Default for ComputeConfig {
     fn default() -> Self {
         Self {
+            accept_tasks: false,
             max_concurrent_tasks: default_max_concurrent_tasks(),
             policy: ComputePolicyConfig::default(),
             verification: VerificationConfig::default(),
@@ -323,6 +340,7 @@ mod tests {
     #[test]
     fn test_compute_config_toml_serialization() {
         let config = ComputeConfig {
+            accept_tasks: false,
             max_concurrent_tasks: 20,
             policy: ComputePolicyConfig::default(),
             verification: VerificationConfig {
@@ -460,5 +478,38 @@ preemptable_priorities = ["emergency_first"]
             .policy
             .preemptable_priorities
             .contains(&icn_compute::CharterPriority::UbsFirst));
+    }
+    #[test]
+    fn d3_accept_tasks_defaults_to_false_for_every_construction_path() {
+        assert!(!ComputeConfig::default().accept_tasks);
+        // An empty or absent [compute] table, and a table that sets other keys, must not opt in.
+        let empty: ComputeConfig = toml::from_str("").expect("empty table parses");
+        assert!(!empty.accept_tasks, "absent key must mean no consent");
+        let other: ComputeConfig =
+            toml::from_str("max_concurrent_tasks = 50\nactor_model_enabled = true\n")
+                .expect("parses");
+        assert!(!other.accept_tasks, "tuning compute must not imply consent");
+    }
+
+    #[test]
+    fn d3_accept_tasks_round_trips_and_only_true_means_consent() {
+        let on: ComputeConfig = toml::from_str("accept_tasks = true").expect("parses");
+        assert!(on.accept_tasks);
+        let off: ComputeConfig = toml::from_str("accept_tasks = false").expect("parses");
+        assert!(!off.accept_tasks);
+        // Not a boolean: refuse rather than coerce (no "yes"/"1"/"true" strings).
+        for bad in [
+            "accept_tasks = \"true\"",
+            "accept_tasks = 1",
+            "accept_tasks = \"yes\"",
+        ] {
+            assert!(
+                toml::from_str::<ComputeConfig>(bad).is_err(),
+                "{bad} must not be silently accepted as consent"
+            );
+        }
+        let rendered = toml::to_string_pretty(&on).expect("serializes");
+        let again: ComputeConfig = toml::from_str(&rendered).expect("round trips");
+        assert!(again.accept_tasks);
     }
 }

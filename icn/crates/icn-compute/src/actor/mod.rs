@@ -38,6 +38,22 @@ use crate::task::TaskManager;
 use crate::types::{ComputeMessage, TaskHash};
 use crate::wasm_registry::WasmRegistry;
 
+/// The capacity announcement this node may broadcast, if any. Advertising capacity is an offer to
+/// peers, so it exists only when the node has consented to provide (`compute.accept_tasks`).
+/// A pure function so the consent gate is directly testable (the refresh loop is a spawned task).
+pub(crate) fn capacity_announcement(
+    accept_tasks: bool,
+    own_did: &str,
+    capacity: &crate::scheduler::NodeCapacity,
+) -> Option<crate::types::ComputeMessage> {
+    accept_tasks.then(|| crate::types::ComputeMessage::NodeCapacityAnnounce {
+        executor: own_did.to_string(),
+        capacity: capacity.clone(),
+        cell_id: None,
+        capacity_budget: None,
+    })
+}
+
 /// Actor managing distributed compute tasks
 pub struct ComputeActor {
     /// Our DID
@@ -160,6 +176,10 @@ pub struct ComputeActor {
     cached_capacity: Arc<Mutex<Option<crate::scheduler::NodeCapacity>>>,
     /// Shutdown signal sender for graceful termination
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    /// Provider consent. `false` (the constructor default, so every construction path is
+    /// fail-closed) means this actor never claims, executes, offers placement for, accepts
+    /// migration of, or advertises capacity for peer tasks. Set from `compute.accept_tasks`.
+    accept_tasks: bool,
 }
 
 impl ComputeActor {
@@ -192,6 +212,7 @@ impl ComputeActor {
             federation_registry: None, // Phase 21: Set via set_federation_registry()
             own_cooperative_id: None,  // Phase 21: Set via set_cooperative_id()
             federated_announce_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            accept_tasks: false,
             cell_service: None,
             scope_queue_depths: Arc::new(Mutex::new(HashMap::new())),
             task_scope_map: Arc::new(Mutex::new(HashMap::new())),
@@ -224,6 +245,19 @@ impl ComputeActor {
     /// Set migration manager for actor migrations
     pub fn set_migration_manager(&mut self, manager: Arc<ActorMigrationManager>) {
         self.migration_manager = Some(manager);
+    }
+
+    /// Set provider consent (`compute.accept_tasks`).
+    ///
+    /// Default `false`. Call before the actor is spawned; a spawned actor's background
+    /// capacity announcements capture the value at spawn time.
+    pub fn set_accept_tasks(&mut self, accept: bool) {
+        self.accept_tasks = accept;
+    }
+
+    /// Whether this actor consents to execute peer tasks.
+    pub fn accepts_tasks(&self) -> bool {
+        self.accept_tasks
     }
 
     /// Set policy manager for cooperative scheduling policies
@@ -636,6 +670,7 @@ impl ComputeActor {
             let executor_registry_clone = Arc::clone(&self.executor_registry);
             let cached_capacity_clone = Arc::clone(&self.cached_capacity);
             let send_callback_clone = self.send_callback.clone();
+            let accept_tasks_clone = self.accept_tasks;
             let event_callback_clone = self.event_callback.clone();
             let refresh_config = self.resource_refresh_config.clone();
             let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -695,14 +730,13 @@ impl ComputeActor {
                                     event_cb(event);
                                 }
 
-                                // Announce capacity via gossip only when changes detected
-                                if let Some(ref send_cb) = send_callback_clone {
-                                    let msg = crate::types::ComputeMessage::NodeCapacityAnnounce {
-                                        executor: own_did.clone(),
-                                        capacity: new_capacity.clone(),
-                                        cell_id: None,
-                                        capacity_budget: None,
-                                    };
+                                // Announce capacity via gossip only when changes detected, and
+                                // only if this node has consented to provide (compute.accept_tasks):
+                                // advertising capacity is an offer to peers.
+                                if let (Some(send_cb), Some(msg)) = (
+                                    send_callback_clone.as_ref(),
+                                    capacity_announcement(accept_tasks_clone, &own_did, &new_capacity),
+                                ) {
                                     send_cb(msg);
                                 }
                             }

@@ -188,6 +188,15 @@ impl ComputeActor {
             "Received placement request"
         );
 
+        // Provider consent (D3): never offer to host a task unless `compute.accept_tasks`.
+        if !self.accept_tasks {
+            tracing::debug!(
+                task_hash = %task_hash_str,
+                "Ignoring placement request: compute.accept_tasks is not enabled on this node"
+            );
+            return Ok(());
+        }
+
         // Track placement request received
         icn_obs::metrics::compute::placement_requests_received_inc();
 
@@ -1044,6 +1053,16 @@ impl ComputeActor {
             amount = payment.amount,
             "Received federated task request"
         );
+
+        // Provider consent (D3): another cooperative's task is neither stored nor placed here
+        // unless this node's operator set `compute.accept_tasks`.
+        if !self.accept_tasks {
+            tracing::debug!(
+                task_hash = %task_hash_str,
+                "Ignoring federated task request: compute.accept_tasks is not enabled on this node"
+            );
+            return Ok(());
+        }
 
         // Verify this request is intended for our cooperative
         if let Some(ref our_coop) = self.own_cooperative_id {

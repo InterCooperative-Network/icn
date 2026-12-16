@@ -88,6 +88,17 @@ fn daemon_config(extra: &str) -> Config {
     config
 }
 
+/// The operator's explicit provider consent (D3), added to a config snippet: inside its own
+/// `[compute]` table if it has one, otherwise as a new one. Never added implicitly by the
+/// library, only by a fixture standing in for an operator who chose to provide compute.
+fn with_provider_consent(extra: &str) -> String {
+    if extra.contains("[compute]\n") {
+        extra.replacen("[compute]\n", "[compute]\naccept_tasks = true\n", 1)
+    } else {
+        format!("{extra}\n[compute]\naccept_tasks = true\n")
+    }
+}
+
 struct Node {
     handle: ComputeHandle,
     own: String,
@@ -310,6 +321,18 @@ async fn run_one(
     rules: Vec<SchedulingRule>,
     executor_toml: &str,
 ) -> Run {
+    // These region tests are about placement, so the executor is a deliberately configured
+    // provider: its operator has set `compute.accept_tasks = true` (D3).
+    run_one_verbatim(id, coop, rules, &with_provider_consent(executor_toml)).await
+}
+
+/// `run_one` with the executor's config exactly as given (no consent added).
+async fn run_one_verbatim(
+    id: &str,
+    coop: &'static str,
+    rules: Vec<SchedulingRule>,
+    executor_toml: &str,
+) -> Run {
     let policies = [(coop, rules)];
     let submitter = node(SUBMITTER_SEED, &daemon_config(""), &policies, true).await;
     let executor = node(
@@ -509,4 +532,88 @@ async fn issue2920_unconstrained_task_executes_with_region() {
 async fn issue2920_unconstrained_task_executes_without_region() {
     let run = run_one("cfg-open-no-region", OPEN_COOP, vec![], "").await;
     assert_executed_once("unconstrained, no region", &run).await;
+}
+
+// ---------------------------------------------------------------------------
+// D3: explicit provider consent
+// ---------------------------------------------------------------------------
+
+/// The executor held no consent: nothing claimed, nothing executed, and it did not even store
+/// the peer task (the submitter still holds it as Pending).
+async fn assert_no_consent_no_claim(what: &str, run: &Run) {
+    let Run {
+        claims,
+        hash,
+        submitter,
+        executor,
+        ..
+    } = run;
+    assert!(
+        !claims.iter().any(|(h, _)| h == hash),
+        "{what}: the task must not be claimed, claims = {claims:?}"
+    );
+    assert!(
+        matches!(submitter.status(*hash).await, Some(TaskStatus::Pending)),
+        "{what}: control: the submitter must still hold the task as Pending"
+    );
+    assert!(
+        executor.status(*hash).await.is_none(),
+        "{what}: a node without consent must not store a peer task"
+    );
+    for (name, n) in [("submitter", submitter), ("executor", executor)] {
+        assert!(
+            n.completed.lock().expect("events").is_empty(),
+            "{what}: {name} saw a TaskCompleted"
+        );
+    }
+    assert_eq!(executor.effects(), (0, 0), "{what}: no settlement effects");
+}
+
+/// THE D3 claim: a daemon configured from a file that says nothing about consent, whose trust
+/// callback returns the maximum score for everyone, does not claim or execute an ordinary
+/// unconstrained task. Compare `issue2920_unconstrained_task_executes_without_region`, the same
+/// task and fixture where the operator DID set `compute.accept_tasks = true`.
+#[tokio::test]
+async fn d3_unconfigured_node_does_not_claim_despite_full_trust() {
+    let run = run_one_verbatim("d3-unconfigured", OPEN_COOP, vec![], "").await;
+    assert_no_consent_no_claim("no [compute] table at all", &run).await;
+}
+
+/// A `[compute]` table that tunes everything else but never mentions consent is not consent.
+#[tokio::test]
+async fn d3_tuning_compute_without_consent_does_not_claim() {
+    let run = run_one_verbatim(
+        "d3-tuned",
+        OPEN_COOP,
+        vec![],
+        "[compute]\nmax_concurrent_tasks = 4\nregion = \"eu-central\"\n",
+    )
+    .await;
+    assert_no_consent_no_claim("[compute] without accept_tasks", &run).await;
+}
+
+/// Writing the default down is the same as leaving it out.
+#[tokio::test]
+async fn d3_explicit_false_does_not_claim() {
+    let run = run_one_verbatim(
+        "d3-explicit-false",
+        OPEN_COOP,
+        vec![],
+        "[compute]\naccept_tasks = false\n",
+    )
+    .await;
+    assert_no_consent_no_claim("accept_tasks = false", &run).await;
+}
+
+/// The same fixture and task with consent given: it executes (guards against a vacuous refusal).
+#[tokio::test]
+async fn d3_explicit_true_claims_and_executes() {
+    let run = run_one_verbatim(
+        "d3-explicit-true",
+        OPEN_COOP,
+        vec![],
+        "[compute]\naccept_tasks = true\n",
+    )
+    .await;
+    assert_executed_once("accept_tasks = true", &run).await;
 }
