@@ -316,6 +316,9 @@ pub fn configure_compute_actor(
         crate::config::validate_compute_region(region).map_err(|e| anyhow::anyhow!(e))?;
     }
 
+    // Provider consent (D3): an unconfigured node never claims or executes peer tasks.
+    actor.set_accept_tasks(config.accept_tasks);
+
     // Governance policy thresholds.
     // min_standing, fuel_cost_divisor, credit_ceiling, and preemptable_priorities
     // go into CommonsPoolPolicy (submission gate + preemption control).

@@ -686,6 +686,7 @@ async fn test_reservation_released_on_failure() {
     });
 
     let mut actor = ComputeActor::new(RES_EXECUTOR_DID.into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
     actor.set_balance_callback(balance_cb);
     actor.set_commons_reserve_callback(reserve_cb);
@@ -763,6 +764,7 @@ async fn test_reservation_consumed_on_success() {
         Arc::new(move |req| settlements_cb.lock().unwrap().push(req));
 
     let mut actor = ComputeActor::new(RES_EXECUTOR_DID.into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
     actor.set_balance_callback(balance_cb);
     actor.set_commons_reserve_callback(reserve_cb);
@@ -1120,6 +1122,7 @@ async fn test_reservation_released_on_wasm_ref_no_registry() {
 
     // No set_wasm_registry call — actor's wasm_registry stays None.
     let mut actor = ComputeActor::new(RES_EXECUTOR_DID.into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_balance_callback(balance_cb);
     actor.set_commons_reserve_callback(reserve_cb);
     actor.set_commons_release_callback(release_cb);

@@ -113,6 +113,7 @@ async fn test_submit_rejects_canonical_task_with_non_canonical_storage() {
 async fn test_gossip_message_handling() {
     let trust_cb: TrustCallback = Arc::new(|_| 0.5);
     let mut actor = ComputeActor::new("did:icn:executor".into(), trust_cb);
+    actor.set_accept_tasks(true);
     // Set a valid signing key for result signatures
     actor.set_signing_key(vec![1u8; 32]);
     let handle = actor.spawn();
@@ -204,6 +205,7 @@ async fn test_consensus_single_result() {
 async fn test_priority_based_claiming() {
     let trust_cb: TrustCallback = Arc::new(|_| 0.5);
     let mut actor = ComputeActor::new("did:icn:executor".into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
 
     // Set max concurrent to 1 so we can control execution order
@@ -300,6 +302,7 @@ async fn test_placement_negotiation_multi_executor() {
     for (did, trust) in executor_configs {
         let trust_cb: TrustCallback = Arc::new(move |_| trust);
         let mut actor = ComputeActor::new(did.to_string(), trust_cb);
+        actor.set_accept_tasks(true);
         actor.set_signing_key(vec![1u8; 32]);
 
         // Note: Actors use placeholder capacity internally (8 cores, 16GB RAM)
@@ -726,11 +729,13 @@ async fn test_actor_migration_integration() {
     let trust_cb: TrustCallback = Arc::new(|_| 0.8);
 
     let mut actor_a = ComputeActor::new(executor_a_did.clone(), trust_cb.clone());
+    actor_a.set_accept_tasks(true);
     actor_a.set_checkpoint_store(store_a.clone());
     actor_a.set_migration_manager(manager_a.clone());
     let _handle_a = actor_a.spawn();
 
     let mut actor_b = ComputeActor::new(executor_b_did.clone(), trust_cb.clone());
+    actor_b.set_accept_tasks(true);
     actor_b.set_checkpoint_store(store_b.clone());
     actor_b.set_migration_manager(manager_b.clone());
     let handle_b = actor_b.spawn();
@@ -1575,6 +1580,7 @@ async fn test_execute_by_hash_local_hit() {
 
     let trust_cb: TrustCallback = Arc::new(|_| 0.5);
     let mut actor = ComputeActor::new("did:icn:executor".into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
     actor.set_wasm_registry(registry);
     let handle = actor.spawn();
@@ -1630,6 +1636,7 @@ async fn test_execute_by_hash_remote_fetch() {
 
     let trust_cb: TrustCallback = Arc::new(|_| 0.5);
     let mut actor = ComputeActor::new("did:icn:executor".into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
     actor.set_wasm_registry(registry);
     let handle = actor.spawn();
@@ -1674,6 +1681,7 @@ async fn test_execute_by_hash_fetch_failure() {
 
     let trust_cb: TrustCallback = Arc::new(|_| 0.5);
     let mut actor = ComputeActor::new("did:icn:executor".into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
     actor.set_wasm_registry(registry);
     let handle = actor.spawn();
@@ -1702,6 +1710,7 @@ async fn test_execute_by_hash_no_registry() {
 
     let trust_cb: TrustCallback = Arc::new(|_| 0.5);
     let mut actor = ComputeActor::new("did:icn:executor".into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
     // Deliberately NOT setting wasm_registry
     let handle = actor.spawn();
@@ -1980,6 +1989,7 @@ async fn test_commons_task_triggers_settlement_callback() {
     // commons settlement callback with the correct contributor and consumer.
     let trust_cb: TrustCallback = Arc::new(|_| 0.8);
     let mut actor = ComputeActor::new(TEST_EXECUTOR_DID.into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
 
     // Capture commons payment requests using std::sync::Mutex so the
@@ -2027,6 +2037,7 @@ async fn test_non_commons_task_does_not_trigger_commons_settlement() {
     // commons settlement callback even if one is installed.
     let trust_cb: TrustCallback = Arc::new(|_| 0.8);
     let mut actor = ComputeActor::new(TEST_EXECUTOR_DID.into(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
 
     let callback_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2357,6 +2368,7 @@ async fn blocker2913_self_delivering_node_keeps_executing_without_load_drift() {
     let own = icn_identity::Did::from_public_key(&key.verifying_key()).to_string();
     let trust_cb: TrustCallback = Arc::new(|_| 1.0);
     let mut actor = ComputeActor::new(own.clone(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(key.to_bytes().to_vec());
     actor.set_max_concurrent_tasks(2);
 
@@ -2562,6 +2574,7 @@ async fn policy_node(max_concurrent: u32) -> PolicyNode {
 
     let trust_cb: TrustCallback = Arc::new(|_| 1.0);
     let mut actor = ComputeActor::new(own.clone(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(key.to_bytes().to_vec());
 
     let pm = Arc::new(crate::policy::PolicyManager::new(Arc::new(
@@ -2891,6 +2904,7 @@ async fn wired_node(
     let own = icn_identity::Did::from_public_key(&key.verifying_key()).to_string();
     let trust_cb: TrustCallback = Arc::new(|_| 1.0);
     let mut actor = ComputeActor::new(own.clone(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(key.to_bytes().to_vec());
     actor.set_max_concurrent_tasks(max_concurrent);
     if let Some(region) = region {
@@ -3620,4 +3634,160 @@ async fn issue2918_unconstrained_legacy_task_executes() {
         "fixture: a policy-wired submit attaches empty constraints"
     );
     assert_executed_once("unconstrained", &log, hash, &submitter, &executor).await;
+}
+
+// ---------------------------------------------------------------------------
+// D3: explicit provider consent (`compute.accept_tasks`)
+//
+// Trust, membership and network participation never establish consent to execute a peer's
+// task. These tests drive a node whose trust callback returns the MAXIMUM score for everyone
+// (so the trust gate `MIN_TRUST_EXECUTE` cannot be what stops it) and prove that only the
+// explicit switch decides.
+// ---------------------------------------------------------------------------
+
+/// A fresh actor refuses every provider role: consent is not something a constructor grants.
+#[test]
+fn d3_constructor_default_is_fail_closed() {
+    let trust_cb: TrustCallback = Arc::new(|_| 1.0);
+    let mut actor = ComputeActor::new("did:icn:d3-node".into(), trust_cb);
+    assert!(
+        !actor.accepts_tasks(),
+        "a new actor must not accept peer tasks"
+    );
+    actor.set_accept_tasks(true);
+    assert!(actor.accepts_tasks());
+    actor.set_accept_tasks(false);
+    assert!(!actor.accepts_tasks(), "consent is revocable");
+}
+
+/// The unconfigured node, trust 1.0: the submitted task is neither stored, claimed, executed,
+/// result-signed nor announced, and no policy slot is taken.
+#[tokio::test]
+async fn d3_unconfigured_node_never_claims_even_at_full_trust() {
+    let mut node = policy_node(1).await;
+    node.actor.set_accept_tasks(false);
+    let task = policy_task(&node, "d3-refused", None);
+    let hash = task.hash();
+
+    node.actor.on_task_submitted(task).await.unwrap();
+
+    assert!(
+        node.actor.task_manager.lock().await.get(&hash).is_none(),
+        "a node without consent must not even store a peer task"
+    );
+    assert_eq!(*node.completed_events.lock().expect("events"), 0);
+    assert_eq!(own_results(&node), 0);
+    assert!(
+        node.outbox.lock().expect("outbox").is_empty(),
+        "nothing is announced for a task this node will not run"
+    );
+    assert_eq!(policy_concurrent(&node).await, 0);
+    assert_eq!(claim_accounting(&node.actor, &node.own).await, (0, 0, 0));
+}
+
+/// Positive control for the test above, same fixture, same trust: with consent the task runs.
+/// Without this the refusal test could pass because the fixture never executes anything.
+#[tokio::test]
+async fn d3_same_node_with_consent_claims_and_executes() {
+    let mut node = policy_node(1).await;
+    node.actor.set_accept_tasks(true);
+    let task = policy_task(&node, "d3-accepted", None);
+    let hash = task.hash();
+
+    node.actor.on_task_submitted(task).await.unwrap();
+
+    let status = node.actor.task_manager.lock().await.status(&hash).cloned();
+    assert!(
+        matches!(status, Some(TaskStatus::Completed { .. })),
+        "{status:?}"
+    );
+    assert_eq!(*node.completed_events.lock().expect("events"), 1);
+}
+
+/// Revocation: consent given then withdrawn stops the NEXT claim; it does not rewrite history.
+#[tokio::test]
+async fn d3_withdrawn_consent_stops_the_next_claim() {
+    let mut node = policy_node(2).await;
+    node.actor.set_accept_tasks(true);
+    let first = policy_task(&node, "d3-first", None);
+    let first_hash = first.hash();
+    node.actor.on_task_submitted(first).await.unwrap();
+    assert!(matches!(
+        node.actor
+            .task_manager
+            .lock()
+            .await
+            .status(&first_hash)
+            .cloned(),
+        Some(TaskStatus::Completed { .. })
+    ));
+
+    node.actor.set_accept_tasks(false);
+    let second = policy_task(&node, "d3-second", None);
+    let second_hash = second.hash();
+    node.actor.on_task_submitted(second).await.unwrap();
+    assert!(node
+        .actor
+        .task_manager
+        .lock()
+        .await
+        .get(&second_hash)
+        .is_none());
+}
+
+/// An unconfigured node does not offer to host a task either (placement is a claim in waiting).
+/// The control arm proves the same request IS answered once the node consents.
+#[tokio::test]
+async fn d3_placement_request_is_answered_only_with_consent() {
+    use crate::scheduler::ResourceProfile;
+
+    async fn offers_for(accept: bool) -> usize {
+        let offers: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
+        let trust_cb: TrustCallback = Arc::new(|_| 1.0);
+        let mut actor = ComputeActor::new("did:icn:d3-placer".into(), trust_cb);
+        actor.set_accept_tasks(accept);
+        actor.set_signing_key(vec![1u8; 32]);
+        let seen = offers.clone();
+        let send_cb: SendCallback = Arc::new(move |msg| {
+            if matches!(msg, ComputeMessage::PlacementOffer { .. }) {
+                *seen.lock().expect("offers") += 1;
+            }
+        });
+        actor.set_send_callback(send_cb);
+        // Register this node as an executor the way `spawn()` does, so the ONLY thing that
+        // differs between the two arms is consent.
+        actor
+            .on_executor_announce("did:icn:d3-placer".into(), vec![ExecutorCapability::Ccl])
+            .await
+            .unwrap();
+        let task = make_task("d3-placement", "did:icn:submitter");
+        actor
+            .on_placement_request(
+                task.hash(),
+                "did:icn:submitter".into(),
+                ResourceProfile::compute_heavy(2.0, 4096),
+                vec![],
+                None,
+                1000,
+                None,
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        // Offers may be broadcast after a short deliberation window.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let n = *offers.lock().expect("offers");
+        n
+    }
+
+    assert!(
+        offers_for(true).await >= 1,
+        "control: a consenting node must answer the placement request"
+    );
+    assert_eq!(
+        offers_for(false).await,
+        0,
+        "a node without consent must not offer to host"
+    );
 }

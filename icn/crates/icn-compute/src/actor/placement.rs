@@ -188,6 +188,15 @@ impl ComputeActor {
             "Received placement request"
         );
 
+        // Provider consent (D3): never offer to host a task unless `compute.accept_tasks`.
+        if !self.accept_tasks {
+            tracing::debug!(
+                task_hash = %task_hash_str,
+                "Ignoring placement request: compute.accept_tasks is not enabled on this node"
+            );
+            return Ok(());
+        }
+
         // Track placement request received
         icn_obs::metrics::compute::placement_requests_received_inc();
 

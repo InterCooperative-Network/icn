@@ -51,6 +51,7 @@ async fn test_compute_events_to_websocket() {
     // 3. Create compute actor with event forwarding callback
     let trust_cb: TrustCallback = Arc::new(|_| 0.8); // High trust
     let mut compute_actor = ComputeActor::new(TEST_EXECUTOR_DID.to_string(), trust_cb);
+    compute_actor.set_accept_tasks(true);
 
     // Set up dummy send callback (required for actor to function)
     let send_callback: icn_compute::SendCallback = Arc::new(|_msg| {
@@ -177,6 +178,7 @@ async fn test_multiple_subscribers_receive_events() {
     // Create compute actor with forwarding
     let trust_cb: TrustCallback = Arc::new(|_| 0.8);
     let mut compute_actor = ComputeActor::new(TEST_EXECUTOR_DID.to_string(), trust_cb);
+    compute_actor.set_accept_tasks(true);
 
     // Set dummy send callback
     let send_callback: icn_compute::SendCallback = Arc::new(|_msg| {});
@@ -299,6 +301,7 @@ async fn test_events_have_sequence_numbers() {
 
     let trust_cb: TrustCallback = Arc::new(|_| 0.8);
     let mut compute_actor = ComputeActor::new(TEST_EXECUTOR_DID.to_string(), trust_cb);
+    compute_actor.set_accept_tasks(true);
 
     // Set dummy send callback
     let send_callback: icn_compute::SendCallback = Arc::new(|_msg| {});

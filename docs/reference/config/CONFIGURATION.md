@@ -293,6 +293,32 @@ name = "My Cooperative"
 description = "A community cooperative"
 ```
 
+### 10a. Compute Provider Consent (`accept_tasks`)
+
+```toml
+[compute]
+accept_tasks = true   # default: false
+```
+
+`compute.accept_tasks` is the node operator's explicit consent to run other participants' compute
+tasks on this machine.
+
+- **Default `false`, for every node, including nodes run by an organization.** With the default
+  the node does not claim, execute, offer placement for, accept migration of, or advertise capacity
+  for a peer's task, however high its trust score. It can still submit its own tasks to other nodes.
+- **Nothing else implies consent.** Trust score, membership of a cooperative or community, device
+  ownership, institutional identity and simply being connected to the network do not turn this on.
+  Only an operator or institution that actually authorizes the node to provide compute sets it.
+- **Existing installations are not opted in.** An installation that has never set the key keeps
+  `false`; see [`docs/operations/compute-provider-consent-migration.md`](../../operations/compute-provider-consent-migration.md).
+- **Revocable.** Set it back to `false` and restart the daemon. Tasks already running are not
+  rewritten; no further peer task is claimed.
+- **Scope.** This is a node-wide switch. Consent scoped to a particular context and revocable
+  independently of the node is a separate, later mechanism; `accept_tasks` does not express it.
+
+Only the boolean `true` or `false` is accepted. A string such as `"true"`, or `1`, is a
+configuration error rather than consent.
+
 ### 10. Compute Region (Optional)
 
 ```toml
@@ -305,8 +331,9 @@ A task whose placement constraints require a region (for example from a cooperat
 `DataSovereignty` scheduling rule) is claimed only by a node whose `compute.region` equals that
 region **exactly**: byte-for-byte, case-sensitive, with no aliasing or normalisation.
 
-- **Absent (the default):** the node has no compute region. It still executes unconstrained tasks,
-  but it refuses every region-constrained task (fail closed).
+- **Absent (the default):** the node has no compute region. A node that has consented to provide
+  compute (see 10a) still executes unconstrained tasks, but it refuses every region-constrained task
+  (fail closed).
 - **Grammar:** 1–64 ASCII characters from `A–Z a–z 0–9 . _ -`, beginning and ending with a letter or
   digit. Anything else — an empty value, leading or trailing whitespace, other characters, or an
   overlong value — is a configuration error, and `icnd` refuses to start. The value is never trimmed,

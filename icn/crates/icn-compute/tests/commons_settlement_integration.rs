@@ -108,6 +108,7 @@ async fn test_commons_settlement_produces_balanced_entries() {
 
     let trust_cb: Arc<dyn Fn(&str) -> f64 + Send + Sync> = Arc::new(|_| 0.8);
     let mut actor = ComputeActor::new(TEST_EXECUTOR_DID.to_string(), trust_cb);
+    actor.set_accept_tasks(true);
     actor.set_signing_key(vec![1u8; 32]);
 
     actor.set_commons_settlement_callback(Arc::new(move |req| {

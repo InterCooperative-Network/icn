@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `icnd --init` now refuses to write a configuration whose gateway secret is empty, shorter than 32 bytes, or has the legacy `icn-dev-` form.
 - **Existing installations keep working unchanged.** Their secrets are not regenerated and no node is made to refuse to start. `icnd --validate-config` (and the daemon at startup) now warns when `gateway.jwt_secret` still has the legacy `icn-dev-` form and `gateway.bind_addr` is not loopback. Rotating such a secret is an operator action; see the rotation plan in the pull request description. Until it is rotated, treat that gateway as forgeable by anyone who can reach it and knows the node's DID.
 - To expose a newly initialized gateway to other hosts, set `gateway.bind_addr` deliberately in `icn.toml`; the credential is already independent of that choice.
+### Changed - Compute: a node must explicitly consent before it runs a peer's task (2026-12-16)
+
+**Behaviour change for existing installations** (branch stacked on draft PR #3019; not yet released):
+
+- New `[compute] accept_tasks` key, default `false`. Before, a node whose trust score reached the execution threshold claimed and executed tasks submitted by other participants without any setting saying its operator had agreed to host them. Trust, membership, device ownership, institutional identity and network participation are not consent.
+- With the default, a node does not claim, execute, offer placement for, accept migration of, or advertise capacity for a peer's task. It can still submit tasks of its own. This applies to every node, including organization-operated ones.
+- **Existing installations are not opted in.** After upgrade a node that executed peer tasks stops doing so until its operator sets `accept_tasks = true`. Deployment templates in this repository do not set it. Migration notes: `docs/operations/compute-provider-consent-migration.md`.
+- Only a boolean is accepted; `"true"` or `1` is a configuration error.
+- This is the node-wide minimum. Scoped, revocable per-context provision authority is not part of this change.
 
 ### Changed - mDNS discovery is opt-in and honoured; metrics exporter binds loopback by default (2026-12-16)
 

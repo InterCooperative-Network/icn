@@ -783,6 +783,17 @@ impl ComputeActor {
             "Received task submission"
         );
 
+        // Provider consent (D3): a node that has not set `compute.accept_tasks = true` never
+        // claims or executes a peer task, whatever its trust score. Checked first so that no
+        // later branch (trust, capacity, capability, placement, claim) can be reached.
+        if !self.accept_tasks {
+            tracing::debug!(
+                task_id = %task.id,
+                "Skipping task: compute.accept_tasks is not enabled on this node"
+            );
+            return Ok(());
+        }
+
         // Check if we can execute
         let our_trust = (self.trust_callback)(&self.own_did);
         if our_trust < MIN_TRUST_EXECUTE {

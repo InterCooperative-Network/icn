@@ -134,6 +134,15 @@ impl ComputeActor {
             "Received migration request"
         );
 
+        // Provider consent (D3): never accept a migrated actor unless `compute.accept_tasks`.
+        if !self.accept_tasks {
+            tracing::debug!(
+                actor = %actor_id_str,
+                "Ignoring migration request: compute.accept_tasks is not enabled on this node"
+            );
+            return Ok(());
+        }
+
         // Only handle if we're the target executor
         if to_executor != self.own_did {
             return Ok(());

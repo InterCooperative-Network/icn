@@ -1,0 +1,57 @@
+# Migration: explicit compute provider consent (`compute.accept_tasks`)
+
+**Applies to:** every node. **Default:** `false`. **Not automatic:** no installation is opted in
+by an upgrade.
+
+## What changed
+
+Before this change a node whose trust score reached the execution threshold (0.3) claimed and
+executed tasks submitted by other participants, with no setting that said the operator had agreed
+to provide compute. Trust, membership and being on the network were treated as if they were consent.
+
+Now a node claims or executes a peer's task only when its configuration says so:
+
+```toml
+[compute]
+accept_tasks = true
+```
+
+With the key absent or `false`, the node does not claim or execute a peer task, does not answer
+placement requests, does not accept a migrated actor, and does not advertise capacity. It may still
+submit its own tasks. This holds for organization-operated nodes exactly as for any other.
+
+## Who needs to do something
+
+| Situation | Action |
+| --- | --- |
+| The node is only a consumer or a member (submits tasks, does not host others') | Nothing. |
+| The node is a deliberately provisioned compute provider | Set `accept_tasks = true` under `[compute]` in `icn.toml`, then restart `icnd`. |
+| You are not sure whether you intended this node to host others' work | Leave it unset. Absence is the safe answer; set it later if you decide to provide. |
+
+An upgrade must not set the key for you, and deployment templates in this repository do not.
+Do not add it to a shared template or an image: consent belongs to the operator of each node.
+
+## Checking a node (read-only)
+
+The effective value is `false` unless the node's `icn.toml` contains `accept_tasks = true` inside
+`[compute]`. To see whether a configuration file grants consent, without printing anything else:
+
+```sh
+grep -nE '^\s*accept_tasks\s*=\s*true\s*$' /path/to/icn.toml || echo "no consent configured"
+```
+
+Only the boolean `true` or `false` is accepted. `"true"` or `1` is a configuration error.
+
+## Revoking consent
+
+Set `accept_tasks = false` (or remove the line) and restart the daemon. Tasks already executing are
+not rewritten; no further peer task is claimed. There is no live toggle in this version.
+
+## What this does not do
+
+- It is node-wide. Consent scoped to one cooperative, community or household context, revocable on
+  its own, is a separate later mechanism. Do not stretch `accept_tasks` to mean it.
+- It does not decide which tasks a consenting node accepts. Trust thresholds, scheduling policy,
+  region and capability checks still apply on top of consent.
+- It is not an access-control boundary against a node's own operator: an operator who sets the key
+  has consented, and who may submit tasks to that node remains governed by the existing gates.
