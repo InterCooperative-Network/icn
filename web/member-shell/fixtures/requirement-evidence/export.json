@@ -3,21 +3,21 @@
   "synthetic": true,
   "banner": "synthetic rehearsal; no human voted",
   "provenance": {
-    "generator": "web/member-shell/fixtures/requirement-evidence/build-spec-fixture.cjs (a spec fixture, NOT the producer export)",
-    "run_mode": "spec fixture, pre-producer; outcomes are placeholders from Rust templates, not run results",
+    "generator": "icn/crates/icn-governance/tests/ia_binding_rehearsal.rs",
+    "run_mode": "local rehearsal; test-held synthetic keys",
     "declared_base": "s47-accepted-ia-r0 (declared constant, not measured)",
     "hash_family": "SHA-256 over u32be(len(domain)) || domain || bytes; NOT the BLAKE3 canonical-encoding family; owner decision OD-C1 pending",
     "layout_status": "rehearsal-local, non-normative; owner decision OD-C2 pending",
-    "text_limit": "printable ASCII only (0x20..0x7E); not a solution for real text (NFC, bidi and homoglyphs are unsolved)"
+    "text_limit": "printable ASCII only (0x20 to 0x7E); unsolved for real text"
   },
   "requirement": {
     "layout_version": 1,
     "domain": "icn.rehearsal.requirement.v0",
-    "bytes_hex": "010010726573657276652d636170616369747900000000000000040005756e6974737171717171717171717171717171717171717171717171717171717171717171000d50696e6e656420766563746f720027466978656420726571756972656d656e7420666f722074686520656e636f64696e672070696e2e",
-    "asserted_rh_hex": "3464823ff90bb5275a2b69b375eb6be9c249ebd1139e64700018b8f6949727c4"
+    "bytes_hex": "010010726573657276652d636170616369747900000000000000040005756e6974737171717171717171717171717171717171717171717171717171717171717171001c436f6d6d756e6974792070616e747279207368656c662073706163650058486f6c64203420756e697473206f66207368656c6620737061636520666f72207468652070616e7472792070726f6a6563742e2053796e7468657469632072656865617273616c3b206e6f2068756d616e20766f7465642e",
+    "asserted_rh_hex": "5b768d31abcb7bb60051c68fad61a4cf025135904624ee0f017192a49a5d3f70"
   },
   "context": {
-    "context_id_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "context_id_hex": "f96306ad480cbce9da9976b47de329f1a0f5456d9c0e3c4cdb94af6cc789ec9f",
     "institution_label": "synthetic-consumer-coop",
     "domain_label": "synthetic-consumer-domain"
   },
@@ -27,9 +27,9 @@
     "pool_revision_after": 1
   },
   "kernel": {
-    "request_params_hash_hex": "3464823ff90bb5275a2b69b375eb6be9c249ebd1139e64700018b8f6949727c4",
-    "request_commitment_hex": "56f429daa1f12c57da9517c36f6edbb84ef8e54057d841c487c3a6b3308fdf6b",
-    "effect_commitment_hex": "9add422b728b6c39a8cba4c5cfacceee0977e9bf75dda787705710ba4e55a96a",
+    "request_params_hash_hex": "5b768d31abcb7bb60051c68fad61a4cf025135904624ee0f017192a49a5d3f70",
+    "request_commitment_hex": "c59b7471b549b666c66bff57a27d62790d5d4cb26fbf96baf6e2ad148175526a",
+    "effect_commitment_hex": "02ab88368c759d2daf558c2d91f99b4395cbb9b10c2361cec4097f4bd67e0bb1",
     "decoded_request": {
       "quantity": 4,
       "unit": "units",
@@ -39,60 +39,144 @@
   },
   "outcomes": [
     {
-      "name": "reservation of the committed requirement",
+      "name": "reservation-accepted",
       "kind": "accepted",
-      "detail_code": "",
-      "message": "reservation recorded; pool revision 0 -> 1",
+      "detail_code": "Committed",
+      "message": "reservation committed: quantity 4 units from pool revision 0 to 1",
       "state_changed": true
     },
     {
-      "name": "stale pool revision",
+      "name": "kernel-stale-pool-revision-moved",
       "kind": "refused_by_kernel",
       "detail_code": "StalePool",
       "message": "stale pool revision: expected 0, actual 1",
       "state_changed": false
     },
     {
-      "name": "capacity too small",
+      "name": "kernel-stale-pool-revision-future",
       "kind": "refused_by_kernel",
-      "detail_code": "Insufficient",
-      "message": "insufficient capacity: requested 4, available 2",
+      "detail_code": "StalePool",
+      "message": "stale pool revision: expected 5, actual 1",
       "state_changed": false
     },
     {
-      "name": "pool not found",
+      "name": "kernel-replayed-operation",
       "kind": "refused_by_kernel",
-      "detail_code": "PoolNotFound",
-      "message": "resource pool not found",
+      "detail_code": "Authorization/Replayed",
+      "message": "authorization refused: operation already consumed by this authorization",
       "state_changed": false
     },
     {
-      "name": "holder: displayed quantity differs from the committed one",
+      "name": "kernel-substituted-quantity",
+      "kind": "refused_by_kernel",
+      "detail_code": "InvalidInput",
+      "message": "invalid reservation input: authorization effect does not bind the reservation request",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-substituted-requirement-hash",
+      "kind": "refused_by_kernel",
+      "detail_code": "InvalidInput",
+      "message": "invalid reservation input: authorization effect does not bind the reservation request",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-substituted-operation-id",
+      "kind": "refused_by_kernel",
+      "detail_code": "InvalidInput",
+      "message": "invalid reservation input: authorization does not name the request context and operation",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-substituted-request-context",
+      "kind": "refused_by_kernel",
+      "detail_code": "InvalidInput",
+      "message": "invalid reservation input: authorization does not name the request context and operation",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-act-names-other-context",
+      "kind": "refused_by_kernel",
+      "detail_code": "Authorization/Log/RuleRefused/ActNotBound",
+      "message": "authorization refused: checkpointed verification refused: at 1: rule refused: act is bound to another context or subject matter",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-vote-for-other-effect",
+      "kind": "refused_by_kernel",
+      "detail_code": "Authorization/Log/RuleRefused/ActNotBound",
+      "message": "authorization refused: checkpointed verification refused: at 1: rule refused: act is bound to another context or subject matter",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-subject-matter-not-bound-to-effect",
+      "kind": "refused_by_kernel",
+      "detail_code": "Authorization/Log/SubjectMatterNotBoundToEffect",
+      "message": "authorization refused: checkpointed verification refused: subject matter is not bound to the effect",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-unenrolled-key",
+      "kind": "refused_by_kernel",
+      "detail_code": "Authorization/Log/Vote/VoteRefused/Act/Refused/DeviceNotAuthorized",
+      "message": "authorization refused: checkpointed verification refused: at 1: vote refused: vote refused by the N4 verifier: device authority refused: device holds no grant from this subject at the evaluated position",
+      "state_changed": false
+    },
+    {
+      "name": "kernel-key-without-sign-grant",
+      "kind": "refused_by_kernel",
+      "detail_code": "Authorization/Log/Vote/VoteRefused/Act/Refused/CapabilityNotGranted/Sign",
+      "message": "authorization refused: checkpointed verification refused: at 1: vote refused: vote refused by the N4 verifier: device authority refused: device grant does not carry capability Sign",
+      "state_changed": false
+    },
+    {
+      "name": "holder-substituted-description",
+      "kind": "refused_by_holder",
+      "detail_code": "RequirementMismatch",
+      "message": "holder refused: the displayed requirement hashes to cf821891eeb6c81ded95d30a26b98182e41e190c37e40f69a9535a0303b65bec but the request commits to 5b768d31abcb7bb60051c68fad61a4cf025135904624ee0f017192a49a5d3f70",
+      "state_changed": false
+    },
+    {
+      "name": "holder-substituted-numbers-displayed",
+      "kind": "refused_by_holder",
+      "detail_code": "RequirementMismatch",
+      "message": "holder refused: the displayed requirement hashes to af34315f1bf22516f6f1bc2a5cadd5a4245edbaa11ed3cbfbab39002b93c5b7c but the request commits to 5b768d31abcb7bb60051c68fad61a4cf025135904624ee0f017192a49a5d3f70",
+      "state_changed": false
+    },
+    {
+      "name": "holder-substituted-numbers-in-request",
       "kind": "refused_by_holder",
       "detail_code": "QuantityMismatch",
-      "message": "QuantityMismatch { bytes: 5, committed: 4 }",
+      "message": "holder refused: the requirement bytes say quantity 4 but the request says 19",
       "state_changed": false
     },
     {
-      "name": "holder: displayed pool differs from the committed one",
-      "kind": "refused_by_holder",
-      "detail_code": "PoolMismatch",
-      "message": "PoolMismatch",
-      "state_changed": false
-    },
-    {
-      "name": "holder: displayed context differs from the committed one",
+      "name": "holder-wrong-context",
       "kind": "refused_by_holder",
       "detail_code": "ContextMismatch",
-      "message": "ContextMismatch",
+      "message": "holder refused: the act names another context than the request",
+      "state_changed": false
+    },
+    {
+      "name": "holder-unknown-payload-domain",
+      "kind": "refused_by_holder",
+      "detail_code": "UnknownPayloadDomain",
+      "message": "holder refused: unknown payload domain icn.session.sign-in.v0",
+      "state_changed": false
+    },
+    {
+      "name": "holder-wrong-vote-choice",
+      "kind": "refused_by_holder",
+      "detail_code": "ShownChoiceMismatch",
+      "message": "holder refused: displayed vote choice For differs from the act's Against",
       "state_changed": false
     }
   ],
   "limits": [
-    "no person saw, understood or approved this requirement; every voter in the rehearsal is synthetic",
-    "dishonest-holder limit: a holder that shows one requirement and signs another is not stopped by the kernel, which takes what was signed (t_ia_09)",
-    "hash agreement shows binding between bytes and record, not comprehension by anyone",
-    "no device custody, enrollment, E-pin, app identity or receipt is represented",
-    "the printable-ASCII restriction is not a solution for real text"
+    "no person saw, understood or approved anything: no human voted and the deciders are synthetic keys",
+    "LIMIT-NOT-DEFENDED (t_ia_09): a holder that does not run the holder rule can sign what its user was not shown, and the kernel accepts what was signed",
+    "hash agreement shows binding between the displayed bytes and the committed request, not comprehension",
+    "no device custody, enrollment delivery, evaluation-position pin, application identity or acceptance receipt is shown; the reservation record is unsigned and custodian-local",
+    "the printable-ASCII restriction avoids free-text rendering attacks (normalisation, bidirectional text, homoglyphs, invisible characters); it does not solve them"
   ]
 }

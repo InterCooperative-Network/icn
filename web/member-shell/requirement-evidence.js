@@ -57,7 +57,7 @@
   // literal of the same value is pinned in requirement-evidence.test.cjs (and
   // the producer's test, once the producer export replaces the spec fixture;
   // see fixtures/requirement-evidence/README.md).
-  var PINNED_SHA256 = "238045273d1d56e0f4215168580b27e18c2861751ab177ad64082502a4dbebc1";
+  var PINNED_SHA256 = "7f1e83f4261ab50875f6b50e862cbaa94085aa69362fae866e86a8e5a02b490c";
   var FORMAT = "icn.ia-r0-requirement-export.v0-rehearsal";
   var BANNER = "synthetic rehearsal; no human voted";
   var DECLARED_BASE = "s47-accepted-ia-r0 (declared constant, not measured)";
