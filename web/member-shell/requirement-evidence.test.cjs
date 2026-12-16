@@ -218,6 +218,7 @@ test('pin: the real export\'s literals recompute here with node:crypto (bytes ->
   eq(f.context.context_id_hex, REAL_CTX);
   eq(rhOfHex(REAL_BYTES), REAL_RH, 'RH recomputed with node:crypto equals the export\'s asserted RH');
   eq(commitOf(f), REAL_COMMIT, 'the request commitment recomputed from the export\'s own fields equals the kernel-carried one');
+  eq(mod().commitmentPreimage(f).length, Buffer.from(mod().commitmentPreimage(f)).length);
   eq([f.operation.operation_id_hex, f.kernel.decoded_request.pool_id_hex, f.kernel.decoded_request.policy_hash_hex], [H(0x09), H(0x71), H(0x72)]);
   eq([f.operation.pool_revision_before, f.operation.pool_revision_after, f.kernel.decoded_request.quantity, f.kernel.decoded_request.unit], [0, 1, 4, 'units']);
   eq(REAL_BYTES.length / 2, REAL_LEN, 'the real requirement is 186 bytes (the IA-R0 pinned vector is 122)');
@@ -238,6 +239,7 @@ test('pin (spec vector): spec-vector.json carries the IA-R0 pinned vector; RH / 
   eq(f.kernel.effect_commitment_hex, PIN_EFFECT_COMMITMENT);
   eq(rhOfHex(PIN_BYTES), PIN_RH, 'RH recomputed with node:crypto equals PIN_RH');
   eq(commitOf(f), PIN_REQUEST_COMMITMENT, 'the request commitment recomputed from the vector fields equals the pin');
+  eq(mod().commitmentPreimage(f).length, Buffer.from(mod().commitmentPreimage(f)).length);
   eq([f.context.context_id_hex, f.operation.operation_id_hex, f.kernel.decoded_request.pool_id_hex, f.kernel.decoded_request.policy_hash_hex], [H(0x11), H(0x09), H(0x71), H(0x72)]);
   eq(encSpec().toString('hex'), PIN_BYTES, 'the test-side encoder reproduces the pinned bytes');
   eq(Buffer.from(mod().commitmentPreimage(f)).toString('hex'), Buffer.concat([u32(38), Buffer.from(COMMIT_DOMAIN), u16(0), Buffer.alloc(32, 0x11), Buffer.alloc(32, 0x09), Buffer.alloc(32, 0x71), u64(0), u64(4), u32(5), Buffer.from('units'), Buffer.from(PIN_RH, 'hex'), Buffer.alloc(32, 0x72)]).toString('hex'), 'commitment preimage');
