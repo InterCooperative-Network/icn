@@ -121,7 +121,7 @@ producer export is regenerated:
      comparisons AGREE); a producer that exports a different object's
      commitment would see a DISAGREE, which is then a finding;
    - the closed catalogs in `requirement-evidence.js`: `PROVENANCE_CLOSED`,
-     `LIMITS` (ids and exact texts), `OUTCOME_CODES`, `OUTCOME_NAMES` and the
+     `LIMITS` (ids and the file's exact strings, used only to validate; the page shows its own `requirement.limit.*` sentences), `OUTCOME_CODES`, `OUTCOME_NAMES` and the
      message templates `MSG`, plus the readings `requirement.olabel.*` in
      `i18n.js`. A producer that adds a scenario, a code, a limitation or a new
      wording is refused by name until these are extended and the independent

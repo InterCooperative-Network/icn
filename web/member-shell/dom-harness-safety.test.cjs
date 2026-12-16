@@ -122,7 +122,7 @@ test('parser grammar: attributes, quoting, valueless and self-closing tags read 
   // upper-case tag names are lower-cased by the element
   eq(parse('<DIV ID=Q></DIV>').childNodes[0].localName, 'div');
   // errors: the exact shapes the old expression refused still throw by name
-  ['<p =x>', '<p a=>', '<p', '<p a b', '<p/ >', '<p / a>'].forEach((bad) => {
+  ['<p =x>', '<p a=>', '<p', '<p a b', '<p/ >', '<p / a>', '<p_x>', '<p.x>', '<p"x">'].forEach((bad) => {
     const r = tryParse(bad + '</p>');
     ok(r.error && /cannot parse tag/.test(r.error), JSON.stringify(bad) + ' should be refused: ' + (r.error || 'it parsed'));
   });
@@ -167,6 +167,13 @@ test('snapshot: script elements are omitted by structure, whatever their spellin
   ok(/<p>kept<\/p>/.test(html) && /<p>hello<\/p>/.test(html), 'everything else is kept');
   ok(/^<!DOCTYPE html>\n/.test(html) && html.indexOf('<style>\nbody { color: black; }\n</style>') !== -1 && html.indexOf('<link rel="stylesheet"') === -1, 'stylesheet inlined');
   ok(html.indexOf('<body>\n<!-- STATIC SNAPSHOT from the node DOM harness') !== -1, 'the snapshot note is present');
+});
+
+test('serialize(node, omit): the predicate applies to the children of a Document and of an element, not only below the page element', () => {
+  const isScript = (n) => n.nodeType === 1 && n.localName === 'script';
+  const d = parse('<script>top()</script><p>a<SCRIPT>inner()</SCRIPT>b</p>');
+  eq(H.serialize(d, isScript), '<p>ab</p>', 'a top-level script (document children) and a nested one (element children) are both omitted');
+  eq(H.serialize(d), '<script>top()</script><p>a<script>inner()</script>b</p>', 'without a predicate nothing is omitted');
 });
 
 test('snapshot: script-looking TEXT is escaped by the serializer; nested "<scr<script>ipt>" and mixed-case text never survive as markup', () => {

@@ -86,6 +86,15 @@ const OLABEL = {
   'UnknownPayloadDomain': 'Refused by the holder: the payload belongs to a domain this rehearsal does not know.',
   'ShownChoiceMismatch': 'Refused by the holder: the choice that was displayed differs from the choice in the act.'
 };
+// The page's own sentence for each validated limit id (catalog wording, independent literals). They are CHROME: the word,
+// number and affordance scans cover them, and the pseudo-locale flips them.
+const LIMIT_PAGE = [
+  'No person is shown to have read this requirement or to have made any choice about it: no human took part and the deciders are synthetic keys.',
+  'Not defended: a holder that does not apply the holder rule may show its user one thing and put its signature on another, and the kernel takes what was signed.',
+  'Hash agreement shows that the displayed bytes are the bytes the request commits to. It does not show that anyone grasped them.',
+  'Not shown here: device custody, how enrollment reached a device, the evaluation position, application identity, or any receipt. The reservation record is unsigned and local to the custodian.',
+  'Only plain printable characters are allowed, which avoids rendering tricks with normalisation, bidirectional text, look-alike characters and invisible characters. It does not solve them for real text.'
+];
 const REAL_LIMITS = [
   "no person saw, understood or approved anything: no human voted and the deciders are synthetic keys",
   "LIMIT-NOT-DEFENDED (t_ia_09): a holder that does not run the holder rule can sign what its user was not shown, and the kernel accepts what was signed",
@@ -879,7 +888,7 @@ function chromeText(rootEl) {
     n.childNodes.forEach((c) => {
       if (c.nodeType === 3) { out.push(c.data); }
       else if (c.nodeType === 1) {
-        const dataAttr = ['data-export', 'data-canonical', 'data-kernel', 'data-hash', 'data-side', 'data-bytes-hex', 'data-explanation', 'data-outcome-kind', 'data-detail', 'data-limit-id'].some((a) => c.hasAttribute(a));
+        const dataAttr = ['data-export', 'data-canonical', 'data-kernel', 'data-hash', 'data-side', 'data-bytes-hex', 'data-explanation', 'data-outcome-kind', 'data-detail'].some((a) => c.hasAttribute(a));
         if (dataAttr || c.localName === 'code') { out.push(' '); return; }
         go(c);
       }
@@ -1053,10 +1062,12 @@ test('surface: outcomes are exactly as exported, with the result class by word A
   eq(q(page, '#req-outcomes p.muted').textContent, "Each entry shows the scenario name, its result class and its detail code as recorded in the file, a reading of that code written by this page, and the message text the file recorded. Before an entry is shown, this page checks that its code, scenario and message fit a closed list and agree with the other values in the file. A holder is the rehearsal's party that displays a requirement before signing.");
 });
 
-test('surface: limits are PAGE-AUTHORED text keyed by the validated limit ids (equal to the file\'s wording), plus this page\'s own fixed dishonest-holder reminder', async () => {
+test('surface: limits are PAGE-AUTHORED catalog sentences keyed by the validated limit ids (never the file\'s own strings), plus this page\'s own fixed dishonest-holder reminder', async () => {
   const page = await open();
   const f = pristine();
-  eq(qa(page, '#req-limits [data-limit-id]').map((l) => l.textContent), REAL_LIMITS, 'page-authored text, equal to the file\'s wording (independent literals), in order');
+  eq(qa(page, '#req-limits [data-limit-id]').map((l) => l.textContent), LIMIT_PAGE, 'the page\'s own sentences (independent literals), in order');
+  eq(f.limits, REAL_LIMITS, 'the file\'s strings are different literals');
+  REAL_LIMITS.forEach((l, i) => { ok(LIMIT_PAGE[i] !== l && page.byId('req-limits').textContent.indexOf(l) === -1, 'the file\'s string ' + i + ' is not shown'); });
   eq(qa(page, '#req-limits [data-limit-id]').map((l) => l.getAttribute('data-limit-id')), ['no_person', 'holder_not_defended', 'hash_not_comprehension', 'no_custody_receipt', 'ascii_not_solved'], 'keyed by the closed ids');
   eq(mod().LIMIT_IDS, ['no_person', 'holder_not_defended', 'hash_not_comprehension', 'no_custody_receipt', 'ascii_not_solved']);
   eq(qa(page, '#req-limits [data-export]').length, 0, 'no limit node is marked as file-verbatim any more');
@@ -1064,8 +1075,8 @@ test('surface: limits are PAGE-AUTHORED text keyed by the validated limit ids (e
   eq(q(page, '[data-note="holder-limit"]').textContent, S.holder);
   eq(q(page, '[data-note="no-person-limits"]').textContent, S.noPerson);
   eq(f.limits[1], 'LIMIT-NOT-DEFENDED (t_ia_09): a holder that does not run the holder rule can sign what its user was not shown, and the kernel accepts what was signed', 'the export carries the dishonest-holder limit, shown verbatim');
-  ok(/LIMIT-NOT-DEFENDED/.test(qa(page, '#req-limits [data-limit-id]')[1].textContent), 'it is shown as the second limit');
-  ok(/no person saw, understood or approved anything/.test(qa(page, '#req-limits [data-limit-id]')[0].textContent), 'the file\'s first limit is the no-person limit');
+  ok(/Not defended/.test(qa(page, '#req-limits [data-limit-id]')[1].textContent) && /kernel takes what was signed/.test(qa(page, '#req-limits [data-limit-id]')[1].textContent), 'the dishonest-holder limit is shown as the second limit');
+  ok(/LIMIT-NOT-DEFENDED/.test(f.limits[1]) && /no person saw, understood or approved anything/.test(f.limits[0]), 'the file\'s own first two limits are the no-person and dishonest-holder limits');
   ok(S.holder !== f.limits[1] && !/^LIMIT/.test(S.holder), 'the page\'s own reminder is a different text from the file\'s limit');
   // the reminder is page chrome (catalog), not file content: the file's limits list cannot remove it
   eq(page.window.ICNI18n.MESSAGES.en['requirement.limits.holder'], S.holder);
@@ -1360,7 +1371,9 @@ test('i18n: pseudo-locale flips every chrome string (no English left on screen);
   eq(unflipped, [], 'unextracted strings');
   ok(/^⟦.*⟧$/.test(polite(page)), 'the announcement is flipped too');
   eq(q(page, '[data-hash="recomputed"]').textContent, REAL_RH, 'hash data untouched');
-  eq(qa(page, '#req-limits [data-limit-id]').map((l) => l.textContent), REAL_LIMITS, 'limit lines are page-authored data, not translated chrome');
+  const limitLines = qa(page, '#req-limits [data-limit-id]');
+  eq(limitLines.length, 5);
+  limitLines.forEach((l) => ok(/^⟦.*⟧$/.test(l.textContent), 'a limit sentence is chrome and is flipped: ' + l.textContent.slice(0, 30)));
   eq(q(page, '[data-canonical="title"]').textContent, REAL_TITLE, 'decoded text is data');
   eq(q(page, '[data-canonical="description"]').textContent, REAL_DESC, 'decoded description is data');
   eq(qa(page, '[data-export="outcome-message"]').map((x) => x.textContent), REAL_OUTCOMES.map((o) => o[3]), 'outcome messages are data, not translated');
@@ -1378,12 +1391,14 @@ test('i18n: every catalog key the module can ask for exists in English (placehol
   const literal = []; src.replace(/\bt\(\s*"(requirement\.[A-Za-z_.\-]+)"/g, (m, k) => { literal.push(k); return m; });
   ok(literal.length > 60, 'keys referenced literally: ' + literal.length);
   const fixedKeys = literal.filter((k) => !/\.$/.test(k));
-  literal.filter((k) => /\.$/.test(k)).forEach((k) => ok(['requirement.expl.', 'requirement.okind.', 'requirement.check.', 'requirement.refuse.', 'requirement.olabel.'].indexOf(k) !== -1, 'unexpected key prefix ' + k));
+  literal.filter((k) => /\.$/.test(k)).forEach((k) => ok(['requirement.expl.', 'requirement.okind.', 'requirement.check.', 'requirement.refuse.', 'requirement.olabel.', 'requirement.limit.'].indexOf(k) !== -1, 'unexpected key prefix ' + k));
   fixedKeys.forEach((k) => ok(typeof en[k] === 'string', 'missing key ' + k));
   ['reserve-capacity', 'release-capacity'].forEach((k) => ok(en['requirement.expl.' + k], 'expl ' + k));
   mod().OUTCOME_KINDS.forEach((k) => ok(en['requirement.okind.' + k], 'okind ' + k));
   mod().CHECK_IDS.forEach((k) => ok(en['requirement.check.' + k], 'check ' + k));
   eq(Object.keys(en).filter((k) => /^requirement\.olabel\./.test(k)).length, Object.keys(OLABEL).length, 'one reading per detail code, none unused');
+  eq(mod().LIMIT_IDS.map((id) => en['requirement.limit.' + id]), LIMIT_PAGE, 'one catalog sentence per limit id, in order');
+  eq(Object.keys(en).filter((k) => /^requirement\.limit\./.test(k)).length, 5, 'no unused limit sentence');
   Object.keys(OLABEL).forEach((c) => ok(Object.keys(en).some((k) => /^requirement\.olabel\./.test(k) && en[k] === OLABEL[c]), 'catalog has the reading of ' + c));
   ['banner.requirement', 'requirement.heading', 'requirement.explain'].forEach((k) => ok(en[k], k));
   eq(en['banner.requirement'], S.banner);
@@ -1771,6 +1786,12 @@ const SEMANTIC = [
   ['accepted message: leading zero in a number', (m) => { m.outcomes[0].message = 'reservation committed: quantity 04 units from pool revision 0 to 1'; }, ['outcome_message_unrecognised'], null],
   ['accepted message: trailing text', (m) => { m.outcomes[0].message = ACCEPTED_MSG + ' (approved)'; }, ['outcome_message_unrecognised'], null],
   ['accepted message: leading space', (m) => { m.outcomes[0].message = ' ' + ACCEPTED_MSG; }, ['outcome_message_unrecognised'], null],
+  ['accepted message: only the starting revision differs', (m) => { m.outcomes[0].message = 'reservation committed: quantity 4 units from pool revision 3 to 1'; }, ['outcome_message_inconsistent'], null],
+  ['stale-moved message: expected equals actual', (m) => { m.outcomes[1].message = 'stale pool revision: expected 1, actual 1'; }, ['outcome_message_inconsistent'], null],
+  ['stale-future message: expected equals actual', (m) => { m.outcomes[2].message = 'stale pool revision: expected 1, actual 1'; }, ['outcome_message_inconsistent'], null],
+  ['a fixed-wording kernel message with trailing text', (m) => { m.outcomes[3].message += ' (approved)'; }, ['outcome_message_unrecognised'], null],
+  ['a fixed-wording kernel message with a prefix', (m) => { m.outcomes[8].message = 'note: ' + m.outcomes[8].message; }, ['outcome_message_unrecognised'], null],
+  ['a fixed-wording holder message with a trailing space', (m) => { m.outcomes[idx('holder-wrong-context')].message += ' '; }, ['outcome_message_unrecognised'], null],
   ['stale message: the pool revision it saw is not the one the export gives', (m) => { m.outcomes[1].message = 'stale pool revision: expected 0, actual 3'; }, ['outcome_message_inconsistent'], null],
   ['stale-moved message: expected is not below actual', (m) => { m.outcomes[1].message = 'stale pool revision: expected 5, actual 1'; }, ['outcome_message_inconsistent'], null],
   ['stale-future message: expected is not above actual', (m) => { m.outcomes[2].message = 'stale pool revision: expected 0, actual 1'; }, ['outcome_message_inconsistent'], null],

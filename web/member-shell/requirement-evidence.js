@@ -105,15 +105,16 @@
     text_limit: "printable ASCII only (0x20 to 0x7E); unsolved for real text"
   };
 
-  // The closed set of limitations. The file must carry exactly these, each once, in this order; the
-  // page then renders ITS OWN text for each validated id (the text equals the file's wording, which is
-  // why an exact match is the validation). The dishonest-holder limit is `holder_not_defended`.
+  // The closed set of limitations. The file must carry exactly these, each once, in this order
+  // (`fileText` is VALIDATION DATA: the exact wording the pinned export uses, never rendered). The
+  // page renders its OWN sentence for each validated id, from the catalog key `requirement.limit.<id>`.
+  // The dishonest-holder limit is `holder_not_defended`.
   var LIMITS = [
-    { id: "no_person", text: "no person saw, understood or approved anything: no human voted and the deciders are synthetic keys" },
-    { id: "holder_not_defended", text: "LIMIT-NOT-DEFENDED (t_ia_09): a holder that does not run the holder rule can sign what its user was not shown, and the kernel accepts what was signed" },
-    { id: "hash_not_comprehension", text: "hash agreement shows binding between the displayed bytes and the committed request, not comprehension" },
-    { id: "no_custody_receipt", text: "no device custody, enrollment delivery, evaluation-position pin, application identity or acceptance receipt is shown; the reservation record is unsigned and custodian-local" },
-    { id: "ascii_not_solved", text: "the printable-ASCII restriction avoids free-text rendering attacks (normalisation, bidirectional text, homoglyphs, invisible characters); it does not solve them" }
+    { id: "no_person", fileText: "no person saw, understood or approved anything: no human voted and the deciders are synthetic keys" },
+    { id: "holder_not_defended", fileText: "LIMIT-NOT-DEFENDED (t_ia_09): a holder that does not run the holder rule can sign what its user was not shown, and the kernel accepts what was signed" },
+    { id: "hash_not_comprehension", fileText: "hash agreement shows binding between the displayed bytes and the committed request, not comprehension" },
+    { id: "no_custody_receipt", fileText: "no device custody, enrollment delivery, evaluation-position pin, application identity or acceptance receipt is shown; the reservation record is unsigned and custodian-local" },
+    { id: "ascii_not_solved", fileText: "the printable-ASCII restriction avoids free-text rendering attacks (normalisation, bidirectional text, homoglyphs, invisible characters); it does not solve them" }
   ];
 
   // The closed catalog of outcome detail codes: the result class each belongs to and the catalog key of
@@ -806,7 +807,7 @@
 
   // The closed limitation set: exactly these, once each, in this order.
   function limitIdFor(text) {
-    for (var i = 0; i < LIMITS.length; i++) { if (LIMITS[i].text === text) { return LIMITS[i].id; } }
+    for (var i = 0; i < LIMITS.length; i++) { if (LIMITS[i].fileText === text) { return LIMITS[i].id; } }
     return null;
   }
   function checkLimitsClosed(v) {
@@ -1146,9 +1147,7 @@
     view.limits.forEach(function (str) {
       var id = limitIdFor(str);
       if (id === null) { throw new Error("limitation outside the closed set"); }
-      var text = "";
-      LIMITS.forEach(function (l) { if (l.id === id) { text = l.text; } });
-      lul.appendChild(el("li", { "data-limit-id": id, text: text }));
+      lul.appendChild(el("li", { "data-limit-id": id, text: t("requirement.limit." + id) }));
     });
     lim.appendChild(lul);
     lim.appendChild(el("p", { class: "explain", "data-note": "holder-limit", text: t("requirement.limits.holder") }));

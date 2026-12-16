@@ -297,8 +297,8 @@ the export's own fields.
 - **What AGREE means:** only that the displayed bytes hash to the value the
   kernel record carries. The page never says or implies that a person saw,
   understood, chose or approved anything; it shows the closed set of limitations
-  (page-authored text, equal to the file's wording) plus its own dishonest-holder
-  reminder.
+  as the page's own catalog sentences (keyed by validated ids, never the file's
+  strings) plus its own dishonest-holder reminder.
 - **Fail closed:** a BOM, any non-ASCII byte, a duplicate JSON key, an ambiguous
   number (`4.0`, an exponent, `-0`, a leading zero, above 2^53-1), an unknown
   format / version / domain, any extra or missing key, a malformed requirement
