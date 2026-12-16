@@ -18,16 +18,18 @@ accept_tasks = true
 
 With the key absent or `false`, the node does not claim or execute a peer task, does not answer
 placement requests, does not accept a migrated actor or a federated task, and does not advertise
-capacity. It may still submit tasks, but a submission is delivered through the same path as any
-other task, so **the node does not execute its own submissions either**: they run only on a node
-that has consented. This holds for organization-operated nodes exactly as for any other.
+capacity. It may still submit tasks to consenting providers, and **a task submitted by the node's
+own identity still runs locally**: that is the resource owner's own work, not provision to another
+participant. A task submitted by any other identity, including a member or device using this node,
+is provision and needs consent. This holds for organization-operated nodes exactly as for any other.
 
 ## Who needs to do something
 
 | Situation | Action |
 | --- | --- |
 | The node only submits tasks and some other node executes them | Nothing. |
-| The node is expected to run the tasks it submits itself (single-node setup, demo, local development) | Set `accept_tasks = true` deliberately; without it those tasks stay pending. |
+| The node runs only tasks its own identity submitted | Nothing. |
+| The node is expected to run tasks submitted by other identities (a single-node setup where users submit through the node, a demo, local development) | Set `accept_tasks = true` deliberately; without it those tasks stay pending. |
 | The node is a deliberately provisioned compute provider | Set `accept_tasks = true` under `[compute]` in `icn.toml`, then restart `icnd`. |
 | You are not sure whether you intended this node to host others' work | Leave it unset. Absence is the safe answer; set it later if you decide to provide. |
 
@@ -65,7 +67,9 @@ None of these set the key, and this change does not set it for them. Each needs 
 visible decision by whoever runs it:
 
 - `scripts/demo-single-node.sh`, `scripts/demo-flow-a.sh`: submit a task and treat a missing
-  executor as a soft pass, so they will keep "passing" while no longer executing.
+  executor as a soft pass. Whether they are affected depends on whether the submitting identity is
+  the node's own; the ones that submit as another identity will keep "passing" while no longer
+  executing. Unverified here; check before relying on them.
 - `demo/scripts/flow-5-compute.sh`: demonstrates execution through gossip loopback; it will
   stop doing so.
 - Nodes initialised by `deploy/devnet/entrypoint.sh`, `deploy/install.sh` and the appliance

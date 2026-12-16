@@ -305,7 +305,7 @@ tasks on this machine.
 
 - **Default `false`, for every node, including nodes run by an organization.** With the default
   the node does not claim, execute, offer placement for, accept migration of, or advertise capacity
-  for a peer's task, however high its trust score. It can still submit tasks, but they run only on a consenting node: a node without consent does not execute its own submissions locally either.
+  for a peer's task, however high its trust score. It can still submit tasks, and a task submitted by the node's own identity still runs locally (the resource owner's own work); a task submitted by any other identity is provision and needs consent.
 - **Nothing else implies consent.** Trust score, membership of a cooperative or community, device
   ownership, institutional identity and simply being connected to the network do not turn this on.
   Only an operator or institution that actually authorizes the node to provide compute sets it.

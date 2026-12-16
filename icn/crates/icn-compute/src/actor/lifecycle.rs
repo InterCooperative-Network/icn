@@ -784,9 +784,18 @@ impl ComputeActor {
         );
 
         // Provider consent (D3): a node that has not set `compute.accept_tasks = true` never
-        // claims or executes a peer task, whatever its trust score. Checked first so that no
+        // claims or executes a PEER task, whatever its trust score. Checked first so that no
         // later branch (trust, capacity, capability, placement, claim) can be reached.
-        if !self.accept_tasks {
+        //
+        // A task this node's own identity submitted is the resource owner's own work, not
+        // provision to another participant, so it is not gated: consuming compute and running
+        // one's own tasks locally never needs provider consent. `submitter` is authenticated for
+        // network origin (the gossip handler refuses a TaskSubmitted whose author is not
+        // `task.submitter`, #1342) and set by `handle_submit` for local origin; this guard relies
+        // on that and does not treat any other identity, including a member using this node, as
+        // the owner.
+        let owner_work = task.submitter == self.own_did;
+        if !self.accept_tasks && !owner_work {
             tracing::debug!(
                 task_id = %task.id,
                 "Skipping task: compute.accept_tasks is not enabled on this node"

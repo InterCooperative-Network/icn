@@ -3685,6 +3685,40 @@ async fn d3_unconfigured_node_never_claims_even_at_full_trust() {
     assert_eq!(claim_accounting(&node.actor, &node.own).await, (0, 0, 0));
 }
 
+/// Consumer / owner separation: a node that has NOT consented to provide compute still runs the
+/// resource owner's own work (a task its own identity submitted). Consent gates provision to other
+/// participants, not local computation. Same fixture and trust as the refusal test above.
+#[tokio::test]
+async fn d3_owner_work_runs_without_provider_consent() {
+    let mut node = policy_node(1).await;
+    node.actor.set_accept_tasks(false);
+    let mut task = policy_task(&node, "d3-owner", None);
+    task.submitter = node.own.clone();
+    let hash = task.hash();
+
+    node.actor.on_task_submitted(task).await.unwrap();
+
+    let status = node.actor.task_manager.lock().await.status(&hash).cloned();
+    assert!(
+        matches!(status, Some(TaskStatus::Completed { .. })),
+        "owner work must not need provider consent: {status:?}"
+    );
+
+    // Control, same node and same consent: a peer's task is still refused.
+    let peer = policy_task(&node, "d3-peer", None);
+    let peer_hash = peer.hash();
+    node.actor.on_task_submitted(peer).await.unwrap();
+    assert!(
+        node.actor
+            .task_manager
+            .lock()
+            .await
+            .get(&peer_hash)
+            .is_none(),
+        "a peer's task is still never stored without consent"
+    );
+}
+
 /// Positive control for the test above, same fixture, same trust: with consent the task runs.
 /// Without this the refusal test could pass because the fixture never executes anything.
 #[tokio::test]
