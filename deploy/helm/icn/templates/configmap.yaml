@@ -22,3 +22,14 @@ data:
     metrics_bind_addr = {{ .Values.icn.config.metricsBindAddr | quote }}
     health_port = {{ .Values.icn.config.healthPort }}
     log_level = {{ .Values.icn.config.logLevel | quote }}
+{{- if .Values.icn.gateway.enabled }}
+{{- if empty .Values.icn.gateway.bindHost }}
+{{- fail "ERROR: icn.gateway.enabled requires an explicit icn.gateway.bindHost (no wildcard default). Choose the address the gateway binds inside the pod." }}
+{{- end }}
+
+    [gateway]
+    # Explicit operator choice (icn.gateway.bindHost); the credential arrives as
+    # ICN_GATEWAY_JWT_SECRET from the chart's Secret and takes precedence over any file value.
+    enabled = true
+    bind_addr = {{ printf "%s:%d" .Values.icn.gateway.bindHost (int .Values.icn.gateway.port) | quote }}
+{{- end }}

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security - Helm gateway semantics (2026-12-17)
+
+- The Helm chart no longer enables or exposes a gateway by default: the gateway Service, Ingress,
+  container port, HTTP probes, credential and `[gateway]` configuration render only when
+  `icn.gateway.enabled=true`, which requires an explicit `icn.gateway.bindHost` and a JWT secret of
+  at least 32 bytes. `icn.ingress.enabled` now defaults to `false` and requires the gateway. See
+  `deploy/helm/icn/README.md` ("Upgrading", item 4).
+
 ### Security - gateway credential delivery (2026-12-16)
 
 - Devnet: removed the hardcoded shared gateway JWT constant from `deploy/devnet/entrypoint.sh`; nodes use the

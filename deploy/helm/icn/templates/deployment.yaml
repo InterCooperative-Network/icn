@@ -33,8 +33,10 @@ spec:
         - name: p2p
           containerPort: 3000
           protocol: UDP
+        {{- if .Values.icn.gateway.enabled }}
         - name: gateway
-          containerPort: 8000
+          containerPort: {{ .Values.icn.gateway.port }}
+        {{- end }}
         {{- if include "icn.metricsExposed" . }}
         - name: metrics
           containerPort: {{ .Values.icn.config.metricsPort }}
@@ -42,13 +44,15 @@ spec:
         env:
         - name: RUST_LOG
           value: {{ .Values.icn.env.RUST_LOG | quote }}
-        # icnd reads ICN_GATEWAY_JWT_SECRET only; the bare JWT_SECRET this chart used to set is read by
-        # nothing. The value is consumed only when the gateway is enabled, which this chart does not do.
+        {{- if .Values.icn.gateway.enabled }}
+        # icnd reads ICN_GATEWAY_JWT_SECRET only (the bare JWT_SECRET this chart used to set is read
+        # by nothing). It is delivered only when the gateway is enabled.
         - name: ICN_GATEWAY_JWT_SECRET
           valueFrom:
             secretKeyRef:
               name: {{ include "icn.fullname" . }}-secret
               key: jwt-secret
+        {{- end }}
         volumeMounts:
         - name: config
           mountPath: /etc/icn
@@ -57,18 +61,23 @@ spec:
           mountPath: /data/icn
         resources:
           {{- toYaml .Values.icn.resources | nindent 10 }}
+        {{- if .Values.icn.gateway.enabled }}
+        # Probes target the gateway, which is the only HTTP server these paths exist on. With the
+        # gateway disabled there is no HTTP listener to probe, so none is declared rather than a
+        # probe that can never succeed.
         livenessProbe:
           httpGet:
             path: /health/liveness
-            port: 8000
+            port: gateway
           initialDelaySeconds: 30
           periodSeconds: 10
         readinessProbe:
           httpGet:
             path: /health/readiness
-            port: 8000
+            port: gateway
           initialDelaySeconds: 10
           periodSeconds: 5
+        {{- end }}
       volumes:
       - name: config
         configMap:
