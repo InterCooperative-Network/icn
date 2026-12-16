@@ -3791,3 +3791,38 @@ async fn d3_placement_request_is_answered_only_with_consent() {
         "a node without consent must not offer to host"
     );
 }
+
+/// A federated task request from another cooperative is stored and placed only with consent.
+/// Execution is separately guarded, but accepting a peer cooperative's task into local state is
+/// itself taking on its work. The control arm uses the same request on a consenting node.
+#[tokio::test]
+async fn d3_federated_task_request_is_accepted_only_with_consent() {
+    async fn stored_after_request(accept: bool) -> bool {
+        let trust_cb: TrustCallback = Arc::new(|_| 1.0);
+        let mut actor = ComputeActor::new("did:icn:d3-fed".into(), trust_cb);
+        actor.set_cooperative_id("coop-b".into());
+        actor.set_accept_tasks(accept);
+        let task = make_task("d3-federated", "did:icn:remote-submitter");
+        let hash = task.hash();
+        let payment = crate::federation::FederatedPaymentTerms {
+            amount: 10,
+            max_exchange_variance: 0.0,
+            ..Default::default()
+        };
+        actor
+            .on_federated_task_request(hash, task, "coop-a".into(), "coop-b".into(), payment, 1000)
+            .await
+            .expect("request handled");
+        let stored = actor.task_manager.lock().await.get(&hash).is_some();
+        stored
+    }
+
+    assert!(
+        stored_after_request(true).await,
+        "control: a consenting node must accept the federated task into its task manager"
+    );
+    assert!(
+        !stored_after_request(false).await,
+        "a node without consent must not take on another cooperative's task"
+    );
+}

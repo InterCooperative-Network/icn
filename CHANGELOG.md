@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Behaviour change for existing installations** (branch stacked on draft PR #3019; not yet released):
 
 - New `[compute] accept_tasks` key, default `false`. Before, a node whose trust score reached the execution threshold claimed and executed tasks submitted by other participants without any setting saying its operator had agreed to host them. Trust, membership, device ownership, institutional identity and network participation are not consent.
-- With the default, a node does not claim, execute, offer placement for, accept migration of, or advertise capacity for a peer's task. It can still submit tasks of its own. This applies to every node, including organization-operated ones.
-- **Existing installations are not opted in.** After upgrade a node that executed peer tasks stops doing so until its operator sets `accept_tasks = true`. Deployment templates in this repository do not set it. Migration notes: `docs/operations/compute-provider-consent-migration.md`.
+- With the default, a node does not claim, execute, offer placement for, accept migration of, or advertise capacity for a peer's task. It can still submit tasks, but its own submissions are delivered through the same path, so it does not run them itself either: they run only on a consenting node. This applies to every node, including organization-operated ones.
+- **Existing installations are not opted in.** After upgrade a node that executed peer tasks stops doing so until its operator sets `accept_tasks = true`. Deployment templates in this repository do not set it. Single-node demos and any flow that expects a node to execute its own submitted tasks need `accept_tasks = true` set deliberately. Migration notes, including the affected scripts: `docs/operations/compute-provider-consent-migration.md`.
 - Only a boolean is accepted; `"true"` or `1` is a configuration error.
 - This is the node-wide minimum. Scoped, revocable per-context provision authority is not part of this change.
 
