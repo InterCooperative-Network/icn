@@ -25,7 +25,10 @@ helm install my-icn ./icn
 | `icn.replicaCount` | Replicas | `1` |
 | `icn.image.repository` | Image | `icn/icnd` |
 | `icn.persistence.size` | Storage | `10Gi` |
-| `icn.secrets.jwtSecret` | JWT secret | `change-me` |
+| `icn.gateway.enabled` | Run the HTTP gateway and render its Service, probes, credential and `[gateway]` config | `false` |
+| `icn.gateway.bindHost` | Address the gateway binds in the pod. REQUIRED when enabled; no wildcard default | `""` |
+| `icn.ingress.enabled` | Publish the gateway outside the cluster (requires `icn.gateway.enabled`) | `false` |
+| `icn.secrets.jwtSecret` | Gateway JWT secret, at least 32 bytes; required only when the gateway is enabled | `""` |
 
 ### Node configuration
 
@@ -109,9 +112,20 @@ add rules for the gateway and p2p ports too.) `deploy/k8s/network-policies.yaml`
 
 ```bash
 helm install icn ./icn --set icn.config.metricsBindAddr="0.0.0.0" \
+  --set grafana.adminPassword="$(openssl rand -base64 16)"
+```
+
+The gateway is off. To enable it deliberately (a decision, not a default):
+
+```bash
+helm install icn ./icn --set icn.gateway.enabled=true --set icn.gateway.bindHost="0.0.0.0" \
   --set icn.secrets.jwtSecret="$(openssl rand -base64 32)" \
   --set grafana.adminPassword="$(openssl rand -base64 16)"
 ```
+
+`icn.gateway.bindHost` has no default and the chart fails without it; `0.0.0.0` makes the API
+reachable from the pod network, and `icn.ingress.enabled=true` additionally publishes it outside
+the cluster. The chart's Secret reaches the daemon as `ICN_GATEWAY_JWT_SECRET`.
 
 **Verification.** The chart was rendered with `helm template` (Helm v4.3.3) and each rendered
 `icn.toml` (default, `metricsBindAddr` `0.0.0.0` / `::`, `mdnsEnabled=true`, a changed `dataDir`
@@ -165,7 +179,18 @@ helm template icn ./icn -f my-values.yaml --namespace icn --is-upgrade > upgrade
    Use `--reset-then-reuse-values` instead if your Helm has it (listed by `helm upgrade --help` in Helm v4.3.3: it
    starts from the values built into the new chart, applies the last release's values and then
    your `--set` / `-f` overrides), or pass your values explicitly with `-f my-values.yaml`.
-4. **The data directory is not on the PVC by default** (unchanged from before, see "Pre-existing
+4. **The gateway Service, Ingress, container port, probes and credential are no longer rendered by
+   default.** Before, the chart rendered a gateway Service and (by default) an Ingress routed to a
+   port nothing listened on (the rendered config never enabled the gateway), HTTP probes that could
+   not succeed, and set the bare `JWT_SECRET` environment variable that nothing reads. Now they exist
+   only when `icn.gateway.enabled=true`. A release that relied on the old Ingress (it never worked)
+   loses it; one that sets `icn.secrets.jwtSecret` without enabling the gateway no longer renders a
+   Secret. Enabling the gateway requires `icn.gateway.bindHost` and a secret of at least 32 bytes.
+   With the gateway enabled the probes use the routes the gateway actually serves, `GET /v1/healthz`
+   (liveness) and `GET /v1/readyz` (readiness); the old `/health/liveness` and `/health/readiness` do not
+   exist. With the gateway disabled no probe is declared, because there is no gateway listener to probe;
+   the pod is Ready when its container is running.
+5. **The data directory is not on the PVC by default** (unchanged from before, see "Pre-existing
    mismatches" above). Setting `icn.config.dataDir` to another path starts the node with an empty
    data directory there; nothing is migrated.
 5. **Explicit administrator values are preserved.** `icn.config.mdnsEnabled`,

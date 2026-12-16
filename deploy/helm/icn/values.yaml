@@ -17,6 +17,21 @@ icn:
     tag: "latest"
     pullPolicy: IfNotPresent
 
+  # The gateway (HTTP API) is OFF by default. A Service or Ingress template alone must never
+  # make a daemon expose an API: nothing below renders a gateway Service, Ingress, container port,
+  # probe, credential env var or `[gateway]` table until `icn.gateway.enabled` is true. Enabling it
+  # is an explicit operator decision that also requires `icn.gateway.bindHost` and a
+  # `icn.secrets.jwtSecret` of at least 32 bytes (the chart fails otherwise). The daemon refuses to
+  # start the gateway without a secret; the chart's bare `JWT_SECRET` env var that used to appear
+  # here was never read by anything.
+  gateway:
+    enabled: false
+    # REQUIRED when enabled; deliberately no default. Inside a pod the Service can only reach a
+    # non-loopback address, so choose it explicitly (for example "0.0.0.0" or "[::]"). That makes the
+    # API reachable from the pod network and from whatever the Service/Ingress below publish.
+    bindHost: ""
+    port: 8000
+
   service:
     gateway:
       port: 8000
@@ -26,8 +41,9 @@ icn:
     metrics:
       port: 9090
 
+  # Publishes the gateway outside the cluster. Requires `icn.gateway.enabled`. Off by default.
   ingress:
-    enabled: true
+    enabled: false
     className: "nginx"
     annotations:
       cert-manager.io/cluster-issuer: "letsencrypt-prod"

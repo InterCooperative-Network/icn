@@ -33,8 +33,10 @@ spec:
         - name: p2p
           containerPort: 3000
           protocol: UDP
+        {{- if .Values.icn.gateway.enabled }}
         - name: gateway
-          containerPort: 8000
+          containerPort: {{ .Values.icn.gateway.port }}
+        {{- end }}
         {{- if include "icn.metricsExposed" . }}
         - name: metrics
           containerPort: {{ .Values.icn.config.metricsPort }}
@@ -42,13 +44,15 @@ spec:
         env:
         - name: RUST_LOG
           value: {{ .Values.icn.env.RUST_LOG | quote }}
-        # icnd reads ICN_GATEWAY_JWT_SECRET only; the bare JWT_SECRET this chart used to set is read by
-        # nothing. The value is consumed only when the gateway is enabled, which this chart does not do.
+        {{- if .Values.icn.gateway.enabled }}
+        # icnd reads ICN_GATEWAY_JWT_SECRET only (the bare JWT_SECRET this chart used to set is read
+        # by nothing). It is delivered only when the gateway is enabled.
         - name: ICN_GATEWAY_JWT_SECRET
           valueFrom:
             secretKeyRef:
               name: {{ include "icn.fullname" . }}-secret
               key: jwt-secret
+        {{- end }}
         volumeMounts:
         - name: config
           mountPath: /etc/icn
@@ -57,18 +61,25 @@ spec:
           mountPath: /data/icn
         resources:
           {{- toYaml .Values.icn.resources | nindent 10 }}
+        {{- if .Values.icn.gateway.enabled }}
+        # Probes target the gateway's public health routes, mounted under /v1 (icn-gateway
+        # server.rs, api/health.rs: GET /v1/healthz is liveness, GET /v1/readyz is readiness and
+        # returns 503 when the cooperative manager is unavailable). The paths the chart used before,
+        # /health/liveness and /health/readiness, do not exist, so those probes could never succeed.
+        # With the gateway disabled there is no gateway listener to probe, so none is declared.
         livenessProbe:
           httpGet:
-            path: /health/liveness
-            port: 8000
+            path: /v1/healthz
+            port: gateway
           initialDelaySeconds: 30
           periodSeconds: 10
         readinessProbe:
           httpGet:
-            path: /health/readiness
-            port: 8000
+            path: /v1/readyz
+            port: gateway
           initialDelaySeconds: 10
           periodSeconds: 5
+        {{- end }}
       volumes:
       - name: config
         configMap:

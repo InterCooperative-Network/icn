@@ -1,4 +1,7 @@
 {{- if .Values.icn.ingress.enabled -}}
+{{- if not .Values.icn.gateway.enabled }}
+{{- fail "ERROR: icn.ingress.enabled publishes the gateway and requires icn.gateway.enabled" }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
