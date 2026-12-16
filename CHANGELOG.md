@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security - `icnd --init` gateway credential and bind (2026-12-16)
+
+**Breaking for newly initialized nodes only; existing installations are not touched** (branch stacked on draft PR #3019; not yet released):
+
+- `icnd --init` used to write `gateway.bind_addr = "0.0.0.0:<port>"` together with `gateway.jwt_secret = "icn-dev-<first 32 characters of the node DID>"`. The DID is public, so anyone who could reach that gateway and knew the DID could compute the HS256 key and mint tokens the gateway accepts. A synthetic probe confirmed the verifier accepts such a token.
+- It now binds the gateway to `127.0.0.1:<port>`, and generates the secret from the operating system's randomness: 32 random bytes, hex-encoded (64 characters, 256 bits), which meets the HS256 key-size requirement (RFC 7518 section 3.2). The secret is never printed or logged, and the config file is created with mode 0600.
+- `icnd --init` now refuses to write a configuration whose gateway secret is empty, shorter than 32 bytes, or has the legacy `icn-dev-` form.
+- **Existing installations keep working unchanged.** Their secrets are not regenerated and no node is made to refuse to start. `icnd --validate-config` (and the daemon at startup) now warns when `gateway.jwt_secret` still has the legacy `icn-dev-` form and `gateway.bind_addr` is not loopback. Rotating such a secret is an operator action; see the rotation plan in the pull request description. Until it is rotated, treat that gateway as forgeable by anyone who can reach it and knows the node's DID.
+- To expose a newly initialized gateway to other hosts, set `gateway.bind_addr` deliberately in `icn.toml`; the credential is already independent of that choice.
+
 ### Changed - mDNS discovery is opt-in and honoured; metrics exporter binds loopback by default (2026-12-16)
 
 **Safe defaults** (branch of draft PR #3019; includes the `mdns_enabled` fix cherry-picked from #2925; not yet released):

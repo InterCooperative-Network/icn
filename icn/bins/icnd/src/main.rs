@@ -448,29 +448,35 @@ fn handle_init(args: &Args) -> Result<()> {
     // Build config with CLI overrides
     let gateway_port = args.init_gateway_port.unwrap_or(8000);
     let gossip_port = args.init_gossip_port.unwrap_or(9000);
-    let did_str = did.to_string();
 
     let mut config = Config {
         data_dir: data_dir.clone(),
         ..Config::default()
     };
     config.gateway.enabled = true;
-    // Loopback by default. The development JWT secret below is a pure function of
-    // the node's public DID, so anyone who can reach the gateway and knows the DID
-    // can mint tokens. That is only acceptable where `--insecure-gateway-no-jwt`
-    // already accepts a well-known secret: a loopback bind. An operator who wants
-    // the gateway reachable from other hosts sets `gateway.bind_addr` AND replaces
-    // `gateway.jwt_secret` with an operator-provisioned secret in the config.
+    // Loopback by default: the generated configuration is for the node's own operator. An
+    // operator who wants the gateway reachable from other hosts sets `gateway.bind_addr`
+    // deliberately; the credential below is already independent of that choice.
     config.gateway.bind_addr = format!("127.0.0.1:{gateway_port}");
-    // Derive a development JWT secret from the node DID (not for production)
-    config.gateway.jwt_secret =
-        format!("icn-dev-{}", &did_str[8..std::cmp::min(40, did_str.len())]);
+    // The gateway JWT secret comes from the operating system's randomness (256 bits, hex),
+    // never from the node's DID, which is public. It is written only to the 0600 config file
+    // and is never printed or logged here.
+    config.gateway.jwt_secret = icn_core::config::generate_gateway_jwt_secret()
+        .context("Failed to generate the gateway JWT secret")?;
     config.network.listen_addr = format!("0.0.0.0:{gossip_port}");
     config.network.bootstrap_peers = args.bootstrap_peer.clone();
 
-    // Write config
+    // Fail closed: never write a configuration whose gateway credential is weak or predictable.
+    if let Err(problems) = config.check_new_gateway_credentials() {
+        anyhow::bail!(
+            "Refusing to write a configuration with an unacceptable gateway credential: {}",
+            problems.join("; ")
+        );
+    }
+
+    // Write config (mode 0600 on Unix: it holds the gateway JWT secret)
     config
-        .to_file(&config_path)
+        .to_file_private(&config_path)
         .with_context(|| format!("Failed to write config to {}", config_path.display()))?;
 
     println!("  Config:   {}", config_path.display());
