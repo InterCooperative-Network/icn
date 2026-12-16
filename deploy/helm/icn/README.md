@@ -162,7 +162,7 @@ helm template icn ./icn -f my-values.yaml --namespace icn --is-upgrade > upgrade
    helm template icn ./icn --namespace icn -f my-values.yaml --set icn.config=null
    ```
 
-   Use `--reset-then-reuse-values` instead (listed by `helm upgrade --help` in Helm v4.3.3: it
+   Use `--reset-then-reuse-values` instead if your Helm has it (listed by `helm upgrade --help` in Helm v4.3.3: it
    starts from the values built into the new chart, applies the last release's values and then
    your `--set` / `-f` overrides), or pass your values explicitly with `-f my-values.yaml`.
 4. **The data directory is not on the PVC by default** (unchanged from before, see "Pre-existing

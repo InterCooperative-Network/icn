@@ -6,7 +6,8 @@
 # WARNING: this does not patch one key. It REGENERATES each coop's whole ConfigMap from the
 # template below (`kubectl apply`) and then restarts the deployment, so any value an
 # administrator set by hand in the live ConfigMap (bootstrap_peers, mdns_enabled,
-# metrics_bind_addr, ports, topology, ...) is overwritten with the template's. Diff the live
+# metrics_bind_addr, ports, topology, ...) is overwritten with the template's. It keeps
+# mdns_enabled = true on purpose (see the template), so it does not change discovery on live coops. Diff the live
 # ConfigMap first (`kubectl -n <ns> get configmap <name> -o yaml`) and copy any hand-set value
 # into the template before running it.
 #
@@ -55,8 +56,10 @@ data:
     [network]
     listen_addr = "0.0.0.0:${QUIC_PORT}"
     rpc_port = ${RPC_PORT}
-    # Pod network: multicast does not traverse it, so discovery would only expose the pod.
-    mdns_enabled = false
+    # Kept at the value the live coops were deployed with: this script re-applies over RUNNING
+    # coops and must not flip their discovery setting (the daemon ran mDNS regardless of this key
+    # before it was honoured). New coops come from deploy-coop.sh, which writes false.
+    mdns_enabled = true
     bootstrap_peers = []
     # Set min_trust_threshold to 0.0 for cooperative deployment
     # This allows nodes to connect without pre-established trust relationships
