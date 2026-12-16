@@ -3,6 +3,13 @@
 # Update all ICN coop ConfigMaps to set min_trust_threshold = 0.0
 # This fixes connection rejection in cooperative deployments
 #
+# WARNING: this does not patch one key. It REGENERATES each coop's whole ConfigMap from the
+# template below (`kubectl apply`) and then restarts the deployment, so any value an
+# administrator set by hand in the live ConfigMap (bootstrap_peers, mdns_enabled,
+# metrics_bind_addr, ports, topology, ...) is overwritten with the template's. Diff the live
+# ConfigMap first (`kubectl -n <ns> get configmap <name> -o yaml`) and copy any hand-set value
+# into the template before running it.
+#
 
 set -e
 
