@@ -74,3 +74,20 @@ visible decision by whoever runs it:
   stop doing so.
 - Nodes initialised by `deploy/devnet/entrypoint.sh`, `deploy/install.sh` and the appliance
   first-boot script get no `[compute]` section from `icnd --init`.
+
+## Inventorying current providers before adopting this change (read-only)
+
+Do this for each deployment before this change reaches it, so the nodes that are intentionally
+providers are opted in on purpose rather than discovered after they stop serving. Nothing here
+changes a node.
+
+- Configuration: search each node's config (or the ConfigMap / Secret-free config text it renders
+  from) for a `[compute]` table and for `accept_tasks`. A node with neither is not opted in.
+- Behaviour: on each running node's metrics endpoint, read `icn_compute_tasks_claimed_total` and
+  `icn_compute_tasks_completed_total`. A non-zero claimed count means the node has claimed tasks
+  since it started. The counter includes the node's own tasks, so a non-zero value is a lead to
+  follow (who submitted them?), not proof that the node served others.
+- Eligibility: any node whose trust score reached the execution threshold was eligible to serve
+  peers before this change, whether or not anyone intended it.
+- Decide per node: keep it a provider (set `accept_tasks = true` deliberately and record who
+  authorized it) or leave it unset. Do not set it fleet-wide.
