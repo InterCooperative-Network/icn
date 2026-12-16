@@ -1,0 +1,75 @@
+name: Member shell presenter suites
+
+# Runs the four dependency-free presenter suites under web/member-shell. Until now they were run
+# only by hand, so a green local run was not repository CI coverage.
+#
+# NOT a required check: branch protection is unchanged, this adds no trigger to any other workflow
+# and modifies no existing job. It runs untrusted pull-request code with a read-only token and no
+# secrets (`pull_request`, never `pull_request_target`).
+#
+# What this is NOT: it is not the Zenith automated browser qualification, and it is not a
+# keyboard/visual/screen-reader qualification (those are separate; the screen reader is NOT
+# PERFORMED). These suites exercise the presenter modules against a DOM harness in Node.
+
+on:
+  pull_request:
+    paths:
+      - "web/member-shell/**"
+      - ".github/workflows/member-shell-presenter-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "web/member-shell/**"
+      - ".github/workflows/member-shell-presenter-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: member-shell-presenter-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  presenter-suites:
+    name: Presenter suites (Node 20)
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Same pin as ci.yml. The suites use only node: built-ins, so there is nothing to install.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Run the four suites and check their pinned counts
+        shell: bash
+        working-directory: web/member-shell
+        run: |
+          set -u
+          # suite:expected assertion count. A deliberate change to a suite updates its number here;
+          # a silent drop (deleted or skipped assertions) fails the job.
+          failed=0
+          {
+            echo "### Presenter suites"
+            echo "node: \`$(node --version)\`"
+            echo "| suite | expected | result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for entry in requirement-evidence:100 effect-evidence:55 decision-walkthrough:72 dom-harness-safety:10; do
+            suite="${entry%%:*}"; want="${entry##*:}"
+            out="$(node "${suite}.test.cjs" 2>&1)"; rc=$?
+            printf '%s\n' "$out" | tail -n 5
+            got="$(printf '%s\n' "$out" | sed -n 's/^\([0-9][0-9]*\) passed, 0 failed, \([0-9][0-9]*\) total.*/\2/p' | tail -n 1)"
+            if [ "$rc" -eq 0 ] && [ "$got" = "$want" ] && printf '%s\n' "$out" | grep -q 'ALL_TESTS_PASSED'; then
+              echo "| ${suite} | ${want} | ok (${got}) |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| ${suite} | ${want} | FAIL (rc=${rc}, total=${got:-none}) |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::${suite}: rc=${rc} total=${got:-none} expected=${want}"
+              failed=1
+            fi
+          done
+          exit "$failed"
