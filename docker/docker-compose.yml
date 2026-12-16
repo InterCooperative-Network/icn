@@ -52,6 +52,8 @@ services:
       - --config
       - /etc/icn/icn.toml
     restart: unless-stopped
+    # NOTE: docker/Dockerfile installs no curl, so this check cannot pass (see docker/README.md,
+    # "Container won't start"). Behaviour deliberately unchanged.
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s
@@ -88,6 +90,8 @@ services:
       - --config
       - /etc/icn/icn.toml
     restart: unless-stopped
+    # NOTE: docker/Dockerfile installs no curl, so this check cannot pass (see docker/README.md,
+    # "Container won't start"). Behaviour deliberately unchanged.
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s

@@ -237,6 +237,17 @@ docker-compose -f docker/docker-compose.yml logs icn-alpha
 docker inspect icn-alpha | jq '.[0].State.Health'
 ```
 
+**Known defect (pre-existing, found by reading the files; not observed in a running container):**
+the health checks run `curl -f http://localhost:8080/health` (the `HEALTHCHECK` in
+`docker/Dockerfile` and the `healthcheck:` blocks in `docker-compose.yml`), but the runtime stage
+of `docker/Dockerfile` installs only `ca-certificates` and `libssl3`, so `curl` does not exist in
+the image. The check therefore cannot succeed and the containers should report `unhealthy`
+whatever the daemon is doing. Nothing restarts on `unhealthy` (`restart: unless-stopped` reacts to
+exit, and `depends_on` here has no health condition), so the nodes still run. The behaviour is
+left unchanged; fix by adding `curl` to that stage's `apt-get install` line, or by replacing the
+check with one that uses a binary the image has. `Dockerfile` and `deploy/Dockerfile.icnd` do
+install `curl`.
+
 ### Nodes not discovering each other
 
 ```bash
