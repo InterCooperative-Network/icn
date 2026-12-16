@@ -54,9 +54,9 @@
   // ---------------------------------------------------------------------
   var FIXTURE_PATH = "fixtures/requirement-evidence/export.json";
   // SHA-256 of the exact RAW BYTES of FIXTURE_PATH. A second, independent
-  // literal of the same value is pinned in requirement-evidence.test.cjs (and
-  // the producer's test, once the producer export replaces the spec fixture;
-  // see fixtures/requirement-evidence/README.md).
+  // literal of the same value is pinned in requirement-evidence.test.cjs, and a
+  // third in the producer's EXPORT_SHA256 (icn-governance/tests/ia_binding_rehearsal.rs,
+  // a local worktree not on main); see fixtures/requirement-evidence/README.md.
   var PINNED_SHA256 = "7f1e83f4261ab50875f6b50e862cbaa94085aa69362fae866e86a8e5a02b490c";
   var FORMAT = "icn.ia-r0-requirement-export.v0-rehearsal";
   var BANNER = "synthetic rehearsal; no human voted";
