@@ -497,7 +497,6 @@ const q = (x, sel) => root(x).querySelector(sel);
 const qa = (x, sel) => root(x).querySelectorAll(sel);
 function walk(node, fn) { node.childNodes.forEach((c) => { if (c.nodeType === 1) { fn(c); walk(c, fn); } }); }
 function allEls(page) { const out = []; walk(page.document, (e) => out.push(e)); return out; }
-function inside(el, pred) { for (let a = el; a && a.nodeType === 1; a = a.parentNode) { if (pred(a)) { return true; } } return false; }
 // Text of a subtree, leaving out the two exempt nodes (the "does not show" catalog and the declared-base element).
 function textExcludingExempt(root) {
   const out = [];

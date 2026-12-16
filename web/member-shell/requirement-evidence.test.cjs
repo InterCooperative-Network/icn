@@ -119,20 +119,20 @@ const H = (b) => Buffer.alloc(32, b).toString('hex');
 
 // Pinned page sentences (also pinned in the i18n catalog below).
 const S = {
-  heading: 'A requirement checked against the record that carries its hash (synthetic rehearsal)',
-  explain: 'This is a synthetic rehearsal. The page decodes one requirement from recorded bytes and compares those bytes with the hash a kernel record carries. It is read-only: it has no control that sends anything, and nothing on it is live.',
+  heading: 'A requirement checked against the hash the file says a kernel record carries (synthetic rehearsal)',
+  explain: 'This is a synthetic rehearsal. The page decodes one requirement from recorded bytes and compares those bytes with the hash the file says a kernel record carries. It is read-only: it has no control that sends anything, and nothing on it is live.',
   syntheticNote: 'Synthetic rehearsal: every name, id and number below was invented for the rehearsal. This is a derived, unsigned, custodian-local summary.',
   noPerson: 'This page says nothing about any person. Nothing here records that anyone read this requirement or made any choice about it.',
   canonHeading: 'Canonical requirement, decoded from the bytes the file says the kernel record commits to',
   explHeading: 'Explanation, not part of what was committed',
   explLead: 'The sentence below was written by this page from the decoded values above. It is not in the committed bytes, and no hash covers it.',
   explSentence: 'In plain words: a request to reserve 4 units from the pool whose id begins 71717171.',
-  agreeMeaning: 'AGREE means only that the displayed bytes hash to the value the kernel record carries. For a number or an id it means only that the two values match.',
+  agreeMeaning: 'AGREE means only that the displayed bytes hash to the value the file says the kernel record carries. For a number or an id it means only that the two values match.',
   holder: "This page's own reminder, not from the file: if a holder shows one requirement and signs another, the kernel takes what was signed. This page cannot detect that.",
   effectNote: 'The effect commitment is not a field of the reservation record: it is the value the signed acts commit to. It is shown only. This page cannot recompute it, because one of its inputs (the custodian target) is not in the file, so it makes no comparison on it and can check only its shape.',
   kernelHeading: 'Values the file attributes to the kernel side, as written in the file',
   kernelLead: 'These values came from the export. This page did not read a kernel; it only compares them. The kernel keeps the request parameters hash as an opaque value: it does not itself know that the value is the hash of a readable requirement. That link is a convention of this rehearsal, upheld by the holder rule, not by the kernel.',
-  withheld: 'The displayed bytes do not match what the kernel record carries, so the requirement text is not shown. The comparisons below show which values differ.',
+  withheld: 'The displayed bytes do not match what the file says the kernel record carries, so the requirement text is not shown. The comparisons below show which values differ.',
   refusedLead: 'This is a synthetic rehearsal viewer and it is read-only. No part of the file is shown, and nothing here is live.',
   refusedRead: 'One read of the pinned file was made. No data from you was sent.',
   announceShown: 'Checked: all 6 comparisons AGREE. Synthetic rehearsal; this says nothing about any person.',
@@ -1023,17 +1023,17 @@ test('surface: six comparisons, each AGREE with a glyph AND the word, the pinned
     eq(qa(r, 'dd').map((d) => d.textContent).filter((v, i, a) => v !== a[0]), [], 'AGREE rows show equal values');
   });
   eq(q(page, '[data-note="agree-meaning"]').textContent, S.agreeMeaning);
-  ok(S.agreeMeaning.startsWith('AGREE means only that the displayed bytes hash to the value the kernel record carries.'));
+  ok(S.agreeMeaning.startsWith('AGREE means only that the displayed bytes hash to the value the file says the kernel record carries.'));
   eq(q(page, '[data-note="no-person"]').textContent, S.noPerson);
   eq(q(page, '[data-overall]').getAttribute('data-overall'), 'AGREE');
   eq(q(page, '[data-overall]').textContent, '✓ All 6 comparisons AGREE.');
   eq(qa(page, '[data-check]').map((li) => li.children[0].textContent), [
-    'Recomputed hash against the request parameters hash the kernel record carries',
+    'Recomputed hash against the request parameters hash the file says the kernel record carries',
     'Recomputed hash against the hash the file says its producer computed',
-    'Quantity decoded from the bytes against the quantity the kernel record carries',
-    'Unit decoded from the bytes against the unit the kernel record carries',
-    'Pool id decoded from the bytes against the pool id the kernel record carries',
-    'Request commitment recomputed by this page from the fields in this file, against the request commitment the kernel record carries']);
+    'Quantity decoded from the bytes against the quantity the file says the kernel record carries',
+    'Unit decoded from the bytes against the unit the file says the kernel record carries',
+    'Pool id decoded from the bytes against the pool id the file says the kernel record carries',
+    'Request commitment recomputed by this page from the fields in this file, against the request commitment the file says the kernel record carries']);
   // the AGREE meaning sits directly under its heading, above every row
   const kids = page.byId('req-checks').children;
   eq([kids[0].localName, kids[1].getAttribute('data-note'), kids[2].getAttribute('data-note'), kids[3].localName], ['h3', 'agree-meaning', 'no-person', 'ul']);
@@ -1977,6 +1977,27 @@ test('semantic layer: the effect commitment may equal NONE of the other 32-byte 
   // the params hash and the asserted RH are the same value in the real export: both names are reported
   const both = mutated((x) => { distinct(x); x.requirement.asserted_rh_hex = x.kernel.request_params_hash_hex; x.kernel.effect_commitment_hex = x.kernel.request_params_hash_hex; });
   eq(mod().validateExport(both).refusals.map((x) => x.detail), ['equal to the request parameters hash and the asserted requirement hash'], 'both names when the two values coincide');
+});
+
+// W1 (attribution): values that only the FILE says the kernel record carries must be attributed to the file wherever the
+// page states them (the page read no kernel). Pattern-based and deliberately small: a sentence that names what "the/a
+// kernel record carries / commits to" must be preceded by "the file says "; "the record that carries its hash" is never used.
+test('wording: the requirement.* catalog and the static markup never state a file-sourced kernel fact without "the file says"', async () => {
+  const en = (await open()).window.ICNI18n.MESSAGES.en;
+  const html = fs.readFileSync(path.join(MS, 'index.html'), 'utf8');
+  const sec = html.slice(html.indexOf('<section id="requirement-section"'), html.indexOf('</section>', html.indexOf('<section id="requirement-section"')));
+  const texts = Object.keys(en).filter((k) => /^requirement\./.test(k)).map((k) => [k, en[k]]).concat([['index.html requirement section', sec.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')]]);
+  let hits = 0;
+  texts.forEach(([k, t]) => {
+    const re = /(?:the|a) kernel record (?:carries|commits to)/gi;
+    let m;
+    while ((m = re.exec(t)) !== null) {
+      hits++;
+      ok(t.slice(Math.max(0, m.index - 14), m.index).toLowerCase() === 'the file says ', k + ': "' + t.slice(Math.max(0, m.index - 20), m.index + m[0].length) + '" is not attributed to the file');
+    }
+    ok(!/the record that carries its hash/i.test(t), k + ': states the record carries its hash as fact');
+  });
+  ok(hits >= 10, 'the scan found the attributed sentences (not vacuous): ' + hits);
 });
 
 // C1: the two context labels are the page's own catalog text for a closed pair; file prose is never rendered there.

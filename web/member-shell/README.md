@@ -295,7 +295,7 @@ the export's own fields.
   bytes the file says the kernel record commits to" is set apart from the block
   "Explanation, not part of what was committed" (heading, solid vs dashed rule).
 - **What AGREE means:** only that the displayed bytes hash to the value the
-  kernel record carries. The page never says or implies that a person saw,
+  file says the kernel record carries. The page never says or implies that a person saw,
   understood, chose or approved anything; it shows the closed set of limitations
   as the page's own catalog sentences (keyed by validated ids, never the file's
   strings) plus its own dishonest-holder reminder.
@@ -332,8 +332,8 @@ the export's own fields.
   test-only cross-check against the IA-R0 pinned vector; the page never links or
   requests it and refuses it, but it sits in the served tree. It could live
   outside `web/` (the page does not need it); it was left in place because that
-  would move it outside the `member_shell_relevant` CI path filter (see the
-  fixtures README, Location).
+  would move it outside the `member_shell_relevant` CI path filter, which
+  matters once its test suite is wired into CI (see the fixtures README, Location).
 - **Closed v0 set:** the 19 scenarios, the detail codes, the message wording, the
   limitations and the one context-label pair are closed lists. A file with fewer
   scenarios (only the accepted outcome, or no holder family) is refused as
