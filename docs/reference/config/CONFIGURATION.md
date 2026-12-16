@@ -140,6 +140,9 @@ log_level = "info"
 - A failed bind is logged as a warning and the node continues without a metrics recorder (existing behaviour). The effective address and where it came from are logged at startup ("metrics listener: ...").
 - Older `icnd` binaries ignore the key and keep binding the wildcard; a misspelt key name is ignored and the loopback default applies, so check the startup line.
 - There is no environment variable or flag for this address.
+- `icnctl init-coop` writes an explicit `metrics_bind_addr = "127.0.0.1"` beside `metrics_port` and `mdns_enabled = false`, with comments on opting in. The example templates (`config/icn.toml.example`, `icn/config/icn.toml.example`, `config/icn-minimal.toml.example`) set `mdns_enabled = false` and show `metrics_bind_addr` as a commented loopback line.
+- Kubernetes (Helm): the chart renders an `icn.toml` ConfigMap. `icn.config.metricsBindAddr` defaults to `127.0.0.1`, and then the chart renders no `prometheus.io/*` annotations, no metrics `containerPort` and no metrics Service, because a loopback exporter cannot be scraped from another pod. Set it to `0.0.0.0` (IPv4 pods) or `::` to scrape, and restrict ingress to the exporter port with a NetworkPolicy.
+- Docker Compose: `deploy/compose` mounts an `icn.toml` that binds `0.0.0.0` so its Prometheus container can scrape over the compose network, and publishes 9100 to the host loopback only. `docker/docker-compose.dev.yml` does not publish 9100 because its nodes run on defaults (loopback inside the container).
 - `health_port` is configured but has no listener today (`start_monitoring_server` has no caller).
 
 **Log Levels**:

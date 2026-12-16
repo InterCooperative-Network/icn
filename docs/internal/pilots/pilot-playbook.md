@@ -183,7 +183,7 @@ Edit `~/.icn/icn.toml` for each member:
 data_dir = "~/.icn"
 
 [network]
-mdns_enabled = true
+mdns_enabled = false  # opt-in; LAN demo only
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
 
@@ -204,7 +204,7 @@ token_expiry_hours = 24
 data_dir = "~/.icn"
 
 [network]
-mdns_enabled = true
+mdns_enabled = false  # opt-in; LAN demo only
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
 

@@ -81,7 +81,7 @@ data_dir = "$ICN_DATA"
 
 [network]
 listen_addr = "0.0.0.0:4001"
-mdns_enabled = true
+mdns_enabled = false  # opt-in; LAN demo only
 
 [gateway]
 enabled = true
