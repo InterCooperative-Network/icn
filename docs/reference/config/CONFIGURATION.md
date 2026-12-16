@@ -98,7 +98,7 @@ data_dir = "/var/lib/icn"
 [network]
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
-mdns_enabled = true
+mdns_enabled = false   # opt-in: set true only on a trusted local link (see below)
 bootstrap_peers = []
 min_trust_threshold = 0.1
 ```
@@ -350,7 +350,7 @@ data_dir = "./.icn-dev"
 
 [network]
 listen_addr = "127.0.0.1:7777"
-mdns_enabled = true
+mdns_enabled = true   # opt-in for local-network discovery in development; the default is false
 min_trust_threshold = 0.0
 
 [observability]

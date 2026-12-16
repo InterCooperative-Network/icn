@@ -48,7 +48,8 @@ data:
     [network]
     listen_addr = "0.0.0.0:${QUIC_PORT}"
     rpc_port = ${RPC_PORT}
-    mdns_enabled = true
+    # Pod network: multicast does not traverse it, so discovery would only expose the pod.
+    mdns_enabled = false
     bootstrap_peers = []
     # Set min_trust_threshold to 0.0 for cooperative deployment
     # This allows nodes to connect without pre-established trust relationships

@@ -21,6 +21,14 @@ rule_files:
 # Scrape configurations
 scrape_configs:
   # Local ICN node (default port 9100)
+  #
+  # NOTE: icnd's metrics exporter binds 127.0.0.1 unless `observability.metrics_bind_addr`
+  # says otherwise. A Prometheus running in Docker reaches the host through the Docker bridge
+  # (host.docker.internal / 172.17.0.1), NOT through the host's loopback, so with the default
+  # this target is DOWN. Set `metrics_bind_addr` in the node's config to an address reachable
+  # from the bridge: the bridge IP (e.g. "172.17.0.1"; narrowest), or "0.0.0.0" / "::" (all
+  # interfaces). A wildcard exposes the unauthenticated metrics exporter on EVERY interface of
+  # the host, not only the Docker bridge; use it on a trusted development machine only.
   - job_name: 'icn-local'
     static_configs:
       - targets:
