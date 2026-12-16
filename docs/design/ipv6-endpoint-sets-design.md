@@ -213,7 +213,7 @@ The TURN client (`turn.rs`) already has correct IPv6 XOR decode logic — the pr
 | Health server | `0.0.0.0:<port>` | `[::]:<port>` |
 | Metrics server | `0.0.0.0:<port>` | `[::]:<port>` |
 
-> **Amendment note (2026-12-15, proposed in ADR-0095)**: the metrics row above no longer describes the implemented default. `observability.metrics_bind_addr` now selects the exporter address; when absent the exporter binds `127.0.0.1:<port>`, and `metrics_bind_addr = "::"` reproduces the `[::]:<port>` bind in this table. The health-server row is unchanged (`start_monitoring_server` has no caller). ADR-0095 is `proposed`; until it is accepted this note is the only record of the change.
+> **Amendment note (2026-12-15, proposed in ADR-0097)**: the metrics row above no longer describes the implemented default. `observability.metrics_bind_addr` now selects the exporter address; when absent the exporter binds `127.0.0.1:<port>`, and `metrics_bind_addr = "::"` reproduces the `[::]:<port>` bind in this table. The health-server row is unchanged (`start_monitoring_server` has no caller). ADR-0097 is `proposed`; until it is accepted this note is the only record of the change.
 
 CORS trusted origins (`security.rs`) add `http://[::1]:*` variants alongside `http://127.0.0.1:*`.
 
@@ -308,7 +308,7 @@ preference rules automatically prefer ULA over global v6 when it's reachable.
 | `icn-core/src/config/gateway.rs` | Default `bind_addr` → `[::1]:8080` | 0 |
 | `icn-core/src/supervisor/init_rpc.rs` | RPC bind → `[::1]` | 0 |
 | `icn-obs/src/health.rs` | Health bind → `[::]` | 0 |
-| `icn-obs/src/lib.rs` | Metrics bind → `[::]` (amended 2026-12-15: bind address now comes from `observability.metrics_bind_addr`, default `127.0.0.1`; see ADR-0095) | 0 |
+| `icn-obs/src/lib.rs` | Metrics bind → `[::]` (amended 2026-12-15: bind address now comes from `observability.metrics_bind_addr`, default `127.0.0.1`; see ADR-0097) | 0 |
 | `icn-gateway/src/security.rs` | CORS `[::1]` variants | 0 |
 | `deploy/config/icn.toml` | Config defaults | 0 |
 | `deploy/k8s/configmap.yaml` | K8s config defaults | 0 |

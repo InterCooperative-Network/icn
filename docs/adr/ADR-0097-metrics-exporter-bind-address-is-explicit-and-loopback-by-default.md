@@ -1,5 +1,5 @@
 ---
-id: "0095"
+id: "0097"
 title: "The metrics exporter bind address is configurable and loopback by default"
 status: "proposed"
 date: "2026-12-15"
@@ -16,13 +16,13 @@ references:
   - "docs/reference/config/CONFIGURATION.md (section 3, Observability)"
 ---
 
-# ADR-0095: The metrics exporter bind address is configurable and loopback by default
+# ADR-0097: The metrics exporter bind address is configurable and loopback by default
 
 ## Status
 
 `proposed`. The decision-maker has chosen the direction (loopback when the key is absent, explicit opt-in for exposure); this record has not been accepted by a decider. Per ADR-0018 and `template.md`, ADR-0003 stays `accepted` until this ADR is accepted, and only then flips to `amended`.
 
-The number 0095 was chosen as the next free number on the `main` this was written against. Other unmerged ADR work may already use it; renumber at publication if so.
+The number 0097 is PROVISIONAL: it is the next number above every ADR number visible locally when this was written (0095 and 0096 are used by other unmerged ADR work). The ADR owner assigns the final number at merge; renumber this file and its references then.
 
 ## Context
 
