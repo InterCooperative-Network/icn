@@ -57,11 +57,13 @@ use icn_governance_actor::{ActionItemCompletionReceipt, ActionItemTransition};
 
 use icn_governance_actor::http::models::{
     ActionCard, ActionCardActionKind, ActionCardRiskLevel, ActionCardScope, ActionCardSourceKind,
-    ActionCardsResponse, PendingPublishOrigin, PendingPublishProvenance,
+    ActionCardsResponse, DeliberationDecisionResponse, DeliberationMeetingResponse,
+    DispatchEvidenceResponse, EvidenceReadFailedReason, GovernanceEvidenceReadFailedResponse,
+    InstitutionalEffectResponse, PendingPublishOrigin, PendingPublishProvenance,
     PendingPublishReceiptCategory, PendingPublishReceiptExpectation, PendingPublishRiskLevel,
     PendingPublishRow, PendingPublishRowKind, PendingPublishRowStatus,
-    PendingPublishSummaryResponse, StandingDomainMembership, StandingResponse,
-    StandingRoleAssignment,
+    PendingPublishSummaryResponse, ProposalDeliberationResponse, ProposalEffectsResponse,
+    ReconciledEffectResponse, StandingDomainMembership, StandingResponse, StandingRoleAssignment,
 };
 
 /// OpenAPI documentation for ICN Gateway
@@ -82,6 +84,9 @@ use icn_governance_actor::http::models::{
         icn_governance_actor::http::handlers::get_my_pending_publish_summary,
         icn_governance_actor::http::handlers::get_action_item_completion_receipt,
         icn_governance_actor::http::handlers::close_proposal,
+        // Proposal evidence-read routes (docs/api/GOVERNANCE_EVIDENCE_READ_ROUTES.md).
+        icn_governance_actor::http::handlers::list_proposal_effects,
+        icn_governance_actor::http::handlers::get_proposal_deliberation,
     ),
     modifiers(&SecurityAddon),
     info(
@@ -163,6 +168,11 @@ use icn_governance_actor::http::models::{
             PendingPublishProvenance, PendingPublishReceiptExpectation,
             PendingPublishReceiptCategory,
             ActionItemCompletionReceipt, ActionItemTransition,
+            // Proposal evidence-read routes (effects, deliberation trail)
+            ProposalEffectsResponse, ReconciledEffectResponse, InstitutionalEffectResponse,
+            DispatchEvidenceResponse, ProposalDeliberationResponse,
+            DeliberationMeetingResponse, DeliberationDecisionResponse,
+            GovernanceEvidenceReadFailedResponse, EvidenceReadFailedReason,
             // Shared types
             DeviceInfo, Platform, InAppNotification,
         )
@@ -347,6 +357,83 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The two proposal evidence-read routes are part of the documented
+    /// contract (docs/api/GOVERNANCE_EVIDENCE_READ_ROUTES.md): both are
+    /// `GET`, bearer-authenticated, answer 200/401/403/404/500/503, and the
+    /// 503 body is exactly `{error, reason}` with the single stable reason
+    /// `evidence_read_failed`.
+    #[test]
+    fn evidence_read_routes_document_the_503_contract() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI document");
+        for (path, ok_schema, message) in [
+            (
+                "/gov/proposals/{proposal_id}/effects",
+                "ProposalEffectsResponse",
+                "service unavailable: dispatch evidence could not be read; the request was \
+                 not carried out",
+            ),
+            (
+                "/gov/proposals/{proposal_id}/deliberation",
+                "ProposalDeliberationResponse",
+                "service unavailable: deliberation evidence could not be read; the request \
+                 was not carried out",
+            ),
+        ] {
+            let get = &doc["paths"][path]["get"];
+            assert!(!get.is_null(), "missing documented GET: {path}");
+            assert_eq!(
+                get["security"],
+                serde_json::json!([{ "bearer_auth": [] }]),
+                "{path} must be bearer-authenticated"
+            );
+            for status in ["200", "401", "403", "404", "500", "503"] {
+                assert!(
+                    !get["responses"][status].is_null(),
+                    "{path} must document {status}"
+                );
+            }
+            // No other status is documented: nothing implied beyond the handlers.
+            assert_eq!(
+                get["responses"].as_object().map(|r| r.len()),
+                Some(6),
+                "{path}: unexpected extra documented statuses"
+            );
+
+            let ok = &get["responses"]["200"]["content"]["application/json"]["schema"];
+            assert_eq!(
+                ok["$ref"].as_str(),
+                Some(format!("#/components/schemas/{ok_schema}").as_str()),
+                "{path}: 200 body"
+            );
+
+            let unavailable = &get["responses"]["503"];
+            let schema = &unavailable["content"]["application/json"]["schema"];
+            assert_eq!(
+                schema["$ref"].as_str(),
+                Some("#/components/schemas/GovernanceEvidenceReadFailedResponse"),
+                "{path}: 503 must be the single evidence-read-failed body, not a union"
+            );
+            let schema = resolve_schema(&doc, schema);
+            let mut required = required_fields(schema);
+            required.sort_unstable();
+            assert_eq!(required, ["error", "reason"], "{path}: 503 required fields");
+
+            let reason = resolve_schema(&doc, &schema["properties"]["reason"]);
+            assert_eq!(
+                reason["enum"],
+                serde_json::json!(["evidence_read_failed"]),
+                "{path}: the reason is exactly the stable value `evidence_read_failed`"
+            );
+
+            let description = unavailable["description"].as_str().unwrap_or_default();
+            let flattened = description.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flattened.contains(message),
+                "{path}: the 503 description must state the fixed message: {flattened}"
+            );
         }
     }
 
