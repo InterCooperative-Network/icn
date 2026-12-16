@@ -9,7 +9,9 @@
 # All fields optional - shown with defaults
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
-mdns_enabled = true
+# LAN demo only: advertises and browses on the local multicast group (UDP 5353).
+# Off unless you set it to true on a trusted LAN.
+mdns_enabled = false
 
 [observability]
 # All fields optional - shown with defaults

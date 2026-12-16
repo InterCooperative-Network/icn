@@ -12,8 +12,13 @@ spec:
   template:
     metadata:
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if include "icn.metricsExposed" . }}
+        # Rendered only when icn.config.metricsBindAddr is pod-reachable; a loopback exporter
+        # cannot be scraped, so advertising it would be false.
         prometheus.io/scrape: "true"
-        prometheus.io/port: "9100"
+        prometheus.io/port: {{ .Values.icn.config.metricsPort | quote }}
+        {{- end }}
       labels:
         {{- include "icn.selectorLabels" . | nindent 8 }}
     spec:
@@ -21,14 +26,19 @@ spec:
       - name: icnd
         image: "{{ .Values.icn.image.repository }}:{{ .Values.icn.image.tag }}"
         imagePullPolicy: {{ .Values.icn.image.pullPolicy }}
+        args:
+        - --config
+        - /etc/icn/icn.toml
         ports:
         - name: p2p
           containerPort: 3000
           protocol: UDP
         - name: gateway
           containerPort: 8000
+        {{- if include "icn.metricsExposed" . }}
         - name: metrics
-          containerPort: 9100
+          containerPort: {{ .Values.icn.config.metricsPort }}
+        {{- end }}
         env:
         - name: RUST_LOG
           value: {{ .Values.icn.env.RUST_LOG | quote }}
@@ -38,6 +48,9 @@ spec:
               name: {{ include "icn.fullname" . }}-secret
               key: jwt-secret
         volumeMounts:
+        - name: config
+          mountPath: /etc/icn
+          readOnly: true
         - name: data
           mountPath: /data/icn
         resources:
@@ -55,6 +68,9 @@ spec:
           initialDelaySeconds: 10
           periodSeconds: 5
       volumes:
+      - name: config
+        configMap:
+          name: {{ include "icn.fullname" . }}-config
       - name: data
         {{- if .Values.icn.persistence.enabled }}
         persistentVolumeClaim:

@@ -11,6 +11,13 @@
 # Access:
 #   - Alpha RPC: http://localhost:5050
 #   - Beta RPC: http://localhost:5051
+#
+# Metrics: port 9100 is deliberately NOT published. The nodes run on built-in defaults, under
+# which the unauthenticated Prometheus exporter listens on the container's loopback only, so a
+# published 9100 would map to nothing. Read it from inside the container:
+#   docker exec icn-alpha-dev curl -s http://127.0.0.1:9100/metrics
+# To scrape from the host, mount an icn.toml with `metrics_bind_addr = "0.0.0.0"`, pass
+# `--config`, and publish "127.0.0.1:9100:9100" (host loopback only).
 
 version: '3.9'
 
@@ -29,7 +36,6 @@ services:
     ports:
       - "4433:4433/udp"
       - "5050:5050"
-      - "9100:9100"
       - "8080:8080"
     volumes:
       - ./volumes/alpha:/data
@@ -54,7 +60,6 @@ services:
     ports:
       - "4434:4433/udp"
       - "5051:5050"
-      - "9101:9100"
       - "8081:8080"
     volumes:
       - ./volumes/beta:/data

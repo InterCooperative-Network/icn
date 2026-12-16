@@ -15,8 +15,12 @@ data_dir = "~/.icn"
 # NETWORK CONFIGURATION
 # =============================================================================
 [network]
-# Enable mDNS local network discovery
-mdns_enabled = true
+# mDNS local network discovery. OFF by default and for ordinary nodes.
+# LAN demo only: advertises and browses on the local multicast group (UDP 5353) -- set
+# `mdns_enabled = true` only on a trusted LAN where you want nodes to find each other
+# without `bootstrap_peers`. It announces this node's DID, host name and QUIC port to
+# the local link and accepts unauthenticated advertisements from it.
+mdns_enabled = false
 
 # QUIC/TLS listen address (format: "IP:PORT")
 listen_addr = "0.0.0.0:7777"

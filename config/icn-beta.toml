@@ -7,6 +7,9 @@ data_dir = "/tmp/icn-beta"
 [network]
 listen_addr = "0.0.0.0:7778"
 rpc_port = 5602
+# LAN demo only: advertises and browses on the local multicast group (UDP 5353).
+# Intentional here: the two-node demo has no bootstrap_peers; alpha and beta find each other on this host or compose network.
+# Multicast does not leave that network. Do not copy this setting to an ordinary node.
 mdns_enabled = true
 bootstrap_peers = []
 # For local development, set to 0.0 to allow connections without pre-established trust

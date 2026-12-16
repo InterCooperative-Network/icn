@@ -2,6 +2,9 @@
 data_dir = "/data"
 
 [network]
+# LAN demo only: advertises and browses on the local multicast group (UDP 5353).
+# Intentional here: these test nodes have no bootstrap_peers and find each other over the compose bridge network.
+# Multicast does not leave that network. Do not copy this setting to an ordinary node.
 mdns_enabled = true
 listen_addr = "0.0.0.0:5002"
 rpc_port = 5601
