@@ -51,8 +51,18 @@ history or ticket.
    directory.
 3. Set the bind to loopback unless remote access is required and fronted by something that
    authenticates.
-4. Replace the secret without printing it, for example:
-   `umask 077; NEW="$(openssl rand -hex 32)"; sed -i "s|^jwt_secret *=.*|jwt_secret = \"$NEW\"|" <config>; unset NEW`
+4. Replace the secret without printing it and without putting it in any command's arguments (arguments are
+   visible to other local users through `ps` and `/proc/*/cmdline`). The secret travels only through the
+   shell's `printf` builtin and a pipe:
+   ```
+   umask 077
+   NEW="$(openssl rand -hex 32)"
+   printf '%s\n' "$NEW" | awk 'NR==FNR { s = $0; next }
+     /^jwt_secret *=/ { print "jwt_secret = \"" s "\""; next } { print }' - <config> > <config>.new
+   chmod 600 <config>.new && mv -f <config>.new <config>
+   unset NEW
+   ```
+   Run it with shell tracing off (`set +x`) and keep it out of shell history.
 5. Re-run the read-only checker (`scripts/gateway-exposure-check.sh`) and confirm `legacy_did_derived=false`,
    `secret_len_ge32=true` and `file_mode=600`.
 6. Start the daemon only after the above.
