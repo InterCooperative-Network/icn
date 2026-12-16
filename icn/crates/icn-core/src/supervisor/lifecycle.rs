@@ -98,8 +98,9 @@ pub async fn run_supervisor(
     icn_obs::metrics::supervisor::state_set(1);
 
     // Start metrics server
-    let metrics_port = config.observability.metrics_port;
-    if let Err(e) = icn_obs::start_metrics_server(metrics_port).await {
+    let (metrics_addr, metrics_source) = config.observability.metrics_listen_addr();
+    info!("metrics listener: {} ({})", metrics_addr, metrics_source);
+    if let Err(e) = icn_obs::start_metrics_server(metrics_addr).await {
         warn!("Failed to start metrics server: {}", e);
         icn_obs::metrics::supervisor::error_inc("metrics_server_start");
     }
@@ -1446,7 +1447,7 @@ async fn spawn_network_actor(
         network_store_path.display()
     );
 
-    let network_handle = icn_net::NetworkActor::spawn(
+    let network_handle = icn_net::NetworkActor::spawn_with_mdns(
         identity_bundle.clone(),
         listen_addr,
         shutdown_tx.clone(),
@@ -1461,6 +1462,7 @@ async fn spawn_network_actor(
         None, // Personhood store for Sybil resistance
         None, // Anchor rate limit config
         advertised_addr,
+        config.network.mdns_enabled,
     )
     .await?;
 

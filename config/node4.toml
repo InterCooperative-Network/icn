@@ -2,6 +2,10 @@
 data_dir = "/data"
 
 [network]
+# LAN demo only: advertises and browses on the local multicast group (UDP 5353).
+# Intentional here: these test nodes have no bootstrap_peers, so they rely on this to find each other on one host or LAN.
+# Whether a compose bridge network forwards multicast is NOT verified (docker/README.md says it does not); if not, set bootstrap_peers.
+# Multicast does not leave the local link. Do not copy this setting to an ordinary node.
 mdns_enabled = true
 listen_addr = "0.0.0.0:5004"
 rpc_port = 5604
@@ -10,5 +14,6 @@ stun_servers = []  # Disabled for Docker testing
 
 [observability]
 metrics_port = 9100
+metrics_bind_addr = "::"  # published/scraped across containers; the default (key absent) is 127.0.0.1
 health_port = 8080
 log_level = "debug"  # More verbose for Byzantine attack analysis

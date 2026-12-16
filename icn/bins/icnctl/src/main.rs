@@ -4627,7 +4627,7 @@ async fn handle_status_command(data_dir: &std::path::Path, endpoint: &str) -> Re
         Ok(peers) => {
             if peers.is_empty() {
                 println!("Connected Peers: none");
-                println!("  Tip: Other nodes will be discovered via mDNS automatically.");
+                println!("{NO_PEERS_TIP}");
             } else {
                 println!("Connected Peers ({}):", peers.len());
                 for peer in peers.iter().take(5) {
@@ -11128,6 +11128,27 @@ pub(crate) fn mint_local_trusted_token(
     mint_trusted_token_with_secret(&secret, did, coop_id, scopes, expiry_hours)
 }
 
+/// Hint shown by `icnctl network` when no peers are connected.
+///
+/// This command talks to a running daemon and cannot see that daemon's
+/// `network.mdns_enabled` setting (the RPC does not expose it), and newly
+/// generated configurations leave LAN discovery off. The hint therefore must
+/// not promise automatic discovery; it names both ways a node can find peers.
+const NO_PEERS_TIP: &str = "  Tip: Peers are found on the local network only if the node's config sets network.mdns_enabled = true.\n       Otherwise add one with 'icnctl federation add <peer_url>' or list network.bootstrap_peers in the node config.";
+
+#[cfg(test)]
+mod no_peers_tip_tests {
+    use super::NO_PEERS_TIP;
+
+    #[test]
+    fn no_peers_tip_does_not_promise_automatic_discovery() {
+        assert!(!NO_PEERS_TIP.contains("automatically"));
+        assert!(NO_PEERS_TIP.contains("mdns_enabled = true"));
+        assert!(NO_PEERS_TIP.contains("bootstrap_peers"));
+        assert!(NO_PEERS_TIP.contains("icnctl federation add"));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod trusted_local_mint_tests {
@@ -11619,12 +11640,22 @@ async fn handle_init_coop_command(
 data_dir = "{}"
 
 [network]
-mdns_enabled = true
+# Local-network discovery is OFF. Set `mdns_enabled = true` only on a trusted LAN demo: the node
+# then advertises its DID, host name and QUIC port and browses on the local multicast group
+# (UDP 5353), and accepts unauthenticated advertisements. Without it, peers are reached through
+# `bootstrap_peers`.
+mdns_enabled = false
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
+bootstrap_peers = []
 
 [observability]
 metrics_port = 9090
+# The Prometheus exporter is unauthenticated plain HTTP and listens only on this address.
+# Loopback keeps it local. To let another host, pod or container scrape it, set "0.0.0.0" or
+# "::" (all interfaces) or one specific interface address, knowing that it is then exposed to
+# every network that interface reaches.
+metrics_bind_addr = "127.0.0.1"
 health_port = 8080
 log_level = "info"
 

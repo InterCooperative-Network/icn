@@ -28,6 +28,7 @@ spec:
     name: quic
   selector:
     {{- include "icn.selectorLabels" . | nindent 4 }}
+{{- if include "icn.metricsExposed" . }}
 ---
 apiVersion: v1
 kind: Service
@@ -43,3 +44,4 @@ spec:
     name: metrics
   selector:
     {{- include "icn.selectorLabels" . | nindent 4 }}
+{{- end }}

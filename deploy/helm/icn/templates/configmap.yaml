@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "icn.fullname" . }}-config
+  labels:
+    {{- include "icn.labels" . | nindent 4 }}
+data:
+  icn.toml: |
+    # Rendered by the chart; read by `icnd --config /etc/icn/icn.toml`.
+    data_dir = {{ .Values.icn.config.dataDir | quote }}
+
+    [network]
+    # LAN discovery is off on a pod network; see icn.config.mdnsEnabled in values.yaml.
+    mdns_enabled = {{ .Values.icn.config.mdnsEnabled }}
+    listen_addr = {{ .Values.icn.config.listenAddr | quote }}
+    rpc_port = {{ .Values.icn.config.rpcPort }}
+    bootstrap_peers = []
+
+    [observability]
+    metrics_port = {{ .Values.icn.config.metricsPort }}
+    # Exposure of the unauthenticated exporter; see icn.config.metricsBindAddr in values.yaml.
+    metrics_bind_addr = {{ .Values.icn.config.metricsBindAddr | quote }}
+    health_port = {{ .Values.icn.config.healthPort }}
+    log_level = {{ .Values.icn.config.logLevel | quote }}

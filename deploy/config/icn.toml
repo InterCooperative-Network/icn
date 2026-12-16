@@ -4,8 +4,9 @@
 data_dir = "/root/.icn"
 
 [network]
-# Enable local network discovery
-mdns_enabled = true
+# Local network (link-local multicast) discovery: off for deployments.
+# Peers are reached through bootstrap_peers.
+mdns_enabled = false
 
 # Listen on all interfaces
 listen_addr = "[::]:7777"
@@ -24,6 +25,10 @@ min_trust_threshold = 0.0
 [observability]
 # Prometheus metrics
 metrics_port = 9100
+
+# Published by the container and scraped from another container: bind all interfaces
+# (the default when this key is absent is 127.0.0.1, loopback only).
+metrics_bind_addr = "::"
 
 # Health check port
 health_port = 9091

@@ -89,10 +89,10 @@ if [ -f "docker-compose.test.yml" ]; then
     # Check node port mappings
     for i in 1 2 3 4; do
         host_port=$((9090 + i))
-        if grep -q "\"$host_port:9100\"" docker-compose.test.yml; then
-            success "node$i: Port mapping $host_port:9100"
+        if grep -q "\"127.0.0.1:$host_port:9100\"" docker-compose.test.yml; then
+            success "node$i: Port mapping 127.0.0.1:$host_port:9100"
         else
-            error "node$i: Expected port mapping $host_port:9100"
+            error "node$i: Expected port mapping 127.0.0.1:$host_port:9100"
         fi
     done
 

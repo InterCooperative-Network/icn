@@ -266,8 +266,8 @@ create_config() {
 data_dir = "~/.icn"
 
 [network]
-# Enable local network discovery
-mdns_enabled = true
+# Local network (link-local multicast) discovery: off by default; set true only on a trusted LAN.
+mdns_enabled = false
 
 # Port for QUIC connections
 listen_addr = "0.0.0.0:7777"
@@ -275,8 +275,9 @@ listen_addr = "0.0.0.0:7777"
 # gRPC API port
 rpc_port = 5601
 
-# Bootstrap peers (add known peers here)
-# bootstrap_peers = ["icn://did:icn:abc@192.168.1.1:7777"]
+# Bootstrap peers (required key; add known peers here, e.g.
+# ["icn://did:icn:abc@192.168.1.1:7777"]). With mDNS off this is how the node finds peers.
+bootstrap_peers = []
 
 # STUN servers for NAT traversal (optional)
 # stun_servers = ["stun.l.google.com:19302"]
