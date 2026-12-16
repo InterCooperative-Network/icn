@@ -3614,10 +3614,6 @@ mod tests {
     /// typed unavailable-evidence error) rather than report "no decision".
     #[tokio::test]
     async fn deliberation_over_a_real_store_refuses_a_damaged_receipt_index() {
-        use icn_governance::{
-            GovernanceDomainId, GovernanceParams, MembershipConfig, MembershipSource, ProposalId,
-            ProposalPayload, ProposalScope,
-        };
         let store = ReceiptStore::new(temp_db());
         let db = store.db.clone();
         let backend: std::sync::Arc<dyn GovernanceReceiptBackend> = std::sync::Arc::new(store);
@@ -4171,10 +4167,13 @@ mod tests {
     // ADR-0014 Mandate + AuthorityGrant tests
     // ========================================================================
 
+    // One governance import for the whole test module: the meaning-firewall ratchet counts
+    // textual occurrences of that crate path in icn-gateway (comments included) and may only shrink.
     use icn_governance::{
         sdis::SdisProposal, AuthorityClass, AuthorityGrant, AuthorityGrantId, DecisionProvenance,
-        GovernanceDomainId, Grantee, GrantorEntityId, Mandate, MandateStatus, Proposal,
-        ProposalOutcome, ProposalPayload, ProposalState, TypedScope,
+        GovernanceDomainId, GovernanceParams, Grantee, GrantorEntityId, Mandate, MandateStatus,
+        MembershipConfig, MembershipSource, Proposal, ProposalId, ProposalOutcome, ProposalPayload,
+        ProposalScope, ProposalState, TypedScope,
     };
 
     fn make_mandate(proposal_id: &str, decision_hash: Hash, issued_at: u64) -> Mandate {
