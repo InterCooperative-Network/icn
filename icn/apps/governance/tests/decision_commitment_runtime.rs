@@ -97,6 +97,14 @@ impl GovernanceReceiptBackend for RecordingReceipts {
             .find(|r| r.proposal_id == proposal_id)
             .cloned())
     }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(proposal_id)
+    }
     fn list_governance_by_proposal(
         &self,
         proposal_id: &str,

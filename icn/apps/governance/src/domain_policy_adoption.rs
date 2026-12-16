@@ -596,6 +596,14 @@ mod tests {
         ) -> Result<Option<GovernanceDecisionReceipt>, String> {
             Ok(None)
         }
+
+        fn get_governance_by_proposal_strict(
+            &self,
+            proposal_id: &str,
+        ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+            // No persistent index to damage: the strict read is the lenient read.
+            self.get_governance_by_proposal(proposal_id)
+        }
         fn list_governance_by_proposal(
             &self,
             proposal_id: &str,
@@ -1658,6 +1666,14 @@ mod tests {
             _: &str,
         ) -> Result<Option<GovernanceDecisionReceipt>, String> {
             Ok(None)
+        }
+
+        fn get_governance_by_proposal_strict(
+            &self,
+            proposal_id: &str,
+        ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+            // No persistent index to damage: the strict read is the lenient read.
+            self.get_governance_by_proposal(proposal_id)
         }
         fn put_allocation(&self, _: &AllocationReceipt) -> Result<Hash, String> {
             Ok([0u8; 32])

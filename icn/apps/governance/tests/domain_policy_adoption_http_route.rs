@@ -79,6 +79,14 @@ impl GovernanceReceiptBackend for TestBackend {
     ) -> Result<Option<GovernanceDecisionReceipt>, String> {
         Ok(None)
     }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(proposal_id)
+    }
     /// One accepted v1 receipt per seeded mandate's decision, as a completed
     /// close leaves behind (decision-commitment evidence).
     fn list_governance_by_proposal(
