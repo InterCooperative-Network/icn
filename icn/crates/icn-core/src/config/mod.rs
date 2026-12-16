@@ -282,6 +282,73 @@ impl Config {
         Ok(())
     }
 
+    /// Save configuration to a TOML file that may hold secrets (the gateway JWT secret).
+    ///
+    /// On Unix the file is created with mode 0600 so no other account can read it, even
+    /// briefly, and an existing file is tightened to 0600 before the contents are written.
+    /// Elsewhere this behaves like [`Config::to_file`]. Nothing is logged.
+    pub fn to_file_private(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<()> {
+        let contents = toml::to_string_pretty(self)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path.as_ref())?;
+            // `mode` only applies to a file this call creates; tighten a pre-existing one
+            // BEFORE any secret is written into it.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.set_len(0)?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, contents)?;
+            Ok(())
+        }
+    }
+
+    /// Check a configuration that is being NEWLY generated or newly accepted, and refuse
+    /// credentials that existing installations are merely warned about.
+    ///
+    /// This is deliberately stricter than [`Config::validate`], which must keep starting
+    /// installations that predate it. Callers: `icnd --init` (before writing), and any future
+    /// rotation tool. It never prints the secret.
+    pub fn check_new_gateway_credentials(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if self.gateway.enabled {
+            let secret = &self.gateway.jwt_secret;
+            if secret.is_empty() {
+                errors.push("gateway.jwt_secret is empty".to_string());
+            } else {
+                if secret.len() < GATEWAY_JWT_SECRET_MIN_BYTES {
+                    errors.push(format!(
+                        "gateway.jwt_secret is {} bytes; HS256 needs at least {} (RFC 7518 section 3.2)",
+                        secret.len(),
+                        GATEWAY_JWT_SECRET_MIN_BYTES
+                    ));
+                }
+                if secret.starts_with(LEGACY_INIT_JWT_SECRET_PREFIX) {
+                    errors.push(
+                        "gateway.jwt_secret has the predictable development form derived from the node DID"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
     /// Get the keystore path
     pub fn keystore_path(&self) -> PathBuf {
         self.data_dir.join("identity.age")
@@ -342,6 +409,27 @@ impl Config {
                 warnings.push(format!(
                     "Gateway jwt_secret is {} bytes, recommend at least 32 bytes for security",
                     self.gateway.jwt_secret.len()
+                ));
+            }
+
+            // `icnd --init` before this check wrote a DID-derived development secret
+            // (`icn-dev-<did prefix>`) together with a wildcard gateway bind. The DID
+            // is public, so on a reachable bind that secret lets any caller mint
+            // gateway tokens. Warn rather than refuse: existing installations must
+            // keep starting, and the operator has to rotate the secret deliberately.
+            if self
+                .gateway
+                .jwt_secret
+                .starts_with(LEGACY_INIT_JWT_SECRET_PREFIX)
+                && !bind_addr_is_loopback(&self.gateway.bind_addr)
+            {
+                warnings.push(format!(
+                    "gateway.jwt_secret looks like the development value written by older `icnd --init` \
+                     ('{LEGACY_INIT_JWT_SECRET_PREFIX}<node DID prefix>'), which anyone who knows the node's \
+                     public DID can compute, and gateway.bind_addr '{}' is not loopback. Replace the secret \
+                     with an operator-provisioned value (ICN_GATEWAY_JWT_SECRET / gateway.jwt_secret) or bind the \
+                     gateway to 127.0.0.1.",
+                    self.gateway.bind_addr
                 ));
             }
 
@@ -592,9 +680,115 @@ impl Config {
     }
 }
 
+/// Prefix of the development JWT secret older `icnd --init` derived from the node DID.
+const LEGACY_INIT_JWT_SECRET_PREFIX: &str = "icn-dev-";
+
+/// `true` when `bind` is a syntactically valid loopback `IP:PORT` (the only form the
+/// gateway spawn path accepts); anything else, including hostnames, is not loopback.
+fn bind_addr_is_loopback(bind: &str) -> bool {
+    bind.parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // D4: generated gateway credentials.
+    #[test]
+    fn d4_generated_gateway_secret_is_random_and_algorithm_sized() {
+        let a = generate_gateway_jwt_secret().expect("os randomness");
+        let b = generate_gateway_jwt_secret().expect("os randomness");
+        assert_ne!(a, b, "two generated secrets must differ");
+        assert_eq!(a.len(), GATEWAY_JWT_SECRET_RANDOM_BYTES * 2);
+        assert!(a.len() >= GATEWAY_JWT_SECRET_MIN_BYTES);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(!a.starts_with(LEGACY_INIT_JWT_SECRET_PREFIX));
+    }
+
+    #[test]
+    fn d4_new_credentials_check_refuses_legacy_short_and_empty_but_accepts_generated() {
+        let mut config = Config::default();
+        config.gateway.enabled = true;
+        config.gateway.jwt_secret = generate_gateway_jwt_secret().unwrap();
+        assert!(config.check_new_gateway_credentials().is_ok());
+        for bad in [
+            String::new(),
+            "short".to_string(),
+            "icn-dev-z6MkSYNTHETICSYNTHETICSYNTHETIC00".to_string(),
+        ] {
+            config.gateway.jwt_secret = bad;
+            assert!(
+                config.check_new_gateway_credentials().is_err(),
+                "must refuse a weak new credential"
+            );
+        }
+        // A disabled gateway has no credential to check.
+        config.gateway.enabled = false;
+        assert!(config.check_new_gateway_credentials().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d4_to_file_private_creates_0600_and_tightens_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.toml");
+        Config::default().to_file_private(&fresh).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let loose = dir.path().join("loose.toml");
+        std::fs::write(&loose, "PRE-EXISTING-MARKER-9f3a").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Config::default().to_file_private(&loose).unwrap();
+        assert_eq!(
+            std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!std::fs::read_to_string(&loose)
+            .unwrap()
+            .contains("PRE-EXISTING-MARKER-9f3a"));
+    }
+
+    // R4: older `icnd --init` wrote `icn-dev-<did prefix>` with a wildcard bind.
+    #[test]
+    fn round4_legacy_init_secret_on_reachable_bind_warns() {
+        let mut config = Config::default();
+        config.gateway.enabled = true;
+        config.gateway.jwt_secret = "icn-dev-z6MkSYNTHETICSYNTHETICSYNTHETIC00".to_string();
+        config.gateway.bind_addr = "0.0.0.0:8000".to_string();
+        let warnings = config.validate().expect("valid");
+        assert!(
+            warnings.iter().any(|w| w.contains("older `icnd --init`")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn round4_legacy_init_secret_on_loopback_does_not_warn() {
+        let mut config = Config::default();
+        config.gateway.enabled = true;
+        config.gateway.jwt_secret = "icn-dev-z6MkSYNTHETICSYNTHETICSYNTHETIC00".to_string();
+        config.gateway.bind_addr = "127.0.0.1:8000".to_string();
+        let warnings = config.validate().expect("valid");
+        assert!(
+            !warnings.iter().any(|w| w.contains("older `icnd --init`")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn round4_operator_secret_on_reachable_bind_has_no_legacy_warning() {
+        let mut config = Config::default();
+        config.gateway.enabled = true;
+        config.gateway.jwt_secret = "an-operator-provisioned-secret-0123456789abcdef".to_string();
+        config.gateway.bind_addr = "0.0.0.0:8000".to_string();
+        let warnings = config.validate().expect("valid");
+        assert!(!warnings.iter().any(|w| w.contains("older `icnd --init`")));
+    }
     #[test]
     fn test_config_serialization() {
         let config = Config::default();

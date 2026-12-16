@@ -4,6 +4,31 @@ use serde::{Deserialize, Serialize};
 
 use super::observability::AuditRetentionConfig;
 
+/// Minimum gateway JWT signing key length in bytes.
+///
+/// The gateway signs with HS256 (HMAC-SHA-256). RFC 7518 section 3.2 requires an HMAC key at
+/// least as long as the hash output, 256 bits, so a shorter secret is below the algorithm's
+/// own requirement, not merely a matter of taste.
+pub const GATEWAY_JWT_SECRET_MIN_BYTES: usize = 32;
+
+/// Number of OS-random bytes behind a generated gateway JWT secret (256 bits).
+pub const GATEWAY_JWT_SECRET_RANDOM_BYTES: usize = 32;
+
+/// Generate a gateway JWT secret from the operating system's randomness.
+///
+/// 32 bytes (256 bits) are read from the OS CSPRNG and hex-encoded, giving a 64-character
+/// ASCII secret. The gateway uses the secret's bytes as the HS256 key, so the key is 64 bytes
+/// long and carries 256 bits of entropy. There is no fallback: if the OS cannot supply
+/// randomness this returns an error and the caller must not write a configuration.
+pub fn generate_gateway_jwt_secret() -> anyhow::Result<String> {
+    use rand::TryRngCore as _;
+    let mut bytes = [0u8; GATEWAY_JWT_SECRET_RANDOM_BYTES];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("operating-system randomness unavailable: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
 /// Gateway API configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {

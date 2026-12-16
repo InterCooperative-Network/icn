@@ -45,6 +45,56 @@ fn node_config(dir: &Path, mdns_enabled: bool) -> PathBuf {
         generated.contains("metrics_bind_addr = \"127.0.0.1\""),
         "fixture: `--init` must write an explicit metrics_bind_addr = \"127.0.0.1\":\n{generated}"
     );
+    // Round 4: the generated gateway binds loopback. The development JWT secret that `--init`
+    // writes is a function of the public DID, so a reachable bind would let any caller mint
+    // gateway tokens. The gossip listener stays on the wildcard (peers must reach it).
+    let gateway_bind = generated
+        .lines()
+        .find(|l| l.trim_start().starts_with("bind_addr"))
+        .unwrap_or_default();
+    assert!(
+        gateway_bind.contains("\"127.0.0.1:"),
+        "fixture: `--init` must bind the gateway to loopback, got: {gateway_bind:?}\n{generated}"
+    );
+    // D4: the gateway JWT secret is OS-random (256 bits, hex), not derived from the public DID,
+    // the file is private (0600), and the secret never appears in `--init`'s own output.
+    // Assertion messages below deliberately do not print the secret.
+    let secret = generated
+        .lines()
+        .find_map(|l| {
+            let l = l.trim_start();
+            l.strip_prefix("jwt_secret = \"")
+                .and_then(|r| r.strip_suffix('"'))
+        })
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        secret.len(),
+        64,
+        "fixture: generated jwt_secret must be 64 hex characters"
+    );
+    assert!(
+        secret.bytes().all(|c| c.is_ascii_hexdigit()),
+        "fixture: generated jwt_secret must be hex"
+    );
+    assert!(
+        !secret.starts_with("icn-dev-"),
+        "fixture: generated jwt_secret must not be the legacy DID-derived form"
+    );
+    assert!(
+        !String::from_utf8_lossy(&init.stdout).contains(&secret)
+            && !String::from_utf8_lossy(&init.stderr).contains(&secret),
+        "fixture: `--init` must not print the gateway secret"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "fixture: the generated config holds a secret and must be 0600"
+        );
+    }
     let edited = generated.replace("0.0.0.0:", "127.0.0.1:").replace(
         "mdns_enabled = false",
         &format!("mdns_enabled = {mdns_enabled}"),
