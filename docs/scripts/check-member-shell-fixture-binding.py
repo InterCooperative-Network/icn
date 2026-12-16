@@ -45,11 +45,11 @@ FIXTURE_LITERAL = re.compile(
     r"""["']((?:\.\./pilot-ui/)?fixtures/[A-Za-z0-9._/-]+\.json)["']"""
 )
 
-# The CONTRACTUAL binding set. These nine paths are the shell's committed
+# The CONTRACTUAL binding set. These thirteen paths are the shell's committed
 # fixture surface (demo pack standing/cards borrowed from pilot-ui, local
-# receipt + pending-publish, the community set of three, and the
-# process-evidence pair). An explicit set — rather than a count floor — is
-# deliberate: it fails when an expected binding disappears, when a NEW binding
+# receipt + pending-publish, the community set of three, the process-evidence
+# pair, the decision-walkthrough trio, and the kernel-evidence export). An explicit set — rather than a
+# count floor — is deliberate: it fails when an expected binding disappears, when a NEW binding
 # is added without review, and when the extraction pattern silently stops
 # matching the surface (any of those makes the extracted set differ). The
 # tradeoff: intentional fixture changes must update this set in the same PR,
@@ -65,6 +65,24 @@ EXPECTED_BINDINGS = frozenset(
         "fixtures/community-completion-receipt.json",
         "fixtures/process-evidence-receipts.json",
         "fixtures/process-evidence-export.json",
+        # Decision walkthrough (?mode=demo&surface=decision). The three pack
+        # files are bound here; each persona's standing file is named inside
+        # personas.json (not a shell.js literal) and is checked by
+        # web/member-shell/decision-walkthrough.test.cjs instead.
+        "fixtures/decision-walkthrough/context.json",
+        "fixtures/decision-walkthrough/personas.json",
+        "fixtures/decision-walkthrough/scenarios.json",
+        # Kernel-evidence presenter v0 (?mode=demo&surface=effect): one pinned,
+        # byte-identical copy of a recorded rehearsal export (see
+        # web/member-shell/fixtures/effect-evidence/README.md). Its SHA-256 is
+        # pinned in web/member-shell/effect-evidence.test.cjs.
+        "fixtures/effect-evidence/kernel-export.json",
+        # Readable-requirement presenter v0 (?mode=demo&surface=requirement): one
+        # pinned spec fixture (pre-producer; see
+        # web/member-shell/fixtures/requirement-evidence/README.md). Its SHA-256 is
+        # pinned in web/member-shell/requirement-evidence.js and, independently,
+        # in web/member-shell/requirement-evidence.test.cjs.
+        "fixtures/requirement-evidence/export.json",
     }
 )
 

@@ -203,6 +203,34 @@
   // there. See docs/design/ORGANIZER_REHEARSAL_WORKFLOW_WIREFRAME.md.
   var SURFACE = MODE === "live" && params.get("surface") === "organizer" ? "organizer" : null;
 
+  // Decision walkthrough: `?mode=demo&surface=decision` is honoured ONLY in
+  // demo mode. It follows one fictional co-op decision from standing to
+  // outcome over committed fixtures. Practice votes live in page memory only;
+  // the surface's sole network use is GET of its own fixture files (guarded by
+  // ICNDecisionWalkthrough.isDecisionFixturePath). It never touches a gateway,
+  // and it keeps the decided / authorized / attempted / completed evidence
+  // stages separate. In live mode the parameter is ignored.
+  var DECISION = MODE === "demo" && params.get("surface") === "decision";
+  var DWLIB = window.ICNDecisionWalkthrough || null;
+
+  // Kernel-evidence presenter v0: `?mode=demo&surface=effect` is honoured ONLY
+  // in demo mode (in live mode the parameter is ignored; nothing links to it).
+  // Read-only recorded output of a synthetic rehearsal run; its sole network
+  // use is ONE GET of its own pinned fixture, guarded by
+  // ICNEffectEvidence.isEffectFixturePath. No gateway, credential, key, write
+  // path or storage. All validation and rendering is in effect-evidence.js.
+  var EFFECT = MODE === "demo" && params.get("surface") === "effect";
+  var EELIB = window.ICNEffectEvidence || null;
+
+  // Readable-requirement presenter v0: `?mode=demo&surface=requirement` is
+  // honoured ONLY in demo mode (ignored in live mode; nothing links to it).
+  // Read-only; its sole network use is ONE GET of its own pinned fixture,
+  // guarded by ICNRequirementEvidence.isRequirementFixturePath. No gateway,
+  // credential, key, write path or storage. Decode, hashing (WebCrypto, passed
+  // in as `subtle`), validation and rendering are all in requirement-evidence.js.
+  var REQUIREMENT = MODE === "demo" && params.get("surface") === "requirement";
+  var RELIB = window.ICNRequirementEvidence || null;
+
   // DEV/DEMO operator-link context. On the assembled appliance an operator
   // runs `sudo icn-demo-session-link [--role organizer]` INSIDE the VM; it
   // prints a link to this page with ?demo=launcher plus a short-lived session
@@ -286,6 +314,21 @@
   if (SET === "process-evidence") {
     FIXTURES.processEvidence = "fixtures/process-evidence-receipts.json";
     FIXTURES.processEvidenceExport = "fixtures/process-evidence-export.json";
+  }
+
+  // Decision walkthrough fixture pack (member-shell-local, fictional). Each
+  // persona's standing file is named inside personas.json and must also pass
+  // the fixture-only guard before it is requested.
+  if (EFFECT) {
+    FIXTURES.effectEvidence = "fixtures/effect-evidence/kernel-export.json";
+  }
+  if (REQUIREMENT) {
+    FIXTURES.requirementEvidence = "fixtures/requirement-evidence/export.json";
+  }
+  if (DECISION) {
+    FIXTURES.decisionContext = "fixtures/decision-walkthrough/context.json";
+    FIXTURES.decisionPersonas = "fixtures/decision-walkthrough/personas.json";
+    FIXTURES.decisionScenarios = "fixtures/decision-walkthrough/scenarios.json";
   }
 
   // ---------------------------------------------------------------------
@@ -2381,6 +2424,618 @@
     }
   }
 
+  // =====================================================================
+  // Decision walkthrough (`?mode=demo&surface=decision`) — fixture-only.
+  //
+  // Follow one fictional co-op decision: institutional context → the
+  // selected persona's standing (read per persona from its own fixture) →
+  // proposal + written-out rule → eligibility or an explicit refusal →
+  // practice vote (yes / no / withhold, page memory only) → computed outcome →
+  // four separately evidenced stages (decided / authorized / attempted /
+  // completed). All rule and stage logic lives in the pure module
+  // decision-walkthrough.js (window.ICNDecisionWalkthrough); this block only
+  // renders. Hard boundaries:
+  //  - The ONLY network use is GET of files that pass
+  //    DWLIB.isDecisionFixturePath (decisionFixtureGet). A practice vote never
+  //    leaves the page: no fetch, no XHR, no form, no beacon, no storage.
+  //  - A failed or malformed standing read renders as "standing unavailable",
+  //    never as "not a member" and never as eligible.
+  //  - Only aggregate tallies plus the viewer's own practice vote are shown;
+  //    technical ids sit under "Show technical detail".
+  //  - Stage labels come from the fixture evidence via
+  //    DWLIB.evidenceStages, never from the decision alone.
+  // =====================================================================
+  var dw = {
+    ctx: null,        // context.json: { institution, rule }
+    personas: [],     // personas.json .personas
+    scenarios: [],    // scenarios.json .scenarios
+    personaIdx: 0,
+    scenarioIdx: 0,
+    standing: null,   // DWLIB.classifyStanding() result; null while reading
+    read: null,       // { ok:true, body } | { ok:false, error, refused }
+    vote: null,       // null | "yes" | "no" | "withhold" — page memory only
+    seq: 0            // guards against a stale standing read rendering late
+  };
+  var DW_KIND_LABEL = { cooperative: "decision.kind.cooperative" };
+  // Glyph + tone per standing state: the three states are textually AND
+  // visually distinct (never color alone).
+  var DW_STANDING_LOOK = {
+    eligible: { glyph: "✓", tone: "ok" },
+    ineligible: { glyph: "✗", tone: "neutral" },
+    unavailable: { glyph: "⚠", tone: "warn" }
+  };
+  var DW_REFUSAL = {
+    not_member: "decision.refusal.notMember",
+    standing_unavailable: "decision.refusal.standingUnavailable",
+    invalid_fixture: "decision.refusal.invalidFixture",
+    voting_status_unknown: "decision.refusal.votingStatusUnknown"
+  };
+  // Voting-closed wording follows DWLIB.closure(): a deadline closure names
+  // its (past) date; an early closure names no date at all.
+  var DW_REFUSAL_CLOSED = {
+    closed_deadline: "decision.refusal.votingClosedDeadline",
+    closed_early: "decision.refusal.votingClosedEarly"
+  };
+  var DW_INVALID = {
+    closed_before_deadline: "decision.invalid.closedBeforeDeadline",
+    open_after_close: "decision.invalid.openAfterClose",
+    invalid_voting_status: "decision.invalid.votingStatus",
+    voting_status_missing: "decision.invalid.votingStatusMissing"
+  };
+  // Standing responses that are answered but internally inconsistent (no
+  // network identity; this institution listed more than once). They are
+  // "unavailable" (never eligible, never "not a member") with their own text.
+  var DW_STANDING_INCONSISTENT = { missing_did: true, duplicate_entries: true };
+  var DW_STAGE_DATE_REASON = { unusable_date: true, dated_after_clock: true, dated_out_of_order: true };
+  var DW_STAGE_PRESENT = {
+    authorized: "decision.stage.authorized.present",
+    attempted: "decision.stage.attempted.present",
+    completed: "decision.stage.completed.present"
+  };
+  var DW_STAGE_ABSENT = {
+    authorized: "decision.stage.authorized.absent",
+    attempted: "decision.stage.attempted.absent",
+    completed: "decision.stage.completed.absent"
+  };
+  var DW_STAGE_LOOK = {
+    present: { glyph: "✓", tone: "ok" },
+    absent: { glyph: "○", tone: "neutral" },
+    inconsistent: { glyph: "⚠", tone: "warn" }
+  };
+
+  // The fixture-only GET guard. Anything that is not a decision fixture path
+  // is refused BEFORE a request is made.
+  function decisionFixtureGet(path) {
+    if (!DWLIB || !DWLIB.isDecisionFixturePath(path)) {
+      var err = new Error(t("decision.read.refused"));
+      err.refused = true;
+      return Promise.reject(err);
+    }
+    return fetchJson(path);
+  }
+
+  function dwAttrs(base, extra) {
+    Object.keys(extra || {}).forEach(function (k) { if (extra[k] !== null && extra[k] !== undefined) { base[k] = extra[k]; } });
+    return base;
+  }
+
+  function dwFocus(id) {
+    var node = byId(id);
+    if (!node) { return; }
+    if (!/^(BUTTON|A|INPUT|SELECT|TEXTAREA|SUMMARY)$/.test(node.tagName)) { node.setAttribute("tabindex", "-1"); }
+    node.focus();
+  }
+
+  function dwDetails(summaryKey, rows) {
+    var det = el("details");
+    det.appendChild(el("summary", { text: t(summaryKey) }));
+    var dl = el("dl", { class: "kv" });
+    rows.forEach(function (r) { kvRow(dl, r[0], r[1] === null || r[1] === undefined ? "" : String(r[1])); });
+    det.appendChild(dl);
+    return det;
+  }
+
+  function loadDecisionWalkthrough() {
+    show("decision-section");
+    setSyncChip(t(SYNC.VERIFYING), "neutral", t("decision.loading"));
+    var body = byId("decision-body");
+    clear(body);
+    body.appendChild(el("p", { class: "muted", text: t("decision.loading") }));
+    if (!DWLIB) { failDecision(new Error("decision-walkthrough.js is not loaded")); return; }
+    Promise.all([
+      decisionFixtureGet(FIXTURES.decisionContext),
+      decisionFixtureGet(FIXTURES.decisionPersonas),
+      decisionFixtureGet(FIXTURES.decisionScenarios)
+    ]).then(function (r) {
+      var ctx = r[0];
+      var personas = r[1] && r[1].personas;
+      var scenarios = r[2] && r[2].scenarios;
+      if (!ctx || typeof ctx !== "object" || !ctx.institution || typeof ctx.institution !== "object" ||
+          !Array.isArray(personas) || personas.length === 0 ||
+          !Array.isArray(scenarios) || scenarios.length === 0) {
+        throw new Error("unexpected fixture shape");
+      }
+      dw.ctx = ctx;
+      dw.personas = personas;
+      dw.scenarios = scenarios;
+      setSyncChip(t(SYNC.SYNCED), "ok", t("decision.syncedDetail"));
+      selectDecisionPersona(0, null);
+    }).catch(failDecision);
+  }
+
+  // Kernel-evidence presenter v0 (`?mode=demo&surface=effect`): reveal the
+  // section, hide the (irrelevant) records-status panel, and hand the one
+  // guarded GET + all validation/rendering to effect-evidence.js.
+  function loadEffectEvidence() {
+    show("effect-section");
+    hide("sync-section");
+    if (!EELIB) {
+      byId("effect-body").appendChild(el("p", { class: "decision-state warn", text: "⚠ " + t("effect.refuse.load_failed", { error: "effect-evidence.js is not loaded" }) }));
+      return;
+    }
+    EELIB.run({
+      document: document, t: t,
+      fetch: function (path) { return fetch(path); },
+      path: FIXTURES.effectEvidence,
+      body: byId("effect-body"), announce: byId("effect-announce"), alert: byId("effect-alert")
+    });
+  }
+
+  // Readable-requirement presenter v0 (`?mode=demo&surface=requirement`):
+  // reveal the section, hide the (irrelevant) records-status panel, and hand
+  // the one guarded GET + all decoding/hashing/rendering to
+  // requirement-evidence.js. `subtle` is WebCrypto when the page has it (a
+  // secure origin); null otherwise, which the module refuses by name.
+  function loadRequirementEvidence() {
+    show("requirement-section");
+    hide("sync-section");
+    if (!RELIB) {
+      byId("requirement-body").appendChild(el("p", { class: "decision-state warn", text: "⚠ " + t("requirement.refuse.load_failed") }));
+      return;
+    }
+    RELIB.run({
+      document: document, t: t,
+      fetch: function (path) { return fetch(path); },
+      path: FIXTURES.requirementEvidence,
+      subtle: (window.crypto && window.crypto.subtle) || null,
+      body: byId("requirement-body"), announce: byId("requirement-announce"), alert: byId("requirement-alert")
+    });
+  }
+
+  function failDecision(err) {
+    var msg = t("decision.loadFailed", { error: err && err.message ? err.message : String(err) });
+    var body = byId("decision-body");
+    clear(body);
+    body.appendChild(el("p", { class: "decision-state warn", text: "⚠ " + msg }));
+    setSyncChip(t(SYNC.DEGRADED), "warn", msg);
+  }
+
+  // Standing / refusal announcements (persistent live regions in index.html,
+  // never rebuilt by renderDecision). Silent on first render: only a
+  // user-initiated switch (a click, which passes a focus id) announces, and
+  // only AFTER the new state has been rendered. Expected rule-based states go
+  // to the polite region; failure states (standing could not be read, an
+  // inconsistent fixture) go to the assertive region. Both are cleared at the
+  // start of every switch so no stale state lingers. Text only — the glyphs
+  // used on screen are never part of an announcement.
+  function dwClearAnnouncements() {
+    byId("decision-announce").textContent = "";
+    byId("decision-alert").textContent = "";
+  }
+
+  function dwAnnounce(kind) {
+    var st = dw.standing;
+    if (!st || !dw.ctx) { return; }
+    var inst = dw.ctx.institution;
+    var instName = String(inst.name || inst.domain_id || "");
+    var persona = dw.personas[dw.personaIdx] || {};
+    var scenario = dw.scenarios[dw.scenarioIdx] || {};
+    var before = DWLIB.evaluateScenario(dw.ctx.rule, scenario, null);
+    var gate = DWLIB.canVote(st, before);
+    var text = t(kind === "persona" ? "decision.announce.persona" : "decision.announce.scenario", {
+      persona: String(persona.label || persona.id || ""),
+      scenario: String(scenario.label || scenario.id || ""),
+      standing: dwStandingText(st, instName),
+      vote: gate.allowed ? t("decision.announce.voteOffered") : dwRefusalText(gate, scenario, before, instName)
+    });
+    var assertive = st.state === "unavailable" || gate.reason === "invalid_fixture" || gate.reason === "voting_status_unknown";
+    // Both regions were already cleared by the switch that led here.
+    byId(assertive ? "decision-alert" : "decision-announce").textContent = text;
+  }
+
+  function selectDecisionPersona(idx, focusId) {
+    dw.personaIdx = idx;
+    dw.vote = null;
+    dw.read = null;
+    dw.standing = null;
+    byId("decision-status").textContent = "";
+    dwClearAnnouncements();
+    var seq = ++dw.seq;
+    var persona = dw.personas[idx] || {};
+    renderDecision(focusId);
+    decisionFixtureGet(persona.standing_fixture).then(
+      function (body) { return { ok: true, body: body }; },
+      function (err) { return { ok: false, error: err && err.message ? err.message : String(err), refused: !!(err && err.refused) }; }
+    ).then(function (read) {
+      if (seq !== dw.seq) { return; }  // a newer persona switch owns the view
+      dw.read = read;
+      dw.standing = DWLIB.classifyStanding(read, dw.ctx.institution.domain_id);
+      renderDecision(focusId);
+      if (focusId) { dwAnnounce("persona"); }
+    });
+  }
+
+  function selectDecisionScenario(idx, focusId) {
+    dw.scenarioIdx = idx;
+    dw.vote = null;
+    byId("decision-status").textContent = "";
+    dwClearAnnouncements();
+    renderDecision(focusId);
+    if (focusId) { dwAnnounce("scenario"); }
+  }
+
+  // Practice vote: page memory only. Re-checks eligibility (defence in depth —
+  // no control is rendered when refused) and sends nothing anywhere.
+  function castDecisionVote(choice) {
+    var scenario = dw.scenarios[dw.scenarioIdx] || {};
+    var gate = DWLIB.canVote(dw.standing, DWLIB.evaluateScenario(dw.ctx.rule, scenario, null));
+    if (!gate.allowed || DWLIB.VOTES.indexOf(choice) === -1) { return; }
+    dw.vote = choice;
+    byId("decision-status").textContent = choice === "withhold"
+      ? t("decision.vote.statusWithheld")
+      : t("decision.vote.statusCast", { choice: t(choice === "yes" ? "decision.choice.yes" : "decision.choice.no") });
+    renderDecision("decision-vote-reset");
+  }
+
+  function clearDecisionVote() {
+    dw.vote = null;
+    byId("decision-status").textContent = t("decision.vote.statusCleared");
+    renderDecision("decision-vote-yes");
+  }
+
+  function renderDecision(focusId) {
+    var body = byId("decision-body");
+    clear(body);
+    var inst = dw.ctx.institution;
+    var instName = String(inst.name || inst.domain_id || "");
+    var scenario = dw.scenarios[dw.scenarioIdx] || {};
+    var proposal = scenario.proposal && typeof scenario.proposal === "object" ? scenario.proposal : {};
+    var before = DWLIB.evaluateScenario(dw.ctx.rule, scenario, null);
+    var result = DWLIB.evaluateScenario(dw.ctx.rule, scenario, dw.vote);
+    var gate = dw.standing ? DWLIB.canVote(dw.standing, before) : null;
+    var stages = DWLIB.evidenceStages(result, scenario.evidence, proposal.id, scenario.as_of);
+
+    body.appendChild(dwContext(inst, instName));
+    body.appendChild(dwChoices("persona", dw.personas, dw.personaIdx, selectDecisionPersona));
+    body.appendChild(dwStanding(instName));
+    body.appendChild(dwChoices("scenario", dw.scenarios, dw.scenarioIdx, selectDecisionScenario));
+    body.appendChild(dwProposal(scenario, proposal, result, instName));
+    body.appendChild(dwTally(result, gate));
+    body.appendChild(dwVote(gate, scenario, before, instName));
+    body.appendChild(dwOutcome(result));
+    body.appendChild(dwStages(stages, result, proposal, scenario.as_of));
+    if (focusId) { dwFocus(focusId); }
+  }
+
+  function dwContext(inst, instName) {
+    var box = el("div", { id: "decision-context", class: "decision-block" });
+    box.appendChild(el("h3", { text: t("decision.context.heading") }));
+    var kindKey = DW_KIND_LABEL[inst.kind];
+    box.appendChild(el("p", { class: "identity-label", text: t("decision.context.line", {
+      name: instName, kind: kindKey ? t(kindKey) : String(inst.kind || "")
+    }) }));
+    box.appendChild(el("p", { class: "explain", text: t("decision.context.fictional") }));
+    box.appendChild(el("p", { class: "explain boundary", text: t("decision.context.fixturesNotLive") }));
+    box.appendChild(dwDetails("decision.showTechnical", [
+      [t("decision.kv.domainId"), inst.domain_id],
+      [t("decision.kv.contextKind"), inst.kind],
+      [t("decision.kv.fixtureFiles"), [FIXTURES.decisionContext, FIXTURES.decisionPersonas, FIXTURES.decisionScenarios].join(", ")]
+    ]));
+    return box;
+  }
+
+  // Persona / scenario switcher: real buttons with aria-pressed, plus a text
+  // "(selected)" marker so selection is never conveyed by styling alone.
+  function dwChoices(kind, items, current, onPick) {
+    var prefix = "decision-" + kind + "-";
+    var box = el("div", { class: "decision-block" });
+    box.appendChild(el("h3", { text: t("decision." + kind + ".heading") }));
+    box.appendChild(el("p", { class: "explain", text: t("decision." + kind + ".explain") }));
+    var group = el("div", { class: "decision-choices", role: "group", "aria-label": t("decision." + kind + ".groupLabel") });
+    items.forEach(function (item, i) {
+      item = item && typeof item === "object" ? item : {};
+      var pressed = i === current;
+      var btn = el("button", dwAttrs({ type: "button", id: prefix + i, "aria-pressed": pressed ? "true" : "false" },
+        { class: pressed ? null : "secondary" }));
+      btn.setAttribute("data-" + kind + "-id", String(item.id || i));
+      btn.appendChild(document.createTextNode(String(item.label || item.id || i)));
+      if (pressed) { btn.appendChild(el("span", { class: "decision-selected", text: " " + t("decision.selected") })); }
+      btn.addEventListener("click", function () { onPick(i, prefix + i); });
+      group.appendChild(btn);
+    });
+    box.appendChild(group);
+    var sel = items[current];
+    if (sel && sel.description) { box.appendChild(el("p", { class: "muted", text: String(sel.description) })); }
+    return box;
+  }
+
+  function dwStandingText(st, instName) {
+    if (st.state === "eligible") { return t("decision.standing.eligible", { institution: instName }); }
+    if (st.state === "unavailable" && DW_STANDING_INCONSISTENT[st.reason]) { return t("decision.standing.inconsistent"); }
+    if (st.state === "ineligible") {
+      return st.reason === "membership_status"
+        ? t("decision.standing.membershipStatus", { institution: instName, status: st.status })
+        : t("decision.standing.notMember", { institution: instName });
+    }
+    return t("decision.standing.unavailable");
+  }
+
+  // Refusal wording, shared by the rendered refusal and the announcement.
+  function dwRefusalText(gate, scenario, before, instName) {
+    if (gate.reason === "voting_closed") {
+      var cl = DWLIB.closure(before, scenario);
+      return t(DW_REFUSAL_CLOSED[cl.state] || DW_REFUSAL.invalid_fixture, { when: fmtAbs(cl.closedAt) });
+    }
+    return t(DW_REFUSAL[gate.reason] || DW_REFUSAL.invalid_fixture, { institution: instName });
+  }
+
+  function dwStanding(instName) {
+    var st = dw.standing;
+    var persona = dw.personas[dw.personaIdx] || {};
+    var box = el("div", { id: "decision-standing", class: "decision-block", "data-standing-state": st ? st.state : "loading" });
+    box.appendChild(el("h3", { text: t("decision.standing.heading") }));
+    if (!st) {
+      box.appendChild(el("p", { class: "decision-state neutral", text: "● " + t("decision.standing.loading") }));
+      return box;
+    }
+    var text = dwStandingText(st, instName);
+    var look = DW_STANDING_LOOK[st.state] || DW_STANDING_LOOK.unavailable;
+    box.appendChild(el("p", { class: "decision-state " + look.tone, text: look.glyph + " " + text }));
+    box.appendChild(el("p", { class: "muted", text: t("decision.standing.provenance") }));
+    var read = dw.read || {};
+    var did = read.ok && read.body && typeof read.body.did === "string" ? read.body.did : "";
+    box.appendChild(dwDetails("decision.showTechnical", [
+      [t("decision.kv.did"), did || t("identity.unknownDid")],
+      [t("decision.kv.readOutcome"), read.ok
+        ? (st.state === "unavailable" ? t("decision.read.notStanding") : t("decision.read.ok"))
+        : (read.refused ? t("decision.read.refused") : t("decision.read.failed", { error: String(read.error || "") }))],
+      [t("decision.kv.classification"), st.state + (st.reason ? " (" + st.reason + ")" : "")],
+      [t("decision.kv.fixtureFile"), persona.standing_fixture]
+    ]));
+    return box;
+  }
+
+  function dwProposal(scenario, proposal, result, instName) {
+    var box = el("div", { id: "decision-proposal", class: "decision-block" });
+    box.appendChild(el("h3", { text: t("decision.proposal.heading") }));
+    box.appendChild(el("p", { class: "identity-label", text: String(proposal.title || "") }));
+    if (proposal.summary) { box.appendChild(el("p", { text: String(proposal.summary) })); }
+
+    box.appendChild(el("h4", { text: t("decision.rule.heading") }));
+    var rule = dw.ctx.rule || {};
+    if (result.reason === "unknown_rule") {
+      box.appendChild(el("p", { class: "decision-state warn", text: "⚠ " + t("decision.rule.unknown") }));
+    } else {
+      var q = rule.quorum;
+      box.appendChild(el("p", { id: "decision-rule-scope", class: "explain boundary", text: t("decision.rule.scope") }));
+      var ul = el("ul");
+      [
+        t("decision.rule.who", { institution: instName }),
+        result.valid
+          ? t("decision.rule.quorum", { num: q.numerator, den: q.denominator, required: result.quorumRequired, eligible: result.counts.eligible })
+          : t("decision.rule.quorumGeneric", { num: q.numerator, den: q.denominator }),
+        t("decision.rule.majority"),
+        t("decision.rule.withheld"),
+        t("decision.rule.closing"),
+        t("decision.rule.unresolved")
+      ].forEach(function (line) { ul.appendChild(el("li", { text: line })); });
+      box.appendChild(ul);
+      box.appendChild(el("p", { class: "muted", text: t("decision.rule.computed") }));
+    }
+    // One closure rule (DWLIB.closure): the deadline line, the voting state
+    // and any refusal all derive from it. A closing date is shown ONLY for a
+    // deadline closure, and is then never after the fixture clock.
+    var cl = DWLIB.closure(result, scenario);
+    box.setAttribute("data-closure", cl.state);
+    var dKey = cl.state === "closed_deadline" ? "decision.time.closedAtDeadline"
+      : (cl.state === "closed_early" ? "decision.time.closedEarly" : "decision.time.deadline");
+    box.appendChild(el("p", dwAttrs({ text: t(dKey, { when: fmtAbs(scenario.deadline) }) },
+      { "data-deadline": cl.deadline === null ? null : String(cl.deadline), "data-closed-at": cl.closedAt === null ? null : String(cl.closedAt) })));
+    box.appendChild(el("p", { class: "muted", text: t("decision.time.asOf", { when: fmtAbs(scenario.as_of) }) }));
+    if (result.valid) {
+      var vKey = cl.state === "open" ? "decision.voting.open"
+        : (cl.state === "closed_deadline" ? "decision.voting.closedDeadline" : "decision.voting.closedAll");
+      box.appendChild(el("p", { class: "decision-state neutral", text: (cl.state === "open" ? "◔ " : "● ") + t(vKey) }));
+    } else if (result.reason !== "unknown_rule") {
+      box.appendChild(el("p", { class: "decision-state warn", "data-invalid-reason": String(result.reason),
+        text: "⚠ " + t(DW_INVALID[result.reason] || "decision.invalid.generic", { deadline: fmtAbs(scenario.deadline), asOf: fmtAbs(scenario.as_of) }) }));
+    }
+    box.appendChild(dwDetails("decision.showTechnical", [
+      [t("decision.kv.proposalId"), proposal.id],
+      [t("decision.kv.ruleKind"), rule.kind],
+      [t("decision.kv.outcomeCode"), result.outcome + (result.reason ? " (" + result.reason + ")" : "")]
+    ]));
+    return box;
+  }
+
+  // Aggregate tally only (other members' counts + the viewer's own practice
+  // vote). Individual ballots are never part of the fixture or the view.
+  function dwTally(result, gate) {
+    var box = el("div", { id: "decision-tally", class: "decision-block" });
+    if (!result.valid) {
+      box.appendChild(el("p", { class: "decision-state warn", text: "⚠ " + t("decision.tally.unavailable") }));
+      return box;
+    }
+    var c = result.counts;
+    box.appendChild(el("h3", { text: t(result.voting === "open" ? "decision.tally.headingOpen" : "decision.tally.headingFinal") }));
+    var ul = el("ul", { class: "decision-tally" });
+    ul.appendChild(el("li", { text: t("decision.tally.yes", { n: c.yes }) }));
+    ul.appendChild(el("li", { text: t("decision.tally.no", { n: c.no }) }));
+    ul.appendChild(el("li", { text: t("decision.tally.withheld", { n: c.withheld }) }));
+    ul.appendChild(el("li", { text: t("decision.tally.notYet", { n: c.notYet }) }));
+    box.appendChild(ul);
+    box.appendChild(el("p", { text: (result.quorumMet ? "✓ " : "✗ ") +
+      t(result.quorumMet ? "decision.tally.quorumMet" : "decision.tally.quorumNotMet", { participated: c.participated, required: result.quorumRequired }) }));
+    if (result.personaVoteCounted) { box.appendChild(el("p", { class: "muted", text: t("decision.tally.includesYou") })); }
+    box.appendChild(el("p", { class: "muted", text: t("decision.tally.privacy") }));
+    var own;
+    if (dw.vote === "withhold") { own = t("decision.you.withheld"); }
+    else if (dw.vote) { own = t("decision.you.voted", { choice: t(dw.vote === "yes" ? "decision.choice.yes" : "decision.choice.no") }); }
+    else if (gate && gate.allowed) { own = t("decision.you.notVoted"); }
+    else { own = t("decision.you.noVoteOffered"); }
+    box.appendChild(el("p", { class: "identity-label", text: own }));
+    return box;
+  }
+
+  function dwVote(gate, scenario, before, instName) {
+    var box = el("div", { id: "decision-vote", class: "decision-block" });
+    box.appendChild(el("h3", { text: t("decision.vote.heading") }));
+    if (!gate) {
+      box.setAttribute("data-vote-state", "loading");
+      box.appendChild(el("p", { class: "muted", text: t("decision.standing.loading") }));
+      return box;
+    }
+    if (!gate.allowed) {
+      box.setAttribute("data-vote-state", "refused");
+      var closedAt = gate.reason === "voting_closed" ? DWLIB.closure(before, scenario).closedAt : null;
+      box.appendChild(el("p", dwAttrs({
+        class: "decision-state warn", "data-refusal-reason": gate.reason,
+        text: "✗ " + dwRefusalText(gate, scenario, before, instName)
+      }, { "data-closed-at": closedAt === null ? null : String(closedAt) })));
+      return box;
+    }
+    box.appendChild(el("p", { class: "explain boundary", text: t("decision.vote.practice") }));
+    if (dw.vote) {
+      box.setAttribute("data-vote-state", "voted");
+      var reset = el("button", { type: "button", id: "decision-vote-reset", class: "secondary", text: t("decision.vote.reset") });
+      reset.addEventListener("click", clearDecisionVote);
+      box.appendChild(reset);
+      return box;
+    }
+    box.setAttribute("data-vote-state", "controls");
+    var group = el("div", { class: "decision-choices", role: "group", "aria-label": t("decision.vote.groupLabel") });
+    [["yes", "decision.vote.yes"], ["no", "decision.vote.no"], ["withhold", "decision.vote.withhold"]].forEach(function (v) {
+      var b = el("button", dwAttrs({ type: "button", id: "decision-vote-" + v[0], "data-vote": v[0], text: t(v[1]) },
+        { class: v[0] === "withhold" ? "secondary" : null }));
+      b.addEventListener("click", function () { castDecisionVote(v[0]); });
+      group.appendChild(b);
+    });
+    box.appendChild(group);
+    return box;
+  }
+
+  function dwOutcome(result) {
+    var box = el("div", { id: "decision-outcome", class: "decision-block", "data-outcome": result.outcome });
+    box.appendChild(el("h3", { text: t("decision.outcome.heading") }));
+    var key, look;
+    if (result.outcome === "open") { key = "decision.outcome.open"; look = { glyph: "◔", tone: "neutral" }; }
+    else if (result.outcome === "carried") { key = "decision.outcome.carried"; look = { glyph: "✓", tone: "ok" }; }
+    else if (result.outcome === "not_carried") {
+      key = result.reason === "tie" ? "decision.outcome.notCarriedTie" : "decision.outcome.notCarriedNo";
+      look = { glyph: "✗", tone: "neutral" };
+    } else if (result.outcome === "unresolved") {
+      key = result.reason === "quorum_not_met" ? "decision.outcome.unresolvedQuorum" : "decision.outcome.unresolvedNoVotes";
+      look = { glyph: "⚠", tone: "warn" };
+    } else { key = "decision.outcome.invalid"; look = { glyph: "⚠", tone: "warn" }; }
+    box.appendChild(el("p", { class: "decision-state " + look.tone, text: look.glyph + " " + t(key, {
+      participated: result.counts ? result.counts.participated : 0, required: result.quorumRequired
+    }) }));
+    box.appendChild(el("p", { class: "muted", text: t(result.personaVoteCounted
+      ? "decision.stage.provenance.computedWithVote" : "decision.stage.provenance.computed") }));
+    if (result.outcome === "carried" || result.outcome === "not_carried" || result.outcome === "unresolved") {
+      box.appendChild(el("p", { class: "muted", text: t("decision.outcome.ruleNote") }));
+    }
+    if (result.outcome === "carried" || result.outcome === "not_carried") {
+      box.appendChild(el("p", { class: "explain boundary", text: t("decision.outcome.notWorkDone") }));
+    }
+    return box;
+  }
+
+  function dwStageLabel(s, asOf) {
+    if (s.stage === "decided") {
+      if (s.status === "present") {
+        return t("decision.stage.decided.present", {
+          outcome: t(s.outcome === "carried" ? "decision.outcomeWord.carried" : "decision.outcomeWord.notCarried")
+        });
+      }
+      return t(s.outcome === "open" ? "decision.stage.decided.open"
+        : s.outcome === "unresolved" ? "decision.stage.decided.unresolved" : "decision.stage.decided.invalid");
+    }
+    if (s.status === "present") { return t(DW_STAGE_PRESENT[s.stage]); }
+    if (s.status === "absent") { return t(DW_STAGE_ABSENT[s.stage]); }
+    if (DW_STAGE_DATE_REASON[s.reason]) {
+      return t("decision.stage.inconsistentDate", { stage: t("decision.stageName." + s.stage), asOf: fmtAbs(asOf) });
+    }
+    return t("decision.stage.inconsistent", { stage: t("decision.stageName." + s.stage) });
+  }
+
+  function dwStages(stages, result, proposal, asOf) {
+    var box = el("div", { id: "decision-stages", class: "decision-block" });
+    box.appendChild(el("h3", { text: t("decision.stages.heading") }));
+    box.appendChild(el("p", { class: "explain", text: t("decision.stages.explain") }));
+    var ol = el("ol", { class: "card-list decision-stage-list" });
+    var item = null;
+    stages.forEach(function (s) {
+      if (s.stage === "authorized" && s.status === "present") { item = s.evidence; }
+      var li = el("li", { "data-stage": s.stage, "data-stage-status": s.status });
+      var look = DW_STAGE_LOOK[s.status] || DW_STAGE_LOOK.inconsistent;
+      li.appendChild(el("p", { class: "decision-state " + look.tone, text: look.glyph + " " + dwStageLabel(s, asOf) }));
+      li.appendChild(el("p", { class: "explain", text: t("decision.stage." + s.stage + ".means") }));
+      var prov;
+      if (s.stage === "decided") {
+        prov = t(result.personaVoteCounted ? "decision.stage.provenance.computedWithVote" : "decision.stage.provenance.computed");
+      } else if (s.status === "absent") {
+        prov = t("decision.stage.provenance.none");
+      } else {
+        prov = t("decision.stage.provenance.fixture", { file: FIXTURES.decisionScenarios });
+      }
+      li.appendChild(el("p", { class: "provenance muted", text: prov }));
+
+      var rows = [[t("decision.kv.stageStatus"), s.status]];
+      if (s.stage === "decided") {
+        rows.push([t("decision.kv.proposalId"), proposal.id]);
+        rows.push([t("decision.kv.outcomeCode"), result.outcome]);
+      }
+      if (s.stage === "authorized" && s.evidence) { rows.push([t("decision.kv.actionItemId"), s.evidence.id]); }
+      if (s.stage === "attempted" && s.evidence) { rows.push([t("decision.kv.attemptId"), s.evidence.id]); }
+      if (s.stage === "completed" && s.evidence) { rows.push([t("decision.kv.itemId"), s.evidence.item_id]); }
+
+      // Plain-language evidence lines only for a PRESENT stage: an
+      // inconsistent stage's fixture claims are not repeated as facts.
+      if (s.status === "present" && s.stage === "authorized") {
+        if (s.evidence.summary) { li.appendChild(el("p", { text: t("decision.item.summary", { summary: String(s.evidence.summary) }) })); }
+        if (s.evidence.assignee_label) { li.appendChild(el("p", { text: t("decision.item.assignee", { label: String(s.evidence.assignee_label) }) })); }
+      }
+      if (s.status === "present" && s.stage === "attempted") {
+        li.appendChild(el("p", { text: t("decision.attempt.summary", { summary: String(s.evidence.summary || ""), when: fmtAbs(s.evidence.started_at) }) }));
+      }
+      li.appendChild(dwDetails("decision.showTechnical", rows));
+      if (s.status === "present" && s.stage === "completed") { li.appendChild(dwReceipt(s.evidence, item || {})); }
+      ol.appendChild(li);
+    });
+    box.appendChild(ol);
+    return box;
+  }
+
+  function dwReceipt(receipt, item) {
+    var box = el("div", { id: "decision-receipt", class: "decision-receipt" });
+    box.appendChild(el("h4", { text: "✓ " + t("decision.receipt.heading") }));
+    box.appendChild(el("p", { text: t("decision.receipt.summary", {
+      who: item.assignee_label ? String(item.assignee_label) : t("decision.receipt.someone"),
+      when: fmtAbs(receipt.completed_at)
+    }) }));
+    box.appendChild(el("p", { class: "muted", text: t("decision.receipt.illustrative") }));
+    box.appendChild(dwDetails("decision.receipt.showDetail", [
+      [t("decision.kv.recordClass"), "ActionItemCompletionReceipt"],
+      [t("decision.kv.itemId"), receipt.item_id],
+      [t("decision.kv.receiptDomain"), receipt.domain_id],
+      [t("decision.kv.actorDid"), receipt.actor_did],
+      [t("decision.kv.completedAt"), fmtAbs(receipt.completed_at)],
+      [t("decision.kv.recordHash"), hashToHex(receipt.record_hash)]
+    ]));
+    return box;
+  }
+
   // ---------------------------------------------------------------------
   // Boot
   // ---------------------------------------------------------------------
@@ -2408,7 +3063,22 @@
     }
 
     var banner = byId("honesty-banner");
-    if (MODE === "demo") {
+    if (MODE === "demo" && EFFECT) {
+      banner.textContent = t("banner.effect");
+      banner.className = "banner demo";
+      byId("nav-demo").setAttribute("aria-current", "true");
+      loadEffectEvidence();
+    } else if (MODE === "demo" && REQUIREMENT) {
+      banner.textContent = t("banner.requirement");
+      banner.className = "banner demo";
+      byId("nav-demo").setAttribute("aria-current", "true");
+      loadRequirementEvidence();
+    } else if (MODE === "demo" && DECISION) {
+      banner.textContent = t("banner.decision");
+      banner.className = "banner demo";
+      byId("nav-demo").setAttribute("aria-current", "true");
+      loadDecisionWalkthrough();
+    } else if (MODE === "demo") {
       banner.textContent = t("banner.demo");
       banner.className = "banner demo";
       byId("nav-demo").setAttribute("aria-current", "true");

@@ -1,0 +1,15 @@
+{
+  "did": "did:icn:example-avery-tool-coop-member-not-live",
+  "display_label": "Avery (fictional)",
+  "domains": [
+    {
+      "domain_id": "coop.juniper-row-tool-cooperative-example-not-live",
+      "domain_name": "Juniper Row Tool Cooperative (fictional)",
+      "membership_source": "static_list",
+      "status": "member"
+    }
+  ],
+  "roles": [],
+  "authority_scopes": [],
+  "generated_at": 1766966400
+}

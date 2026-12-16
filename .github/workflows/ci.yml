@@ -922,6 +922,14 @@ jobs:
           python3 docs/scripts/validate-rehearsal-shell-fixtures.py
           python3 docs/scripts/check-member-shell-fixture-binding.py
 
+      # Dependency-free node tests for the fixture-only decision walkthrough
+      # (?mode=demo&surface=decision): pure rule module + node DOM harness.
+      # No server, no Playwright, no network. NOT browser, axe or
+      # assistive-technology acceptance.
+      - name: Decision walkthrough tests (node DOM harness, no browser)
+        if: needs.changes.outputs.member_shell_relevant == 'true'
+        run: node web/member-shell/decision-walkthrough.test.cjs
+
       - name: Run member-shell browser tests
         if: needs.changes.outputs.member_shell_relevant == 'true'
         run: |
