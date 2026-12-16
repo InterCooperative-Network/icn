@@ -50,9 +50,13 @@ icn:
     RUST_LOG: "icn=info"
 
   # Rendered into the icn.toml the pod runs with (`icnd --config /etc/icn/icn.toml`).
-  # Before this block the chart rendered no configuration and ran icnd on built-in defaults,
-  # so none of the settings below were reachable from the chart.
+  # Before this block the chart rendered no configuration and ran icnd on its built-in
+  # defaults. Every value below that is not about metrics or mDNS is set to what those built-in
+  # defaults were, so rendering a config changes no effective setting other than the two
+  # postures that are made explicit (metrics bind address, mDNS).
   config:
+    # --- Exposure postures made explicit (see README "Node configuration") ---
+    #
     # Address the Prometheus exporter binds INSIDE the pod. The exporter is plain HTTP with no
     # authentication.
     #
@@ -62,14 +66,37 @@ icn:
     #
     # To let Prometheus scrape the pod, set a pod-reachable address: "0.0.0.0" (IPv4 pods) or
     # "::" (dual-stack / IPv6 pods). That exposes the exporter to everything that can reach the
-    # pod IP -- restrict it with a NetworkPolicy (deploy/k8s/network-policies.yaml) that admits
-    # only your Prometheus. The chart then also renders the scrape annotations and the metrics
-    # Service.
+    # pod IP: restrict it with a NetworkPolicy that admits only your Prometheus (a chart-specific
+    # example is in the README). The chart then also renders the scrape annotations and the
+    # metrics Service.
     metricsBindAddr: "127.0.0.1"
-    metricsPort: 9100
     # mDNS discovery is OFF: it advertises on a link-local multicast group, which a pod network
     # does not carry. Peers are reached through bootstrap_peers.
     mdnsEnabled: false
+
+    # --- Prior effective settings, unchanged (built-in defaults of icnd) ---
+    #
+    # PRE-EXISTING MISMATCH, NOT FIXED HERE: the chart mounts its volume at /data/icn, but the
+    # daemon's built-in data_dir is $HOME/.local/share/icn. The in-repo images that run as the
+    # `icn` user (Dockerfile, docker/Dockerfile: useradd -m) have HOME=/home/icn, hence the
+    # default below; an image running as root would use /root/.local/share/icn instead, and
+    # `icn/icnd` is built by none of the in-repo Dockerfiles, so check your image. With this
+    # default the node's identity and stores are NOT on the PVC.
+    # To put them on the PVC set dataDir: "/data/icn". The PVC must then be writable by the
+    # container user: the chart sets no securityContext/fsGroup, so on a root-owned volume a
+    # non-root image fails to start; add a pod securityContext (runAsUser/fsGroup) yourself.
+    # Switching changes the data root: nothing is migrated.
+    dataDir: "/home/icn/.local/share/icn"
+    # PRE-EXISTING MISMATCH, NOT FIXED HERE: the p2p containerPort and Service use 3000/UDP,
+    # but the daemon's built-in listen address is [::]:7777, so by default nothing listens on
+    # the port the p2p Service forwards to. To make the QUIC listener match the Service set
+    # listenAddr: "[::]:3000" (that publishes the P2P port through the p2p Service, which is
+    # type LoadBalancer by default).
+    listenAddr: "[::]:7777"
+    rpcPort: 5601
+    healthPort: 8080
+    logLevel: "info"
+    metricsPort: 9100
 
   # SECRETS - MUST be overridden in production!
   # Generate with: openssl rand -base64 32
