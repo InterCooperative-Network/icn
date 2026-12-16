@@ -77,6 +77,12 @@ EXPECTED_BINDINGS = frozenset(
         # web/member-shell/fixtures/effect-evidence/README.md). Its SHA-256 is
         # pinned in web/member-shell/effect-evidence.test.cjs.
         "fixtures/effect-evidence/kernel-export.json",
+        # Readable-requirement presenter v0 (?mode=demo&surface=requirement): one
+        # pinned spec fixture (pre-producer; see
+        # web/member-shell/fixtures/requirement-evidence/README.md). Its SHA-256 is
+        # pinned in web/member-shell/requirement-evidence.js and, independently,
+        # in web/member-shell/requirement-evidence.test.cjs.
+        "fixtures/requirement-evidence/export.json",
     }
 )
 

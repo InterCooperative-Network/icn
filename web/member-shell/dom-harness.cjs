@@ -493,6 +493,20 @@ async function loadShell(opts) {
       text: () => Promise.resolve(bodyText)
     };
   }
+  // Added for the requirement presenter, which hashes BYTES (arrayBuffer), never decoded
+  // text. A real fetch Response has arrayBuffer(); a harness without it would tempt a
+  // consumer to fall back to text() and silently reintroduce a decoded-text gate. Disk
+  // fixtures round-trip through their UTF-8 text; a route may pass a Buffer body to serve
+  // arbitrary bytes (BOM, invalid UTF-8) unchanged.
+  const makeTextResponse = makeResponse;
+  makeResponse = function (status, bodyText, bodyBytes) {
+    const resp = makeTextResponse(status, bodyText);
+    resp.arrayBuffer = () => {
+      const b = bodyBytes || Buffer.from(String(bodyText), 'utf8');
+      return Promise.resolve(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+    };
+    return resp;
+  };
 
   // fetch spy: records EVERY call; only same-origin GETs are served (from disk).
   function fetchSpy(input, init) {
@@ -504,6 +518,7 @@ async function loadShell(opts) {
     if (opts.routes) {
       const r = opts.routes(url, method);
       if (r === 'reject') { return Promise.reject(new TypeError('Failed to fetch')); }
+      if (r && Buffer.isBuffer(r.body)) { return Promise.resolve(makeResponse(r.status, r.body.toString('utf8'), r.body)); }
       if (r) { return Promise.resolve(makeResponse(r.status, typeof r.body === 'string' ? r.body : JSON.stringify(r.body))); }
     }
     if (url.origin !== ORIGIN) { return Promise.reject(new TypeError('Failed to fetch')); }
@@ -542,6 +557,9 @@ async function loadShell(opts) {
     document: doc, location, navigator,
     fetch: fetchSpy, XMLHttpRequest: XHRSpy, WebSocket: WebSocketSpy, EventSource: EventSourceSpy,
     localStorage: store(), sessionStorage: store(),
+    // WebCrypto for the requirement presenter (node's own; a browser has window.crypto on
+    // a secure origin). opts.crypto overrides it; null = absent, as on a plain-http LAN origin.
+    crypto: Object.prototype.hasOwnProperty.call(opts, 'crypto') ? opts.crypto : globalThis.crypto,
     URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval, clearInterval,
     Event, HTMLElement: Element, Node
   };

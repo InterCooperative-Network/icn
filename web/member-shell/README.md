@@ -280,6 +280,41 @@ integration, provider acceptance, delivery, durability beyond a clean reopen, or
 remote execution. CI does **not** run `effect-evidence.test.cjs`: no workflow
 step runs it and `decision-walkthrough.test.cjs` does not require it.
 
+## Readable-requirement presenter v0 (`?mode=demo&surface=requirement`)
+
+A second, separate, demo-only, **read-only** surface (the kernel-evidence
+presenter above is untouched). It shows one requirement from a synthetic
+rehearsal (IA-R0), decoded by a strict decoder from the exact canonical bytes
+in the file, and checks it independently of the file's producer: it recomputes
+SHA-256 with WebCrypto over the domain-prefixed bytes and compares that, and
+the decoded quantity, unit and pool, with what the kernel record is said to
+carry (AGREE / DISAGREE as data), plus the request commitment recomputed from
+the export's own fields.
+
+- **Decoded vs explained:** the block "Canonical requirement, decoded from the
+  exact bytes the kernel record commits to" is set apart from the block
+  "Explanation, not part of what was committed" (heading, solid vs dashed rule).
+- **What AGREE means:** only that the displayed bytes hash to the value the
+  kernel record carries. The page never says or implies that a person saw,
+  understood, chose or approved anything; it shows the file's own limits
+  verbatim plus its own dishonest-holder reminder.
+- **Fail closed:** a BOM, any non-ASCII byte, an unknown format / version /
+  domain, any extra or missing key, a malformed requirement (strict decode),
+  inconsistent outcomes, no WebCrypto, or a file whose **raw bytes** do not match
+  the pinned SHA-256 is refused by name and nothing from the file is shown. If a
+  comparison DISAGREES the requirement text is withheld.
+- **Source:** `fixtures/requirement-evidence/export.json`, currently a
+  **spec fixture, pre-producer** (see `fixtures/requirement-evidence/README.md`
+  for what is real, the two pins and the replace procedure).
+
+```bash
+node web/member-shell/requirement-evidence.test.cjs   # decode, cross-checks, refusals, render (no browser)
+```
+
+Not claimed: browser rendering, axe, keyboard or screen-reader qualification
+(Node 20 has not been run either); that the recorded run is true. CI does
+**not** run `requirement-evidence.test.cjs`.
+
 ## How to run
 
 Serve the **`web/` directory** as the root (the demo fixture fetch crosses

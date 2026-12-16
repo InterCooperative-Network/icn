@@ -222,6 +222,15 @@
   var EFFECT = MODE === "demo" && params.get("surface") === "effect";
   var EELIB = window.ICNEffectEvidence || null;
 
+  // Readable-requirement presenter v0: `?mode=demo&surface=requirement` is
+  // honoured ONLY in demo mode (ignored in live mode; nothing links to it).
+  // Read-only; its sole network use is ONE GET of its own pinned fixture,
+  // guarded by ICNRequirementEvidence.isRequirementFixturePath. No gateway,
+  // credential, key, write path or storage. Decode, hashing (WebCrypto, passed
+  // in as `subtle`), validation and rendering are all in requirement-evidence.js.
+  var REQUIREMENT = MODE === "demo" && params.get("surface") === "requirement";
+  var RELIB = window.ICNRequirementEvidence || null;
+
   // DEV/DEMO operator-link context. On the assembled appliance an operator
   // runs `sudo icn-demo-session-link [--role organizer]` INSIDE the VM; it
   // prints a link to this page with ?demo=launcher plus a short-lived session
@@ -312,6 +321,9 @@
   // the fixture-only guard before it is requested.
   if (EFFECT) {
     FIXTURES.effectEvidence = "fixtures/effect-evidence/kernel-export.json";
+  }
+  if (REQUIREMENT) {
+    FIXTURES.requirementEvidence = "fixtures/requirement-evidence/export.json";
   }
   if (DECISION) {
     FIXTURES.decisionContext = "fixtures/decision-walkthrough/context.json";
@@ -2569,6 +2581,27 @@
     });
   }
 
+  // Readable-requirement presenter v0 (`?mode=demo&surface=requirement`):
+  // reveal the section, hide the (irrelevant) records-status panel, and hand
+  // the one guarded GET + all decoding/hashing/rendering to
+  // requirement-evidence.js. `subtle` is WebCrypto when the page has it (a
+  // secure origin); null otherwise, which the module refuses by name.
+  function loadRequirementEvidence() {
+    show("requirement-section");
+    hide("sync-section");
+    if (!RELIB) {
+      byId("requirement-body").appendChild(el("p", { class: "decision-state warn", text: "⚠ " + t("requirement.refuse.load_failed") }));
+      return;
+    }
+    RELIB.run({
+      document: document, t: t,
+      fetch: function (path) { return fetch(path); },
+      path: FIXTURES.requirementEvidence,
+      subtle: (window.crypto && window.crypto.subtle) || null,
+      body: byId("requirement-body"), announce: byId("requirement-announce"), alert: byId("requirement-alert")
+    });
+  }
+
   function failDecision(err) {
     var msg = t("decision.loadFailed", { error: err && err.message ? err.message : String(err) });
     var body = byId("decision-body");
@@ -3035,6 +3068,11 @@
       banner.className = "banner demo";
       byId("nav-demo").setAttribute("aria-current", "true");
       loadEffectEvidence();
+    } else if (MODE === "demo" && REQUIREMENT) {
+      banner.textContent = t("banner.requirement");
+      banner.className = "banner demo";
+      byId("nav-demo").setAttribute("aria-current", "true");
+      loadRequirementEvidence();
     } else if (MODE === "demo" && DECISION) {
       banner.textContent = t("banner.decision");
       banner.className = "banner demo";

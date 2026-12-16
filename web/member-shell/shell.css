@@ -330,6 +330,15 @@ fieldset legend { font-weight: 600; padding: 0 0.4rem; }
   margin-top: 0.75rem;
 }
 
+/* Readable-requirement presenter (?mode=demo&surface=requirement). What the
+   committed bytes decode to is set apart from any explanation by a SOLID rule;
+   the explanation has a DASHED one (the headings also say which is which, so
+   the distinction never rests on the line style or on colour). Long hex wraps. */
+.req-canonical { border-inline-start: 4px solid var(--ink); padding-inline-start: 0.75rem; }
+.req-explanation { border-inline-start: 4px dashed var(--ink-muted); padding-inline-start: 0.75rem; }
+.req-hex { overflow-wrap: anywhere; word-break: break-all; }
+.req-checks, .req-outcomes { padding-inline-start: 1.25rem; }
+
 footer {
   margin-top: 3rem;
   border-top: 1px solid var(--line);
