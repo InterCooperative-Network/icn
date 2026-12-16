@@ -18,8 +18,9 @@
 #
 # Metrics: port 9100 is deliberately NOT published. The nodes run on built-in defaults, under
 # which the unauthenticated Prometheus exporter listens on the container's loopback only, so a
-# published 9100 would map to nothing. Read it from inside the container:
-#   docker exec icn-alpha-dev curl -s http://127.0.0.1:9100/metrics
+# published 9100 would map to nothing. These nodes use docker/Dockerfile, whose runtime stage
+# installs only ca-certificates and libssl3 (no curl), so `docker exec ... curl` will not work
+# there: either add `curl` to that stage's apt-get line, or use the opt-in below.
 # To scrape from the host, mount an icn.toml with `metrics_bind_addr = "0.0.0.0"`, pass
 # `--config`, and publish "127.0.0.1:9100:9100" (host loopback only).
 

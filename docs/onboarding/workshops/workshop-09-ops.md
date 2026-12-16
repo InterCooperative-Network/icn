@@ -122,8 +122,9 @@ log_level = "info"
    ```
 
    > **Metrics**: the exporter listens on the container's loopback by default, so 9100 is not
-   > published above (it would map to nothing). Read it with
-   > `docker exec icn-node curl -s http://127.0.0.1:9100/metrics`. To scrape from the host, set
+   > published above (it would map to nothing). The in-repo `Dockerfile` and
+   > `deploy/Dockerfile.icnd` install `curl`, so `docker exec icn-node curl -s
+   > http://127.0.0.1:9100/metrics` works there; `docker/Dockerfile` does not install it. To scrape from the host, set
    > `metrics_bind_addr = "0.0.0.0"` in the config and add `-p 127.0.0.1:9100:9100`.
 
    > **Security Note**: The example above passes the passphrase via environment

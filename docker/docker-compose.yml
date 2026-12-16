@@ -82,7 +82,6 @@ services:
       - ICN_DATA_DIR=/data
       - ICN_NETWORK_LISTEN_ADDR=0.0.0.0:4433
       - ICN_OBSERVABILITY_HEALTH_PORT=8080
-      - ICN_OBSERVABILITY_METRICS_PORT=9100
       - ICN_OBSERVABILITY_LOG_LEVEL=info
       # See the note on icn-alpha: the mounted config/icn-beta.toml decides (mdns_enabled = true).
     command:
