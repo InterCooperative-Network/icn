@@ -26,16 +26,25 @@
  *  - Element construction + textContent only (no innerHTML). Every sentence
  *    comes from the i18n catalog (`requirement.*`); the only things
  *    interpolated are numbers, 8-hex hashes and closed words.
- *  - Fail closed: anything that is not the pinned, closed-schema, internally
- *    consistent export whose recomputed hashes AGREE is refused with a named
- *    reason, and the requirement text is NOT shown. WebCrypto absent (a
+ *  - Fail closed: anything that is not the pinned, closed-schema, semantically
+ *    valid export whose recomputed hashes AGREE is refused with a named
+ *    reason, and the requirement text is NOT shown. Outcome text is never
+ *    rendered as free prose: each outcome's reading is page-authored, chosen by
+ *    its validated detail code from a closed catalog; the file's own message is
+ *    shown only after it matched that code's closed wording, labelled as recorded
+ *    text that this page does not interpret. WebCrypto absent (a
  *    non-secure origin) is a named refusal, never an AGREE.
  *
  * Layers (each pure and separately testable):
  *   decodeRequirement(bytes)        strict decoder (== Rust RehearsalReadableRequirementV0::decode)
+ *   scanJson(text)                  strict JSON scan over the raw bytes: duplicate keys, ambiguous numbers
  *   check(exp)                      closed schema + decode -> every refusal found (array)
+ *   validateExport(bytes|parsed)    check + SEMANTIC validation (closed outcome / limit / provenance catalogs,
+ *                                   message wording and values, effect-commitment shape) -> EVERY refusal.
+ *                                   Independent of the SHA-256 pin: the pin is a consistency check in the same
+ *                                   origin as this code, never the only defence against a malformed file.
  *   evaluate(exp, rhHex, commitHex) check + every comparison as data (AGREE/DISAGREE)
- *   analyzeBytes(bytes, subtle)     raw-byte gates, hashing, pin (async)
+ *   analyzeBytes(bytes, subtle)     raw-byte gates, hashing, pin, validateExport (async)
  *   present(env, bytes) / run(env)  render + announce / the one guarded GET
  *
  * Loadable by the browser (defines `window.ICNRequirementEvidence`) and by node
@@ -81,6 +90,105 @@
   var OUTCOME_KEYS = ["name", "kind", "detail_code", "message", "state_changed"];
   var OUTCOME_KINDS = ["accepted", "refused_by_kernel", "refused_by_holder"];
   var CHECK_IDS = ["rh_vs_kernel", "rh_vs_asserted", "quantity", "unit", "pool", "request_commitment"];
+  // Largest number a JSON number may carry here: 2^53 - 1. A larger quantity (the
+  // requirement bytes hold a u64) cannot be written as a JSON number without loss,
+  // so the file is refused BY NAME (`number_out_of_range`), deliberately: this
+  // format would need the quantity as a decimal string before such a value is legal.
+  var MAX_JSON_INT = "9007199254740991";
+
+  // The closed provenance wording of the pinned export (a changed value is refused by name).
+  var PROVENANCE_CLOSED = {
+    generator: "icn/crates/icn-governance/tests/ia_binding_rehearsal.rs",
+    run_mode: "local rehearsal; test-held synthetic keys",
+    hash_family: "SHA-256 over u32be(len(domain)) || domain || bytes; NOT the BLAKE3 canonical-encoding family; owner decision OD-C1 pending",
+    layout_status: "rehearsal-local, non-normative; owner decision OD-C2 pending",
+    text_limit: "printable ASCII only (0x20 to 0x7E); unsolved for real text"
+  };
+
+  // The closed set of limitations. The file must carry exactly these, each once, in this order; the
+  // page then renders ITS OWN text for each validated id (the text equals the file's wording, which is
+  // why an exact match is the validation). The dishonest-holder limit is `holder_not_defended`.
+  var LIMITS = [
+    { id: "no_person", text: "no person saw, understood or approved anything: no human voted and the deciders are synthetic keys" },
+    { id: "holder_not_defended", text: "LIMIT-NOT-DEFENDED (t_ia_09): a holder that does not run the holder rule can sign what its user was not shown, and the kernel accepts what was signed" },
+    { id: "hash_not_comprehension", text: "hash agreement shows binding between the displayed bytes and the committed request, not comprehension" },
+    { id: "no_custody_receipt", text: "no device custody, enrollment delivery, evaluation-position pin, application identity or acceptance receipt is shown; the reservation record is unsigned and custodian-local" },
+    { id: "ascii_not_solved", text: "the printable-ASCII restriction avoids free-text rendering attacks (normalisation, bidirectional text, homoglyphs, invisible characters); it does not solve them" }
+  ];
+
+  // The closed catalog of outcome detail codes: the result class each belongs to and the catalog key of
+  // the reading this page shows for it (`requirement.olabel.<label>`).
+  var OUTCOME_CODES = {
+    "Committed": { kind: "accepted", label: "committed" },
+    "StalePool": { kind: "refused_by_kernel", label: "stale_pool" },
+    "Authorization/Replayed": { kind: "refused_by_kernel", label: "replayed" },
+    "InvalidInput": { kind: "refused_by_kernel", label: "invalid_input" },
+    "Authorization/Log/RuleRefused/ActNotBound": { kind: "refused_by_kernel", label: "act_not_bound" },
+    "Authorization/Log/SubjectMatterNotBoundToEffect": { kind: "refused_by_kernel", label: "subject_matter" },
+    "Authorization/Log/Vote/VoteRefused/Act/Refused/DeviceNotAuthorized": { kind: "refused_by_kernel", label: "device_not_authorized" },
+    "Authorization/Log/Vote/VoteRefused/Act/Refused/CapabilityNotGranted/Sign": { kind: "refused_by_kernel", label: "capability_not_granted" },
+    "RequirementMismatch": { kind: "refused_by_holder", label: "requirement_mismatch" },
+    "QuantityMismatch": { kind: "refused_by_holder", label: "quantity_mismatch" },
+    "ContextMismatch": { kind: "refused_by_holder", label: "context_mismatch" },
+    "UnknownPayloadDomain": { kind: "refused_by_holder", label: "unknown_payload_domain" },
+    "ShownChoiceMismatch": { kind: "refused_by_holder", label: "shown_choice_mismatch" }
+  };
+
+  // The closed scenario names: each belongs to exactly one detail code and one wording template (MSG below).
+  var OUTCOME_NAMES = {
+    "reservation-accepted": ["Committed", "committed"],
+    "kernel-stale-pool-revision-moved": ["StalePool", "stale_moved"],
+    "kernel-stale-pool-revision-future": ["StalePool", "stale_future"],
+    "kernel-replayed-operation": ["Authorization/Replayed", "replayed"],
+    "kernel-substituted-quantity": ["InvalidInput", "not_bound_effect"],
+    "kernel-substituted-requirement-hash": ["InvalidInput", "not_bound_effect"],
+    "kernel-substituted-operation-id": ["InvalidInput", "not_named_ctx_op"],
+    "kernel-substituted-request-context": ["InvalidInput", "not_named_ctx_op"],
+    "kernel-act-names-other-context": ["Authorization/Log/RuleRefused/ActNotBound", "act_not_bound"],
+    "kernel-vote-for-other-effect": ["Authorization/Log/RuleRefused/ActNotBound", "act_not_bound"],
+    "kernel-subject-matter-not-bound-to-effect": ["Authorization/Log/SubjectMatterNotBoundToEffect", "subject_matter"],
+    "kernel-unenrolled-key": ["Authorization/Log/Vote/VoteRefused/Act/Refused/DeviceNotAuthorized", "device_not_authorized"],
+    "kernel-key-without-sign-grant": ["Authorization/Log/Vote/VoteRefused/Act/Refused/CapabilityNotGranted/Sign", "capability_not_granted"],
+    "holder-substituted-description": ["RequirementMismatch", "h_requirement"],
+    "holder-substituted-numbers-displayed": ["RequirementMismatch", "h_requirement"],
+    "holder-substituted-numbers-in-request": ["QuantityMismatch", "h_quantity"],
+    "holder-wrong-context": ["ContextMismatch", "h_context"],
+    "holder-unknown-payload-domain": ["UnknownPayloadDomain", "h_domain"],
+    "holder-wrong-vote-choice": ["ShownChoiceMismatch", "h_choice"]
+  };
+
+  // The closed wording of each outcome message. A template is a list of fixed text and typed holes
+  // ({ n: name, t: type }); a hole's value is checked against the export's own validated values
+  // (`ok`). A message that does not fit the template is `outcome_message_unrecognised`; one that fits
+  // but contradicts the export is `outcome_message_inconsistent`. Matching is one pass over the text
+  // with indexOf, no backtracking.
+  var COUNT_RE = /^(?:0|[1-9][0-9]{0,14})$/;
+  var UNKNOWN_PAYLOAD_DOMAINS = ["icn.session.sign-in.v0"];
+  var CHOICES = ["For", "Against", "Abstain"];
+  var MSG = {
+    committed: { parts: ["reservation committed: quantity ", { n: "q", t: "count" }, " ", { n: "unit", t: "unit" }, " from pool revision ", { n: "b", t: "count" }, " to ", { n: "a", t: "count" }],
+      ok: function (h, c) { return h.q === c.q && h.unit === c.unit && Number(h.b) === c.before && Number(h.a) === c.after; } },
+    stale_moved: { parts: ["stale pool revision: expected ", { n: "e", t: "count" }, ", actual ", { n: "a", t: "count" }],
+      ok: function (h, c) { return Number(h.a) === c.after && Number(h.e) < Number(h.a); } },
+    stale_future: { parts: ["stale pool revision: expected ", { n: "e", t: "count" }, ", actual ", { n: "a", t: "count" }],
+      ok: function (h, c) { return Number(h.a) === c.after && Number(h.e) > Number(h.a); } },
+    replayed: { parts: ["authorization refused: operation already consumed by this authorization"] },
+    not_bound_effect: { parts: ["invalid reservation input: authorization effect does not bind the reservation request"] },
+    not_named_ctx_op: { parts: ["invalid reservation input: authorization does not name the request context and operation"] },
+    act_not_bound: { parts: ["authorization refused: checkpointed verification refused: at 1: rule refused: act is bound to another context or subject matter"] },
+    subject_matter: { parts: ["authorization refused: checkpointed verification refused: subject matter is not bound to the effect"] },
+    device_not_authorized: { parts: ["authorization refused: checkpointed verification refused: at 1: vote refused: vote refused by the N4 verifier: device authority refused: device holds no grant from this subject at the evaluated position"] },
+    capability_not_granted: { parts: ["authorization refused: checkpointed verification refused: at 1: vote refused: vote refused by the N4 verifier: device authority refused: device grant does not carry capability Sign"] },
+    h_requirement: { parts: ["holder refused: the displayed requirement hashes to ", { n: "shown", t: "hex64" }, " but the request commits to ", { n: "req", t: "hex64" }],
+      ok: function (h, c) { return h.shown !== h.req && c.rhs.indexOf(h.req) !== -1; } },
+    h_quantity: { parts: ["holder refused: the requirement bytes say quantity ", { n: "bytes", t: "count" }, " but the request says ", { n: "req", t: "count" }],
+      ok: function (h, c) { return h.bytes === c.q && h.req !== h.bytes; } },
+    h_context: { parts: ["holder refused: the act names another context than the request"] },
+    h_domain: { parts: ["holder refused: unknown payload domain ", { n: "d", t: "domain" }],
+      ok: function (h) { return h.d !== REQ_DOMAIN; } },
+    h_choice: { parts: ["holder refused: displayed vote choice ", { n: "shown", t: "choice" }, " differs from the act's ", { n: "act", t: "choice" }],
+      ok: function (h) { return h.shown !== h.act; } }
+  };
 
   // Named refusals -> catalog key suffix `requirement.refuse.<code>`.
   var REFUSAL_CODES = [
@@ -88,7 +196,14 @@
     "unknown_format", "not_synthetic", "bad_banner", "unexpected_key", "missing_key",
     "bad_field", "bad_hex", "unknown_layout_version", "unknown_domain", "bad_declared_base",
     "requirement_bytes", "operation_revision", "outcomes_inconsistent",
-    "digest_unavailable", "digest_failed", "not_pinned_file", "binding_mismatch", "load_failed"
+    "digest_unavailable", "digest_failed", "not_pinned_file", "binding_mismatch", "load_failed",
+    // parse stage (strict scan over the raw bytes)
+    "duplicate_key", "bad_number", "number_out_of_range",
+    // semantic layer (validateExport; independent of the SHA-256 pin)
+    "provenance_changed", "outcomes_no_accepted", "outcomes_multiple_accepted", "outcome_name_duplicate",
+    "outcome_unknown_name", "outcome_unknown_code", "outcome_classification",
+    "outcome_message_unrecognised", "outcome_message_inconsistent",
+    "effect_commitment_invalid", "limits_missing", "limits_changed"
   ];
 
   // ---------------------------------------------------------------------
@@ -123,6 +238,139 @@
 
   var HEX64 = /^[0-9a-f]{64}$/;
   var HEXEVEN = /^(?:[0-9a-f]{2})*$/;
+
+  // ---------------------------------------------------------------------
+  // Strict scan of the raw JSON text. JSON.parse keeps the LAST of two equal keys and
+  // reads `4.0`, `4e0`, `-0` and `00004`-style numbers as plain numbers (and rounds
+  // anything above 2^53), so none of those can be seen after parsing. This scan walks
+  // the text once (no regular expression over it, no backtracking) and refuses, by name:
+  //   duplicate_key       the same key twice in one object (compared AFTER escape decoding)
+  //   bad_number          a negative number or `-0`, a fraction, an exponent, a leading zero
+  //   number_out_of_range an integer above 2^53 - 1
+  //   not_json            any other syntax error, or nesting deeper than 32
+  // It decides nothing else; JSON.parse still builds the value.
+  // ---------------------------------------------------------------------
+  function scanJson(text) {
+    var pos = 0, n = text.length;
+    function bad(code, detail) { return { ok: false, code: code, detail: detail || "" }; }
+    function ws() {
+      while (pos < n) {
+        var c = text.charCodeAt(pos);
+        if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) { pos++; } else { break; }
+      }
+    }
+    function isDigit(c) { return c >= 48 && c <= 57; }
+    // returns { value } or { err }
+    function str() {
+      pos++;                                       // the opening quote
+      var parts = [], from = pos;
+      while (pos < n) {
+        var c = text.charCodeAt(pos);
+        if (c === 0x22) { parts.push(text.slice(from, pos)); pos++; return { value: parts.join("") }; }
+        if (c < 0x20) { return { err: bad("not_json", "control character in a string") }; }
+        if (c === 0x5c) {
+          parts.push(text.slice(from, pos));
+          var e = text.charAt(pos + 1);
+          var map = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+          if (e === "u") {
+            var h = text.slice(pos + 2, pos + 6), k;
+            if (h.length !== 4) { return { err: bad("not_json", "bad unicode escape") }; }
+            for (k = 0; k < 4; k++) {
+              var hc = h.charCodeAt(k);
+              if (!(isDigit(hc) || (hc >= 65 && hc <= 70) || (hc >= 97 && hc <= 102))) { return { err: bad("not_json", "bad unicode escape") }; }
+            }
+            parts.push(String.fromCharCode(parseInt(h, 16)));
+            pos += 6;
+          } else if (has(map, e)) { parts.push(map[e]); pos += 2; }
+          else { return { err: bad("not_json", "bad escape") }; }
+          from = pos;
+          continue;
+        }
+        pos++;
+      }
+      return { err: bad("not_json", "unterminated string") };
+    }
+    function num() {
+      var start = pos, neg = false, frac = false, exp = false;
+      if (text.charAt(pos) === "-") { neg = true; pos++; }
+      var dStart = pos;
+      while (pos < n && isDigit(text.charCodeAt(pos))) { pos++; }
+      var digits = text.slice(dStart, pos);
+      if (digits.length === 0) { return bad("not_json", "bad number"); }
+      var lead = digits.length > 1 && digits.charAt(0) === "0";
+      if (text.charAt(pos) === ".") {
+        frac = true; pos++;
+        var f0 = pos;
+        while (pos < n && isDigit(text.charCodeAt(pos))) { pos++; }
+        if (pos === f0) { return bad("not_json", "bad number"); }
+      }
+      if (text.charAt(pos) === "e" || text.charAt(pos) === "E") {
+        exp = true; pos++;
+        if (text.charAt(pos) === "+" || text.charAt(pos) === "-") { pos++; }
+        var e0 = pos;
+        while (pos < n && isDigit(text.charCodeAt(pos))) { pos++; }
+        if (pos === e0) { return bad("not_json", "bad number"); }
+      }
+      var lexeme = safe(text.slice(start, pos), 40);
+      if (neg || frac || exp || lead) { return bad("bad_number", lexeme); }
+      if (digits.length > MAX_JSON_INT.length || (digits.length === MAX_JSON_INT.length && digits > MAX_JSON_INT)) { return bad("number_out_of_range", lexeme); }
+      return null;
+    }
+    function value(depth) {
+      if (depth > 32) { return bad("not_json", "nested too deep"); }
+      ws();
+      if (pos >= n) { return bad("not_json", "unexpected end"); }
+      var c = text.charAt(pos), r;
+      if (c === "{") {
+        pos++;
+        var seen = Object.create(null);
+        ws();
+        if (text.charAt(pos) === "}") { pos++; return null; }
+        for (;;) {
+          ws();
+          if (text.charAt(pos) !== '"') { return bad("not_json", "object key expected"); }
+          var k = str();
+          if (k.err) { return k.err; }
+          if (seen[k.value] === true) { return bad("duplicate_key", safe(k.value, 60)); }
+          seen[k.value] = true;
+          ws();
+          if (text.charAt(pos) !== ":") { return bad("not_json", "colon expected"); }
+          pos++;
+          r = value(depth + 1);
+          if (r) { return r; }
+          ws();
+          if (text.charAt(pos) === ",") { pos++; continue; }
+          if (text.charAt(pos) === "}") { pos++; return null; }
+          return bad("not_json", "comma or closing brace expected");
+        }
+      }
+      if (c === "[") {
+        pos++;
+        ws();
+        if (text.charAt(pos) === "]") { pos++; return null; }
+        for (;;) {
+          r = value(depth + 1);
+          if (r) { return r; }
+          ws();
+          if (text.charAt(pos) === ",") { pos++; continue; }
+          if (text.charAt(pos) === "]") { pos++; return null; }
+          return bad("not_json", "comma or closing bracket expected");
+        }
+      }
+      if (c === '"') { r = str(); return r.err || null; }
+      if (c === "-" || isDigit(text.charCodeAt(pos))) { return num(); }
+      var lits = ["true", "false", "null"];
+      for (var i = 0; i < lits.length; i++) {
+        if (text.slice(pos, pos + lits[i].length) === lits[i]) { pos += lits[i].length; return null; }
+      }
+      return bad("not_json", "unexpected character");
+    }
+    var r0 = value(0);
+    if (r0) { return r0; }
+    ws();
+    if (pos < n) { return bad("not_json", "trailing characters"); }
+    return { ok: true, code: null, detail: "" };
+  }
 
   // ---------------------------------------------------------------------
   // Bytes <-> hex, ASCII.
@@ -437,6 +685,190 @@
   }
 
   // ---------------------------------------------------------------------
+  // The SEMANTIC layer. Everything below runs on the PARSED export and does not
+  // look at the SHA-256 pin: the pin proves only that a file equals the one a
+  // person pinned, and its literal sits in the same origin as this code, so it is
+  // a consistency check, never the only defence against a malformed export. Each
+  // checker is pure, returns an ARRAY of refusals and assumes the structure
+  // (`check`) already passed.
+  // ---------------------------------------------------------------------
+  function allSameByte(hex) {
+    for (var i = 2; i < hex.length; i += 2) { if (hex.substr(i, 2) !== hex.substr(0, 2)) { return false; } }
+    return true;
+  }
+
+  // Provenance: every free-text field must be the closed wording (declared_base is checked by check()).
+  function checkProvenanceClosed(v) {
+    var out = [];
+    if (!isObj(v) || !isObj(v.provenance)) { return out; }
+    Object.keys(PROVENANCE_CLOSED).forEach(function (k) {
+      if (has(v.provenance, k) && v.provenance[k] !== PROVENANCE_CLOSED[k]) { out.push(ref("provenance_changed", "provenance." + k)); }
+    });
+    return out;
+  }
+
+  // The outcome table: closed names, closed codes, one result class per code, unique names, exactly one accepted.
+  function checkOutcomeCatalog(v) {
+    var out = [];
+    if (!isObj(v) || !Array.isArray(v.outcomes)) { return out; }
+    var seen = Object.create(null), accepted = 0;
+    v.outcomes.forEach(function (o, i) {
+      var where = "outcomes[" + i + "]";
+      if (!isObj(o)) { return; }
+      if (o.kind === "accepted") { accepted++; }
+      if (typeof o.name === "string") {
+        if (seen[o.name] === true) { out.push(ref("outcome_name_duplicate", where + ": repeats an earlier scenario name")); }
+        seen[o.name] = true;
+        if (!has(OUTCOME_NAMES, o.name)) { out.push(ref("outcome_unknown_name", where + ": " + safe(o.name))); }
+      }
+      var codeKnown = typeof o.detail_code === "string" && has(OUTCOME_CODES, o.detail_code);
+      if (typeof o.detail_code === "string" && !codeKnown) { out.push(ref("outcome_unknown_code", where + ": " + safe(o.detail_code))); }
+      if (codeKnown && OUTCOME_CODES[o.detail_code].kind !== o.kind) {
+        out.push(ref("outcome_classification", where + ": code " + safe(o.detail_code) + " is not a " + safe(o.kind) + " result"));
+      }
+      if (codeKnown && typeof o.name === "string" && has(OUTCOME_NAMES, o.name) && OUTCOME_NAMES[o.name][0] !== o.detail_code) {
+        out.push(ref("outcome_classification", where + ": the scenario name does not belong to detail code " + safe(o.detail_code)));
+      }
+    });
+    if (accepted === 0) { out.push(ref("outcomes_no_accepted")); }
+    if (accepted > 1) { out.push(ref("outcomes_multiple_accepted", accepted + " accepted outcomes")); }
+    return out;
+  }
+
+  // One pass over `msg` against a template; returns the holes' values or null.
+  function matchTemplate(msg, parts) {
+    var pos = 0, vals = {}, i;
+    for (i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (typeof part === "string") {
+        if (msg.substr(pos, part.length) !== part) { return null; }
+        pos += part.length;
+      } else {
+        var next = parts[i + 1], end;
+        if (typeof next === "string") { end = msg.indexOf(next, pos); if (end === -1) { return null; } }
+        else { end = msg.length; }
+        var val = msg.slice(pos, end);
+        var okType = part.t === "count" ? COUNT_RE.test(val)
+          : part.t === "hex64" ? HEX64.test(val)
+          : part.t === "unit" ? UNITS.indexOf(val) !== -1
+          : part.t === "domain" ? (UNKNOWN_PAYLOAD_DOMAINS.indexOf(val) !== -1 || val === REQ_DOMAIN)
+          : part.t === "choice" ? CHOICES.indexOf(val) !== -1 : false;
+        if (!okType) { return null; }
+        vals[part.n] = val;
+        pos = end;
+      }
+    }
+    return pos === msg.length ? vals : null;
+  }
+
+  // Every outcome message must be the closed wording for its scenario, with its values agreeing with the export.
+  function checkOutcomeMessages(v, decoded) {
+    var out = [];
+    if (!isObj(v) || !Array.isArray(v.outcomes) || !decoded || !isObj(v.operation) || !isObj(v.kernel) || !isObj(v.requirement)) { return out; }
+    var ctx = {
+      q: decoded.quantityText, unit: decoded.unit, before: v.operation.pool_revision_before, after: v.operation.pool_revision_after,
+      rhs: [v.kernel.request_params_hash_hex, v.requirement.asserted_rh_hex]
+    };
+    v.outcomes.forEach(function (o, i) {
+      var where = "outcomes[" + i + "]";
+      if (!isObj(o) || typeof o.name !== "string" || !has(OUTCOME_NAMES, o.name) || typeof o.message !== "string") { return; }
+      var tpl = MSG[OUTCOME_NAMES[o.name][1]];
+      var h = matchTemplate(o.message, tpl.parts);
+      if (!h) { out.push(ref("outcome_message_unrecognised", where + ": " + safe(o.message, 60))); return; }
+      if (tpl.ok && !tpl.ok(h, ctx)) { out.push(ref("outcome_message_inconsistent", where + ": " + safe(o.message, 60))); }
+    });
+    return out;
+  }
+
+  // The effect commitment is what the signed acts commit to. It is SHA-256(lp(subject-matter domain) || context ||
+  // custodian target || lp(action) || request commitment || operation id). The custodian target is NOT in the
+  // export, so this page cannot recompute it, and a changed value that is well formed, non-trivial and distinct from
+  // the other values in the file is UNDETECTABLE here (stated as a limit in the README and tested as one).
+  // What can be checked is its shape: not all zero, not one repeated byte, and not equal to any other 32-byte value
+  // the file shows (a producer that exported the wrong object would usually give itself away that way).
+  function checkEffectCommitment(v) {
+    var out = [];
+    if (!isObj(v) || !isObj(v.kernel) || typeof v.kernel.effect_commitment_hex !== "string" || !HEX64.test(v.kernel.effect_commitment_hex)) { return out; }
+    var e = v.kernel.effect_commitment_hex;
+    if (/^0+$/.test(e)) { out.push(ref("effect_commitment_invalid", "all zero")); return out; }
+    if (allSameByte(e)) { out.push(ref("effect_commitment_invalid", "one repeated byte")); return out; }
+    var others = [
+      ["request commitment", v.kernel.request_commitment_hex], ["request parameters hash", v.kernel.request_params_hash_hex],
+      ["asserted requirement hash", isObj(v.requirement) ? v.requirement.asserted_rh_hex : null],
+      ["context id", isObj(v.context) ? v.context.context_id_hex : null], ["operation id", isObj(v.operation) ? v.operation.operation_id_hex : null],
+      ["pool id", isObj(v.kernel.decoded_request) ? v.kernel.decoded_request.pool_id_hex : null],
+      ["policy hash", isObj(v.kernel.decoded_request) ? v.kernel.decoded_request.policy_hash_hex : null]
+    ];
+    var same = others.filter(function (x) { return x[1] === e; }).map(function (x) { return x[0]; });
+    if (same.length) { out.push(ref("effect_commitment_invalid", "equal to the " + same.join(" and the "))); }
+    return out;
+  }
+
+  // The closed limitation set: exactly these, once each, in this order.
+  function limitIdFor(text) {
+    for (var i = 0; i < LIMITS.length; i++) { if (LIMITS[i].text === text) { return LIMITS[i].id; } }
+    return null;
+  }
+  function checkLimitsClosed(v) {
+    var out = [];
+    if (!isObj(v) || !Array.isArray(v.limits)) { return out; }
+    var ids = [], seen = Object.create(null), clean = true;
+    v.limits.forEach(function (s, i) {
+      var id = typeof s === "string" ? limitIdFor(s) : null;
+      if (id === null) { out.push(ref("limits_changed", "limits[" + i + "] is not one of the closed limitations")); clean = false; return; }
+      if (seen[id] === true) { out.push(ref("limits_changed", "limits[" + i + "] repeats " + id)); clean = false; return; }
+      seen[id] = true;
+      ids.push(id);
+    });
+    LIMITS.forEach(function (l) { if (seen[l.id] !== true) { out.push(ref("limits_missing", l.id)); } });
+    if (clean && out.length === 0) {
+      for (var k = 0; k < LIMITS.length; k++) { if (ids[k] !== LIMITS[k].id) { out.push(ref("limits_changed", "the limitations are out of order")); break; } }
+    }
+    return out;
+  }
+
+  function isByteLike(x) {
+    if (!x || typeof x !== "object") { return false; }
+    var tag = Object.prototype.toString.call(x);
+    return tag === "[object ArrayBuffer]" || (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(x));
+  }
+
+  // The raw-byte gates and the strict scan, then the value. Returns { ok:true, exp } or { ok:false, refusals }.
+  function parseBytes(bytes) {
+    if (!bytes || typeof bytes.length !== "number" || bytes.length === 0) { return { ok: false, refusals: [ref("empty_file")] }; }
+    if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) { return { ok: false, refusals: [ref("bom_present")] }; }
+    for (var i = 0; i < bytes.length; i++) {
+      if (bytes[i] >= 0x80) { return { ok: false, refusals: [ref("not_ascii", "byte offset " + i)] }; }
+    }
+    var text = bytesToAscii(bytes);
+    var sc = scanJson(text);
+    if (!sc.ok) { return { ok: false, refusals: [ref(sc.code, sc.detail)] }; }
+    var exp;
+    try { exp = JSON.parse(text); } catch (e) { return { ok: false, refusals: [ref("not_json")] }; }
+    return { ok: true, exp: exp };
+  }
+
+  // validateExport(bytes | parsed): structure (`check`) and then the semantic layer, EVERY refusal found.
+  // Given bytes, the raw-byte gates and the strict scan run first (their refusal is the only one possible).
+  // It never hashes anything and never looks at the pin. Returns { ok, refusals, decoded }.
+  function validateExport(input) {
+    var exp = input;
+    if (isByteLike(input)) {
+      var u8 = Object.prototype.toString.call(input) === "[object ArrayBuffer]" ? new Uint8Array(input) : input;
+      var p = parseBytes(u8);
+      if (!p.ok) { return { ok: false, refusals: p.refusals, decoded: null }; }
+      exp = p.exp;
+    }
+    var c = check(exp);
+    var refusals = c.refusals.slice();
+    if (refusals.length === 0) {
+      refusals = refusals.concat(checkProvenanceClosed(exp), checkOutcomeCatalog(exp), checkOutcomeMessages(exp, c.decoded),
+        checkEffectCommitment(exp), checkLimitsClosed(exp));
+    }
+    return { ok: refusals.length === 0, refusals: refusals, decoded: c.decoded };
+  }
+
+  // ---------------------------------------------------------------------
   // evaluate(exp, rhHex, commitHex): check, then EVERY comparison as data.
   //   rhHex     RH recomputed from exp.requirement.bytes_hex (see rhPreimage)
   //   commitHex request commitment recomputed from the export's own fields
@@ -499,17 +931,14 @@
   }
 
   // Gates over the raw bytes, in this order: empty -> byte-order mark -> any
-  // non-ASCII byte -> JSON -> structure + strict decode -> WebCrypto present ->
-  // hashes -> the SHA-256 pin over the raw bytes -> the comparisons. A refusal
-  // by an earlier gate names the file by that gate.
+  // non-ASCII byte -> strict JSON scan (duplicate keys, ambiguous numbers) ->
+  // JSON -> structure + strict decode -> WebCrypto present -> hashes -> the
+  // SHA-256 pin over the raw bytes -> the semantic layer (validateExport) ->
+  // the comparisons. A refusal by an earlier gate names the file by that gate.
   function analyzeBytes(bytes, subtle) {
-    if (!bytes || typeof bytes.length !== "number" || bytes.length === 0) { return Promise.resolve(fail([ref("empty_file")])); }
-    if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) { return Promise.resolve(fail([ref("bom_present")])); }
-    for (var i = 0; i < bytes.length; i++) {
-      if (bytes[i] >= 0x80) { return Promise.resolve(fail([ref("not_ascii", "byte offset " + i)])); }
-    }
-    var exp;
-    try { exp = JSON.parse(bytesToAscii(bytes)); } catch (e) { return Promise.resolve(fail([ref("not_json")])); }
+    var parsed = parseBytes(bytes);
+    if (!parsed.ok) { return Promise.resolve(fail(parsed.refusals)); }
+    var exp = parsed.exp;
     var c = check(exp);
     if (c.refusals.length) { return Promise.resolve(fail(c.refusals)); }
     if (!subtle || typeof subtle.digest !== "function") { return Promise.resolve(fail([ref("digest_unavailable")])); }
@@ -522,6 +951,10 @@
     return hashes.then(function (h) {
       var sha = h[0];
       if (sha !== PINNED_SHA256) { return fail([ref("not_pinned_file", "sha256 " + sha)]); }
+      // The pin only says "this is the file a person pinned". The semantic layer is judged on the parsed
+      // export whatever the pin said (it runs here, after the pin, and directly in the tests).
+      var sem = validateExport(exp);
+      if (sem.refusals.length) { return fail(sem.refusals); }
       var ev = evaluate(exp, h[1], h[2]);
       if (!ev.ok) { return fail(ev.refusals); }
       return { ok: true, code: null, detail: "", view: ev.view, sha256: sha };
@@ -581,6 +1014,15 @@
     ban.appendChild(el("p", { class: "muted", text: t("requirement.verbatim") }));
     ban.appendChild(el("p", { "data-export": "banner", text: view.banner }));
     body.appendChild(ban);
+
+    var prov = block(el, "req-provenance", "req-provenance", t("requirement.prov.heading"));
+    prov.appendChild(el("p", { class: "muted", text: t("requirement.prov.lead") }));
+    var pdl = el("dl", { class: "kv" });
+    addRow(el, pdl, t("requirement.prov.runMode"), el("span", { text: view.provenance.run_mode }), { "data-export": "run-mode" });
+    addRow(el, pdl, t("requirement.prov.generator"), el("code", { text: view.provenance.generator }), { "data-export": "generator" });
+    addRow(el, pdl, t("requirement.prov.declaredBase"), el("span", { text: view.provenance.declared_base }), { "data-export": "declared-base" });
+    prov.appendChild(pdl);
+    body.appendChild(prov);
 
     var r = view.requirement, d = r.decoded;
     if (!withheld) {
@@ -676,6 +1118,9 @@
       oc.appendChild(el("p", { class: "muted", text: t("requirement.outcomes.lead") }));
       var ol = el("ol", { class: "req-outcomes", "data-outcomes": "" });
       view.outcomes.forEach(function (o, i) {
+        // The code and the result class are checked against the closed catalog before anything is rendered; a
+        // code outside it is a defect here, never a prose to show (run() ends it in a named refusal).
+        if (!has(OUTCOME_CODES, o.detail_code)) { throw new Error("outcome code outside the closed catalog"); }
         var li = el("li", { class: "decision-block", "data-outcome": String(i + 1), "data-kind": o.kind, "data-state-changed": o.state_changed ? "yes" : "no" });
         var odl = el("dl", { class: "kv" });
         addRow(el, odl, t("requirement.outcomes.name"), el("span", { text: o.name }), { "data-export": "outcome-name" });
@@ -684,7 +1129,8 @@
         res.appendChild(el("code", { text: o.kind }));
         addRow(el, odl, t("requirement.outcomes.result"), res, { "data-outcome-kind": o.kind });
         addRow(el, odl, t("requirement.outcomes.detail"), el("code", { text: o.detail_code }), { "data-export": "outcome-detail" });
-        addRow(el, odl, t("requirement.outcomes.message"), el("span", { text: o.message }), { "data-export": "outcome-message" });
+        addRow(el, odl, t("requirement.outcomes.reading"), el("span", { text: t("requirement.olabel." + OUTCOME_CODES[o.detail_code].label) }), { "data-derived": "outcome-reading" });
+        addRow(el, odl, t("requirement.outcomes.recorded"), el("span", { text: o.message }), { "data-export": "outcome-message" });
         addRow(el, odl, t("requirement.outcomes.changed"), el("span", { text: t(o.state_changed ? "requirement.statechanged.yes" : "requirement.statechanged.no") }), { "data-export": "outcome-changed" });
         li.appendChild(odl);
         ol.appendChild(li);
@@ -696,7 +1142,14 @@
     var lim = block(el, "req-limits", "req-limits", t("requirement.limits.heading"));
     lim.appendChild(el("p", { class: "muted", text: t("requirement.limits.lead") }));
     var lul = el("ul", { "data-limits": "" });
-    view.limits.forEach(function (s) { lul.appendChild(el("li", { "data-export": "limit", text: s })); });
+    // Page-authored text keyed by the VALIDATED limit id (never the file's own string).
+    view.limits.forEach(function (str) {
+      var id = limitIdFor(str);
+      if (id === null) { throw new Error("limitation outside the closed set"); }
+      var text = "";
+      LIMITS.forEach(function (l) { if (l.id === id) { text = l.text; } });
+      lul.appendChild(el("li", { "data-limit-id": id, text: text }));
+    });
     lim.appendChild(lul);
     lim.appendChild(el("p", { class: "explain", "data-note": "holder-limit", text: t("requirement.limits.holder") }));
     lim.appendChild(el("p", { class: "explain", "data-note": "no-person-limits", text: t("requirement.noPerson") }));
@@ -789,6 +1242,10 @@
     UNITS: UNITS.slice(),
     OUTCOME_KINDS: OUTCOME_KINDS.slice(),
     CHECK_IDS: CHECK_IDS.slice(),
+    LIMIT_IDS: LIMITS.map(function (l) { return l.id; }),
+    OUTCOME_CODE_NAMES: Object.keys(OUTCOME_CODES),
+    OUTCOME_SCENARIO_NAMES: Object.keys(OUTCOME_NAMES),
+    MAX_JSON_INT: MAX_JSON_INT,
     REFUSAL_CODES: REFUSAL_CODES.slice(),
     MAX_BYTES: MAX_BYTES,
     isRequirementFixturePath: isRequirementFixturePath,
@@ -806,6 +1263,14 @@
     checkKernel: checkKernel,
     checkOutcomes: checkOutcomes,
     checkLimits: checkLimits,
+    scanJson: scanJson,
+    parseBytes: parseBytes,
+    checkProvenanceClosed: checkProvenanceClosed,
+    checkOutcomeCatalog: checkOutcomeCatalog,
+    checkOutcomeMessages: checkOutcomeMessages,
+    checkEffectCommitment: checkEffectCommitment,
+    checkLimitsClosed: checkLimitsClosed,
+    validateExport: validateExport,
     check: check,
     evaluate: evaluate,
     analyzeBytes: analyzeBytes,

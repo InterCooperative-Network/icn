@@ -45,6 +45,35 @@ indentation or a duplicated key all change the bytes or are refused by name.
 The page also requires the file to be plain ASCII (stricter than the spec's
 "UTF-8"); a producer string with a non-ASCII character would be refused.
 
+## Validation that does not depend on the pin
+
+The pin is a consistency check: its literal lives in the same origin as the page
+code, so it is not a trust boundary. The page therefore also judges the PARSED
+export on its own (`validateExport`, pure, no hashing, no pin), and the tests feed
+mutated exports straight to it:
+
+| Stage | Refusal (named) | What it catches |
+|---|---|---|
+| raw-byte scan | `duplicate_key`, `bad_number`, `number_out_of_range` | a key twice (after escape decoding); `4.0`, `4e0`, `-0`, `-4`, `00`, `01`; an integer above 2^53-1 (a quantity cannot be a JSON number above that: deliberate and named, a larger value would need a decimal string) |
+| structure | `unexpected_key`, `missing_key`, `bad_field`, `bad_hex`, ... | the closed schema at every depth |
+| outcomes | `outcomes_no_accepted`, `outcomes_multiple_accepted`, `outcome_name_duplicate`, `outcome_unknown_name`, `outcome_unknown_code`, `outcome_classification`, `outcomes_inconsistent` | exactly one accepted; closed names and codes; result class = code = scenario; accepted carries the state change, refusals do not |
+| messages | `outcome_message_unrecognised`, `outcome_message_inconsistent` | free text such as "approved" is outside the closed wording; the accepted message's quantity, unit and revision step, a stale-pool message's actual revision, a holder message's hashes and quantities must agree with the file's own values |
+| provenance | `provenance_changed`, `bad_declared_base` | the closed provenance wording |
+| effect commitment | `effect_commitment_invalid` | all zero, one repeated byte, or equal to another 32-byte value in the file |
+| limits | `limits_missing`, `limits_changed` | exactly the five closed limitations, once each, in order; the dishonest-holder limit is `holder_not_defended` |
+
+**Stated limit (effect commitment).** The effect commitment is the value the signed acts
+commit to: `SHA-256(lp(subject-matter domain) || context || custodian target || lp(action) ||
+request commitment || operation id)`. The custodian target is NOT in the export, so the page
+cannot recompute it, and a changed effect commitment that is well formed, non-zero and distinct
+from every other value in the file is undetectable by the page (only the pin refuses it). The
+test `LIMIT (stated, tested)` pins this. If a later export carries the target (or a value that
+determines it) the page could recompute the commitment.
+
+**Stated limit (self-consistent forgery).** A file in which bytes, hashes, commitments and messages
+are all rewritten consistently passes every check here; the page cannot know the values are real
+kernel output (it says so on the page).
+
 ## `spec-vector.json` (test-only)
 
 | | |
@@ -53,6 +82,7 @@ The page also requires the file to be plain ASCII (stricter than the spec's
 | SHA-256 (raw bytes) | `238045273d1d56e0f4215168580b27e18c2861751ab177ad64082502a4dbebc1` (a literal in the test) |
 | Status | **placeholders, not run results** for `outcomes`: Rust variant names with illustrative messages. It is NOT a producer export and says nothing about the rehearsal's behaviour |
 | Use | the tests recompute RH and the request commitment from it and check them against the IA-R0 pinned vector literals (an independent cross-check of the consumer's preimage framing against the kernel's pinned vector) |
+| Location | it stays inside `fixtures/` because the whole of `web/member-shell` is served (serve root `web/`) and is copied as a directory by the appliance image build (`cp -r`), so there is no unserved location below it to move it to: it is URL-reachable but never linked or requested by the page, self-labelled by `provenance.run_mode`, refused by the guard, refused as `not_pinned_file` at the pinned path, and refused by the semantic layer (its placeholder outcomes are outside the closed catalog) |
 | Not used by | the page: the guard refuses its path before any request; served at the pinned path it is refused as `not_pinned_file`; nothing in `index.html`, `shell.js` or the module names it |
 
 `node web/member-shell/fixtures/requirement-evidence/build-spec-fixture.cjs`
@@ -90,8 +120,12 @@ producer export is regenerated:
      `kernel.request_params_hash_hex`. The real export agrees (all six
      comparisons AGREE); a producer that exports a different object's
      commitment would see a DISAGREE, which is then a finding;
-   - the exact `limits` strings and the outcome names / codes / messages: the
-     page does **not** pin them beyond the file SHA-256; the test does.
+   - the closed catalogs in `requirement-evidence.js`: `PROVENANCE_CLOSED`,
+     `LIMITS` (ids and exact texts), `OUTCOME_CODES`, `OUTCOME_NAMES` and the
+     message templates `MSG`, plus the readings `requirement.olabel.*` in
+     `i18n.js`. A producer that adds a scenario, a code, a limitation or a new
+     wording is refused by name until these are extended and the independent
+     literals in the test (`REAL_OUTCOMES`, `REAL_LIMITS`, `OLABEL`) re-derived.
 4. Keep `spec-vector.json` and `build-spec-fixture.cjs` unless the IA-R0 pinned
    vector itself changes (then rebuild it and update its literals in the test).
 5. Record the producer head, command and both hashes in the evidence packet.
