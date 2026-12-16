@@ -517,6 +517,42 @@ fn handle_init(args: &Args) -> Result<()> {
 const INSECURE_DEV_JWT_SECRET: &str =
     "icn-insecure-dev-only-no-jwt-secret-do-not-use-in-production";
 
+/// Where the effective gateway JWT secret came from. Logged by name only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewaySecretSource {
+    Cli,
+    Environment,
+    ConfigFile,
+}
+
+impl GatewaySecretSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            GatewaySecretSource::Cli => "cli",
+            GatewaySecretSource::Environment => "ICN_GATEWAY_JWT_SECRET",
+            GatewaySecretSource::ConfigFile => "config",
+        }
+    }
+}
+
+/// The gateway JWT secret precedence: `--gateway-jwt-secret`, then `ICN_GATEWAY_JWT_SECRET`, then
+/// the config file's `gateway.jwt_secret`. A higher source replaces a lower one entirely, even
+/// when the lower one is non-empty. Pure so the precedence is directly testable; no other
+/// environment variable (notably not the bare `JWT_SECRET`) is consulted.
+fn resolve_gateway_jwt_secret(
+    cli: Option<String>,
+    env: Option<String>,
+    file: String,
+) -> (String, GatewaySecretSource) {
+    if let Some(secret) = cli {
+        (secret, GatewaySecretSource::Cli)
+    } else if let Some(secret) = env {
+        (secret, GatewaySecretSource::Environment)
+    } else {
+        (file, GatewaySecretSource::ConfigFile)
+    }
+}
+
 /// Decide whether the insecure no-JWT gateway mode is permitted for a given
 /// gateway bind address.
 ///
@@ -776,15 +812,18 @@ async fn main() -> Result<()> {
         config.gateway.bind_addr = bind_addr;
     }
 
-    // Read JWT secret from CLI arg, then env var ICN_GATEWAY_JWT_SECRET, then config
-    if let Some(jwt_secret) = args.gateway_jwt_secret {
-        config.gateway.jwt_secret = jwt_secret;
-    } else if let Ok(jwt_secret) = std::env::var("ICN_GATEWAY_JWT_SECRET") {
-        config.gateway.jwt_secret = jwt_secret;
-        tracing::debug!(
-            "Gateway JWT secret loaded from ICN_GATEWAY_JWT_SECRET environment variable"
-        );
-    }
+    // Read JWT secret from CLI arg, then env var ICN_GATEWAY_JWT_SECRET, then config.
+    // Only the SOURCE is logged, never the value.
+    let (resolved_secret, secret_source) = resolve_gateway_jwt_secret(
+        args.gateway_jwt_secret,
+        std::env::var("ICN_GATEWAY_JWT_SECRET").ok(),
+        std::mem::take(&mut config.gateway.jwt_secret),
+    );
+    config.gateway.jwt_secret = resolved_secret;
+    tracing::debug!(
+        source = secret_source.as_str(),
+        "Gateway JWT secret source resolved"
+    );
 
     // --insecure-gateway-no-jwt is a LOCAL-DEV-ONLY escape hatch for the smoke
     // path: it lets the gateway come up without an operator-provisioned JWT
@@ -1332,5 +1371,57 @@ mod insecure_gateway_jwt_tests {
 
         // Flag absent => default path, no insecure warning.
         assert!(!insecure_mode_active(false, true, true));
+    }
+}
+
+#[cfg(test)]
+mod gateway_secret_precedence_tests {
+    use super::{resolve_gateway_jwt_secret, GatewaySecretSource};
+
+    #[test]
+    fn cli_beats_environment_beats_file() {
+        let s = |x: &str| Some(x.to_string());
+        assert_eq!(
+            resolve_gateway_jwt_secret(s("cli"), s("env"), "file".into()),
+            ("cli".to_string(), GatewaySecretSource::Cli)
+        );
+        assert_eq!(
+            resolve_gateway_jwt_secret(None, s("env"), "file".into()),
+            ("env".to_string(), GatewaySecretSource::Environment)
+        );
+        assert_eq!(
+            resolve_gateway_jwt_secret(None, None, "file".into()),
+            ("file".to_string(), GatewaySecretSource::ConfigFile)
+        );
+    }
+
+    /// A deployed environment secret replaces a legacy file secret entirely, which is why a
+    /// cluster that injects ICN_GATEWAY_JWT_SECRET is not exposed by an old DID-derived file value.
+    #[test]
+    fn environment_replaces_a_legacy_file_secret_entirely() {
+        let (secret, source) = resolve_gateway_jwt_secret(
+            None,
+            Some("0123456789abcdef0123456789abcdef".into()),
+            "icn-dev-legacyderivedvalue".into(),
+        );
+        assert_eq!(source, GatewaySecretSource::Environment);
+        assert!(!secret.starts_with("icn-dev-"));
+    }
+
+    /// Only the documented variable is consulted: nothing here reads the bare `JWT_SECRET` the
+    /// Helm chart used to set.
+    #[test]
+    fn source_names_never_contain_a_secret_value() {
+        for source in [
+            GatewaySecretSource::Cli,
+            GatewaySecretSource::Environment,
+            GatewaySecretSource::ConfigFile,
+        ] {
+            assert!(!source.as_str().contains("icn-dev-"));
+        }
+        assert_eq!(
+            GatewaySecretSource::Environment.as_str(),
+            "ICN_GATEWAY_JWT_SECRET"
+        );
     }
 }

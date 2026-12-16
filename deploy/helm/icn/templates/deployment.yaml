@@ -42,7 +42,9 @@ spec:
         env:
         - name: RUST_LOG
           value: {{ .Values.icn.env.RUST_LOG | quote }}
-        - name: JWT_SECRET
+        # icnd reads ICN_GATEWAY_JWT_SECRET only; the bare JWT_SECRET this chart used to set is read by
+        # nothing. The value is consumed only when the gateway is enabled, which this chart does not do.
+        - name: ICN_GATEWAY_JWT_SECRET
           valueFrom:
             secretKeyRef:
               name: {{ include "icn.fullname" . }}-secret
