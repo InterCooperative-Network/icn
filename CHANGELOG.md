@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   container port, HTTP probes, credential and `[gateway]` configuration render only when
   `icn.gateway.enabled=true`, which requires an explicit `icn.gateway.bindHost` and a JWT secret of
   at least 32 bytes. `icn.ingress.enabled` now defaults to `false` and requires the gateway. See
-  `deploy/helm/icn/README.md` ("Upgrading", item 4).
+  `deploy/helm/icn/README.md` ("Upgrading", item 4). The probes now target the routes the gateway
+  serves (`/v1/healthz`, `/v1/readyz`); the previous `/health/liveness` and `/health/readiness` do not exist.
 
 ### Security - gateway credential delivery (2026-12-16)
 

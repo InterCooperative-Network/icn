@@ -62,18 +62,20 @@ spec:
         resources:
           {{- toYaml .Values.icn.resources | nindent 10 }}
         {{- if .Values.icn.gateway.enabled }}
-        # Probes target the gateway, which is the only HTTP server these paths exist on. With the
-        # gateway disabled there is no HTTP listener to probe, so none is declared rather than a
-        # probe that can never succeed.
+        # Probes target the gateway's public health routes, mounted under /v1 (icn-gateway
+        # server.rs, api/health.rs: GET /v1/healthz is liveness, GET /v1/readyz is readiness and
+        # returns 503 when the cooperative manager is unavailable). The paths the chart used before,
+        # /health/liveness and /health/readiness, do not exist, so those probes could never succeed.
+        # With the gateway disabled there is no gateway listener to probe, so none is declared.
         livenessProbe:
           httpGet:
-            path: /health/liveness
+            path: /v1/healthz
             port: gateway
           initialDelaySeconds: 30
           periodSeconds: 10
         readinessProbe:
           httpGet:
-            path: /health/readiness
+            path: /v1/readyz
             port: gateway
           initialDelaySeconds: 10
           periodSeconds: 5

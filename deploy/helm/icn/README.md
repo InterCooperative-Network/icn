@@ -186,8 +186,10 @@ helm template icn ./icn -f my-values.yaml --namespace icn --is-upgrade > upgrade
    only when `icn.gateway.enabled=true`. A release that relied on the old Ingress (it never worked)
    loses it; one that sets `icn.secrets.jwtSecret` without enabling the gateway no longer renders a
    Secret. Enabling the gateway requires `icn.gateway.bindHost` and a secret of at least 32 bytes.
-   With the gateway disabled no readiness or liveness probe is declared, because there is no HTTP
-   listener to probe; the pod is Ready when its container is running.
+   With the gateway enabled the probes use the routes the gateway actually serves, `GET /v1/healthz`
+   (liveness) and `GET /v1/readyz` (readiness); the old `/health/liveness` and `/health/readiness` do not
+   exist. With the gateway disabled no probe is declared, because there is no gateway listener to probe;
+   the pod is Ready when its container is running.
 5. **The data directory is not on the PVC by default** (unchanged from before, see "Pre-existing
    mismatches" above). Setting `icn.config.dataDir` to another path starts the node with an empty
    data directory there; nothing is migrated.
