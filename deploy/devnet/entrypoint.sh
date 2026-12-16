@@ -70,8 +70,20 @@ else
   printf '\n[observability]\nmetrics_bind_addr = "::"\n' >> "$CONFIG_FILE"
 fi
 
-# Set JWT secret for gateway (deterministic for devnet — NOT for production)
-export ICN_GATEWAY_JWT_SECRET="devnet-insecure-jwt-secret-32bytes!"
+# Gateway JWT secret. `icnd --init` provisions an OS-random, 0600 secret in the config, and an
+# operator-supplied ICN_GATEWAY_JWT_SECRET always wins. There is no shared constant. A data
+# volume created by an older image can still hold an empty or legacy DID-derived secret
+# (`icn-dev-...`); in that case give this start a fresh random secret through the environment
+# (it takes precedence over the file) instead of serving a predictable key. The value is never
+# printed.
+if [ -z "${ICN_GATEWAY_JWT_SECRET:-}" ]; then
+  if ! grep -Eq '^jwt_secret *= *"[^"]{32,}"' "$CONFIG_FILE" 2>/dev/null \
+     || grep -Eq '^jwt_secret *= *"icn-dev-' "$CONFIG_FILE" 2>/dev/null; then
+    ICN_GATEWAY_JWT_SECRET="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+    export ICN_GATEWAY_JWT_SECRET
+    echo "[$NODE_NAME] Gateway JWT secret: per-start random (config holds none or a legacy value)"
+  fi
+fi
 
 # Configure bootstrap peers
 if [ -n "$BOOTSTRAP_PEERS" ]; then

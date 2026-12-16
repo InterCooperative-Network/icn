@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security - gateway credential delivery (2026-12-16)
+
+- Devnet: removed the hardcoded shared gateway JWT constant from `deploy/devnet/entrypoint.sh`; nodes use the
+  OS-random secret `icnd --init` writes, or a fresh per-start random one when an older volume holds an empty or
+  legacy value. An operator-supplied `ICN_GATEWAY_JWT_SECRET` still wins. The secret is never printed.
+- Helm: the chart set the bare `JWT_SECRET`, which nothing reads; it now sets `ICN_GATEWAY_JWT_SECRET`, and the
+  chart refuses a secret shorter than 32 bytes. The chart still does not enable the gateway.
+- `icnd`: the secret precedence (CLI, then `ICN_GATEWAY_JWT_SECRET`, then config) is now a pure, unit-tested
+  function; only the source name is logged. Behaviour is unchanged.
+- Docs: `docs/operations/gateway-credential-migration.md` (rotation, dormant-config remediation, read-only
+  inspection packet). Existing installs are not touched.
+
 ### Security - `icnd --init` gateway credential and bind (2026-12-16)
 
 **Breaking for newly initialized nodes only; existing installations are not touched** (branch stacked on draft PR #3019; not yet released):
