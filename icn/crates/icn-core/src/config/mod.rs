@@ -345,6 +345,27 @@ impl Config {
                 ));
             }
 
+            // `icnd --init` before this check wrote a DID-derived development secret
+            // (`icn-dev-<did prefix>`) together with a wildcard gateway bind. The DID
+            // is public, so on a reachable bind that secret lets any caller mint
+            // gateway tokens. Warn rather than refuse: existing installations must
+            // keep starting, and the operator has to rotate the secret deliberately.
+            if self
+                .gateway
+                .jwt_secret
+                .starts_with(LEGACY_INIT_JWT_SECRET_PREFIX)
+                && !bind_addr_is_loopback(&self.gateway.bind_addr)
+            {
+                warnings.push(format!(
+                    "gateway.jwt_secret looks like the development value written by older `icnd --init` \
+                     ('{LEGACY_INIT_JWT_SECRET_PREFIX}<node DID prefix>'), which anyone who knows the node's \
+                     public DID can compute, and gateway.bind_addr '{}' is not loopback. Replace the secret \
+                     with an operator-provisioned value (ICN_GATEWAY_JWT_SECRET / gateway.jwt_secret) or bind the \
+                     gateway to 127.0.0.1.",
+                    self.gateway.bind_addr
+                ));
+            }
+
             if self.gateway.bind_addr.starts_with("0.0.0.0")
                 || self.gateway.bind_addr.starts_with("[::]:")
             {
@@ -592,9 +613,57 @@ impl Config {
     }
 }
 
+/// Prefix of the development JWT secret older `icnd --init` derived from the node DID.
+const LEGACY_INIT_JWT_SECRET_PREFIX: &str = "icn-dev-";
+
+/// `true` when `bind` is a syntactically valid loopback `IP:PORT` (the only form the
+/// gateway spawn path accepts); anything else, including hostnames, is not loopback.
+fn bind_addr_is_loopback(bind: &str) -> bool {
+    bind.parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // R4: older `icnd --init` wrote `icn-dev-<did prefix>` with a wildcard bind.
+    #[test]
+    fn round4_legacy_init_secret_on_reachable_bind_warns() {
+        let mut config = Config::default();
+        config.gateway.enabled = true;
+        config.gateway.jwt_secret = "icn-dev-z6MkSYNTHETICSYNTHETICSYNTHETIC00".to_string();
+        config.gateway.bind_addr = "0.0.0.0:8000".to_string();
+        let warnings = config.validate().expect("valid");
+        assert!(
+            warnings.iter().any(|w| w.contains("older `icnd --init`")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn round4_legacy_init_secret_on_loopback_does_not_warn() {
+        let mut config = Config::default();
+        config.gateway.enabled = true;
+        config.gateway.jwt_secret = "icn-dev-z6MkSYNTHETICSYNTHETICSYNTHETIC00".to_string();
+        config.gateway.bind_addr = "127.0.0.1:8000".to_string();
+        let warnings = config.validate().expect("valid");
+        assert!(
+            !warnings.iter().any(|w| w.contains("older `icnd --init`")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn round4_operator_secret_on_reachable_bind_has_no_legacy_warning() {
+        let mut config = Config::default();
+        config.gateway.enabled = true;
+        config.gateway.jwt_secret = "an-operator-provisioned-secret-0123456789abcdef".to_string();
+        config.gateway.bind_addr = "0.0.0.0:8000".to_string();
+        let warnings = config.validate().expect("valid");
+        assert!(!warnings.iter().any(|w| w.contains("older `icnd --init`")));
+    }
     #[test]
     fn test_config_serialization() {
         let config = Config::default();

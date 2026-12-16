@@ -45,6 +45,17 @@ fn node_config(dir: &Path, mdns_enabled: bool) -> PathBuf {
         generated.contains("metrics_bind_addr = \"127.0.0.1\""),
         "fixture: `--init` must write an explicit metrics_bind_addr = \"127.0.0.1\":\n{generated}"
     );
+    // Round 4: the generated gateway binds loopback. The development JWT secret that `--init`
+    // writes is a function of the public DID, so a reachable bind would let any caller mint
+    // gateway tokens. The gossip listener stays on the wildcard (peers must reach it).
+    let gateway_bind = generated
+        .lines()
+        .find(|l| l.trim_start().starts_with("bind_addr"))
+        .unwrap_or_default();
+    assert!(
+        gateway_bind.contains("\"127.0.0.1:"),
+        "fixture: `--init` must bind the gateway to loopback, got: {gateway_bind:?}\n{generated}"
+    );
     let edited = generated.replace("0.0.0.0:", "127.0.0.1:").replace(
         "mdns_enabled = false",
         &format!("mdns_enabled = {mdns_enabled}"),

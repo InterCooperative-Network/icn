@@ -455,7 +455,13 @@ fn handle_init(args: &Args) -> Result<()> {
         ..Config::default()
     };
     config.gateway.enabled = true;
-    config.gateway.bind_addr = format!("0.0.0.0:{gateway_port}");
+    // Loopback by default. The development JWT secret below is a pure function of
+    // the node's public DID, so anyone who can reach the gateway and knows the DID
+    // can mint tokens. That is only acceptable where `--insecure-gateway-no-jwt`
+    // already accepts a well-known secret: a loopback bind. An operator who wants
+    // the gateway reachable from other hosts sets `gateway.bind_addr` AND replaces
+    // `gateway.jwt_secret` with an operator-provisioned secret in the config.
+    config.gateway.bind_addr = format!("127.0.0.1:{gateway_port}");
     // Derive a development JWT secret from the node DID (not for production)
     config.gateway.jwt_secret =
         format!("icn-dev-{}", &did_str[8..std::cmp::min(40, did_str.len())]);
