@@ -12,9 +12,9 @@
 #   - Alpha RPC: http://localhost:5050
 #   - Beta RPC: http://localhost:5051
 #
-# The ICN_* environment variables below are not read by icnd (it reads only
-# ICN_GATEWAY_JWT_SECRET and ICN_KEYSTORE_PASSPHRASE); the nodes run on built-in defaults, which
-# already have mDNS off.
+# The ICN_NETWORK_*, ICN_OBSERVABILITY_* and ICN_DATA_DIR variables below are read by nothing in
+# icnd or icn-core (verified by grep), so they configure nothing; the nodes run on built-in
+# defaults, which already have mDNS off.
 #
 # Metrics: port 9100 is deliberately NOT published. The nodes run on built-in defaults, under
 # which the unauthenticated Prometheus exporter listens on the container's loopback only, so a

@@ -50,10 +50,21 @@ icn:
     RUST_LOG: "icn=info"
 
   # Rendered into the icn.toml the pod runs with (`icnd --config /etc/icn/icn.toml`).
-  # Before this block the chart rendered no configuration and ran icnd on its built-in
-  # defaults. Every value below that is not about metrics or mDNS is set to what those built-in
-  # defaults were, so rendering a config changes no effective setting other than the two
-  # postures that are made explicit (metrics bind address, mDNS).
+  # Before this block the chart rendered no configuration and set no container `args`, so what
+  # the pod ran was whatever the IMAGE's CMD said. The values below that are not about metrics
+  # or mDNS are set to icnd's built-in defaults, which is exactly what the previous chart ran
+  # for an image with an empty CMD (the root Dockerfile). It is image-dependent:
+  #   - Dockerfile (USER icn, CMD []): same effective settings as before; only the two postures
+  #     (metrics bind address, mDNS) are made explicit.
+  #   - docker/Dockerfile (USER icn, CMD `--data-dir /data --log-level info`): the chart's new
+  #     `args` REPLACE that CMD, so the data directory moves from /data to
+  #     /home/icn/.local/share/icn and the log level comes from logLevel. Both are writable and
+  #     both are off the PVC (which is mounted at /data/icn).
+  #   - deploy/Dockerfile.icnd (this chart's default image icn/icnd; root; CMD
+  #     `--config /root/.icn/icn.toml`): the previous pod could not start, because nothing
+  #     creates that file. The chart now supplies its own config, so the pod starts, with data in
+  #     /home/icn/.local/share/icn.
+  # Check which image you deploy before upgrading an existing release.
   config:
     # --- Exposure postures made explicit (see README "Node configuration") ---
     #
@@ -72,6 +83,10 @@ icn:
     metricsBindAddr: "127.0.0.1"
     # mDNS discovery is OFF: it advertises on a link-local multicast group, which a pod network
     # does not carry. Peers are reached through bootstrap_peers.
+    # To turn LAN discovery on set mdnsEnabled: true. It only helps if your CNI forwards
+    # multicast (UDP 5353) between the pods (often only with hostNetwork); that has not been
+    # checked for any cluster here. It announces the node's DID, host name and QUIC port to the
+    # link and trusts unauthenticated advertisements from it.
     mdnsEnabled: false
 
     # --- Prior effective settings, unchanged (built-in defaults of icnd) ---
@@ -79,9 +94,11 @@ icn:
     # PRE-EXISTING MISMATCH, NOT FIXED HERE: the chart mounts its volume at /data/icn, but the
     # daemon's built-in data_dir is $HOME/.local/share/icn. The in-repo images that run as the
     # `icn` user (Dockerfile, docker/Dockerfile: useradd -m) have HOME=/home/icn, hence the
-    # default below; an image running as root would use /root/.local/share/icn instead, and
-    # `icn/icnd` is built by none of the in-repo Dockerfiles, so check your image. With this
-    # default the node's identity and stores are NOT on the PVC.
+    # default below. deploy/Dockerfile.icnd (the image the chart's default repository `icn/icnd`
+    # is built from) runs as root, where the daemon's own built-in data directory would be
+    # /root/.local/share/icn; this chart still renders /home/icn/.local/share/icn there (a path
+    # root can create). Set dataDir to match your image if it matters. With this default the
+    # node's identity and stores are NOT on the PVC.
     # To put them on the PVC set dataDir: "/data/icn". The PVC must then be writable by the
     # container user: the chart sets no securityContext/fsGroup, so on a root-owned volume a
     # non-root image fails to start; add a pod securityContext (runAsUser/fsGroup) yourself.

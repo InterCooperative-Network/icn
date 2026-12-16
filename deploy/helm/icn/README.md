@@ -30,8 +30,18 @@ helm install my-icn ./icn
 ### Node configuration
 
 The chart renders a ConfigMap carrying `icn.toml` and runs `icnd --config /etc/icn/icn.toml`.
-Before this, the chart rendered no configuration and ran `icnd` on its built-in defaults. The
-rendered file reproduces those defaults, except for the two postures made explicit below.
+Before this, the chart rendered no configuration and set no container `args`, so the pod ran
+whatever the image's `CMD` said. The rendered file uses `icnd`'s built-in defaults, except for
+the two postures made explicit below. **This is image-dependent** (a caveat worth carrying into
+the PR description):
+
+| Image | Prior `CMD` / behaviour | With this chart |
+|-------|-------------------------|-----------------|
+| `Dockerfile` (user `icn`) | `CMD []`: built-in defaults | same effective settings; only the metrics bind and mDNS are explicit |
+| `docker/Dockerfile` (user `icn`) | `CMD --data-dir /data --log-level info` | the chart's `args` replace `CMD`: data dir moves from `/data` to `/home/icn/.local/share/icn` (both writable, both off the PVC) |
+| `deploy/Dockerfile.icnd` (builds `icn/icnd`, the chart's default repository; root) | `CMD --config /root/.icn/icn.toml`, a file nothing creates: the previous pod could not start | the pod starts; data in `/home/icn/.local/share/icn` |
+
+Check which image you deploy before upgrading an existing release.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
@@ -47,13 +57,17 @@ rendered file reproduces those defaults, except for the two postures made explic
 directory is `$HOME/.local/share/icn` and its built-in listen address is `[::]:7777`. So, as
 before, the node's state is not on the PVC and the p2p Service forwards to a port nothing
 listens on. The `dataDir` default above is the built-in value for the in-repo images that run as
-user `icn` (`useradd -m`, `HOME=/home/icn`); an image running as root would use
-`/root/.local/share/icn`, and the `icn/icnd` image is built by none of the in-repo Dockerfiles,
-so check yours. To opt in:
+user `icn` (`useradd -m`, `HOME=/home/icn`). `deploy/Dockerfile.icnd` (which builds `icn/icnd`)
+runs as root, where the daemon's own built-in data directory would be `/root/.local/share/icn`;
+the chart still renders `/home/icn/.local/share/icn` there, so set `dataDir` to match your image
+if that matters. To opt in:
 - `--set icn.config.dataDir=/data/icn` stores state on the PVC. The volume must be writable by
   the container user. The chart sets no `securityContext` / `fsGroup`, so on a root-owned volume
   a non-root image will not start; add a pod `securityContext` (`runAsUser`, `fsGroup`) first.
   Nothing from the previous data directory is migrated.
+- `--set icn.config.mdnsEnabled=true` turns LAN discovery on. It only helps if your CNI forwards
+  multicast (UDP 5353) between pods (often only with `hostNetwork`); that has not been checked on
+  any cluster here. It announces the node's DID, host name and QUIC port to the link.
 - `--set icn.config.listenAddr='[::]:3000'` makes the QUIC listener match the p2p Service, which
   is `type: LoadBalancer` by default and so publishes the P2P port externally.
 

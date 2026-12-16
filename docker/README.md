@@ -105,8 +105,8 @@ docker-compose -f docker/docker-compose.dev.yml down -v
 ### Environment Variables
 
 `icnd` does not override its configuration from `ICN_NETWORK_*`, `ICN_OBSERVABILITY_*` or
-`ICN_DATA_DIR` environment variables (checked: it reads only `ICN_GATEWAY_JWT_SECRET`,
-`ICN_KEYSTORE_PASSPHRASE`/`ICN_PASSPHRASE` and a few others). Set options in a config file and
+`ICN_DATA_DIR` environment variables (verified by grep: nothing in the Rust sources reads them; it does read a few other
+`ICN_*` variables such as `ICN_GATEWAY_JWT_SECRET` and `ICN_KEYSTORE_PASSPHRASE`). Set options in a config file and
 mount it, or use CLI flags such as `--data-dir`. Without a config file the node runs on built-in
 defaults: mDNS off, metrics exporter on the container's loopback only.
 

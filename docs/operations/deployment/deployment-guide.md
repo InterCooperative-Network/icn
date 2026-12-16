@@ -105,10 +105,15 @@ docker run -d \
   --name icnd \
   -v icn-data:/data \
   -p 7777:7777/udp \
-  -p 9100:9100 \
   -p 8080:8080 \
   icnd:latest
 ```
+
+The metrics exporter listens on the container's loopback by default, so publishing 9100 would map
+to nothing and is omitted. Read it with `docker exec icnd curl -s http://127.0.0.1:9100/metrics`.
+To scrape it from outside the container, mount a config file with
+`metrics_bind_addr = "0.0.0.0"` (pass `--config`) and publish `-p 127.0.0.1:9100:9100` (the
+exporter is unauthenticated; do not publish it on all interfaces).
 
 ---
 

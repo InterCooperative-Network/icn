@@ -45,8 +45,8 @@ services:
       - ICN_OBSERVABILITY_HEALTH_PORT=8080
       - ICN_OBSERVABILITY_METRICS_PORT=9100
       - ICN_OBSERVABILITY_LOG_LEVEL=info
-      # NOTE: icnd reads none of the ICN_NETWORK_* / ICN_OBSERVABILITY_* / ICN_DATA_DIR variables
-      # (it reads ICN_GATEWAY_JWT_SECRET and ICN_KEYSTORE_PASSPHRASE only). The effective settings,
+      # NOTE: nothing in icnd reads the ICN_NETWORK_* / ICN_OBSERVABILITY_* / ICN_DATA_DIR
+      # variables (verified by grep; other ICN_* variables are read). The effective settings,
       # including mdns_enabled = true, come from the mounted config/icn-alpha.toml (LAN/bridge demo).
     command:
       - --config
@@ -73,7 +73,7 @@ services:
     ports:
       - "4434:4433/udp"  # QUIC peer transport
       - "5051:5050"      # RPC API
-      - "127.0.0.1:9101:9100"      # Prometheus metrics
+      - "127.0.0.1:9101:9101"      # Prometheus metrics (config/icn-beta.toml: metrics_port = 9101)
       - "8081:8080"      # Health check
     volumes:
       - icn-beta-data:/data

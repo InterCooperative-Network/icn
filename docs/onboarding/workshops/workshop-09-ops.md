@@ -115,12 +115,16 @@ log_level = "info"
    docker run -d \
      --name icn-node \
      -p 8080:8080 \
-     -p 9100:9100 \
      -p 8081:8081 \
      -p 4001:4001 \
      -e ICN_KEYSTORE_PASSPHRASE=workshop \
      icn:local
    ```
+
+   > **Metrics**: the exporter listens on the container's loopback by default, so 9100 is not
+   > published above (it would map to nothing). Read it with
+   > `docker exec icn-node curl -s http://127.0.0.1:9100/metrics`. To scrape from the host, set
+   > `metrics_bind_addr = "0.0.0.0"` in the config and add `-p 127.0.0.1:9100:9100`.
 
    > **Security Note**: The example above passes the passphrase via environment
    > variable for simplicity. In production, use Docker secrets or mount a
