@@ -113,11 +113,13 @@ helm install icn ./icn --set icn.config.metricsBindAddr="0.0.0.0" \
   --set grafana.adminPassword="$(openssl rand -base64 16)"
 ```
 
-**Not verified.** `helm` is not installed here, so this chart was not rendered with helm. The
-templates were hand-substituted and the resulting `icn.toml` was loaded with
-`icnd --validate-config` (default `127.0.0.1`, `0.0.0.0`, `::`). Helm's whitespace trimming, the
-`checksum/config` include and `nindent` output were not exercised. No pod was started, and PVC
-ownership against a real image was not checked.
+**Verification.** The chart was rendered with `helm template` (Helm v4.3.3) and each rendered
+`icn.toml` (default, `metricsBindAddr` `0.0.0.0` / `::`, `mdnsEnabled=true`, a changed `dataDir`
+and `listenAddr`) was loaded with `icnd --validate-config`. No `helm install` or `helm upgrade`
+was run, no pod was started, and PVC ownership against a real image and CNI multicast were not
+checked. `helm lint` reports one error on this chart before and after this change:
+`templates/secret.yaml.example: file extension '.example' not valid` (Helm still renders that
+file, so the name is misleading).
 
 ### Monitoring
 
@@ -125,6 +127,52 @@ ownership against a real image was not checked.
 |-----------|-------------|---------|
 | `prometheus.enabled` | Read by no template; this chart deploys no Prometheus | `true` |
 | `grafana.enabled` | Read only by `templates/secret.yaml.example`; this chart deploys no Grafana | `true` |
+
+## Upgrading
+
+For a release created with the chart as it was before the `icn-config` ConfigMap existed. Every
+statement below comes from `helm template` renders; nothing was applied to a cluster.
+
+Preview what your values will produce before you upgrade (`my-values.yaml` is the values you
+installed with; the two secrets are required):
+
+```bash
+helm template icn ./icn -f my-values.yaml --namespace icn --is-upgrade > upgraded.yaml
+```
+
+1. **The default render removes the metrics Service.** With the default
+   `icn.config.metricsBindAddr` (`127.0.0.1`) the chart no longer renders the `icn-metrics`
+   Service, the `prometheus.io/scrape` and `prometheus.io/port` pod annotations or the `metrics`
+   `containerPort`. Anything that scrapes the pod through them (annotation-based discovery, a
+   target on `icn-metrics`) silently loses its target after the upgrade. To keep scraping, set
+   `icn.config.metricsBindAddr` to `0.0.0.0` (IPv4 pods) or `::` (dual-stack / IPv6) in your
+   values, which restores all three, and add the NetworkPolicy described above.
+2. **The upgrade rolls the pod.** The Deployment gains a `checksum/config` annotation,
+   `args: [--config, /etc/icn/icn.toml]` and a read-only `config` volume backed by the new
+   `icn-config` ConfigMap, so the pod template changes and the pod is replaced. The Deployment
+   selector and the PVC are unchanged. Which `CMD` the `args` replace depends on your image (see
+   the table above).
+3. **`helm upgrade --reuse-values` fails at render.** Reusing the values of a release made with
+   the old chart supplies no `icn.config`, and the templates read `.Values.icn.config`: the render
+   stops with `nil pointer evaluating interface {}.metricsBindAddr` and nothing is applied. This
+   was reproduced two ways, neither against a release: rendering this chart with the previous
+   chart's `values.yaml`, and the equivalent one-liner (a values set with no `icn.config`):
+
+   ```bash
+   helm template icn ./icn --namespace icn -f my-values.yaml --set icn.config=null
+   ```
+
+   Use `--reset-then-reuse-values` instead (listed by `helm upgrade --help` in Helm v4.3.3: it
+   starts from the values built into the new chart, applies the last release's values and then
+   your `--set` / `-f` overrides), or pass your values explicitly with `-f my-values.yaml`.
+4. **The data directory is not on the PVC by default** (unchanged from before, see "Pre-existing
+   mismatches" above). Setting `icn.config.dataDir` to another path starts the node with an empty
+   data directory there; nothing is migrated.
+5. **Explicit administrator values are preserved.** `icn.config.mdnsEnabled`,
+   `icn.config.metricsBindAddr`, `icn.config.dataDir` and `icn.config.listenAddr` render into
+   `icn.toml` exactly as set (a rendered `mdnsEnabled=true` stays `mdns_enabled = true`). The
+   default for mDNS is `false` and is written into the ConfigMap, so a node that relied on LAN
+   mDNS discovery must set `icn.config.mdnsEnabled=true` (and needs a CNI that forwards multicast).
 
 ## Installation
 
