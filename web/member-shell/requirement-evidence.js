@@ -6,10 +6,10 @@
  * from the exact canonical bytes in the file by a strict decoder equal to the
  * rehearsal's, the hash those bytes should have is RECOMPUTED here with
  * WebCrypto SHA-256, and that hash (and the decoded numbers) are compared with
- * what the kernel record is said to carry. "AGREE" means ONLY that the
- * displayed bytes hash to the value the kernel record carries. Nothing on this
- * page says or implies that a person saw, understood, chose or approved
- * anything; the file is a derived, unsigned, custodian-local summary.
+ * what the file says the kernel record carries. "AGREE" means ONLY that the
+ * displayed bytes hash to the value the file says the kernel record carries.
+ * Nothing on this page says or implies that a person saw, understood, chose or
+ * approved anything; the file is a derived, unsigned, custodian-local summary.
  * Contract: ops evidence `ia-presenter-20261216/EXPORT-SPEC-v0.md`
  * (rehearsal-local, non-normative; owner decisions OD-C1 hash family and OD-C2
  * layout owner are PENDING).

@@ -1979,25 +1979,64 @@ test('semantic layer: the effect commitment may equal NONE of the other 32-byte 
   eq(mod().validateExport(both).refusals.map((x) => x.detail), ['equal to the request parameters hash and the asserted requirement hash'], 'both names when the two values coincide');
 });
 
-// W1 (attribution): values that only the FILE says the kernel record carries must be attributed to the file wherever the
-// page states them (the page read no kernel). Pattern-based and deliberately small: a sentence that names what "the/a
-// kernel record carries / commits to" must be preceded by "the file says "; "the record that carries its hash" is never used.
-test('wording: the requirement.* catalog and the static markup never state a file-sourced kernel fact without "the file says"', async () => {
+// W1 (attribution): the page read no kernel, so a sentence that says what a kernel record CARRIES / HOLDS / STORES /
+// COMMITS TO / CONTAINS is a claim about file content and must say, in the same sentence, that the file says it.
+// A sentence naming "the record that carries its hash" (the earlier heading wording) is covered the same way.
+// Rule (sentence level, so "The file says so, and the kernel record carries ..." and "the file says that the kernel record
+// carries ..." are both fine): a sentence containing the word "kernel" AND one of carries|carry|holds|hold|stores|stored|
+// commits to|contains|contain MUST also contain "the file says" or "the file attributes". Deliberately NOT covered (stated,
+// not hidden): sentences without one of those verbs, e.g. "The kernel keeps the request parameters hash as an opaque
+// value" (a page-authored contract statement), "The kernel recorded the reservation" (a reading of a recorded code), and
+// HTML comments (not shown). A rephrasing outside the verb list is not caught.
+const KERNEL_FACT_VERBS = /\b(?:carr(?:y|ies)|holds?|stor(?:es|ed)|commits? to|contains?)\b/i;
+function unattributedKernelFacts(text) {
+  return String(text).split(/(?<=[.!?:;])\s+/).filter((sent) => (/\bkernel\b/i.test(sent) || /\brecord that carries\b/i.test(sent)) && KERNEL_FACT_VERBS.test(sent) && !/\bthe file (?:says|attributes)\b/i.test(sent));
+}
+const visibleHtml = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+
+test('wording: the attribution rule itself - POSITIVE corpus (each must be flagged) and NEGATIVE corpus (each must pass)', () => {
+  const MUST_FLAG = [
+    'AGREE means only that the displayed bytes hash to the value the kernel record carries.',
+    'Compared with the hash a kernel record carries.',
+    'This kernel record carries the hash.',
+    'Kernel records carry the hash.',
+    'The kernel record holds the hash.',
+    'The kernel has stored this requirement hash.',
+    "The kernel's record carries the hash.",
+    'A kernel record commits to these bytes.',
+    'The kernel contains the requirement hash.',
+    'A requirement checked against the record that carries its hash (synthetic rehearsal)',
+    'Something else is true. The kernel record carries the hash.'
+  ];
+  const MUST_PASS = [
+    'AGREE means only that the displayed bytes hash to the value the file says the kernel record carries.',
+    'The file says so, and the kernel record carries the hash.',
+    'The file says that the kernel record carries the hash.',
+    'Values the file attributes to the kernel side, as written in the file',
+    'The file attributes to the kernel record a hash that it holds.',
+    'The kernel keeps the request parameters hash as an opaque value: it does not itself know that the value is the hash of a readable requirement.',
+    'The kernel recorded the reservation, and the pool revision moved forward by one.',
+    'Went through at the kernel',
+    'This page did not read a kernel; it only compares them.',
+    'The comparisons below show which values differ.',
+    'The reservation record is unsigned and local to the custodian.',
+    'The file carries exactly the closed set of five.'
+  ];
+  MUST_FLAG.forEach((t) => ok(unattributedKernelFacts(t).length > 0, 'flagged: ' + t));
+  MUST_PASS.forEach((t) => eq(unattributedKernelFacts(t), [], 'passes: ' + t));
+  ok(unattributedKernelFacts('<!-- The kernel record carries the hash. -->' ).length === 1 && visibleHtml('<p>ok</p><!-- The kernel record carries the hash. -->').indexOf('kernel') === -1, 'comments are stripped before the page scan (not user-visible)');
+});
+
+test('wording: no user-visible string states what a kernel record carries/holds/stores/commits to without "the file says" - every requirement.* catalog key, the other catalog keys that name the requirement surface, and ALL visible text of index.html', async () => {
   const en = (await open()).window.ICNI18n.MESSAGES.en;
   const html = fs.readFileSync(path.join(MS, 'index.html'), 'utf8');
-  const sec = html.slice(html.indexOf('<section id="requirement-section"'), html.indexOf('</section>', html.indexOf('<section id="requirement-section"')));
-  const texts = Object.keys(en).filter((k) => /^requirement\./.test(k)).map((k) => [k, en[k]]).concat([['index.html requirement section', sec.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')]]);
-  let hits = 0;
-  texts.forEach(([k, t]) => {
-    const re = /(?:the|a) kernel record (?:carries|commits to)/gi;
-    let m;
-    while ((m = re.exec(t)) !== null) {
-      hits++;
-      ok(t.slice(Math.max(0, m.index - 14), m.index).toLowerCase() === 'the file says ', k + ': "' + t.slice(Math.max(0, m.index - 20), m.index + m[0].length) + '" is not attributed to the file');
-    }
-    ok(!/the record that carries its hash/i.test(t), k + ': states the record carries its hash as fact');
-  });
-  ok(hits >= 10, 'the scan found the attributed sentences (not vacuous): ' + hits);
+  const keys = Object.keys(en).filter((k) => /requirement/i.test(k));
+  ok(keys.length > 100, 'the scan covers the whole requirement vocabulary: ' + keys.length);
+  keys.forEach((k) => eq(unattributedKernelFacts(en[k]), [], k));
+  eq(unattributedKernelFacts(visibleHtml(html)), [], 'index.html visible text (the whole page, not only the requirement section)');
+  // not vacuous: the attributed sentences exist
+  const attributed = keys.filter((k) => /\bthe file says\b/i.test(en[k]) && /\bkernel\b/i.test(en[k]) && KERNEL_FACT_VERBS.test(en[k]));
+  ok(attributed.length >= 8, 'attributed kernel sentences found in the catalog: ' + attributed.length);
 });
 
 // C1: the two context labels are the page's own catalog text for a closed pair; file prose is never rendered there.
