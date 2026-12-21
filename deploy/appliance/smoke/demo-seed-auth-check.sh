@@ -7,8 +7,8 @@
 #
 #   1. Session JWTs are minted via icnctl's `--local-mint` path (in-process
 #      signing with this node's own gateway secret), NOT a bare mint that would
-#      hit the self-asserted /auth/verify flow — which #2075 fail-closes on the
-#      demo's routable 0.0.0.0 bind.
+#      hit the self-asserted /auth/verify flow — whose coop issuance #2075
+#      fail-closes without ICN_DEV_MODE (not set on the demo profile).
 #   2. `institution bootstrap apply` likewise uses `--local-mint`.
 #   3. The seed fails closed if the signing secret (ICN_GATEWAY_JWT_SECRET) is
 #      absent.
@@ -45,7 +45,7 @@ bad() { printf '[demo-seed-auth-check] FAIL: %s\n' "$*" >&2; fail=1; }
 if grep -qE 'auth[[:space:]].*--local-mint' "$SEED"; then
     ok "session JWTs use trusted local issuance (--local-mint)"
 else
-    bad "session-JWT mint is not --local-mint (a bare mint would hit the #2075-blocked self-asserted /auth/verify on the demo 0.0.0.0 bind)"
+    bad "session-JWT mint is not --local-mint (a bare mint would hit the #2075-blocked self-asserted /auth/verify; the demo profile sets no ICN_DEV_MODE)"
 fi
 
 # 2. Institution bootstrap apply uses trusted local issuance (command spans lines).

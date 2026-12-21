@@ -53,6 +53,12 @@ struct MandateTrackingBackend {
 }
 
 impl MandateTrackingBackend {
+    fn same_grant_definition(stored: &AuthorityGrant, proposed: &AuthorityGrant) -> bool {
+        let mut definition = stored.clone();
+        definition.revoked_at = proposed.revoked_at;
+        definition == *proposed
+    }
+
     fn new() -> Self {
         Self {
             receipts: Mutex::new(vec![]),
@@ -103,6 +109,19 @@ impl GovernanceReceiptBackend for MandateTrackingBackend {
             .iter()
             .find(|r| r.proposal_id == proposal_id)
             .cloned())
+    }
+    fn list_governance_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<GovernanceDecisionReceipt>, String> {
+        Ok(self
+            .receipts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.proposal_id == proposal_id)
+            .cloned()
+            .collect())
     }
     fn put_allocation(
         &self,
@@ -165,8 +184,42 @@ impl GovernanceReceiptBackend for MandateTrackingBackend {
             .cloned()
             .collect())
     }
+    fn put_mandate_with_grants(
+        &self,
+        mandate: &Mandate,
+        grants: &[AuthorityGrant],
+    ) -> Result<(), String> {
+        let mut held_grants = self.grants.lock().unwrap();
+        let mut held_mandates = self.mandates.lock().unwrap();
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(stored) = held_grants.iter().find(|g| g.id == grant.id) {
+                if !Self::same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
+        }
+        for grant in grants {
+            if !held_grants.iter().any(|g| g.id == grant.id) {
+                held_grants.push(grant.clone());
+            }
+        }
+        held_mandates.push(mandate.clone());
+        Ok(())
+    }
     fn put_authority_grant(&self, grant: &AuthorityGrant) -> Result<(), String> {
-        self.grants.lock().unwrap().push(grant.clone());
+        let mut held_grants = self.grants.lock().unwrap();
+        if let Some(stored) = held_grants.iter().find(|g| g.id == grant.id) {
+            if !Self::same_grant_definition(stored, grant) {
+                return Err(format!("grant_definition_conflict: {}", grant.id));
+            }
+        } else {
+            held_grants.push(grant.clone());
+        }
         Ok(())
     }
     fn get_authority_grant(
@@ -274,6 +327,7 @@ async fn actor_close_proposal_accept_mints_mandate_and_grant() {
 
     let backend = Arc::new(MandateTrackingBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -393,6 +447,7 @@ async fn actor_close_proposal_accept_text_mints_mandate_without_grants() {
 
     let backend = Arc::new(MandateTrackingBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -494,6 +549,7 @@ async fn actor_close_proposal_mandate_mint_is_idempotent() {
 
     let backend = Arc::new(MandateTrackingBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // First close → mandate minted.
     actor_handle
@@ -516,6 +572,9 @@ async fn actor_close_proposal_mandate_mint_is_idempotent() {
         .decision_hash;
     let outcome = mint_and_persist_for_accepted(
         backend.as_ref() as &dyn GovernanceReceiptBackend,
+        &icn_governance_actor::decision_commitment::UnavailableCommitments(
+            "test: no template provenance consulted",
+        ),
         &proposal_id.0,
         &domain_id,
         decision_hash,

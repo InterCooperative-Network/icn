@@ -45,10 +45,6 @@
       "nav.language.choose": "Choose language",
 
       // Demo launcher section
-      "demoLaunch.heading": "Start the local demo",
-      "demoLaunch.body": "This page was opened by the local DEV/DEMO launcher. Select Start to begin a fresh local demo — your standing and a sample action card load automatically. There is no address to type and no credential to paste. The session is local to this dev node and nothing here is signed.",
-      "demoLaunch.start": "Start local demo",
-      "demoLaunch.manual": "Connect manually instead",
 
       // Connect section
       "connect.heading": "Connect to a local node",
@@ -317,10 +313,8 @@
       "live.pasteCredential": "Paste an access credential first.",
 
       // --- Demo launcher flow ------------------------------------------
-      "launcher.ready": "Ready. Select Start local demo to load your standing.",
       "launcher.notConnected": "Not connected yet. Enter your local gateway address above.",
-      "launcher.starting": "Starting the local demo…",
-      "launcher.startFailed": "Could not start the local demo ({error}). Use Connect manually instead, or check the launcher tunnel.",
+      "launcher.pasteHint": "Opened from an operator session link. Paste the session credential printed by `sudo icn-demo-session-link` on the demo VM, then connect.",
 
       // --- #2289 organizer-steward evidence surface (fixture-only) -------
       // Renders the ten already-landed process/evidence receipts (the eight
@@ -483,9 +477,7 @@
       "organizer.connect.body": "Enter a locally running ICN gateway started in Rehearsal mode and paste an organizer review credential. It is kept only on this page while it is open, is never saved, and is sent only to the gateway address you enter.",
       "organizer.connect.credentialHelp": "Needs governance:read, governance:pending-publish:review, and governance:pending-publish:confirm. It must not carry setup, write, completion, or admin authority, and it never contains a DID.",
       "organizer.connect.submit": "Connect and load the rehearsal workspace",
-      "organizer.launch.heading": "Start the organizer rehearsal",
-      "organizer.launch.body": "This page was opened by the local Rehearsal Node launcher. Select Start to begin a fresh organizer session — review one fictional item, confirm it, then continue as the assigned member. There is no address to type and no credential to paste. Fictional data on an isolated node; not a pilot, not live federation.",
-      "organizer.launch.start": "Start organizer rehearsal",
+      "organizer.launch.pasteHint": "Opened from an operator session link. Paste the organizer session credential printed by `sudo icn-demo-session-link --role organizer` on the demo VM, then connect.",
 
       "organizer.domain.heading": "Which domain are you rehearsing in?",
       "organizer.domain.explain": "You are a member of more than one domain. Choose the one whose proposed work you are reviewing.",

@@ -26,7 +26,9 @@
 
 pub mod actor;
 pub mod close_journal;
+pub mod decision_commitment;
 pub mod dispatch_evidence;
+pub mod dispatch_evidence_backfill;
 pub mod dispatch_evidence_sink;
 pub mod domain_policy_adoption;
 pub mod events;
@@ -40,6 +42,7 @@ pub mod init;
 pub mod institutional_effect;
 pub mod manager;
 pub mod mandate_gate;
+pub mod mandate_inventory;
 pub mod receipt_backend;
 pub mod registry;
 pub mod rehearsal_workspace;
@@ -47,7 +50,10 @@ pub mod replication_emission;
 pub mod replication_sequence;
 pub mod state_store;
 
-pub use actor::{GovernanceActor, GovernanceCommand, GovernanceConfigLite, GovernanceHandle};
+pub use actor::{
+    CloseRecoveryReport, CloseRecoveryResidual, EvidenceReadiness, GovernanceActor,
+    GovernanceCommand, GovernanceConfigLite, GovernanceHandle,
+};
 pub use close_journal::{CloseJournalEntry, CloseReceipts, DecisionV3Entry};
 pub use dispatch_evidence::{
     derive_reconciliation_status, reconciliation_label, EffectDispatchEvidence,

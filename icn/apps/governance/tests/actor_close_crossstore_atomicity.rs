@@ -42,6 +42,15 @@ use icn_identity::IdentityBundle;
 use icn_kernel_api::events::{EventEmitter, SystemEvent};
 use icn_store::{ContentHash, ReplicaMetadata, SledStore, Store};
 
+fn same_grant_definition(
+    stored: &icn_governance::AuthorityGrant,
+    proposed: &icn_governance::AuthorityGrant,
+) -> bool {
+    let mut definition = stored.clone();
+    definition.revoked_at = proposed.revoked_at;
+    definition == *proposed
+}
+
 /// Records downstream `SystemEvent`s emitted via the actor's event bus so a test
 /// can assert that write-ahead recovery replays the post-commit close side
 /// effects (here: the `ProposalAccepted` event that drives event-driven
@@ -159,6 +168,7 @@ struct RecordingReceiptBackend {
     flushes: AtomicUsize,
     fail_flush: AtomicBool,
     put_institutional_effect_calls: AtomicUsize,
+    effects: Mutex<Vec<InstitutionalEffectRecord>>,
 }
 
 impl RecordingReceiptBackend {
@@ -213,6 +223,19 @@ impl GovernanceReceiptBackend for RecordingReceiptBackend {
             .find(|r| r.proposal_id == proposal_id)
             .cloned())
     }
+    fn list_governance_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<icn_governance::GovernanceDecisionReceipt>, String> {
+        Ok(self
+            .governance
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.proposal_id == proposal_id)
+            .cloned()
+            .collect())
+    }
     fn put_allocation(
         &self,
         receipt: &icn_kernel_api::AllocationReceipt,
@@ -232,10 +255,24 @@ impl GovernanceReceiptBackend for RecordingReceiptBackend {
     ) -> Result<Vec<icn_kernel_api::AllocationReceipt>, String> {
         Ok(self.allocations.lock().unwrap().clone())
     }
-    fn put_institutional_effect(&self, _record: &InstitutionalEffectRecord) -> Result<(), String> {
+    fn put_institutional_effect(&self, record: &InstitutionalEffectRecord) -> Result<(), String> {
         self.put_institutional_effect_calls
             .fetch_add(1, Ordering::SeqCst);
+        self.effects.lock().unwrap().push(record.clone());
         Ok(())
+    }
+    fn list_institutional_effects_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<InstitutionalEffectRecord>, String> {
+        Ok(self
+            .effects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.proposal_id == proposal_id)
+            .cloned()
+            .collect())
     }
     fn put_mandate(&self, mandate: &icn_governance::Mandate) -> Result<(), String> {
         self.mandates.lock().unwrap().push(mandate.clone());
@@ -258,17 +295,37 @@ impl GovernanceReceiptBackend for RecordingReceiptBackend {
         mandate: &icn_governance::Mandate,
         grants: &[icn_governance::AuthorityGrant],
     ) -> Result<(), String> {
-        self.mandates.lock().unwrap().push(mandate.clone());
-        for g in grants {
-            self.put_authority_grant(g)?;
+        let mut held_grants = self.grants.lock().unwrap();
+        let mut held_mandates = self.mandates.lock().unwrap();
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(stored) = held_grants.get(&grant.id) {
+                if !same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
         }
+        for grant in grants {
+            held_grants
+                .entry(grant.id.clone())
+                .or_insert_with(|| grant.clone());
+        }
+        held_mandates.push(mandate.clone());
         Ok(())
     }
     fn put_authority_grant(&self, grant: &icn_governance::AuthorityGrant) -> Result<(), String> {
-        self.grants
-            .lock()
-            .unwrap()
-            .insert(grant.id.clone(), grant.clone());
+        let mut held_grants = self.grants.lock().unwrap();
+        if let Some(stored) = held_grants.get(&grant.id) {
+            if !same_grant_definition(stored, grant) {
+                return Err(format!("grant_definition_conflict: {}", grant.id));
+            }
+        } else {
+            held_grants.insert(grant.id.clone(), grant.clone());
+        }
         Ok(())
     }
     fn get_authority_grant(
@@ -439,6 +496,7 @@ async fn terminal_save_failure_after_receipt_is_recovered_on_restart() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Arm the terminal-save fault and close. The receipt write lands; the
     // terminal proposal save fails.
@@ -540,6 +598,7 @@ async fn recovery_replay_is_idempotent() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     fail_store.arm();
     let _ = actor_handle
@@ -647,6 +706,7 @@ async fn recovery_replays_downstream_side_effects() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, Some(events.clone() as Arc<dyn EventEmitter>)).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Terminal-save failure: the close aborts before its downstream event fires.
     fail_store.arm();
@@ -732,6 +792,7 @@ async fn recovery_retains_journal_when_durable_side_effect_fails() {
         .expect("spawn")
         .with_action_item_store(action_items.clone());
     actor.install_receipt_store(backend.clone()).await;
+    actor.recover_incomplete_closes().await;
 
     let domain_id = GovernanceDomainId("crossstore-se-domain".to_string());
     let manager = GovernanceManager::with_handle(
@@ -871,6 +932,7 @@ async fn install_receipt_store_does_not_trigger_recovery() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
     fail_store.arm();
     let _ = actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -912,9 +974,38 @@ async fn install_receipt_store_does_not_trigger_recovery() {
          until recovery is invoked explicitly (after all downstream sinks are wired)"
     );
 
-    // The explicit recovery step (what the gateway calls after wiring all sinks)
-    // completes the close.
-    actor2.recover_incomplete_closes().await;
+    use icn_governance::error::EvidenceUnavailableReason;
+    use icn_governance::GovernanceError;
+    use icn_governance_actor::EvidenceReadiness;
+
+    let pending_intent = state.get_close_intent(&proposal_id).unwrap().unwrap();
+    assert_eq!(actor2.evidence_readiness(), EvidenceReadiness::Pending);
+    let refusal = actor2
+        .submit(GovernanceCommand::CloseProposal {
+            proposal_id: proposal_id.clone(),
+            eligible_voters: None,
+            excluded_delegators: None,
+            capability_scope: None,
+        })
+        .await
+        .expect_err("an ordinary retry cannot bypass Pending through an existing intent");
+    assert!(matches!(
+        refusal.downcast_ref::<GovernanceError>(),
+        Some(GovernanceError::EvidenceUnavailable {
+            reason: EvidenceUnavailableReason::Pending,
+            ..
+        })
+    ));
+    let unchanged = state.get_close_intent(&proposal_id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_vec(&pending_intent).unwrap(),
+        serde_json::to_vec(&unchanged).unwrap()
+    );
+
+    // Privileged recovery completes that same intent and settles readiness.
+    let report = actor2.recover_incomplete_closes().await;
+    assert_eq!(report.completed, 1);
+    assert_eq!(actor2.evidence_readiness(), EvidenceReadiness::Ready);
     assert_eq!(
         state
             .list_close_intents()
@@ -1032,6 +1123,7 @@ async fn recovery_completes_partially_materialized_action_items() {
         .expect("spawn")
         .with_action_item_store(action_items.clone());
     actor.install_receipt_store(backend.clone()).await;
+    actor.recover_incomplete_closes().await;
 
     let manager = GovernanceManager::with_handle(
         Arc::new(actor.clone()) as Arc<dyn GovernanceOps + Send + Sync>
@@ -1150,6 +1242,7 @@ async fn save_close_intent_forces_durable_flush() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     let flushes_before = fail_store.flush_count();
     // Fail the terminal proposal save so the close stops right after writing (and
@@ -1193,6 +1286,7 @@ async fn receipt_flush_failure_retains_journal() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // The terminal save succeeds (state store not armed), but the receipt store's
     // durability barrier fails — the close must commit yet RETAIN the journal.
@@ -1267,6 +1361,7 @@ async fn close_retry_completes_existing_intent_without_overwrite() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Attempt 1: the terminal save fails after the execution-closure preflight +
     // receipt write → the journal entry is retained and the proposal stays Open.
@@ -1299,6 +1394,10 @@ async fn close_retry_completes_existing_intent_without_overwrite() {
         1,
         "attempt 1 ran the execution-closure preflight exactly once"
     );
+    let first_intent = state
+        .list_close_intents()
+        .expect("list_close_intents")
+        .remove(0);
 
     // Attempt 2 (retried before restart): the handler must COMPLETE the existing
     // journal entry, not run a fresh close. A fresh close would re-run the
@@ -1323,6 +1422,11 @@ async fn close_retry_completes_existing_intent_without_overwrite() {
         matches!(persisted.state, ProposalState::Accepted { .. }),
         "the retry completes the existing close; got {:?}",
         persisted.state
+    );
+    assert_eq!(
+        serde_json::to_value(&persisted).unwrap(),
+        serde_json::to_value(&first_intent.proposal).unwrap(),
+        "the retry committed the first attempt's journaled decision"
     );
     assert_eq!(
         state
@@ -1358,6 +1462,7 @@ async fn close_retry_propagates_completion_failure() {
     let (backend, fail_store, actor_handle, proposal_id) =
         open_voted_proposal(&db_path, None).await;
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Attempt 1: terminal save fails → journal entry retained, proposal Open.
     fail_store.arm();
@@ -1413,4 +1518,283 @@ async fn close_retry_propagates_completion_failure() {
     );
 
     actor_handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// D-S20-13: a durable close intent is an already-made decision. Veto and
+// force-close complete it first (then meet a closed proposal and are refused by
+// the existing rule); recovery never replaces a closed proposal with a different
+// outcome, and a historical contradiction is retained and surfaced.
+// ---------------------------------------------------------------------------
+
+/// Leave a durable close intent with an incomplete application: the receipt is
+/// durable, the terminal proposal save failed, the proposal is still Open.
+async fn interrupted_close(
+    db_path: &std::path::Path,
+) -> (
+    Arc<RecordingReceiptBackend>,
+    Arc<PrefixFailStore>,
+    icn_governance_actor::GovernanceHandle,
+    ProposalId,
+    Arc<dyn GovernanceStateStore>,
+) {
+    let (backend, fail_store, handle, proposal_id) = open_voted_proposal(db_path, None).await;
+    handle.install_receipt_store(backend.clone()).await;
+    handle.recover_incomplete_closes().await;
+    fail_store.arm();
+    assert!(handle
+        .submit(GovernanceCommand::CloseProposal {
+            proposal_id: proposal_id.clone(),
+            eligible_voters: None,
+            excluded_delegators: None,
+            capability_scope: None,
+        })
+        .await
+        .is_err());
+    let state: Arc<dyn GovernanceStateStore> =
+        Arc::new(SledGovernanceStateStore::new(fail_store.clone()));
+    assert!(matches!(
+        state.get_proposal(&proposal_id).unwrap().unwrap().state,
+        ProposalState::Open { .. }
+    ));
+    assert_eq!(state.list_close_intents().unwrap().len(), 1);
+    assert_eq!(backend.governance_count(), 1);
+    (backend, fail_store, handle, proposal_id, state)
+}
+
+fn veto(id: &ProposalId) -> GovernanceCommand {
+    GovernanceCommand::VetoProposal {
+        proposal_id: id.clone(),
+        reason: "late veto".into(),
+    }
+}
+
+fn force_close(id: &ProposalId, outcome: icn_governance::ForcedOutcome) -> GovernanceCommand {
+    GovernanceCommand::ForceCloseProposal {
+        proposal_id: id.clone(),
+        forced_outcome: outcome,
+        reason: "late force-close".into(),
+    }
+}
+
+fn assert_decided_close_completed(
+    state: &Arc<dyn GovernanceStateStore>,
+    backend: &RecordingReceiptBackend,
+    id: &ProposalId,
+) {
+    assert!(
+        matches!(
+            state.get_proposal(id).unwrap().unwrap().state,
+            ProposalState::Accepted { .. }
+        ),
+        "the durably decided close must stand"
+    );
+    assert_eq!(
+        state.list_close_intents().unwrap().len(),
+        0,
+        "journal cleared"
+    );
+    assert_eq!(
+        backend.governance_count(),
+        1,
+        "no duplicate decision receipt"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_close_then_veto_completes_the_decision_and_refuses_the_veto() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
+    fail_store.disarm();
+
+    let err = handle.submit(veto(&id)).await.unwrap_err().to_string();
+    assert!(
+        err.contains("was already decided; it has now been completed"),
+        "{err}"
+    );
+    assert_decided_close_completed(&state, &backend, &id);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_close_then_force_close_completes_the_decision_and_refuses_it() {
+    for outcome in [
+        icn_governance::ForcedOutcome::Reject,
+        icn_governance::ForcedOutcome::Cancel,
+        icn_governance::ForcedOutcome::Accept,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
+        fail_store.disarm();
+
+        let err = handle
+            .submit(force_close(&id, outcome.clone()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("was already decided; it has now been completed"),
+            "{outcome:?}: {err}"
+        );
+        assert_decided_close_completed(&state, &backend, &id);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn veto_is_refused_and_writes_nothing_while_the_pending_close_cannot_complete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
+    // Still armed: the decided close cannot be completed yet.
+    let before = serde_json::to_value(state.get_proposal(&id).unwrap().unwrap()).unwrap();
+
+    let err = handle.submit(veto(&id)).await.unwrap_err().to_string();
+    assert!(
+        err.contains("already-decided close could not be completed first"),
+        "{err}"
+    );
+    assert_eq!(
+        serde_json::to_value(state.get_proposal(&id).unwrap().unwrap()).unwrap(),
+        before,
+        "the proposal must not be vetoed underneath a pending decision"
+    );
+    assert_eq!(
+        state.list_close_intents().unwrap().len(),
+        1,
+        "intent retained"
+    );
+    assert_eq!(backend.governance_count(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn after_restart_a_veto_still_completes_the_decided_close_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
+    handle.shutdown().await;
+
+    // Startup recovery encounters the same save failure. The actor becomes
+    // Ready while the durable decision remains journaled for the veto to see.
+    let bundle = IdentityBundle::generate().unwrap();
+    let gossip = gossip_with_governance_topic(bundle.did().clone()).await;
+    let store2: Arc<dyn Store> = fail_store.clone();
+    let actor2 = GovernanceActor::spawn(
+        bundle.did().clone(),
+        store2,
+        gossip,
+        Arc::new(StaticMembershipResolver::new()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    actor2.install_receipt_store(backend.clone()).await;
+    let report = actor2.recover_incomplete_closes().await;
+    assert_eq!(report.residual.len(), 1);
+    assert_eq!(
+        actor2.evidence_readiness(),
+        icn_governance_actor::EvidenceReadiness::Ready
+    );
+    fail_store.disarm();
+
+    assert!(actor2.submit(veto(&id)).await.is_err());
+    assert_decided_close_completed(&state, &backend, &id);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_and_concurrent_terminal_operations_leave_one_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
+    fail_store.disarm();
+
+    let (a, b) = tokio::join!(
+        handle.submit(veto(&id)),
+        handle.submit(force_close(&id, icn_governance::ForcedOutcome::Reject)),
+    );
+    assert!(a.is_err() && b.is_err(), "a={a:?} b={b:?}");
+    // Repeated operations after completion change nothing.
+    assert!(handle.submit(veto(&id)).await.is_err());
+    handle.recover_incomplete_closes().await;
+    handle.recover_incomplete_closes().await;
+    assert_decided_close_completed(&state, &backend, &id);
+    assert!(handle.close_conflicts().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_historical_contradiction_is_retained_surfaced_and_blocks_terminal_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
+    fail_store.disarm();
+
+    // Data written before this fix: a veto landed over the pending decision.
+    let mut vetoed = state.get_proposal(&id).unwrap().unwrap();
+    vetoed.veto("pre-fix veto".into()).unwrap();
+    state.save_proposal(&vetoed).unwrap();
+    let stored_before = serde_json::to_value(state.get_proposal(&id).unwrap().unwrap()).unwrap();
+    let intent_before = serde_json::to_value(state.list_close_intents().unwrap()).unwrap();
+
+    // Recovery chooses neither outcome.
+    handle.recover_incomplete_closes().await;
+    // Every further terminal operation is refused.
+    let close = handle
+        .submit(GovernanceCommand::CloseProposal {
+            proposal_id: id.clone(),
+            eligible_voters: None,
+            excluded_delegators: None,
+            capability_scope: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        close.contains("contradicts its stored terminal state"),
+        "{close}"
+    );
+    for cmd in [
+        veto(&id),
+        force_close(&id, icn_governance::ForcedOutcome::Accept),
+    ] {
+        let e = handle.submit(cmd).await.unwrap_err().to_string();
+        assert!(e.contains("contradicts its stored terminal state"), "{e}");
+    }
+
+    // Both records are preserved unchanged, and the contradiction is exposed.
+    assert_eq!(
+        serde_json::to_value(state.get_proposal(&id).unwrap().unwrap()).unwrap(),
+        stored_before
+    );
+    assert_eq!(
+        serde_json::to_value(state.list_close_intents().unwrap()).unwrap(),
+        intent_before
+    );
+    assert_eq!(backend.governance_count(), 1);
+    let conflicts = handle.close_conflicts().await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].proposal_id, id.0);
+    assert_eq!(conflicts[0].journaled_state, "Accepted");
+    assert_eq!(conflicts[0].stored_state, "Vetoed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_completed_close_whose_intent_lingered_is_not_a_conflict() {
+    // The commit succeeded (stored row == journaled value) but clearing the
+    // intent did not: the most common real recovery case. It must be completed
+    // and cleared, never reported as a contradiction.
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, fail_store, handle, id, state) = interrupted_close(tmp.path()).await;
+    fail_store.disarm();
+    let lingering = state.list_close_intents().unwrap().remove(0);
+    handle.recover_incomplete_closes().await;
+    assert_decided_close_completed(&state, &backend, &id);
+    state.save_close_intent(&lingering).unwrap(); // the delete "failed"
+
+    assert!(handle.close_conflicts().await.unwrap().is_empty());
+    let err = handle.submit(veto(&id)).await.unwrap_err().to_string();
+    assert!(
+        err.contains("was already decided; it has now been completed"),
+        "{err}"
+    );
+    assert_decided_close_completed(&state, &backend, &id);
+
+    // Recovery alone also clears such an entry.
+    state.save_close_intent(&lingering).unwrap();
+    handle.recover_incomplete_closes().await;
+    assert_decided_close_completed(&state, &backend, &id);
 }

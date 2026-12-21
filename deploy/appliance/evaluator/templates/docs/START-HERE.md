@@ -31,7 +31,10 @@ current browser-facing member shell working today.
 7. Open the browser URL
       |
       v
-8. Click through to receipt
+8. Run the printed session command, paste the credential
+      |
+      v
+9. Click through to receipt
 ```
 
 ## What You Will See
@@ -41,9 +44,9 @@ current browser-facing member shell working today.
 | Your machine         |        | Local browser            |
 |                      |        |                          |
 |  QEMU starts VM      | -----> |  Member Shell opens      |
-|  icnd starts in VM   |        |  Start local demo button |
-|  Gateway becomes OK  |        |  Action card             |
-|  Shell is served     |        |  Receipt                 |
+|  icnd starts in VM   |        |  Paste session credential|
+|  Gateway becomes OK  |        |  Standing                |
+|  Shell is served     |        |  Action card             |
 +----------------------+        +--------------------------+
 ```
 
@@ -97,15 +100,19 @@ ready.
 When the launcher says the demo VM is ready, open:
 
 ```text
-http://localhost:18090/member-shell/?mode=live&demo=launcher&gw=18080&session=18091
+http://localhost:18080/member-shell/?mode=live&demo=launcher
 ```
 
-## Step 6: Click Through
+## Step 6: Get A Session And Click Through
 
-In the browser:
+Sessions are started inside the VM, never from the browser. In a second
+terminal, run the session command the launcher printed (it ends in
+`sudo icn-demo-session-link --example`, which also creates the example action
+item you will complete). Paste the short-lived credential it prints into
+the page and connect:
 
 ```text
-Start local demo -> action card -> complete -> receipt
+paste credential -> standing -> action card -> complete -> receipt
 ```
 
 ## Step 7: Stop

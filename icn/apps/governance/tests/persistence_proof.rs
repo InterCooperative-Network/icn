@@ -85,6 +85,7 @@ async fn test_governance_restart_persistence() {
             GovernanceActor::spawn(did.clone(), store.clone(), gossip, resolver, None, None)
                 .await
                 .expect("Phase1: GovernanceActor::spawn");
+        actor_handle.declare_evidence_not_provisioned();
 
         let shutdown_handle = actor_handle.clone();
         let manager = GovernanceManager::with_handle(
@@ -162,6 +163,7 @@ async fn test_governance_restart_persistence() {
     let actor_handle2 = GovernanceActor::spawn(did.clone(), store2, gossip2, resolver2, None, None)
         .await
         .expect("Phase2: GovernanceActor::spawn");
+    actor_handle2.declare_evidence_not_provisioned();
 
     let shutdown2 = actor_handle2.clone();
     let manager2 = GovernanceManager::with_handle(

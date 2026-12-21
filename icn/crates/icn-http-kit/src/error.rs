@@ -31,6 +31,18 @@ pub enum ApiError {
 
     #[error("internal error: {0}")]
     Internal(String),
+
+    /// A required server-side dependency is unavailable; the request was not
+    /// carried out.
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
+
+    /// A service dependency is unavailable with a stable, client-safe reason.
+    #[error("service unavailable: {message}")]
+    ServiceUnavailableWithReason {
+        message: String,
+        reason: &'static str,
+    },
 }
 
 impl ApiError {
@@ -56,6 +68,8 @@ impl From<anyhow::Error> for ApiError {
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 impl ResponseError for ApiError {
@@ -67,12 +81,20 @@ impl ResponseError for ApiError {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::ServiceUnavailable(_) | ApiError::ServiceUnavailableWithReason { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
     fn error_response(&self) -> HttpResponse {
+        let reason = match self {
+            ApiError::ServiceUnavailableWithReason { reason, .. } => Some(*reason),
+            _ => None,
+        };
         HttpResponse::build(self.status_code()).json(ErrorBody {
             error: self.to_string(),
+            reason,
         })
     }
 }

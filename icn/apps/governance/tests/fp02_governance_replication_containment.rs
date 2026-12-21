@@ -126,6 +126,10 @@ impl Node {
         )
         .await
         .expect("init_governance_actor_with_store");
+        // This replication fixture installs no evidence backend.
+        services
+            .governance_handle
+            .declare_evidence_not_provisioned();
 
         let observed: Arc<std::sync::Mutex<Vec<(String, Did)>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));

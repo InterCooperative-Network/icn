@@ -75,6 +75,9 @@ async fn make_actor() -> Result<(
     )
     .await?;
 
+    // This fixture captures actor events without installing a receipt backend.
+    actor.declare_evidence_not_provisioned();
+
     // Create a domain with Alice as sole member; 1% quorum/approval so a single
     // vote always meets the threshold.
     let domain_id = GovernanceDomainId::new("gate-test-domain");

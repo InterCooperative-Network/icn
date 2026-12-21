@@ -60,6 +60,16 @@ impl GovernanceReceiptBackend for TestReceiptBackend {
             .cloned())
     }
 
+    fn list_governance_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<icn_governance::GovernanceDecisionReceipt>, String> {
+        Ok(self
+            .get_governance_by_proposal(proposal_id)?
+            .into_iter()
+            .collect())
+    }
+
     fn put_allocation(&self, receipt: &AllocationReceipt) -> Result<Hash, String> {
         self.allocations_by_decision
             .lock()
@@ -141,6 +151,7 @@ async fn make_actor() -> Result<(
     actor
         .install_receipt_store(Arc::new(TestReceiptBackend::default()))
         .await;
+    actor.recover_incomplete_closes().await;
 
     let domain_id = GovernanceDomainId::new("vertical-slice-domain");
     actor

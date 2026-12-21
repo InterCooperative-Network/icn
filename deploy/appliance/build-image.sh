@@ -22,9 +22,13 @@
 #   ICN_APPLIANCE_ARCH           amd64 (default)
 #   ICN_APPLIANCE_IMAGE_NAME     Override the output basename.
 #   ICN_APPLIANCE_DEMO_PROFILE   1 = additionally install the DEV/DEMO
-#                                profile: member-shell static payload +
-#                                serving unit (:8090), demo env drop-in for
-#                                icnd (0.0.0.0:8080 bind, dev gates, CORS),
+#                                profile: member-shell static payload,
+#                                the in-VM restricted nginx proxy (guest
+#                                :8088; nginx must be pre-staged in the base
+#                                image or the build fails), demo env drop-in
+#                                for icnd (127.0.0.1:8080 bind, dev gates,
+#                                CORS), icn-demo-session-link (operator-only
+#                                session mint),
 #                                in-image icn-demo-seed / icn-demo-verify /
 #                                icn-demo-reset, the NYCN fixture
 #                                institution package, and the bundled 13/13
@@ -139,10 +143,15 @@ cat <<'EOF_PLAN'
        - copy institutions/ (NYCN fixture package)     -> /usr/share/icn/demo/institutions/
        - copy 13/13 rehearsal scripts + evidence validator + nycn-dogfood kit
                                                         -> /usr/share/icn/demo/repo/
-       - copy icn-member-shell.service + icn-demo-session.service -> /etc/systemd/system/
+       - copy icn-member-shell.service (127.0.0.1:8090)  -> /etc/systemd/system/
        - copy icnd.service.d/20-demo-profile.conf       -> /etc/systemd/system/icnd.service.d/
-       - copy icn-demo-{seed,verify,reset}.sh + icn-demo-session.py -> /usr/local/sbin/
-       - systemctl enable icn-member-shell.service icn-demo-session.service
+       - copy icn-demo-{seed,verify,reset,status,session-link}.sh -> /usr/local/sbin/
+       - REQUIRE nginx in the base image (no network install; build fails
+         if absent), then install the shared restricted surface:
+           nginx/icn-restricted-map.conf     -> /etc/nginx/conf.d/
+           nginx/icn-restricted-surface.inc  -> /etc/nginx/icn/
+           nginx/icn-demo-site.conf          -> sites-available/icn-demo (enabled; guest :8088)
+       - systemctl enable icn-member-shell.service nginx
        - mark manifest demo_profile: true
 EOF_PLAN
 }
@@ -374,14 +383,19 @@ if [ "$DEMO_PROFILE" = "1" ]; then
     DEMO_SEED_SCRIPT="$APPLIANCE_DIR/scripts/icn-demo-seed.sh"
     DEMO_VERIFY_SCRIPT="$APPLIANCE_DIR/scripts/icn-demo-verify.sh"
     DEMO_RESET_SCRIPT="$APPLIANCE_DIR/scripts/icn-demo-reset.sh"
-    DEMO_SESSION_SCRIPT="$APPLIANCE_DIR/scripts/icn-demo-session.py"
+    DEMO_SESSION_LINK_SCRIPT="$APPLIANCE_DIR/scripts/icn-demo-session-link.sh"
     DEMO_STATUS_SCRIPT="$APPLIANCE_DIR/scripts/icn-demo-status.sh"
     MEMBER_SHELL_UNIT="$APPLIANCE_DIR/systemd/icn-member-shell.service"
-    DEMO_SESSION_UNIT="$APPLIANCE_DIR/systemd/icn-demo-session.service"
     DEMO_DROPIN="$APPLIANCE_DIR/systemd/icnd.service.d/20-demo-profile.conf"
+    # The restricted in-VM proxy: one shared surface for the demo and LAN sites.
+    NGINX_DIR="$APPLIANCE_DIR/nginx"
+    NGINX_MAP="$NGINX_DIR/icn-restricted-map.conf"
+    NGINX_SURFACE="$NGINX_DIR/icn-restricted-surface.inc"
+    NGINX_DEMO_SITE="$NGINX_DIR/icn-demo-site.conf"
     for f in "$DEMO_SEED_SCRIPT" "$DEMO_VERIFY_SCRIPT" "$DEMO_RESET_SCRIPT" \
-             "$DEMO_SESSION_SCRIPT" "$DEMO_STATUS_SCRIPT" \
-             "$MEMBER_SHELL_UNIT" "$DEMO_SESSION_UNIT" "$DEMO_DROPIN"; do
+             "$DEMO_SESSION_LINK_SCRIPT" "$DEMO_STATUS_SCRIPT" \
+             "$MEMBER_SHELL_UNIT" "$DEMO_DROPIN" \
+             "$NGINX_MAP" "$NGINX_SURFACE" "$NGINX_DEMO_SITE"; do
         if [ ! -f "$f" ]; then
             err "Demo profile source file missing: $f"
             exit 7
@@ -467,12 +481,11 @@ PYEOF
         --copy-in "$DEMO_STAGE/demo/institutions:/usr/share/icn/demo"
         --copy-in "$DEMO_STAGE/demo/repo:/usr/share/icn/demo"
         --copy-in "$MEMBER_SHELL_UNIT:/etc/systemd/system"
-        --copy-in "$DEMO_SESSION_UNIT:/etc/systemd/system"
         --copy-in "$DEMO_DROPIN:/etc/systemd/system/icnd.service.d"
         --copy-in "$DEMO_SEED_SCRIPT:/usr/local/sbin"
         --copy-in "$DEMO_VERIFY_SCRIPT:/usr/local/sbin"
         --copy-in "$DEMO_RESET_SCRIPT:/usr/local/sbin"
-        --copy-in "$DEMO_SESSION_SCRIPT:/usr/local/sbin"
+        --copy-in "$DEMO_SESSION_LINK_SCRIPT:/usr/local/sbin"
         --copy-in "$DEMO_STATUS_SCRIPT:/usr/local/sbin"
         # Host worktrees may use a restrictive umask. Do not preserve those
         # host ownership/mode details in the guest: the unprivileged static
@@ -485,10 +498,21 @@ PYEOF
         # contract: root ownership, no group/world write, readable files, and
         # traversable directories.
         --run-command "test -z \"\$(find /usr/share/icn/static/web /usr/share/icn/demo \\( ! -user root -o ! -group root -o -perm /022 \\) -print -quit)\" && test -z \"\$(find /usr/share/icn/static/web /usr/share/icn/demo -type f ! -perm -0444 -print -quit)\" && test -z \"\$(find /usr/share/icn/static/web /usr/share/icn/demo -type d ! -perm -0111 -print -quit)\""
-        --run-command "chown root:root /usr/local/sbin/icn-demo-seed.sh /usr/local/sbin/icn-demo-verify.sh /usr/local/sbin/icn-demo-reset.sh /usr/local/sbin/icn-demo-session.py /usr/local/sbin/icn-demo-status.sh && chmod 0755 /usr/local/sbin/icn-demo-seed.sh /usr/local/sbin/icn-demo-verify.sh /usr/local/sbin/icn-demo-reset.sh /usr/local/sbin/icn-demo-session.py /usr/local/sbin/icn-demo-status.sh"
-        --run-command "ln -sf /usr/local/sbin/icn-demo-seed.sh /usr/local/sbin/icn-demo-seed && ln -sf /usr/local/sbin/icn-demo-verify.sh /usr/local/sbin/icn-demo-verify && ln -sf /usr/local/sbin/icn-demo-reset.sh /usr/local/sbin/icn-demo-reset && ln -sf /usr/local/sbin/icn-demo-status.sh /usr/local/sbin/icn-demo-status"
+        --run-command "chown root:root /usr/local/sbin/icn-demo-seed.sh /usr/local/sbin/icn-demo-verify.sh /usr/local/sbin/icn-demo-reset.sh /usr/local/sbin/icn-demo-session-link.sh /usr/local/sbin/icn-demo-status.sh && chmod 0755 /usr/local/sbin/icn-demo-seed.sh /usr/local/sbin/icn-demo-verify.sh /usr/local/sbin/icn-demo-reset.sh /usr/local/sbin/icn-demo-session-link.sh /usr/local/sbin/icn-demo-status.sh"
+        --run-command "ln -sf /usr/local/sbin/icn-demo-seed.sh /usr/local/sbin/icn-demo-seed && ln -sf /usr/local/sbin/icn-demo-verify.sh /usr/local/sbin/icn-demo-verify && ln -sf /usr/local/sbin/icn-demo-reset.sh /usr/local/sbin/icn-demo-reset && ln -sf /usr/local/sbin/icn-demo-status.sh /usr/local/sbin/icn-demo-status && ln -sf /usr/local/sbin/icn-demo-session-link.sh /usr/local/sbin/icn-demo-session-link"
         --run-command "systemctl enable icn-member-shell.service"
-        --run-command "systemctl enable icn-demo-session.service"
+        # Restricted in-VM proxy. nginx must already be in the base image: the
+        # demo profile does no networked package install (the libguestfs
+        # appliance cannot rely on network/DNS — see lan/README.md "Build-host
+        # networking" for pre-staging). Fail the BUILD, not the demo, if absent.
+        --run-command "command -v nginx >/dev/null 2>&1 || { echo \"ERROR: demo profile requires nginx in the base image (pre-stage it: see deploy/appliance/lan/README.md 'Build-host networking'); this base image lacks it\" >&2; exit 1; }"
+        --mkdir /etc/nginx/icn
+        --copy-in "$NGINX_MAP:/etc/nginx/conf.d"
+        --copy-in "$NGINX_SURFACE:/etc/nginx/icn"
+        --copy-in "$NGINX_DEMO_SITE:/etc/nginx/sites-available"
+        --run-command "mv /etc/nginx/sites-available/icn-demo-site.conf /etc/nginx/sites-available/icn-demo && ln -sf ../sites-available/icn-demo /etc/nginx/sites-enabled/icn-demo && rm -f /etc/nginx/sites-enabled/default && chown -R root:root /etc/nginx/icn /etc/nginx/conf.d/icn-restricted-map.conf /etc/nginx/sites-available/icn-demo && chmod 0644 /etc/nginx/icn/icn-restricted-surface.inc /etc/nginx/conf.d/icn-restricted-map.conf /etc/nginx/sites-available/icn-demo"
+        --run-command "nginx -t"
+        --run-command "systemctl enable nginx"
         # The bundled 13/13 evidence validator (icn-demo-verify --chain)
         # needs the python3 jsonschema package. Debian genericcloud images
         # provide it transitively via cloud-init; assert it here so a base
@@ -502,13 +526,17 @@ fi
 
 # ---------- LAN profile (ICN_APPLIANCE_LAN_PROFILE=1; DEMO profile required) ----
 # Single-origin LAN serving: nginx inside the VM terminates ONE browser origin
-# (ICN_APPLIANCE_LAN_ORIGIN) and forwards /v1/dev/demo/* to the loopback-only
-# session endpoint (:8091, bind unchanged) and /v1/* to the gateway (:8080),
-# while serving the landing page + member shell as static files — so every
-# browser fetch is same-origin. The gateway CORS allowlist and the session
-# endpoint's origin allowlist each gain EXACTLY this one origin via rendered
-# drop-ins. Off by default; with the flag unset the image is byte-identical to
-# a plain demo build. See deploy/appliance/lan/README.md.
+# (ICN_APPLIANCE_LAN_ORIGIN) and forwards ONLY the restricted API surface to the
+# loopback gateway (:8080): /v1/health, POST /v1/auth/{challenge,verify} and
+# GET|POST /v1/gov/*. Every other /v1 path (including /v1/dev/*, /v1/commons/*,
+# /v1/ws, /v1/metrics, /v1/logs, /v1/sdis/*) returns 404 and raw-URI tricks
+# return 400. The surface is the SAME shared include the demo site uses
+# (deploy/appliance/nginx/), installed by the demo profile above. The LAN site
+# replaces the demo site (one LAN listener). The landing page + member shell are
+# served as static files, so every browser fetch is same-origin. The gateway CORS
+# allowlist gains EXACTLY this one origin via a rendered drop-in. Off by
+# default; with the flag unset the image is byte-identical to a plain demo
+# build. See deploy/appliance/lan/README.md.
 LAN_PROFILE="${ICN_APPLIANCE_LAN_PROFILE:-0}"
 LAN_STAGE=""
 if [ "$LAN_PROFILE" = "1" ]; then
@@ -529,8 +557,8 @@ if [ "$LAN_PROFILE" = "1" ]; then
     # Port handling. The rendered nginx templates listen ONLY on the scheme
     # default (80 for http, 443 for https) and the redirect uses only the host,
     # so an origin with a non-default explicit port would be baked into the
-    # gateway/session allowlists yet unreachable on that port — the browser
-    # would fail the session endpoint's exact-Origin check. Reject a non-default
+    # gateway CORS allowlist yet unreachable on that port — the browser
+    # would fail the gateway's exact-Origin check. Reject a non-default
     # port up front rather than emit a config that fails at browse time. Also
     # reject a port > 65535 (the 1–5 digit regex above admits e.g. 99999).
     LAN_PORT=""
@@ -551,18 +579,16 @@ if [ "$LAN_PROFILE" = "1" ]; then
         fi
         # Canonicalize an EXPLICIT default port away: a browser serializes the
         # Origin header without the default port (https://host, not
-        # https://host:443), and the session endpoint / gateway do exact Origin
-        # matching. If we baked "https://host:443" into the allowlists, the
-        # one-click launcher's request (Origin: https://host) would 403. Strip
+        # https://host:443), and the gateway does exact Origin matching. If we
+        # baked "https://host:443" into the allowlist, the shell's requests
+        # (Origin: https://host) would be refused. Strip
         # the port so the stored origin matches what the browser sends.
         LAN_ORIGIN="$LAN_SCHEME://$LAN_HOST"
         log "LAN origin canonicalized (explicit default port removed): $LAN_ORIGIN"
     fi
     for f in "$LAN_DIR/nginx-icn-rehearsal-http.conf.in" \
              "$LAN_DIR/nginx-icn-rehearsal-https.conf.in" \
-             "$LAN_DIR/icnd-30-lan-origin.conf.in" \
-             "$LAN_DIR/icn-member-shell-30-lan-origin.conf.in" \
-             "$LAN_DIR/icn-demo-session-30-lan-origin.conf.in"; do
+             "$LAN_DIR/icnd-30-lan-origin.conf.in"; do
         if [ ! -f "$f" ]; then
             err "LAN profile template missing: $f"
             exit 7
@@ -570,7 +596,7 @@ if [ "$LAN_PROFILE" = "1" ]; then
     done
     LAN_STAGE="$ICN_APPLIANCE_OUTPUT_DIR/.lan-stage.$$"
     rm -rf "$LAN_STAGE"
-    mkdir -p "$LAN_STAGE/nginx" "$LAN_STAGE/icnd-dropin" "$LAN_STAGE/shell-dropin" "$LAN_STAGE/session-dropin" "$LAN_STAGE/tls"
+    mkdir -p "$LAN_STAGE/nginx" "$LAN_STAGE/icnd-dropin" "$LAN_STAGE/tls"
     if [ "$LAN_SCHEME" = "https" ]; then
         NGINX_TEMPLATE="$LAN_DIR/nginx-icn-rehearsal-https.conf.in"
         LAN_TLS_CERT="${ICN_APPLIANCE_LAN_TLS_CERT:-}"
@@ -590,26 +616,20 @@ if [ "$LAN_PROFILE" = "1" ]; then
         "$NGINX_TEMPLATE" > "$LAN_STAGE/nginx/icn-rehearsal.conf"
     sed -e "s|@LAN_ORIGIN@|$LAN_ORIGIN|g" \
         "$LAN_DIR/icnd-30-lan-origin.conf.in" > "$LAN_STAGE/icnd-dropin/30-lan-origin.conf"
-    # No @…@ tokens in the shell drop-in, but stage it uniformly.
-    cp "$LAN_DIR/icn-member-shell-30-lan-origin.conf.in" "$LAN_STAGE/shell-dropin/30-lan-origin.conf"
-    sed -e "s|@LAN_ORIGIN@|$LAN_ORIGIN|g" \
-        "$LAN_DIR/icn-demo-session-30-lan-origin.conf.in" > "$LAN_STAGE/session-dropin/30-lan-origin.conf"
-    log "LAN profile: single origin $LAN_ORIGIN (nginx in-VM; gateway + shell + session endpoint all loopback-bound)"
+    log "LAN profile: single origin $LAN_ORIGIN (nginx in-VM restricted surface; gateway + shell server loopback-bound; no session endpoint)"
     VIRT_CUSTOMIZE_ARGS+=(
         # qemu-guest-agent: the LAN profile targets a long-lived VM on a real
         # hypervisor (not a throwaway user-net QEMU), where clean host-initiated
         # shutdown and agent-side diagnostics matter.
         --install nginx,qemu-guest-agent
         --run-command "systemctl enable qemu-guest-agent"
-        --mkdir /etc/systemd/system/icn-demo-session.service.d
-        --mkdir /etc/systemd/system/icn-member-shell.service.d
         --copy-in "$LAN_STAGE/nginx/icn-rehearsal.conf:/etc/nginx/sites-available"
-        --run-command "ln -sf ../sites-available/icn-rehearsal.conf /etc/nginx/sites-enabled/icn-rehearsal.conf && rm -f /etc/nginx/sites-enabled/default"
+        # The LAN site REPLACES the demo site: on a bridged VM a second
+        # listener (guest :8088) would be a second LAN path. Both use the same
+        # shared restricted surface installed by the demo profile.
+        --run-command "ln -sf ../sites-available/icn-rehearsal.conf /etc/nginx/sites-enabled/icn-rehearsal.conf && rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-enabled/icn-demo"
         --copy-in "$LAN_STAGE/icnd-dropin/30-lan-origin.conf:/etc/systemd/system/icnd.service.d"
-        --copy-in "$LAN_STAGE/shell-dropin/30-lan-origin.conf:/etc/systemd/system/icn-member-shell.service.d"
-        --copy-in "$LAN_STAGE/session-dropin/30-lan-origin.conf:/etc/systemd/system/icn-demo-session.service.d"
         --write "/etc/icn/lan-profile.env:ICN_LAN_ORIGIN=$LAN_ORIGIN"
-        --run-command "systemctl enable nginx"
     )
     if [ "$LAN_SCHEME" = "https" ]; then
         VIRT_CUSTOMIZE_ARGS+=(
@@ -619,6 +639,14 @@ if [ "$LAN_PROFILE" = "1" ]; then
             --run-command "chown root:root /etc/icn/tls/rehearsal.key && chmod 600 /etc/icn/tls/rehearsal.key"
         )
     fi
+    # Validate only once everything the enabled site references is installed:
+    # virt-customize runs these in command-line order, and `nginx -t` opens the
+    # files a config names (the https site's certificate and key). Runs for both
+    # http and https LAN builds.
+    VIRT_CUSTOMIZE_ARGS+=(
+        --run-command "nginx -t"
+        --run-command "systemctl enable nginx"
+    )
 fi
 
 # Remove the build-time mirror pins (see ICN_APPLIANCE_BUILD_DNS above) so the

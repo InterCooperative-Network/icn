@@ -298,9 +298,9 @@ fn declared_umask(unit: &Path) -> String {
 /// BOTH execution boundaries that create `icnd`'s files must pin the mask.
 ///
 /// Named explicitly rather than discovered. An earlier version of this test
-/// looked for units whose text contained "icnd" and flagged
-/// `icn-demo-session.service`, which only names `/etc/icn/icnd.env` in a
-/// comment while running a Python seeder over HTTP. A predicate that produces
+/// looked for units whose text contained "icnd" and flagged the (since
+/// removed) `icn-demo-session.service`, which only named `/etc/icn/icnd.env` in
+/// a comment while running a Python seeder over HTTP. A predicate that produces
 /// false positives teaches the next reader to silence the test rather than
 /// trust it, and the two boundaries here are a closed, reviewable set:
 ///
@@ -571,7 +571,13 @@ fn every_shipped_dropin_that_replaces_execstart_keeps_config() {
         "fixture: expected to discover the firstboot, demo and LAN drop-ins, found {dropins:?}"
     );
 
-    let mut checked = 0;
+    // The shipped drop-ins that replace ExecStart, by file name. Since the LAN
+    // profile stopped re-binding the gateway (#3006: the demo drop-in already
+    // binds 127.0.0.1:8080), the demo profile is the only one; a new override
+    // joins this list and is checked below like every other.
+    const EXPECTED_EXECSTART_OVERRIDES: &[&str] = &["20-demo-profile.conf"];
+
+    let mut checked: Vec<String> = Vec::new();
     for d in &dropins {
         let text = std::fs::read_to_string(d).unwrap();
         // Only drop-ins that actually redefine ExecStart can lose the flag.
@@ -581,7 +587,12 @@ fn every_shipped_dropin_that_replaces_execstart_keeps_config() {
         if !redefines {
             continue;
         }
-        checked += 1;
+        checked.push(
+            d.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        );
         assert!(
             text.contains("--config /var/lib/icn/icn.toml"),
             "icn#2755: {} replaces ExecStart but does not pass --config, so the \
@@ -590,11 +601,15 @@ fn every_shipped_dropin_that_replaces_execstart_keeps_config() {
             d.display()
         );
     }
-    assert!(
-        checked >= 2,
-        "fixture: expected at least the demo and LAN overrides to redefine \
-         ExecStart, saw {checked}"
-    );
+    // Fixture guard: fails if discovery finds no override at all, or misses a
+    // known one — either would make the loop above vacuous for that profile.
+    for expected in EXPECTED_EXECSTART_OVERRIDES {
+        assert!(
+            checked.iter().any(|c| c == expected),
+            "fixture: expected {expected} to redefine ExecStart (expected set \
+             {EXPECTED_EXECSTART_OVERRIDES:?}), saw {checked:?}"
+        );
+    }
 }
 
 /// The composed appliance profile must retain BOTH properties.

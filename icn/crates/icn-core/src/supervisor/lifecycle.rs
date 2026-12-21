@@ -22,10 +22,10 @@ use super::actors::{
 
 /// Best-effort startup retention cleanup of old terminal execution records.
 ///
-/// Extracted so it can run either inline (no gateway) or be deferred to run
-/// *after* the gateway's dispatch-evidence backfill (Issue #1987 follow-up):
-/// pruning before the backfill could delete a terminal record whose
-/// `EffectDispatchEvidence` was lost in the crash window before it can be healed.
+/// Runs inside governance evidence initialization, only after its #1987
+/// dispatch-evidence backfill succeeded: pruning before the backfill could
+/// delete a terminal record whose `EffectDispatchEvidence` was lost in the
+/// crash window before it can be healed.
 fn run_execution_record_cleanup(executor: &super::decision_executor::DecisionExecutor) {
     match executor.cleanup_old_records() {
         Ok(report) => {
@@ -150,7 +150,9 @@ pub async fn run_supervisor(
         spawn_without_identity(&config, &shutdown_tx, &mut background_tasks).await
     };
 
-    // Spawn Gateway API server if enabled
+    // Spawn Gateway API server if enabled. Governance evidence readiness was
+    // already settled by `init_governance_evidence` (identity path); the
+    // gateway's outcome does not affect it.
     // commons is taken from gateway_handles (populated above, shared with kernel executor)
     super::init_gateway::spawn_gateway(
         &config.gateway,
@@ -176,10 +178,10 @@ pub async fn run_supervisor(
             charter_accepted_hook: gateway_handles.charter_accepted_hook,
             federation_service: gateway_handles.federation_service,
             settlement_engine: gateway_handles.settlement_engine,
-            dispatch_evidence_sink_installer: gateway_handles.dispatch_evidence_sink_installer,
+            shared_store: gateway_handles.shared_store,
+            governance_evidence: gateway_handles.governance_evidence,
             execution_query_store: gateway_handles.execution_query_store,
             revocation_store: gateway_handles.revocation_store,
-            post_backfill_cleanup: gateway_handles.post_backfill_cleanup,
         },
     )
     .await;
@@ -481,9 +483,21 @@ async fn spawn_actors_with_identity(
     let compute_commons_settlement_callback = handles.commons_settlement_callback;
     let compute_settlement_query_engine = handles.settlement_query_engine;
     let dispatch_evidence_sink = handles.dispatch_evidence_sink;
-    // Carry the concrete installer through to the gateway so it can bind
-    // the receipt store into the deferred sink once the store is open.
-    gateway_handles.dispatch_evidence_sink_installer = handles.dispatch_evidence_sink_installer;
+    // Consumed by governance evidence initialization (below), which installs
+    // the shared receipt store as the deferred sink's backend.
+    let dispatch_evidence_sink_installer = handles.dispatch_evidence_sink_installer;
+    // The daemon's single open of `<data_dir>/gateway_store`: the governance
+    // view goes to evidence initialization, the concrete view to the gateway.
+    let (governance_evidence_store, shared_gateway_store) =
+        super::init_governance_evidence::split_governance_store(handles.governance_store);
+    gateway_handles.shared_store = shared_gateway_store;
+    // Execution-record retention cleanup, run by evidence initialization only
+    // after its dispatch-evidence backfill succeeds.
+    let post_backfill_cleanup: Option<Box<dyn FnOnce() + Send>>;
+    // In-flight decision recovery runs after evidence initialization (M-C1
+    // S2a), with the same dispatch-evidence sink as the live effect path.
+    let in_flight_executor: Arc<super::decision_executor::DecisionExecutor>;
+    let in_flight_sink = dispatch_evidence_sink.clone();
 
     // Wire runtime handles into the pre-initialized Ledger.
     // These depend on gossip/trust which are only available after gossip init.
@@ -1017,49 +1031,25 @@ async fn spawn_actors_with_identity(
                 .with_escrow_store(escrow_store),
         );
 
-        // Recover in-flight decisions from prior crash
-        // This must run BEFORE the event subscription is established
-        // so we don't race with new incoming decisions.
-        match decision_executor.recover_in_flight().await {
-            Ok(report) => {
-                if report.total() > 0 {
-                    info!(
-                        confirmed = report.recovered_confirmed,
-                        not_executed = report.recovered_not_executed,
-                        failed = report.recovered_failed,
-                        skipped = report.skipped_no_effects + report.skipped_max_retries,
-                        "Startup recovery: processed {} in-flight decisions",
-                        report.total()
-                    );
-                } else {
-                    debug!("Startup recovery: no in-flight decisions found");
-                }
-            }
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    "Startup recovery failed (non-fatal, new decisions will still process)"
-                );
-            }
-        }
+        // In-flight decisions from a prior crash are recovered after
+        // governance evidence initialization (below). A stored veto or
+        // force-close drives the actor's terminal transitions and needs the
+        // receipt store installed. The executor's per-decision claim keeps a
+        // recovered decision from dispatching twice alongside an acceptance
+        // re-emitted by close recovery through this subscription.
+        in_flight_executor = decision_executor.clone();
 
-        // Best-effort startup retention cleanup (non-fatal). Must run after
-        // recovery so pending/in-flight records are not pruned.
-        //
-        // Issue #1987 follow-up: when a gateway will start, it runs the
-        // dispatch-evidence backfill at its own (later) startup. Defer cleanup
-        // until after that backfill so pruning cannot delete a terminal record
-        // whose evidence was lost in the crash window before it can be healed.
-        // When no gateway will start, run cleanup inline now.
-        let gateway_will_start = config.gateway.enabled && !config.gateway.jwt_secret.is_empty();
-        if gateway_will_start {
-            let cleanup_executor = decision_executor.clone();
-            gateway_handles.post_backfill_cleanup = Some(Arc::new(move || {
-                run_execution_record_cleanup(&cleanup_executor)
-            }));
-        } else {
-            run_execution_record_cleanup(&decision_executor);
-        }
+        // Best-effort startup retention cleanup (non-fatal). It prunes only
+        // terminal records, so in-flight records survive it whichever runs
+        // first. It runs (Issue
+        // #1987 follow-up) after the dispatch-evidence backfill so pruning
+        // cannot delete a terminal record whose evidence was lost in the crash
+        // window before it can be healed. Governance evidence initialization
+        // runs it after a successful backfill, and skips it otherwise.
+        let cleanup_executor = decision_executor.clone();
+        post_backfill_cleanup = Some(Box::new(move || {
+            run_execution_record_cleanup(&cleanup_executor)
+        }));
 
         // Create callback that routes effects through DecisionExecutor.
         // When a dispatch-evidence sink is wired, route through it so that
@@ -1092,6 +1082,65 @@ async fn spawn_actors_with_identity(
 
     info!("✓ Governance event handlers registered");
 
+    // Governance evidence initialization (M-C1 S1). After the actor and the
+    // effect subscription (so recovered acceptances reach the executor);
+    // before in-flight decision recovery (S2a), the RPC server and the
+    // gateway. Readiness is settled from this outcome.
+    let (governance_evidence, governance_settled) =
+        super::init_governance_evidence::establish_governance_evidence(
+            super::init_governance_evidence::GovernanceEvidenceInputs {
+                governance: governance_handle.clone(),
+                store: governance_evidence_store,
+                dispatch_evidence_sink: dispatch_evidence_sink_installer,
+                execution_store: gateway_handles.execution_query_store.clone(),
+                post_backfill_cleanup,
+            },
+        )
+        .await;
+    match &governance_evidence {
+        super::init_governance_evidence::GovernanceEvidenceInit::Established(_) => {
+            info!(readiness = ?governance_settled.readiness(), "✓ Governance evidence established");
+        }
+        super::init_governance_evidence::GovernanceEvidenceInit::Failed(cause) => {
+            error!(?cause, readiness = ?governance_settled.readiness(), "Governance evidence not established");
+        }
+    }
+
+    // In-flight decision recovery (M-C1 S2a): after evidence initialization,
+    // so a recovered veto/force-close runs with the receipt store installed,
+    // and before the RPC server and the gateway accept requests. When
+    // evidence did not settle Ready, veto/force-close records are deferred
+    // untouched to a later boot.
+    match in_flight_executor
+        .recover_in_flight_with(super::decision_executor::RecoveryOptions {
+            defer_actor_control: governance_settled.defers_actor_control_recovery(),
+            sink: in_flight_sink,
+        })
+        .await
+    {
+        Ok(report) => {
+            if report.total() > 0 {
+                info!(
+                    confirmed = report.recovered_confirmed,
+                    not_executed = report.recovered_not_executed,
+                    failed = report.recovered_failed,
+                    skipped = report.skipped_no_effects + report.skipped_max_retries,
+                    deferred_actor_control = report.deferred_actor_control,
+                    "Startup recovery: processed {} in-flight decisions",
+                    report.total()
+                );
+            } else {
+                debug!("Startup recovery: no in-flight decisions found");
+            }
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                "Startup recovery failed (non-fatal, new decisions will still process)"
+            );
+        }
+    }
+
     // Initialize contract registry
     let contract_registry_services =
         super::init_contract_registry::init_contract_registry_services(
@@ -1122,7 +1171,7 @@ async fn spawn_actors_with_identity(
             identity_bundle: identity_bundle.clone(),
             store_path: config.store_path(),
             contract_registry: Some(contract_registry_handle.clone()),
-            policy_config: config.compute.policy.clone(),
+            compute_config: config.compute.clone(),
             federation_clearing_handle: federation_clearing_handle_for_compute,
             balance_callback: compute_balance_callback,
             payment_callback: compute_payment_callback,
@@ -1168,10 +1217,12 @@ async fn spawn_actors_with_identity(
             policy_oracle: Some(oracle_for_components.clone()),
         },
         background_tasks,
+        &governance_settled,
     )?;
     gateway_handles.compute = Some(rpc_compute_handle);
     gateway_handles.settlement_engine = Some(compute_services.settlement_engine.clone());
     gateway_handles.revocation_store = Some(revocation_store);
+    gateway_handles.governance_evidence = Some(governance_settled);
 
     // Extract LedgerService for background tasks (resource enforcer)
     let ledger_service_for_bg: Option<Arc<dyn icn_kernel_api::services::LedgerService>> =
@@ -2246,6 +2297,282 @@ mod core_oracle_registration_tests {
             "an unregistered network domain denies in the Running phase, so the \
              limiter must admit nothing. A non-zero count means the fallback bucket \
              is answering and the oracle decision is not reaching the limiter."
+        );
+    }
+
+    // ---- Composition contract: the whole registered domain set (#2544, #2500) ----
+    //
+    // The tests above each ask "is domain X served?". None of them asks "is the set of
+    // registered domains exactly what the daemon's consumers need, and nothing more?" —
+    // so an extra permissive registration (for example the placeholder ledger oracle,
+    // which allows every ledger request) or a silently missing input passes all of them.
+    //
+    // Kernel boundary: these stay on stand-in oracles. The real trust and charter app
+    // components are checked against the same contract from the composition root, in
+    // `icn/bins/icnd/tests/runtime_composition_witness.rs`.
+
+    /// Domains that the daemon's assembled consumers query through this registry.
+    ///
+    /// Bound to the symbols the consumers use, not to string literals:
+    /// gossip subscription/pull/protocol build `Domain::trust()`
+    /// (`icn-gossip/src/{subscriptions,protocol,gossip}.rs`, `handlers/pull.rs`), and the
+    /// network rate limiter queries `icn_net::NETWORK_DOMAIN` (`icn-net/src/rate_limit.rs`).
+    fn domains_queried_by_assembled_consumers() -> [Domain; 2] {
+        [Domain::trust(), Domain::new(icn_net::NETWORK_DOMAIN)]
+    }
+
+    /// The registered-domain contract for a daemon with a trust service and a charter
+    /// oracle — the composition `icnd` builds whenever it has an identity.
+    ///
+    /// `ledger` and `governance` are deliberately absent: their app oracles exist, but no
+    /// assembled consumer queries them through this registry, and the ledger one is a
+    /// permissive placeholder. Registering either to "complete" the set would widen
+    /// authorization without a caller that needs it.
+    fn contracted_domains() -> std::collections::BTreeSet<String> {
+        [
+            Domain::trust().0,
+            icn_net::NETWORK_DOMAIN.to_string(),
+            "charter".to_string(),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn registered(registry: &OracleRegistry) -> std::collections::BTreeSet<String> {
+        registry.domains().into_iter().map(|d| d.0).collect()
+    }
+
+    /// Queried domains that nothing in `registry` answers, in query order.
+    fn unserved_queried_domains(registry: &OracleRegistry) -> Vec<String> {
+        let present = registered(registry);
+        domains_queried_by_assembled_consumers()
+            .into_iter()
+            .map(|d| d.0)
+            .filter(|d| !present.contains(d))
+            .collect()
+    }
+
+    /// The real `register_core_oracles`, fed stand-ins shaped like the inputs `icnd` supplies
+    /// when it has an identity: a trust service whose oracle reports `Domain::trust()` (as the
+    /// real trust app's does — checked in the icnd witness), and a charter oracle. This is the
+    /// production registration function, not the production daemon assembly.
+    fn assembled_registry() -> OracleRegistry {
+        let registry = OracleRegistry::new();
+        register_core_oracles(
+            &registry,
+            Some(FakeTrust::arc(Arc::new(UnlimitedOracle), 0.0)),
+            Some(Arc::new(FakeOracle("charter"))),
+            &rate_limiting_with_ceiling(),
+        );
+        registry.set_phase(BootstrapPhase::Running);
+        registry
+    }
+
+    /// Exactly the contracted domains — no fewer (a dropped registration, #2488) and no
+    /// more (an unintended permissive one) — and every queried domain is served.
+    ///
+    /// Built twice from fresh registries: the result must not depend on any state a
+    /// previous registry left behind.
+    #[test]
+    fn the_composition_root_registers_exactly_the_contracted_domains() {
+        for attempt in 0..2 {
+            let registry = assembled_registry();
+            assert_eq!(
+                registered(&registry),
+                contracted_domains(),
+                "attempt {attempt}: register_core_oracles must install exactly the \
+                 contracted policy domains"
+            );
+            assert_eq!(
+                unserved_queried_domains(&registry),
+                Vec::<String>::new(),
+                "attempt {attempt}: every domain an assembled consumer queries must be served"
+            );
+        }
+    }
+
+    /// The domains that have app oracles but no assembled consumer are refused in Running
+    /// with the registry's own missing-oracle reason — never answered by a placeholder.
+    #[test]
+    fn ledger_and_governance_are_refused_as_unregistered_not_answered() {
+        let registry = assembled_registry();
+
+        // Control: a contracted domain is answered by its oracle, not refused.
+        assert!(
+            matches!(
+                registry.evaluate(&request_for(&Domain::trust().0)),
+                PolicyDecision::Allow { .. }
+            ),
+            "control: the trust domain must be answered in the same registry"
+        );
+
+        for domain in [Domain::ledger(), Domain::governance()] {
+            match registry.evaluate(&request_for(&domain.0)) {
+                PolicyDecision::Deny {
+                    reason: icn_kernel_api::authz::PolicyError::Denied(reason),
+                    ..
+                } => assert_eq!(
+                    reason,
+                    format!("No oracle registered for domain: {domain}"),
+                    "'{domain}' must be refused because nothing is registered for it, \
+                     not by some oracle's own rule"
+                ),
+                other => panic!(
+                    "'{domain}' must stay unregistered in the assembled daemon; a decision \
+                     of {other:?} means an oracle was installed for it"
+                ),
+            }
+        }
+    }
+
+    /// Positive control for the next test: with the assembled composition, the real gossip
+    /// subscription path — `GossipActor::subscribe`, which asks the registry about
+    /// `Domain::trust()` — admits a subscriber to a public topic.
+    #[tokio::test]
+    async fn the_real_gossip_subscription_path_is_served_by_the_assembled_registry() {
+        let registry: Arc<dyn PolicyOracle> = Arc::new(assembled_registry());
+        let mut gossip = icn_gossip::gossip::GossipActor::new(gossip_node(), Some(registry));
+        gossip.create_topic(icn_gossip::types::Topic::new(
+            WITNESS_TOPIC.to_string(),
+            icn_gossip::types::AccessControl::Public,
+        ));
+
+        let outcome = gossip.subscribe(WITNESS_TOPIC, limiter_peer()).await;
+
+        assert!(
+            outcome.is_ok(),
+            "the assembled registry must answer the gossip consumer's trust query; got {:#}",
+            outcome.err().map(|e| format!("{e:#}")).unwrap_or_default()
+        );
+    }
+
+    /// A daemon assembled without a trust service is not a healthy composition, and the
+    /// gap is detectable rather than silent.
+    ///
+    /// `register_core_oracles` accepts `None` and returns `()` with nothing logged, so
+    /// nothing at the call site reports the omission. This pins the two observable
+    /// consequences: the queried domains are named as unserved, and the real gossip
+    /// consumer is refused by the registry's missing-oracle rule — the same refusal shape
+    /// as #2488, on the gossip path instead of the network one.
+    #[tokio::test]
+    async fn a_composition_without_a_trust_service_is_detectably_incomplete() {
+        let registry = OracleRegistry::new();
+        register_core_oracles(
+            &registry,
+            None,
+            Some(Arc::new(FakeOracle("charter"))),
+            &rate_limiting_with_ceiling(),
+        );
+        registry.set_phase(BootstrapPhase::Running);
+
+        assert_eq!(
+            unserved_queried_domains(&registry),
+            vec![Domain::trust().0, icn_net::NETWORK_DOMAIN.to_string()],
+            "without a trust service, both domains the consumers query are unserved"
+        );
+        assert_ne!(
+            registered(&registry),
+            contracted_domains(),
+            "a composition missing the trust service must not satisfy the contract"
+        );
+
+        let registry: Arc<dyn PolicyOracle> = Arc::new(registry);
+        let mut gossip = icn_gossip::gossip::GossipActor::new(gossip_node(), Some(registry));
+        gossip.create_topic(icn_gossip::types::Topic::new(
+            WITNESS_TOPIC.to_string(),
+            icn_gossip::types::AccessControl::Public,
+        ));
+
+        let refusal = gossip
+            .subscribe(WITNESS_TOPIC, limiter_peer())
+            .await
+            .expect_err("the gossip consumer must be refused when trust is unregistered");
+        let refusal = format!("{refusal:#}");
+        assert!(
+            refusal.contains("No oracle registered for domain: trust"),
+            "the refusal must come from the registry's missing-oracle rule, not from the \
+             topic ACL or another check; got {refusal:?}"
+        );
+    }
+
+    const WITNESS_TOPIC: &str = "witness:composition:public";
+
+    /// The gossip actor's own node identity — distinct from the subscriber, so the
+    /// subscription is a third party's and not a local self-subscription.
+    fn gossip_node() -> icn_identity::Did {
+        icn_identity::KeyPair::generate()
+            .expect("test keypair")
+            .did()
+            .clone()
+    }
+}
+
+/// M-C1 S1 (i): governance evidence initialization — including close recovery —
+/// completes before any API accepts requests. The lifecycle awaits it in
+/// sequence, so its position among the awaited startup steps is the guarantee.
+#[cfg(test)]
+mod governance_evidence_ordering_tests {
+    /// Production source of this file, up to its first test module.
+    fn production_source() -> &'static str {
+        let src = include_str!("lifecycle.rs");
+        let end = src.find("#[cfg(test)]").unwrap_or(src.len());
+        &src[..end]
+    }
+
+    fn position(src: &str, needle: &str) -> usize {
+        let first = src.find(needle);
+        let last = src.rfind(needle);
+        assert!(first.is_some(), "`{needle}` not found in lifecycle.rs");
+        assert_eq!(
+            first, last,
+            "`{needle}` must occur exactly once in lifecycle.rs"
+        );
+        first.unwrap_or_default()
+    }
+
+    #[test]
+    fn evidence_init_runs_after_the_effect_subscription_and_before_rpc_and_gateway() {
+        let src = production_source();
+        let identity_fn = position(src, "async fn spawn_actors_with_identity(");
+        let subscription = position(src, "event_bus.subscribe(effect_subscription).await");
+        let evidence = position(src, "establish_governance_evidence(");
+        let recover_in_flight = position(src, ".recover_in_flight_with(");
+        let rpc = position(src, "init_rpc::spawn_rpc_server(");
+        assert!(identity_fn < subscription);
+        assert!(
+            subscription < evidence,
+            "recovered acceptances must reach the effect subscription"
+        );
+        assert!(
+            evidence < recover_in_flight,
+            "M-C1 S2a: a recovered veto/force-close needs established evidence"
+        );
+        assert!(
+            recover_in_flight < rpc,
+            "recovery must complete before RPC accepts requests"
+        );
+        assert!(
+            !src.contains(".recover_in_flight()"),
+            "production recovery must pass explicit options"
+        );
+        // The options are the evidence-derived deferral and the live sink.
+        let call = &src[recover_in_flight..rpc];
+        assert!(call
+            .contains("defer_actor_control: governance_settled.defers_actor_control_recovery()"));
+        assert!(call.contains("sink: in_flight_sink"));
+
+        // The gateway is spawned by `run_supervisor` only after
+        // `spawn_actors_with_identity(...)` (which contains evidence init) returns.
+        let identity_call = position(src, "{\n        spawn_actors_with_identity(\n");
+        let gateway = position(src, "init_gateway::spawn_gateway(");
+        assert!(identity_call < gateway);
+        let identity_await = src[identity_call..]
+            .find(".await?")
+            .map(|i| identity_call + i)
+            .unwrap_or(usize::MAX);
+        assert!(
+            identity_await < gateway,
+            "identity actors are awaited before the gateway"
         );
     }
 }

@@ -338,6 +338,12 @@ fn assignee_projection_read_guard() -> std::sync::RwLockReadGuard<'static, ()> {
 /// The `did:icn:` scheme, as it appears at a projection key's anchor.
 const DID_SCHEME: &str = "did:icn:";
 
+/// Reason the standalone close path declines authority derived from an
+/// earlier decision's grant (steward reconfirmation and reinstatement): it
+/// has no decision-commitment source it can read while closing.
+pub(crate) const STANDALONE_TEMPLATE_PROVENANCE_UNAVAILABLE: &str =
+    "standalone close path has no decision-commitment source; derived authority declined";
+
 /// Why an assignee-projection row is one this store could not have written.
 ///
 /// Reason classes only. No DID spelling, domain id, item id, action-item title,
@@ -3434,6 +3440,9 @@ pub struct GovernanceManager {
     /// space so a future migration to actor-backed mode reads the same
     /// records.
     domain_store: Option<Arc<dyn GovernanceStateStore>>,
+    /// Authoritative decision-commitment source (the governance actor's),
+    /// when wired. Takes precedence over the standalone in-memory view.
+    commitments: Option<Arc<dyn crate::decision_commitment::DecisionCommitmentSource>>,
     /// Optional receipt store for persisting GovernanceDecisionReceipts
     receipt_store: Option<Arc<dyn GovernanceReceiptBackend>>,
     /// Isolated rehearsal review workspaces (#1726/#2386). Only the
@@ -3488,6 +3497,7 @@ impl GovernanceManager {
             milestone_store: Arc::new(InMemoryMilestoneStore::new()),
             governance_handle: None,
             domain_store: None,
+            commitments: None,
             receipt_store: None,
             rehearsal_state: Default::default(),
             milestone_event_log: None,
@@ -3529,6 +3539,7 @@ impl GovernanceManager {
             milestone_store: Arc::new(InMemoryMilestoneStore::new()),
             governance_handle: Some(handle),
             domain_store: None,
+            commitments: None,
             receipt_store: None,
             rehearsal_state: Default::default(),
             milestone_event_log: None,
@@ -3582,6 +3593,22 @@ impl GovernanceManager {
         self
     }
 
+    /// Wire the authoritative decision-commitment source (the governance
+    /// actor's [`crate::actor::GovernanceHandle::decision_commitments`]).
+    pub fn with_decision_commitments(
+        mut self,
+        source: Arc<dyn crate::decision_commitment::DecisionCommitmentSource>,
+    ) -> Self {
+        self.commitments = Some(source);
+        self
+    }
+
+    pub(crate) fn authoritative_commitments(
+        &self,
+    ) -> Option<Arc<dyn crate::decision_commitment::DecisionCommitmentSource>> {
+        self.commitments.clone()
+    }
+
     /// Clone the attached [`GovernanceStateStore`], if one is wired.
     ///
     /// Used by the persisted domain-policy adoption seam to load/save
@@ -3589,6 +3616,25 @@ impl GovernanceManager {
     /// callers must fail closed in that case.
     pub(crate) fn domain_state_store(&self) -> Option<Arc<dyn GovernanceStateStore>> {
         self.domain_store.clone()
+    }
+
+    /// The proposal this manager holds in memory for `proposal_id`, if any
+    /// (standalone mode keeps proposals here). Used as decision-commitment
+    /// evidence; a poisoned lock is an error, never "absent".
+    pub(crate) fn held_proposal(&self, proposal_id: &str) -> Result<Option<Proposal>, String> {
+        let proposals = self
+            .proposals
+            .read()
+            .map_err(|e| format!("Proposals storage lock poisoned (concurrent panic?): {e}"))?;
+        Ok(proposals.get(&ProposalId::new(proposal_id)).cloned())
+    }
+
+    /// Test-only: hold `proposal` in memory as standalone mode does.
+    #[cfg(test)]
+    pub(crate) fn hold_proposal_for_test(&self, proposal: Proposal) {
+        if let Ok(mut proposals) = self.proposals.write() {
+            proposals.insert(proposal.id.clone(), proposal);
+        }
     }
 
     /// Acquire (creating on first use) the per-domain serialization lock for
@@ -3698,6 +3744,7 @@ impl GovernanceManager {
             // Actor-backed mode: the actor owns its own state store. Standalone-mode
             // domain persistence is intentionally not wired here.
             domain_store: None,
+            commitments: None,
             milestone_event_log: Some(Arc::new(SledMilestoneEventLog::new(db.clone()))),
             program_event_log: Some(Arc::new(SledProgramEventLog::new(db))),
             domain_adoption_locks: Mutex::new(HashMap::new()),
@@ -3757,6 +3804,7 @@ impl GovernanceManager {
             milestone_store: Arc::new(SledMilestoneStore::new(db.clone())),
             governance_handle: None,
             domain_store: Some(domain_store),
+            commitments: None,
             receipt_store: None,
             rehearsal_state: Default::default(),
             milestone_event_log: Some(Arc::new(SledMilestoneEventLog::new(db.clone()))),
@@ -4514,8 +4562,19 @@ impl GovernanceManager {
                 // **behavior-neutral**: no executor gating, no
                 // dispatcher wiring changes.
                 if matches!(outcome, ProofOutcome::Accepted) {
+                    // This path holds `proposals.write()` and has not yet
+                    // recorded the new decision, so it cannot read decision
+                    // commitments here (the manager's source re-takes that
+                    // lock). Authority derived from an earlier decision's
+                    // grant (steward reconfirmation / reinstatement) is
+                    // therefore declined on this path, never minted
+                    // unverified. Revocations are unaffected.
+                    let commitments = crate::decision_commitment::UnavailableCommitments(
+                        STANDALONE_TEMPLATE_PROVENANCE_UNAVAILABLE,
+                    );
                     match crate::grant_minting::mint_and_persist_for_accepted(
                         store.as_ref(),
+                        &commitments,
                         &proposal_id.0,
                         &proposal.domain_id,
                         receipt.decision_hash,
@@ -4776,6 +4835,12 @@ impl GovernanceManager {
     /// effect "not durably recorded" in that case — the HTTP handler logs
     /// accordingly). Backend write failures are returned — the caller
     /// decides whether to escalate or degrade.
+    ///
+    /// **Test-only.** It writes a record with no deduplication and no decision
+    /// check, so in production it could mint closure evidence for a proposal
+    /// that was never accepted. Production code emits through
+    /// [`crate::institutional_effect::emit_accepted_effect`].
+    #[cfg(test)]
     pub fn record_institutional_effect(
         &self,
         record: &InstitutionalEffectRecord,
@@ -9412,6 +9477,15 @@ mod tests {
     }
 
     impl InMemoryReceiptBackend {
+        fn same_grant_definition(
+            stored: &icn_governance::AuthorityGrant,
+            proposed: &icn_governance::AuthorityGrant,
+        ) -> bool {
+            let mut definition = stored.clone();
+            definition.revoked_at = proposed.revoked_at;
+            definition == *proposed
+        }
+
         fn new() -> Self {
             Self {
                 governance: std::sync::Mutex::new(vec![]),
@@ -9558,11 +9632,45 @@ mod tests {
             items.sort_by_key(|m| m.issued_at);
             Ok(items)
         }
+        fn put_mandate_with_grants(
+            &self,
+            mandate: &icn_governance::Mandate,
+            grants: &[icn_governance::AuthorityGrant],
+        ) -> Result<(), String> {
+            let mut held_grants = self.authority_grants.lock().unwrap();
+            let mut held_mandates = self.mandates.lock().unwrap();
+            for (index, grant) in grants.iter().enumerate() {
+                if let Some(stored) = held_grants.iter().find(|g| g.id == grant.id) {
+                    if !Self::same_grant_definition(stored, grant) {
+                        return Err(format!("grant_definition_conflict: {}", grant.id));
+                    }
+                }
+                if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                    if prior != grant {
+                        return Err(format!("grant_definition_conflict: {}", grant.id));
+                    }
+                }
+            }
+            for grant in grants {
+                if !held_grants.iter().any(|g| g.id == grant.id) {
+                    held_grants.push(grant.clone());
+                }
+            }
+            held_mandates.push(mandate.clone());
+            Ok(())
+        }
         fn put_authority_grant(
             &self,
             grant: &icn_governance::AuthorityGrant,
         ) -> Result<(), String> {
-            self.authority_grants.lock().unwrap().push(grant.clone());
+            let mut held_grants = self.authority_grants.lock().unwrap();
+            if let Some(stored) = held_grants.iter().find(|g| g.id == grant.id) {
+                if !Self::same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            } else {
+                held_grants.push(grant.clone());
+            }
             Ok(())
         }
         fn get_authority_grant(
@@ -9595,6 +9703,46 @@ mod tests {
                 .collect();
             items.sort_by_key(|g| g.valid_from);
             Ok(items)
+        }
+        fn list_authority_grants_by_grantee(
+            &self,
+            grantee: &icn_governance::Grantee,
+        ) -> Result<Vec<icn_governance::AuthorityGrant>, String> {
+            let mut items: Vec<icn_governance::AuthorityGrant> = self
+                .authority_grants
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|g| &g.grantee == grantee)
+                .cloned()
+                .collect();
+            items.sort_by_key(|g| g.valid_from);
+            Ok(items)
+        }
+        fn list_active_authority_grants_by_grantee(
+            &self,
+            grantee: &icn_governance::Grantee,
+            now: u64,
+        ) -> Result<Vec<icn_governance::AuthorityGrant>, String> {
+            Ok(self
+                .list_authority_grants_by_grantee(grantee)?
+                .into_iter()
+                .filter(|g| g.is_active_at(now))
+                .collect())
+        }
+        fn revoke_authority_grant(
+            &self,
+            grant_id: &icn_governance::AuthorityGrantId,
+            revoked_at: u64,
+        ) -> Result<(), String> {
+            let mut grants = self.authority_grants.lock().unwrap();
+            let Some(g) = grants.iter_mut().find(|g| &g.id == grant_id) else {
+                return Err(format!("grant_not_found: {grant_id}"));
+            };
+            if g.revoked_at.is_none_or(|existing| revoked_at < existing) {
+                g.revoked_at = Some(revoked_at);
+            }
+            Ok(())
         }
     }
 
@@ -13258,6 +13406,145 @@ mod tests {
         );
         assert_eq!(mandate.grants, vec![grant.id.clone()]);
         assert_eq!(mandate.decision.decision_hash, gov_receipt.decision_hash);
+    }
+
+    /// Create, open, vote For and close a proposal through the standalone
+    /// manager; return its id.
+    async fn standalone_decide(
+        mgr: &GovernanceManager,
+        domain_id: &GovernanceDomainId,
+        member_did: &Did,
+        payload: ProposalPayload,
+    ) -> ProposalId {
+        let proposal_id = mgr
+            .create_proposal(
+                ProposalId(format!("prop-{}", uuid::Uuid::new_v4())),
+                domain_id.clone(),
+                member_did.clone(),
+                "Steward".to_string(),
+                "Steward lifecycle".to_string(),
+                payload,
+                ProposalScope::Local,
+            )
+            .await
+            .unwrap();
+        mgr.open_proposal(proposal_id.clone(), 86400).await.unwrap();
+        mgr.cast_vote(
+            proposal_id.clone(),
+            member_did.clone(),
+            VoteChoice::For,
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            mgr.close_proposal(proposal_id.clone()),
+        )
+        .await
+        .expect("standalone close must not block on the proposal lock")
+        .unwrap();
+        proposal_id
+    }
+
+    /// The standalone close path has no decision-commitment source it can
+    /// read while closing, so steward reconfirmation and reinstatement
+    /// decline (no derived grant) without blocking; appointment and removal
+    /// are unaffected.
+    #[tokio::test]
+    async fn standalone_close_declines_derived_steward_authority() {
+        let (mgr, domain_id, member_did) = make_manager_with_domain().await;
+        let backend = Arc::new(InMemoryReceiptBackend::new());
+        let mgr = mgr.with_receipt_store(backend.clone());
+        let steward = icn_identity::KeyPair::generate().unwrap().did().clone();
+        let grantee = icn_governance::Grantee::Person(steward.clone());
+        let sdis = |proposal| ProposalPayload::Sdis { proposal };
+
+        standalone_decide(
+            &mgr,
+            &domain_id,
+            &member_did,
+            sdis(icn_governance::sdis::SdisProposal::AppointSteward {
+                candidate: steward.clone(),
+                sponsors: vec![member_did.clone()],
+                region: "nyc".into(),
+                bond_amount: 100,
+                term_length: 365 * 24 * 60 * 60,
+            }),
+        )
+        .await;
+        assert_eq!(
+            backend
+                .list_authority_grants_by_grantee(&grantee)
+                .unwrap()
+                .len(),
+            1,
+            "appointment mints"
+        );
+
+        let reconfirm = standalone_decide(
+            &mgr,
+            &domain_id,
+            &member_did,
+            sdis(icn_governance::sdis::SdisProposal::ReconfirmSteward {
+                steward: steward.clone(),
+                new_term_end: icn_time::current_timestamp_secs() + 3_600 * 24 * 400,
+                performance_notes: None,
+            }),
+        )
+        .await;
+        let m = backend
+            .get_mandate_by_proposal(&reconfirm.0)
+            .unwrap()
+            .unwrap();
+        assert!(m.has_no_grants(), "reconfirmation declined: {m:?}");
+        assert_eq!(
+            backend
+                .list_authority_grants_by_grantee(&grantee)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        standalone_decide(
+            &mgr,
+            &domain_id,
+            &member_did,
+            sdis(icn_governance::sdis::SdisProposal::RemoveSteward {
+                steward: steward.clone(),
+                reason: "r".into(),
+                return_bond: false,
+            }),
+        )
+        .await;
+        let after_remove = backend.list_authority_grants_by_grantee(&grantee).unwrap();
+        assert!(
+            after_remove[0].revoked_at.is_some(),
+            "removal still revokes"
+        );
+
+        let reinstate = standalone_decide(
+            &mgr,
+            &domain_id,
+            &member_did,
+            sdis(icn_governance::sdis::SdisProposal::ReinstateSteward {
+                steward: steward.clone(),
+                reason: "r".into(),
+            }),
+        )
+        .await;
+        let m = backend
+            .get_mandate_by_proposal(&reinstate.0)
+            .unwrap()
+            .unwrap();
+        assert!(m.has_no_grants(), "reinstatement declined: {m:?}");
+        assert_eq!(
+            backend
+                .list_authority_grants_by_grantee(&grantee)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// Accepted proposals whose payload class does not truthfully imply
