@@ -156,9 +156,11 @@ They should not duplicate identity models, current architecture state, live issu
 
 ### 9.1 Verified work is published by default
 
-Completed, verified, publication-safe work must not stay stranded in a local worktree. Within an authorized development task, the default completion path is:
+Completed, verified, publication-safe work must not stay stranded in a local worktree. Before starting implementation, check the live default branch and look for open and draft PRs covering the same work. Reconcile overlaps before creating another branch or PR. For local backlogs, check for squash merges and equivalent changes before treating a missing commit as unpublished.
 
-> implement → verify → review → commit → publication-safety check → push → confirm remote → open/update PR → record durable state
+Within an authorized development task, the default completion path is:
+
+> implement → verify → review → commit → publication-safety check → push → confirm remote → open/update PR → follow CI and review → record durable state
 
 Ordinary scoped commits and non-force pushes of a feature branch to its approved remote are part of that authorized task; they do not need a separate permission request each time. At each bounded, verified milestone:
 
@@ -171,7 +173,9 @@ Ordinary scoped commits and non-force pushes of a feature branch to its approved
 7. Push the feature branch with an ordinary, non-force push.
 8. Verify that the remote branch exists and points at the commit you intended (`git ls-remote`), not merely that the push exited 0.
 9. Open or update the pull request. A verified intermediate milestone may be a draft PR. An intentionally failing test contract may be published only as a clearly labelled draft and must never be described as passing.
-10. Promote what must survive to its durable owner (§6), and state what remains local and why.
+10. Follow CI and review on the exact PR head. Address failures in scope. If progress depends on a reviewer, a required check, or merge authorization, record the dependency and the next action.
+11. After an authorized merge, refresh the live default branch and confirm the intended behavior or content is present. Record the merge or squash commit and the revision checked. For a stacked PR, track the remaining path from its base to the default branch.
+12. Promote what must survive to its durable owner (§6). Track each local-only unit in an appropriate private handoff with its source revision, reason for remaining local, and next action. Reconcile outstanding units before starting unrelated work.
 
 Publish the specific validated commits, not whatever happens to be local. Do not push every local branch, and do not push a long-lived historical branch merely because some of its commits are useful: establish its ancestry, what already reached the default branch, its existing PRs, and the privacy of its whole history first. A missing remote branch name is not proof that its commits are unpublished, and a clean worktree is not proof that work is preserved remotely.
 
@@ -186,10 +190,11 @@ When publication is unsafe, unauthorized, or blocked, keep the work local throug
 Before claiming completion, state:
 
 - the final base/head or relevant live state;
-- for each published branch: repository, worktree, branch, local head, remote head, whether they match, and the PR with its draft/review status;
+- for each published branch: repository, worktree, branch, local head, remote head, whether they match, and the PR URL with its draft/review status;
+- CI status for that head, merge status, and any evidence of inclusion on the default branch. Mark unverified states explicitly. Report deployment separately when relevant;
 - what changed and what deliberately did not;
 - the evidence run or inspected, including the publication-safety review;
-- what remains local-only, and why;
+- each local-only unit, its blocker or reason for staying local, and the next action;
 - any unresolved assumptions or external failures;
 - whether the work is implementation, test/library-only, integration, migration, deployment, or documentation-only;
 - the exact next blocker if the task did not reach its acceptance condition.
