@@ -1,0 +1,1552 @@
+#!/usr/bin/env python3
+"""Tests for scripts/icn-evidence.py (frame, record, ci-classify).
+
+Every case runs the tool as a subprocess against a disposable git repository and asserts on the exit
+status AND the stated reason. Nothing touches the network or the real checkout.
+
+"scenario X" in a case name is a stable label for the failure situation the case reproduces.
+
+    python3 scripts/tests/test_icn_evidence.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parents[1] / "icn-evidence.py"
+FAIL: list[str] = []
+
+
+def check(desc: str, cond: bool, detail: str = "") -> None:
+    print(("  ok   " if cond else "  FAIL ") + desc + ("" if cond else f" :: {str(detail)[:300]}"))
+    if not cond:
+        FAIL.append(desc)
+
+
+def sh(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args], cwd=cwd,
+                          check=True, capture_output=True, text=True).stdout
+
+
+def repo(td: str) -> Path:
+    r = Path(td) / "repo"
+    r.mkdir()
+    sh(r, "init", "-q", "-b", "main", ".")
+    (r / "a.txt").write_text("one\n")
+    sh(r, "add", "-A")
+    sh(r, "commit", "-q", "-m", "init")
+    return r
+
+
+def tool(*args: str, cwd: Path | None = None, env: dict | None = None) -> tuple[int, str]:
+    p = subprocess.run([sys.executable, "-I", str(TOOL), *args], cwd=cwd, capture_output=True,
+                       text=True, env=env)
+    return p.returncode, p.stdout + p.stderr
+
+
+def snapshot(r: Path, out: Path, **kw) -> None:
+    args = ["frame", "snapshot", "--repo", str(r), "--out", str(out)]
+    for k, v in kw.items():
+        args += [f"--{k.replace('_', '-')}", v]
+    rc, o = tool(*args)
+    assert rc == 0, o
+
+
+print("--- frame: a checkpoint is a claim about a moment; check says whether it passed ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    f = Path(td) / "frame.json"
+    snapshot(r, f, authorization="operator: local work only", campaign="t")
+    rc, out = tool("frame", "check", str(f))
+    check("an unchanged tree is VALID (rc 0)", rc == 0 and "VALID" in out, out)
+    check("authorization is never reported as verifiable", "not machine-verifiable" in out, out)
+    fr = json.loads(f.read_text())
+    check("the authorization text is recorded with a hash", fr["authorization"]["sha256"] and
+          fr["authorization"]["machine_verifiable"] is False)
+
+    (r / "a.txt").write_text("two\n")
+    rc, out = tool("frame", "check", str(f))
+    check("an edited tracked file is STALE (rc 3)", rc == 3 and "working tree differs" in out, out)
+    sh(r, "checkout", "--", "a.txt")
+    rc, out = tool("frame", "check", str(f))
+    check("reverting the edit makes the frame VALID again", rc == 0, out)
+
+    (r / "new.txt").write_text("x\n")
+    rc, out = tool("frame", "check", str(f))
+    check("a new untracked file is STALE", rc == 3 and "working tree differs" in out, out)
+    (r / "new.txt").unlink()
+
+    (r / "b.txt").write_text("b\n")
+    sh(r, "add", "-A")
+    sh(r, "commit", "-q", "-m", "second")
+    rc, out = tool("frame", "check", str(f))
+    check("a new commit is STALE and names the HEAD change", rc == 3 and "HEAD" in out, out)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    (r / "scratch.rs").write_text("version one\n")          # untracked at snapshot time
+    f = Path(td) / "frame.json"
+    snapshot(r, f)
+    rc, out = tool("frame", "check", str(f))
+    check("a tree that was already dirty (untracked file) is VALID while unchanged", rc == 0, out)
+    (r / "scratch.rs").write_text("version two\n")          # same path, different content
+    rc, out = tool("frame", "check", str(f))
+    check("changing the CONTENT of an already-untracked file is STALE (same path, same count)",
+          rc == 3 and "working tree differs" in out, out)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    f = Path(td) / "frame.json"
+    snapshot(r, f)
+    fr = json.loads(f.read_text())
+    fr["host"] = "some-other-host"
+    f.write_text(json.dumps(fr))
+    rc, out = tool("frame", "check", str(f))
+    check("a frame from another host is WRONG_HOST (rc 4), not silently valid",
+          rc == 4 and "WRONG_HOST" in out, out)
+
+    fr["host"] = os.uname().nodename
+    fr["worktree"] = str(Path(td) / "gone")
+    f.write_text(json.dumps(fr))
+    rc, out = tool("frame", "check", str(f))
+    check("a frame whose worktree vanished is STALE", rc == 3 and "no longer exists" in out, out)
+
+    fr["worktree"] = str(r)
+    fr["created_at"] = "2020-01-01T00:00:00Z"
+    f.write_text(json.dumps(fr))
+    rc, out = tool("frame", "check", str(f), "--max-age", "3600")
+    check("an old frame is STALE by age even if the tree is unchanged", rc == 3 and "old" in out, out)
+
+    f.write_text("{not json")
+    rc, out = tool("frame", "check", str(f))
+    check("an unreadable frame is an error (rc 2), never VALID", rc == 2, out)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    sh(r, "checkout", "-q", "-b", "local-only")
+    sh(r, "config", "branch.local-only.pushRemote", "DO-NOT-PUSH-local-only")
+    f = Path(td) / "frame.json"
+    snapshot(r, f)
+    check("a push-guarded branch is recorded as local_only",
+          json.loads(f.read_text())["publication"]["local_only"] is True)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    f = Path(td) / "frame.json"
+    snapshot(r, f)
+    # a process whose argv[0] is `cargo`, running in the worktree, that the frame did not know about
+    proc = subprocess.Popen(["bash", "-c", "exec -a cargo sleep 30"], cwd=r)
+    try:
+        time.sleep(0.3)
+        rc, out = tool("frame", "check", str(f))
+        check("a build started in the worktree after the frame makes it STALE",
+              rc == 3 and "build running" in out, out)
+    finally:
+        proc.terminate()
+        proc.wait()
+
+print()
+print("--- record: the exit status survives, and a vacuous or moving run is not verification ---")
+FAKE_VACUOUS = ("print('running 0 tests'); print(); "
+                "print('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')")
+FAKE_FILTERED = ("print('running 0 tests'); print(); "
+                 "print('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out')")
+FAKE_GOOD = ("print('running 3 tests'); print(); "
+             "print('test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out')")
+FAKE_FAILED_RC0 = ("print('running 2 tests'); print(); "
+                   "print('test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out')")
+
+
+def run_record(r: Path, out: Path, *cmd: str) -> tuple[int, str, dict | None]:
+    rc, o = tool("record", "run", "--task", "t1", "--out", str(out), "--cwd", str(r), "--", *cmd)
+    recs = sorted(out.glob("t1.*.json"))
+    return rc, o, (json.loads(recs[-1].read_text()) if recs else None)
+
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    out = Path(td) / "ev"
+    rc, o, rec = run_record(r, out, sys.executable, "-c", FAKE_GOOD, "test")
+    check("a passing test run is ACCEPTED with counts parsed",
+          rc == 0 and rec["accepted"] and rec["tests"]["passed"] == 3 and rec["tests"]["ignored"] == 1, o)
+    check("the record binds the commit and the tree", rec["commit"] == sh(r, "rev-parse", "HEAD").strip()
+          and rec["tree_before"]["tree_sha256"] == "clean")
+
+    rc, o, rec = run_record(r, out, sys.executable, "-c", "import sys; sys.exit(7)")
+    check("a failing command's own exit status is returned (7), not flattened", rc == 7, o)
+    check("...and the record says NOT accepted", rec["accepted"] is False and rec["exit_status"] == 7)
+
+    rc, o, rec = run_record(r, out, sys.executable, "-c", FAKE_VACUOUS, "test")
+    check("a test command that ran no tests is rejected as vacuous (rc 5)",
+          rc == 5 and any("vacuous" in x for x in rec["flags"]), o)
+
+    rc, o, rec = run_record(r, out, sys.executable, "-c", FAKE_FILTERED, "test")
+    check("a run where every test was filtered out is rejected",
+          rc == 5 and any("filtered" in x for x in rec["flags"]), o)
+
+    rc, o, rec = run_record(r, out, sys.executable, "-c", FAKE_FAILED_RC0, "test")
+    check("a FAILED suite behind an exit 0 is flagged as inconsistent",
+          rc == 5 and any("inconsistent" in x for x in rec["flags"]), o)
+
+    rc, o, rec = run_record(r, out, "sh", "-c", "sh -c 'exit 3' | tail -1")
+    check("a shell pipeline without pipefail is flagged (the status it returns may be a mask)",
+          rc == 5 and any("pipefail" in x for x in rec["flags"]), o)
+    rc, o, rec = run_record(r, out, "bash", "-c", "set -o pipefail; bash -c 'exit 3' | tail -1")
+    check("...and with pipefail the real failure comes through (rc 3)", rc == 3, o)
+
+    rc, o, rec = run_record(r, out, sys.executable, "-c",
+                            f"open({str(r / 'a.txt')!r}, 'w').write('changed during the run')")
+    check("a run that edits the source tree under test is rejected",
+          rc == 5 and any("source changed" in x for x in rec["flags"]), o)
+    sh(r, "checkout", "--", "a.txt")
+
+print()
+print("--- record check: a stored result describes one tree, no other ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    out = Path(td) / "ev"
+    rc, o, rec = run_record(r, out, sys.executable, "-c", FAKE_GOOD, "test")
+    recfile = sorted(out.glob("t1.*.json"))[-1]
+    rc, o = tool("record", "check", str(recfile))
+    check("an untouched tree: VALID", rc == 0 and "VALID" in o, o)
+    (r / "a.txt").write_text("edited after the run\n")
+    rc, o = tool("record", "check", str(recfile))
+    check("an edit after the run: STALE (rc 3)", rc == 3 and "no longer the one" in o, o)
+    sh(r, "checkout", "--", "a.txt")
+    Path(rec["log"]["path"]).write_text("tampered\n")
+    rc, o = tool("record", "check", str(recfile))
+    check("a modified evidence log: STALE", rc == 3 and "modified" in o, o)
+    Path(rec["log"]["path"]).unlink()
+    rc, o = tool("record", "check", str(recfile))
+    check("a missing evidence log: STALE", rc == 3 and "missing" in o, o)
+
+print()
+print("--- ci-classify: status for a report, never a merge verdict ---")
+
+
+def ci(doc: dict) -> tuple[int, dict]:
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ci.json"
+        p.write_text(json.dumps(doc))
+        rc, o = tool("ci-classify", str(p))
+        return rc, json.loads(o)
+
+
+def chk(name, bucket, head="a" * 40):
+    d = {"name": name, "bucket": bucket, "state": bucket.upper(), "workflow": "ci"}
+    if head:
+        d["head_sha"] = head
+    return d
+
+
+base = {"default_branch": "main", "base": "main", "pr_head_sha": "a" * 40}
+rc, d = ci({**base, "required": ["fmt", "test"], "checks": [chk("fmt", "pass"), chk("test", "pass")]})
+check("every required check passing on the head: PASS_ALL (rc 0)", rc == 0 and d["verdict"] == "PASS_ALL")
+check("...and it says it is not a merge verdict", "icn-merge-pr" in d["not_a_merge_verdict"])
+
+rc, d = ci({**base, "required": ["fmt", "test"], "checks": [chk("fmt", "pass"), chk("test", "pending")]})
+check("scenario B: a queued required check is PENDING (rc 10), not a pass and not a bypass cue",
+      rc == 10 and d["verdict"] == "PENDING" and "admin" not in json.dumps(d).lower())
+
+rc, d = ci({**base, "required": ["fmt", "test"], "checks": [chk("fmt", "pass"), chk("test", "skipping")]})
+check("scenario D: a skipped required check is NOT_QUALIFIED (rc 11), never PASS_ALL",
+      rc == 11 and d["verdict"] == "NOT_QUALIFIED")
+
+rc, d = ci({**base, "required": ["fmt", "test"], "checks": [chk("fmt", "pass"), chk("test", "cancel")]})
+check("a cancelled required check is NOT_QUALIFIED", rc == 11)
+
+rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), chk("rust-test", "skipping")],
+            "claim_requires": ["rust-test"]})
+check("scenario D: 'Rust was tested' is unsupported when the Rust job was skipped",
+      rc == 11 and any("claim not supported" in n for n in d["notes"]))
+
+rc, d = ci({"default_branch": "main", "base": "feature/stack-base", "pr_head_sha": "a" * 40,
+            "required": [], "checks": [chk("fmt", "pass"), chk("test", "pass")]})
+check("scenario C: an empty required set on a stacked PR is UNKNOWN (rc 14), not green",
+      rc == 14 and d["verdict"] == "UNKNOWN" and any("default branch" in n for n in d["notes"]))
+
+rc, d = ci({**base, "required": None, "checks": [chk("fmt", "pass")]})
+check("a required set that could not be resolved is UNKNOWN", rc == 14)
+
+rc, d = ci({**base, "required": ["fmt", "test"], "checks": [chk("fmt", "pass")]})
+check("a required check that never reported is PENDING, listed as MISSING",
+      rc == 10 and any(r["result"] == "MISSING" for r in d["rows"]))
+
+rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass", head="b" * 40)]})
+check("scenario E: a pass recorded for another head is STALE_HEAD (rc 12)",
+      rc == 12 and d["verdict"] == "STALE_HEAD")
+
+rc, d = ci({**base, "required": ["fmt", "test"], "checks": [chk("fmt", "fail"), chk("test", "pass")]})
+check("a failed required check is FAIL (rc 13) even when others pass", rc == 13)
+
+rc, o = tool("ci-classify", "/nonexistent/path.json")
+check("unreadable input is an error (rc 2)", rc == 2, o)
+
+print()
+print("--- record --expect-marker: a result is only about the gate it reached ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    out = Path(td) / "ev"
+    GATE = "print('running 1 test'); print('REACHED validate_signature'); " \
+           "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')"
+    NOGATE = "print('running 1 test'); print('refused early: missing header'); " \
+             "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')"
+    rc, o = tool("record", "run", "--task", "g1", "--out", str(out), "--cwd", str(r),
+                 "--expect-marker", "REACHED validate_signature", "--", sys.executable, "-c", GATE, "test")
+    check("scenario L: the intended gate was reached -> ACCEPTED", rc == 0, o)
+    rc, o = tool("record", "run", "--task", "g2", "--out", str(out), "--cwd", str(r),
+                 "--expect-marker", "REACHED validate_signature", "--", sys.executable, "-c", NOGATE, "test")
+    check("scenario L: expected error returned but the intended gate never ran -> rejected (rc 5)",
+          rc == 5 and "intended-gate-not-reached" in o + (next(iter(out.glob('g2.*.json'))).read_text()), o)
+
+print()
+print("--- ci-classify: a failed observation source is unknown, never healthy ---")
+rc, d = ci({"observation_error": "gh: HTTP 502",
+            "last_known_checks": [chk("fmt", "pass"), chk("test", "pending")]})
+check("scenario M: the source failed -> UNKNOWN (rc 14), not healthy",
+      rc == 14 and d["verdict"] == "UNKNOWN" and "Not healthy" in d["notes"][0])
+check("scenario M: earlier findings are kept, labelled last-known and stale",
+      all(r["result"].startswith("LAST_KNOWN_") and "stale" in r["detail"] for r in d["rows"])
+      and len(d["rows"]) == 2)
+
+print()
+print("--- scope: drift is detected and the recovery PRESERVES before it reverts ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    (r / "src").mkdir()
+    (r / "src/mine.rs").write_text("fn a(){}\n")
+    (r / "other.txt").write_text("somebody else's\n")
+    sh(r, "add", "-A")
+    sh(r, "commit", "-q", "-m", "more")
+    (r / "src/mine.rs").write_text("fn a() { 1 }\n")                # in scope
+    (r / "other.txt").write_text("reformatted by a stray cargo fmt\n")  # drift
+    (r / "stray.log").write_text("x\n")                              # untracked drift
+    before = sh(r, "status", "--porcelain")
+    rc, o = tool("scope", "--repo", str(r), "--allow", "src/**")
+    d = json.loads(o)
+    check("scenario H: out-of-scope changes exit 7 and are listed",
+          rc == 7 and {x["path"] for x in d["out_of_scope"]} == {"other.txt", "stray.log"}, o)
+    check("scenario H: the in-scope change is not reported as drift", d["in_scope"] == ["src/mine.rs"])
+    tracked = next(x for x in d["out_of_scope"] if x["path"] == "other.txt")
+    check("scenario H: the recovery note says preserve first, and warns about other sessions",
+          "preserve" in tracked["recovery"] and "Another session" in tracked["recovery"])
+    check("scenario H: the check itself changes nothing in the repository",
+          sh(r, "status", "--porcelain") == before)
+    rc, o = tool("scope", "--repo", str(r), "--allow", "src/**", "--allow", "other.txt", "--allow", "stray.log")
+    check("everything in scope: exit 0", rc == 0, o)
+
+print()
+print("--- ownership: overlapping writers are found before they collide ---")
+def own(tasks):
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "t.json"
+        p.write_text(json.dumps({"tasks": tasks}))
+        rc, o = tool("ownership", str(p))
+        return rc, json.loads(o)["conflicts"] if o.strip().startswith("{") else o
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["icn/crates/icn-trust/**"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["icn/crates/icn-trust/src/lib.rs"]}])
+check("scenario Q: two writers on overlapping paths in one worktree conflict (rc 8)",
+      rc == 8 and c[0]["kind"] == "overlapping writers", str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["docs/**"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["scripts/**"]}])
+check("disjoint paths in one worktree do not conflict", rc == 0 and c == [], str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["docs/**"]},
+             {"id": "b", "agent": "y", "worktree": "/w2", "paths": ["docs/**"]}])
+check("the same paths in different worktrees do not conflict on files", rc == 0, str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["docs/*.md"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["docs/sub/x.md"]}])
+check("a single-star glob does not reach into a subdirectory (no false conflict)", rc == 0 and c == [], str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["docs/*.md"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["docs/readme.md"]}])
+check("a glob that does match a literal path conflicts", rc == 8, str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["icn/crates"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["icn/crates/icn-trust/src/lib.rs"]}])
+check("a directory owns the files beneath it", rc == 8, str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["icn/crates-extra/x.rs"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["icn/crates"]}])
+check("a sibling that merely shares a name prefix is not a conflict", rc == 0, str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["a/**"], "cargo_target": "/t"},
+             {"id": "b", "agent": "y", "worktree": "/w2", "paths": ["b/**"], "cargo_target": "/t"}])
+check("scenario F: two builds sharing one Cargo target conflict even in different worktrees",
+      rc == 8 and c[0]["kind"] == "shared cargo target", str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["a/**"]},
+             {"id": "b", "agent": "x", "worktree": "/w1", "paths": ["b/**"]}])
+check("the same agent twice in one worktree is flagged", rc == 8 and c[0]["kind"].startswith("same agent"))
+
+print()
+print("--- frame: after a reboot the recorded builds are gone, and the frame says so ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    f = Path(td) / "frame.json"
+    snapshot(r, f)
+    fr = json.loads(f.read_text())
+    fr["active_builds"] = [{"pid": 999999, "exe": "cargo", "cwd": str(r)}]   # a pid that is not running
+    f.write_text(json.dumps(fr))
+    rc, o = tool("frame", "check", str(f))
+    check("scenario O: a recorded build that no longer exists is reported (finished or died?)",
+          "no longer running" in o and "did they finish or die" in o, o)
+
+print()
+print("--- review: a review is about one head ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    rv = Path(td) / "rv.json"
+    rc, o = tool("review", "bind", "--repo", str(r), "--out", str(rv), "--reviewer", "agent-b", "--author", "agent-a")
+    rc, o = tool("review", "check", str(rv))
+    check("scenario E: a review of the unchanged head is VALID and independent", rc == 0 and "independent" in o, o)
+    (r / "a.txt").write_text("changed after review\n")
+    sh(r, "commit", "-q", "-am", "post-review change")
+    rc, o = tool("review", "check", str(rv))
+    check("scenario E: the head moved after the review -> STALE (rc 3)", rc == 3 and "STALE" in o, o)
+    sh(r, "reset", "-q", "--hard", "HEAD~1")
+    rc, o = tool("review", "check", str(rv))
+    check("returning to the reviewed head makes it VALID again", rc == 0, o)
+    rc, o = tool("review", "bind", "--repo", str(r), "--out", str(rv), "--reviewer", "agent-a", "--author", "agent-a")
+    rc, o = tool("review", "check", str(rv))
+    check("a self-review is not independent (rc 5)", rc == 5 and "NOT independent" in o, o)
+    (r / "dirty.txt").write_text("x\n")
+    rc, o = tool("review", "check", str(rv))
+    check("an uncommitted change after the review is STALE too", rc == 3, o)
+
+print()
+print("--- session-state: absence of a registration is not absence of a session ---")
+def sess(doc):
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "s.json"
+        p.write_text(json.dumps(doc))
+        rc, o = tool("session-state", str(p))
+        return {s["id"]: s for s in json.loads(o)["sessions"]}
+st = sess({"this_host": "dev", "now": 10000, "stale_after_s": 900, "sessions": [
+    {"id": "loc", "host": "dev", "registration": "ok", "last_seen": 9900},
+    {"id": "rem", "host": "hostb", "registration": "ok", "last_seen": 9900},
+    {"id": "old", "host": "dev", "registration": "ok", "last_seen": 1000},
+    {"id": "done", "host": "dev", "registration": "ok", "last_seen": 9990, "ended": "clean"},
+    {"id": "dead", "host": "dev", "registration": "ok", "last_seen": 9990, "ended": "abnormal"},
+    {"id": "failed-but-running", "host": "hostb", "registration": "failed", "observed": True},
+    {"id": "cant-ask", "host": "hostb", "registration": "failed", "source_reachable": False},
+    {"id": "nothing", "host": "dev"}]})
+check("scenario I: local vs remote registrations are host-qualified",
+      st["loc"]["state"] == "registered-local" and st["rem"]["state"] == "registered-remote")
+check("a silent registration is stale", st["old"]["state"] == "stale")
+check("clean end is completed; abnormal end is interrupted",
+      st["done"]["state"] == "completed" and st["dead"]["state"] == "interrupted")
+check("a failed registration with live evidence is OBSERVED and says so",
+      st["failed-but-running"]["state"] == "observed" and "does not mean there is no session" in st["failed-but-running"]["why"])
+check("an unreachable source is UNAVAILABLE and says absence is not shown",
+      st["cant-ask"]["state"] == "unavailable" and "NOT shown" in st["cant-ask"]["why"])
+check("no evidence at all is unknown, not 'none'", st["nothing"]["state"] == "unknown")
+
+st = sess({"this_host": "dev", "now": 10000, "sessions": [
+    {"id": "one", "host": "dev", "worktree": "/w/a", "registration": "ok", "last_seen": 9990},
+    {"id": "two", "host": "dev", "worktree": "/w/a", "registration": "failed", "observed": True},
+    {"id": "elsewhere", "host": "hostb", "worktree": "/w/a", "registration": "ok", "last_seen": 9990},
+    {"id": "back", "host": "dev", "worktree": "/w/b", "registration": "ok", "last_seen": 9990, "resumed_from": "gone-1"},
+    {"id": "cont", "host": "dev", "worktree": "/w/c", "registration": "ok", "last_seen": 9990, "resumed_from": "one"}]})
+check("scenario Q: two live sessions on one host+worktree are both flagged as a conflict",
+      "conflict" in st["one"] and "conflict" in st["two"] and "one" in st["one"]["conflict"] and "two" in st["one"]["conflict"])
+check("the same path on a DIFFERENT host is not a conflict", "conflict" not in st["elsewhere"])
+check("a resumed session names what it resumes and says when that is unobserved",
+      st["back"]["resumed_from"] == "gone-1" and "cannot confirm it ended" in st["back"]["why"])
+check("a resumed session whose predecessor is present carries no warning", "cannot confirm" not in st["cont"]["why"])
+
+print()
+print("--- identity: the minimal host-qualified workspace record ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    idf = Path(td) / "id.json"
+    rc, o = tool("identity", "snapshot", "--repo", str(r), "--out", str(idf), "--session", "s1", "--scope", "docs/**",
+                 "--owner", "agent-a", "--evidence", "/ev/dir", "--state", "running")
+    rc, o = tool("identity", "check", str(idf))
+    check("a freshly made identity is VALID and has every required field", rc == 0, o)
+    rec = json.loads(idf.read_text())
+    check("it carries host, worktree, branch, full commit and a timestamp",
+          rec["host"] == os.uname().nodename and rec["worktree"] == str(r) and len(rec["commit"]) == 40 and rec["last_observed"].endswith("Z"))
+    sh(r, "remote", "add", "origin", "https://synthuser:synthsecret@example.invalid/org/repo.git")
+    rc, o = tool("identity", "snapshot", "--repo", str(r), "--out", str(idf), "--session", "s1", "--scope", "docs/**",
+                 "--owner", "agent-a", "--evidence", "/ev/dir", "--state", "running")
+    txt = idf.read_text()
+    check("credentials embedded in the remote URL never reach the identity record",
+          "synthsecret" not in txt and "synthuser" not in txt and "example.invalid/org/repo.git" in txt, txt)
+    rec = json.loads(txt)
+    rec["scope"] = ""
+    idf.write_text(json.dumps(rec))
+    rc, o = tool("identity", "check", str(idf))
+    check("an identity with an empty scope is INVALID (rc 5)", rc == 5 and "missing scope" in o, o)
+    rec.update(scope="x", commit="abc123", host="hostb")
+    idf.write_text(json.dumps(rec))
+    rc, o = tool("identity", "check", str(idf))
+    check("a short commit and a foreign host are both reported", rc == 5 and "40-hex" in o and "evidence only" in o, o)
+    check("scenario I: an unknown or unreachable host's record is evidence, never proof of absence",
+          "evidence only" in o)
+
+print()
+print("--- config identity: which configuration would a fresh session load? ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    for rel, body in (("CLAUDE.md", "rules v1\n"), ("AGENTS.md", "agents\n"), (".claude/agents/a.md", "agent a\n"),
+                      (".claude/skills/s/SKILL.md", "skill s\n"), ("ops/state/truth/agents.json", "{}\n")):
+        (r / rel).parent.mkdir(parents=True, exist_ok=True)
+        (r / rel).write_text(body)
+    sh(r, "add", "-A")
+    sh(r, "commit", "-qm", "cfg")
+    uf = Path(td) / "user-claude.md"
+    uf.write_text("user v1\n")
+    cf = Path(td) / "cfg.json"
+    rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(cf), "--provider", "claude", "--user-file", str(uf))
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    rec = json.loads(cf.read_text())
+    check("an unchanged checkout is VERIFIED-CURRENT-WITHIN-DECLARED-SCOPE when the caller declares that scope", rc == 0 and "VERIFIED-CURRENT-WITHIN-DECLARED-SCOPE" in o, o)
+    check("the identity records provider, commit, generation and registry/instruction hashes",
+          rec["provider"] == "claude" and len(rec["commit"]) == 40 and len(rec["generation"]) == 16
+          and rec["files"]["ops/state/truth/agents.json"] and rec["files"]["CLAUDE.md"])
+    (r / "CLAUDE.md").write_text("rules v2\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("editing CLAUDE.md makes the recorded configuration STALE and names the file",
+          rc == 3 and "file CLAUDE.md" in o and "restart" in o, o)
+    (r / "CLAUDE.md").write_text("rules v1\n")
+    (r / ".claude/agents/a.md").write_text("agent a edited\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("editing an agent file is detected through the tree digest", rc == 3 and "tree .claude/agents" in o, o)
+    (r / ".claude/agents/a.md").write_text("agent a\n")
+    (r / ".claude/agents/b.md").write_text("new agent\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("ADDING an agent file is detected too", rc == 3 and "tree .claude/agents" in o, o)
+    (r / ".claude/agents/b.md").unlink()
+    (r / ".claude/agents/a.md").rename(r / ".claude/agents/renamed.md")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("renaming an agent file with identical content is still a change (a different agent name loads)",
+          rc == 3 and "tree .claude/agents" in o, o)
+    (r / ".claude/agents/renamed.md").rename(r / ".claude/agents/a.md")
+    uf.write_text("user v2\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a changed user-level instruction file is detected", rc == 3 and "user file" in o, o)
+    uf.write_text("user v1\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("reverting every edit makes the identity CURRENT again", rc == 0, o)
+    rec["host"] = "hostb"
+    cf.write_text(json.dumps(rec))
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("an identity recorded on another host is WRONG_HOST (rc 4), not a verdict", rc == 4, o)
+
+print()
+print("--- regressions: earlier defects stay fixed ---")
+st = sess({"this_host": "h1", "now": 10000, "sessions": [
+    {"id": "p1", "host": "h1", "worktree": "/w/x", "registration": "ok", "last_seen": 9990},
+    {"id": "p2", "host": "H1", "worktree": "/w/x/", "registration": "ok", "last_seen": 9990},
+    {"id": "p3", "host": "h1.local", "worktree": "/w/./x", "registration": "ok", "last_seen": 9990},
+    {"id": "nolast", "host": "h2", "worktree": "/w/y", "registration": "ok"}]})
+check("the same worktree spelled /w/x and /w/x/ on h1 and H1 is ONE claim: conflict; h1.local is only a POSSIBLE alias of h1 (short vs DNS name)",
+      all("conflict" in st[i] for i in ("p1", "p2")) and "conflict" not in st["p3"] and "possible_conflict" in st["p3"], st)
+check("a registration with no last_seen is stale, never live", st["nolast"]["state"] == "stale", st["nolast"])
+with tempfile.TemporaryDirectory() as td:
+    f = Path(td) / "s.json"
+    f.write_text(json.dumps({"this_host": "h", "now": "soon", "sessions": []}))
+    rc, o = tool("session-state", str(f))
+    check("a non-numeric `now` is a clean error (rc 2), not a traceback", rc == 2 and "Traceback" not in o, o)
+    f.write_text(json.dumps({"this_host": "h", "now": 1, "sessions": [{"id": "a", "host": "z"}]}))
+    rc, o = tool("session-state", str(f))
+    check("the output lists which hosts were observed and says an absent host was NOT queried",
+          "hosts_in_observation" in o and "NOT queried" in o, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    (r / "CLAUDE.md").write_text("root\n")
+    (r / ".claude/agents").mkdir(parents=True)
+    (r / ".claude/agents/a.md").write_text("a\n")
+    (r / ".claude/hooks").mkdir()
+    (r / ".claude/hooks/h.sh").write_text("echo 1\n")
+    (r / "sub").mkdir()
+    sh(r, "add", "-A")
+    sh(r, "commit", "-qm", "cfg2")
+    other = Path(td) / "other"
+    other.mkdir()
+    cf = Path(td) / "cfg2.json"
+    env0 = os.getcwd()
+    os.chdir(td)
+    (Path(td) / "memo.md").write_text("m1\n")
+    rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(cf), "--provider", "claude", "--user-file", "memo.md")
+    os.chdir(other)
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a relative --user-file is recorded RESOLVED, so checking from another cwd still compares the same file",
+          rc == 0 and list(json.loads(cf.read_text())["user_files"])[0] == str(Path(td).resolve() / "memo.md"), o)
+    (Path(td) / "memo.md").write_text("m2\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("...and an edit to it is STALE from any cwd", rc == 3 and "user file" in o, o)
+    (Path(td) / "memo.md").write_text("m1\n")
+    os.chdir(env0)
+    (r / "sub/CLAUDE.md").write_text("nested\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a NEW nested CLAUDE.md (untracked) is detected", rc == 3 and "instruction file sub/CLAUDE.md" in o, o)
+    (r / "sub/CLAUDE.md").unlink()
+    (r / "CLAUDE.local.md").write_text("local\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a CLAUDE.local.md is detected", rc == 3 and "CLAUDE.local.md" in o, o)
+    (r / "CLAUDE.local.md").unlink()
+    (r / ".claude/hooks/h.sh").write_text("echo 2\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("an edited hook script is detected through the .claude/hooks tree", rc == 3 and ".claude/hooks" in o, o)
+    (r / ".claude/hooks/h.sh").write_text("echo 1\n")
+    os.symlink("a.md", r / ".claude/agents/link.md")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a newly added SYMLINK under .claude/agents is detected", rc == 3 and "tree .claude/agents" in o, o)
+    (r / ".claude/agents/link.md").unlink()
+    os.symlink("elsewhere.md", r / ".claude/agents/link.md")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a symlink with a different target also changes the digest", rc == 3, o)
+    (r / ".claude/agents/link.md").unlink()
+    (r / ".claude/hooks/h.sh").chmod(0o755)
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("the executable bit of a hook is part of the identity", rc == 3, o)
+    (r / ".claude/hooks/h.sh").chmod(0o644)
+    (Path(td) / "CLAUDE.md").write_text("ancestor instructions\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a CLAUDE.md in an ANCESTOR directory is detected", rc == 3 and "instruction file" in o and str(Path(td).resolve() / "CLAUDE.md") in o.replace("//", "/") or (rc == 3 and "instruction file" in o), o)
+    (Path(td) / "CLAUDE.md").unlink()
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("removing it makes the identity CURRENT again", rc == 0, o)
+    rec = json.loads(cf.read_text())
+    del rec["trees"]
+    cf.write_text(json.dumps(rec))
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a record missing a required key is rc 2 (unreadable), not a traceback", rc == 2 and "Traceback" not in o, o)
+
+import importlib.util as _iu2
+_sp = _iu2.spec_from_file_location("icn_evidence_mod", str(TOOL)); _m = _iu2.module_from_spec(_sp); _sp.loader.exec_module(_m)
+for u, why in [("https://user:pa?ss@host/x", "? inside the password"), ("https://user:123/x@host/y", "numeric segment then /"),
+               ("https://u:t/ok@host/r", "/ inside the password"), ("https://u:a#b?c/d@host/z", "#, ? and / inside the password"),
+               ("https://host/x?access_token=SECRET", "query token"), ("https://user:p#ss@host/x", "# in password"),
+               ("https://user:pa/ss@host/x", "/ in password"), ("user:SECRET@host:path", "scp style with password"),
+               ("https://user:tok@host/x", "plain userinfo"), ("ssh://git:pw@h/r", "ssh userinfo"), ("https://user:pa@ss@host/x", "@ inside the password")]:
+    out = _m.redact_url(u)
+    check(f"redact_url removes the secret ({why})", not any(s in out for s in ("SECRET", "ss@", "tok", ":pw", "p#ss", "pa/ss", "pa?", ":123", "t/ok", "a#b", "?c")), out)
+check("a clean URL keeps its path", _m.redact_url("https://host/org/repo.git") == "https://host/org/repo.git")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    idf = Path(td) / "id.json"
+    tool("identity", "snapshot", "--repo", str(r), "--out", str(idf), "--session", "s", "--scope", "x", "--owner", "o", "--evidence", "e", "--state", "running")
+    rec = json.loads(idf.read_text())
+    rec["last_observed"] = "yesterday-ish"
+    idf.write_text(json.dumps(rec))
+    rc, o = tool("identity", "check", str(idf))
+    check("a non-ISO last_observed is INVALID", rc == 5 and "ISO" in o, o)
+
+print()
+print("--- regressions: second batch ---")
+st = sess({"this_host": "H1.lan", "now": 10000, "sessions": [
+    {"id": "ip1", "host": "10.0.0.1", "worktree": "/w/z", "registration": "ok", "last_seen": 9990},
+    {"id": "ip2", "host": "10.0.0.2", "worktree": "/w/z", "registration": "ok", "last_seen": 9990},
+    {"id": "da", "host": "hostb.a", "worktree": "/w/q", "registration": "ok", "last_seen": 9990},
+    {"id": "db", "host": "hostb.b", "worktree": "/w/q", "registration": "ok", "last_seen": 9990},
+    {"id": "dd", "host": "h1", "worktree": "//w//d", "registration": "ok", "last_seen": 9990},
+    {"id": "de", "host": "H1.local", "worktree": "/w/d/", "registration": "ok", "last_seen": 9990}]})
+st2 = sess({"this_host": "x", "now": 10000, "sessions": [
+    {"id": "s1", "host": "10", "worktree": "/w/v", "registration": "ok", "last_seen": 9990},
+    {"id": "s2", "host": "10.0.0.1", "worktree": "/w/v", "registration": "ok", "last_seen": 9990}]})
+check("a bare '10' is not the same machine as the IP 10.0.0.1", "conflict" not in st2["s1"] and "conflict" not in st2["s2"], str(st2))
+check("two different IP hosts on the same path are NOT a conflict", "conflict" not in st["ip1"] and "conflict" not in st["ip2"], st)
+check("two different dotted hosts (hostb.a / hostb.b) are NOT a conflict", "conflict" not in st["da"] and "conflict" not in st["db"], st)
+check("short name vs its FQDN (h1 / H1.local) on one path: a POSSIBLE conflict, never established and never silent",
+      "possible_conflict" in st["dd"] and "possible_conflict" in st["de"] and "conflict" not in st["dd"] and "conflict" not in st["de"], st)
+check("this_host H1.lan vs a session on `h1`: only possibly this host, so NOT registered-local and its filesystem is not consulted",
+      st["dd"]["state"] == "registered-host-unknown" and st["dd"]["worktree_identity"]["resolution"] == "remote-unresolved", st["dd"])
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    (r / ".gitignore").write_text("CLAUDE.local.md\n")
+    sh(r, "add", "-A"); sh(r, "commit", "-qm", "ign")
+    cf = Path(td) / "c.json"
+    tool("config", "snapshot", "--repo", str(r), "--out", str(cf), "--provider", "claude")
+    (r / "CLAUDE.local.md").write_text("ignored local instructions\n")
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a GITIGNORED root CLAUDE.local.md is still detected", rc == 3 and "CLAUDE.local.md" in o, o)
+    (r / "CLAUDE.local.md").unlink()
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("the verdict names what it does NOT cover (settings, mcp, hook-wiring are listed)", rc == 0 and "settings" in o and "mcp" in o and "hook-wiring" in o, o)
+    cfg_ok = json.loads(cf.read_text())
+    for k, bad in [("instruction_files", []), ("files", []), ("trees", None), ("user_files", 5), ("worktree", None), ("generation", None)]:
+        rec = dict(cfg_ok); rec[k] = bad
+        cf.write_text(json.dumps(rec))
+        rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+        check(f"a wrongly-typed `{k}` is rc 2, never a traceback or CURRENT", rc == 2 and "Traceback" not in o and "CURRENT" not in o, o)
+    rec = dict(cfg_ok); rec["worktree"] = td
+    cf.write_text(json.dumps(rec))
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("a recorded worktree that is not a git checkout is rc 2", rc == 2, o)
+    (r / ".claude").mkdir(exist_ok=True)
+    (r / ".claude/agents").mkdir(exist_ok=True)
+    (r / ".claude/agents/x.md").write_text("x\n")
+    tool("config", "snapshot", "--repo", str(r), "--out", str(cf), "--provider", "claude")
+    (r / ".claude/agents/x.md").chmod(0)
+    rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+    check("an unreadable agent file is UNKNOWN (rc 6), never a traceback and never CURRENT (skipped when running as root)",
+          (rc == 6 and "Traceback" not in o and "VERIFIED-CURRENT" not in o) or os.geteuid() == 0, o)
+    (r / ".claude/agents/x.md").chmod(0o644)
+for u, want in [("https://host/o/r@v1.git", "https://<userinfo-redacted>@v1.git"), ("/srv/git/repo@2.git", "<userinfo-redacted>@2.git"),
+                ("https://host:8080/x", "https://host:8080/x"), ("https://github.com/o/r.git", "https://github.com/o/r.git")]:
+    check(f"redact_url: {u} -> {want} (an '@' in a PATH over-redacts; it never leaks)", _m.redact_url(u) == want, _m.redact_url(u))
+
+print()
+print("--- worktree identity: supplied vs resolved vs canonical; uncertainty is kept ---")
+import contextlib
+
+
+def S(sessions, here="dev", now=10000):
+    return _m.classify_session({"this_host": here, "now": now, "sessions": [
+        {"registration": "ok", "last_seen": 9990, **s} for s in sessions]})["sessions"]
+
+
+def by(res):
+    return {s["id"]: s for s in res}
+
+
+with tempfile.TemporaryDirectory() as td:
+    wtb = Path(td) / "wt"
+    wtb.mkdir()
+    r = wtb / "main"
+    r.mkdir()
+    sh(r, "init", "-q", "-b", "main", ".")
+    (r / "a.txt").write_text("1\n")
+    sh(r, "add", "-A"); sh(r, "commit", "-q", "-m", "i")
+    lw = wtb / "linked"
+    sh(r, "worktree", "add", "-q", str(lw), "-b", "side")
+    link = wtb / "via-symlink"
+    link.symlink_to(r)
+    plain = wtb / "plain"
+    plain.mkdir()
+    home = wtb / "home"
+    (home / "proj").mkdir(parents=True)
+    sh(home / "proj", "init", "-q", "-b", "main", ".")
+    old_home = os.environ.get("HOME")
+    os.environ["HOME"] = str(home)
+    me = _m._local_user()
+    try:
+        x = by(S([{"id": "abs", "host": "dev", "worktree": str(home / "proj")},
+                  {"id": "tilde", "host": "dev", "worktree": "~/proj", "user": me}]))
+        check("local: `~/proj` and the absolute path are ONE worktree (a conflict, with the reason)",
+              "conflict" in x["abs"] and "conflict" in x["tilde"], x)
+        x = by(S([{"id": "a", "host": "dev", "worktree": str(r)}, {"id": "b", "host": "dev", "worktree": str(link)}]))
+        check("local: a symlink to the same worktree is the same worktree, and says why",
+              "conflict" in x["a"] and "different path spellings" in x["a"]["conflict"], x)
+        x = by(S([{"id": "a", "host": "dev", "worktree": str(r)}, {"id": "b", "host": "dev", "worktree": str(lw)}]))
+        check("local: two LINKED worktrees of one repository are distinct (no conflict)",
+              "conflict" not in x["a"] and "conflict" not in x["b"] and "possible_conflict" not in x["a"], x)
+        check("...and the identity records the canonical git dir and the shared repository",
+              x["a"]["worktree_identity"]["common_dir"] == x["b"]["worktree_identity"]["common_dir"]
+              and x["a"]["worktree_identity"]["git_dir"] != x["b"]["worktree_identity"]["git_dir"], x["a"])
+        x = by(S([{"id": "a", "host": "dev", "worktree": str(plain)}, {"id": "b", "host": "dev", "worktree": str(plain) + "/"}]))
+        check("local: a plain directory (not a checkout) is identified by resolved path and says so",
+              "conflict" in x["a"] and "not a git checkout" in " ".join(x["a"].get("uncertainty", [])), x)
+        x = by(S([{"id": "a", "host": "dev", "worktree": str(wtb / "nope")}]))
+        check("a missing path is reported missing, with the rename caveat",
+              x["a"]["worktree_identity"]["resolution"] == "missing" and "renamed" in x["a"]["uncertainty"][0], x)
+        if os.geteuid() != 0:
+            locked = wtb / "locked"
+            (locked / "inner").mkdir(parents=True)
+            locked.chmod(0)
+            try:
+                x = by(S([{"id": "a", "host": "dev", "worktree": str(locked / "inner")}]))
+                check("an inaccessible path is reported inaccessible, not missing and not resolved",
+                      x["a"]["worktree_identity"]["resolution"] == "inaccessible", x)
+            finally:
+                locked.chmod(0o755)
+        # a worktree moved by git: the old registration's path is gone; the new one is live
+        (wtb / "moved-parent").mkdir()
+        mv = wtb / "moved-parent" / "linked"
+        sh(r, "worktree", "move", str(lw), str(mv))
+        x = by(S([{"id": "old", "host": "dev", "worktree": str(lw)}, {"id": "new", "host": "dev", "worktree": str(mv)}]))
+        check("a renamed worktree is a POSSIBLE conflict (old path gone, same name), never a silent 'clean'",
+              "possible_conflict" in x["new"] and "conflict" not in x["new"], x)
+        x2 = by(S([{"id": "old", "host": "dev", "worktree": str(wtb / "gone-elsewhere" / "different-name")}, {"id": "new", "host": "dev", "worktree": str(mv)}]))
+        check("a vanished path with a DIFFERENT name cannot be linked to the moved worktree: stated as uncertainty, not as a conflict",
+              "conflict" not in x2["new"] and "possible_conflict" not in x2["new"] and "renamed" in x2["old"]["uncertainty"][0], x2)
+        check("...the moved worktree itself is still found at its new path",
+              x["new"]["worktree_identity"]["resolution"] == "local-resolved" and "git_dir" in x["new"]["worktree_identity"], x)
+        # remote hosts are NEVER resolved against the local filesystem, even when the path exists here
+        x = by(S([{"id": "a", "host": "hostb", "worktree": str(r)}, {"id": "b", "host": "hostb", "worktree": str(link)}]))
+        check("remote: a symlink spelling is NOT resolved with the local filesystem (no conflict, uncertainty stated)",
+              "conflict" not in x["a"] and x["a"]["worktree_identity"]["resolution"] == "remote-unresolved"
+              and "no filesystem lookup was made" in x["a"]["uncertainty"][0], x)
+        x = by(S([{"id": "a", "host": "hostb", "worktree": str(r)}, {"id": "b", "host": "icn-dev", "worktree": str(r)}]))
+        check("identical paths on DIFFERENT hosts are not a conflict", "conflict" not in x["a"] and "conflict" not in x["b"], x)
+        x = by(S([{"id": "a", "host": "hostb", "worktree": "~/w"}, {"id": "b", "host": "hostb", "worktree": "/home/u/w"}]))
+        check("remote `~/w` vs `/home/u/w` on one host is an UNDETERMINED possible conflict, not 'same' and not silent",
+              "possible_conflict" in x["a"] and "conflict" not in x["a"], x)
+        x = by(S([{"id": "a", "host": "hostb", "worktree": "~/w"}, {"id": "b", "host": "hostb", "worktree": "/home/u/other"}]))
+        check("remote `~/w` vs an unrelated absolute path is not a possible conflict", "possible_conflict" not in x["a"], x)
+        x = by(S([{"id": "a", "host": "hostb", "worktree": "w"}, {"id": "b", "host": "hostb", "worktree": "/srv/w"}]))
+        check("a relative path is unresolved and may alias an absolute one with the same tail",
+              "possible_conflict" in x["a"] and x["a"]["worktree_identity"]["resolution"] == "relative-unresolved", x)
+        x = by(S([{"id": "a", "host": "10.0.0.1", "worktree": "/w"}, {"id": "b", "host": "10.0.0.10", "worktree": "/w"}]))
+        check("similar addresses (10.0.0.1 / 10.0.0.10) are distinct hosts", "conflict" not in x["a"], x)
+        x = by(S([{"id": "a", "host": "icn-dev", "worktree": "/w"}, {"id": "b", "host": "icn-dev2", "worktree": "/w"}]))
+        check("similar names (icn-dev / icn-dev2) are distinct hosts", "conflict" not in x["a"], x)
+        x = by(S([{"id": "a", "host": "icn-dev", "worktree": "/w"}, {"id": "b", "host": "ICN-DEV.lan.", "worktree": "//w/"}]))
+        check("short name vs its FQDN with case, trailing dot and // is a POSSIBLE conflict only",
+              "possible_conflict" in x["a"] and "conflict" not in x["a"], x)
+        x = by(S([{"id": "a", "worktree": "/w"}, {"id": "b", "worktree": "/w"}]))
+        check("both hosts absent and the same path: UNDETERMINED (machine not established), not 'clean' and not 'same'",
+              "possible_conflict" in x["a"] and "conflict" not in x["a"], x)
+        x = by(S([{"id": "a", "host": "dev", "worktree": "/w"}], here=None))
+        check("this_host absent: the session is `registered-host-unknown`, never `registered-local`",
+              x["a"]["state"] == "registered-host-unknown", x)
+        for hf in ("1.2.3.4.5", "10", "::1", "[::1]"):
+            check(f"{hf!r} is IP-like and never matched by name", _m._is_ip(hf), hf)
+        check("localhost and 127.0.0.1 are `possible`, never `same` and never `distinct`", _m._host_rel("localhost", "127.0.0.1") == "possible")
+        check("an absent host is `unknown`, never `same`", _m._host_rel("", "") == "unknown" and _m._host_rel(None, "x") == "unknown")
+        for a_, b_, want in (("::1", "[::1]", "possible"), ("::1", "0:0:0:0:0:0:0:1", "possible"), ("2001:db8::1", "[2001:DB8:0:0:0:0:0:1]", "same"),
+                             ("web", "web.prod.example", "possible"), ("web", "web.stg.example", "possible"),
+                             ("web.prod.example", "web.stg.example", "distinct"), ("10.0.0.1", "10.0.0.10", "distinct"), ("icn-dev", "icn-dev2", "distinct"),
+                             ("H1.", "h1", "same"), ("a", "10", "distinct")):
+            check(f"_host_rel({a_!r}, {b_!r}) == {want}", _m._host_rel(a_, b_) == want, _m._host_rel(a_, b_))
+        check("the short-name relation is not transitive: web~prod and web~stg are possible but prod/stg are distinct (no chained conflict)",
+              _m._host_rel("web", "web.prod.example") == "possible" and _m._host_rel("web", "web.stg.example") == "possible"
+              and _m._host_rel("web.prod.example", "web.stg.example") == "distinct")
+        check("_host_eq is STRICT: a DNS name is not the bare name; case and trailing dot are not identity",
+              _m._host_eq("H1.", "h1") and not _m._host_eq("h1", "h1.local") and not _m._host_eq("", ""))
+        y = by(S([{"id": "a", "host": "h", "worktree": "."}, {"id": "b", "host": "h", "worktree": "."}], here="h"))
+        check("two sessions on one host with the same RELATIVE path: possible_conflict, never an established conflict",
+              "possible_conflict" in y["a"] and "conflict" not in y["a"], y)
+        y = by(S([{"id": "a", "host": "h", "user": "alice", "worktree": "~/x"}, {"id": "b", "host": "h", "user": "bob", "worktree": "~/x"}], here="other"))
+        check("`~/x` for two DIFFERENT users on one host: possible_conflict only", "possible_conflict" in y["a"] and "conflict" not in y["a"], y)
+        y = by(S([{"id": "a", "host": "h", "worktree": "~/x"}, {"id": "b", "host": "h", "worktree": "~/x"}], here="other"))
+        check("`~/x` with no user recorded: possible_conflict only", "possible_conflict" in y["a"] and "conflict" not in y["a"], y)
+        y = by(S([{"id": "a", "host": "h", "user": "alice", "worktree": "~/x"}, {"id": "b", "host": "h", "user": "alice", "worktree": "~/x"}], here="other"))
+        check("`~/x` for the SAME named user on one host is an established conflict", "conflict" in y["a"], y)
+        y = by(S([{"id": "a", "host": "localhost", "worktree": "/srv/app"}, {"id": "b", "host": "127.0.0.1", "worktree": "/srv/app"}], here="other"))
+        check("loopback spellings on one path: possible_conflict (they may be one machine), not silence", "possible_conflict" in y["a"] and "conflict" not in y["a"], y)
+        y = by(S([{"id": "a", "host": "localhost", "worktree": "/srv/app"}], here="icn-dev"))
+        check("a loopback session host is only POSSIBLY this host: registered-host-unknown, not registered-local",
+              y["a"]["state"] == "registered-host-unknown", y)
+        y = by(S([{"id": "a", "host": "h", "worktree": "/tmp/a\u0000b"}], here="h"))
+        check("a worktree containing a NUL byte is `invalid`, not a crash", y["a"]["worktree_identity"]["resolution"] == "invalid", y)
+    finally:
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+
+print()
+print("--- identity record: supplied path, resolved path and canonical git identity; no credentials ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    sh(r, "remote", "add", "origin", "https://user:S3cr3tX@example.invalid/o/r.git")
+    f = Path(td) / "id.json"
+    rc, o = tool("identity", "snapshot", "--repo", str(r), "--out", str(f), "--session", "s", "--scope", "x", "--owner", "me",
+                 "--evidence", "e", "--state", "active")
+    rec = json.loads(f.read_text()) if f.exists() else {}
+    check("the identity snapshot records supplied, resolved and canonical git identity",
+          rc == 0 and rec.get("worktree") and rec.get("worktree_resolved") and rec.get("git_dir") and rec.get("git_common_dir"), o)
+    check("...and never the credential", "S3cr3tX" not in f.read_text(), "leaked")
+    rc, o = tool("identity", "check", str(f))
+    check("a clean identity record is VALID", rc == 0 and "canonical git worktree" in o, o)
+    rec["repository"] = "https://user:S3cr3tX@example.invalid/o/r.git"
+    f.write_text(json.dumps(rec))
+    rc, o = tool("identity", "check", str(f))
+    check("a record that contains a credential is INVALID (rc 5), whoever wrote it", rc == 5 and "embedded credentials" in o, o)
+    check("...without echoing the credential", "S3cr3tX" not in o, o)
+    rec["repository"] = "local:x"
+    rec["host"] = socket_name = __import__("socket").gethostname().upper() + ".lan"
+    f.write_text(json.dumps(rec))
+    rc, o = tool("identity", "check", str(f))
+    check("the recorded host is compared STRICTLY (case and a trailing dot only): a DNS-suffixed name is a different host (rc 4)", rc == 5 and "different host" in o, o)
+    rec["host"] = __import__("socket").gethostname().upper() + "."
+    f.write_text(json.dumps(rec))
+    rc, o = tool("identity", "check", str(f))
+    check("...and the same name with other case and a trailing dot is accepted", rc == 0, o)
+    rec["host"] = "https://u:S3cr3tX@h"
+    f.write_text(json.dumps(rec))
+    rc, o = tool("identity", "check", str(f))
+    check("a credential-bearing HOST field is rejected without being echoed", rc == 5 and "S3cr3tX" not in o, o)
+    f.write_text("[]")
+    rc, o = tool("identity", "check", str(f))
+    check("a non-object identity record is rc 2, never a traceback", rc == 2 and "Traceback" not in o, o)
+for u, want in [("https://h/p\nhttps://u:S3cr3tX@h/q", "https://h/p https://<userinfo-redacted>@h/q"),
+                ("https://h/p https://u:S3cr3tX@h/q", "https://h/p https://<userinfo-redacted>@h/q"),
+                ("https://tok/en@h/p", "https://<userinfo-redacted>@h/p"), ("https://h:S3cr3tX/p", "https://<userinfo-redacted>/p"),
+                ("https://tok@h/p", "https://<userinfo-redacted>@h/p"), ("ssh://git@h:22/o/r.git", "ssh://<userinfo-redacted>@h:22/o/r.git"),
+                ("git@h:o/r.git", "<userinfo-redacted>@h:o/r.git"), ("https://u:a#b?c/d@h/z", "https://<userinfo-redacted>@h/z"),
+                ("https://[::1]:8080/x", "https://[::1]:8080/x"), ("HTTPS://U:S3cr3tX@H/p", "HTTPS://<userinfo-redacted>@H/p"),
+                ("local:icn", "local:icn"), ("", ""), (None, "")]:
+    got = _m.redact_url(u)
+    check(f"redact_url({u!r}) = {want!r}, no secret, idempotent", got == want and "S3cr3tX" not in got and _m.redact_url(got) == got, got)
+
+print()
+print("--- config coverage: verified current / verified changed / missing evidence / partial / unknown ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    (r / "CLAUDE.md").write_text("see @docs/extra.md and @.env and @missing.md and mail a@b.c\n")
+    (r / "docs").mkdir()
+    (r / "docs/extra.md").write_text("extra v1\n")
+    (r / ".env").write_text("TOKEN=SYNTHETIC-NOT-READ\n")
+    (r / "plain.md").write_text("PLAIN-CONTENT\n")
+    os.symlink("plain.md", r / ".env.link")          # sensitive SPELLING, ordinary target
+    os.symlink(".env", r / "notes-link.md")          # ordinary spelling, sensitive TARGET
+    (r / "CLAUDE.md").write_text((r / "CLAUDE.md").read_text() + "also @.env.link and @notes-link.md\n")
+    sh(r, "add", "-A", "-f"); sh(r, "commit", "-q", "-m", "c")
+    settings = Path(td) / "fake-settings.json"
+    settings.write_text('{"synthetic": "SETTINGS-CONTENT-NOT-READ"}')
+    cf = Path(td) / "cfg.json"
+    rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(cf), "--provider", "claude", "--stat-surface", f"settings={settings}")
+    snap = cf.read_text()
+    check("snapshot succeeds with an opt-in stat-only surface", rc == 0, o)
+    check("neither the .env content nor the settings content is in the record (never read)",
+          "SYNTHETIC-NOT-READ" not in snap and "SETTINGS-CONTENT-NOT-READ" not in snap)
+    rec = json.loads(snap)
+    check("a sensitive-looking SPELLING is skipped even when its target is an ordinary file (never opened on the name's say-so)",
+          rec["imports"].get(str(r / ".env.link")) == "skipped-sensitive", rec["imports"])
+    check("an ordinary spelling whose TARGET is a sensitive file is skipped too (the resolved name is checked)",
+          rec["imports"].get(str(r / "notes-link.md")) == "skipped-sensitive", rec["imports"])
+    check("@docs/extra.md is hashed, @.env is skipped-sensitive, @missing.md is missing, an email is not an import",
+          rec["imports"].get(str(r / "docs/extra.md")) not in (None, "missing", "skipped-sensitive")
+          and rec["imports"].get(str(r / ".env")) == "skipped-sensitive" and rec["imports"].get(str(r / "missing.md")) == "missing"
+          and not any("b.c" in k for k in rec["imports"]), rec["imports"])
+    check("surfaces: settings is stat-only; mcp and hook-wiring are not-observed; imports are covered",
+          rec["surfaces"]["settings"] == "stat-only" and rec["surfaces"]["mcp"] == "not-observed" and rec["surfaces"]["imports"] == "partial", rec["surfaces"])
+    check("imports is PARTIAL (not covered) because one import was a sensitive name that was never opened; `--require imports` is therefore MISSING-REQUIRED-EVIDENCE",
+          tool("config", "check", str(cf), "--require", "imports")[0] == 6)
+    rc, o = tool("config", "check", str(cf))
+    check("DEFAULT verdict for an unchanged checkout is PARTIAL (rc 11), naming what it says nothing about",
+          rc == 11 and o.startswith("PARTIAL") and "mcp (not-observed)" in o and "settings (stat-only)" in o and "CURRENT" not in o, o)
+    rc, o = tool("config", "check", str(cf), "--require", "mcp")
+    check("a required surface that is not covered is MISSING-REQUIRED-EVIDENCE (rc 6)", rc == 6 and "MISSING-REQUIRED-EVIDENCE" in o, o)
+    rc, o = tool("config", "check", str(cf), "--require", "instruction-files", "--require", "registries", "--declared-scope-covered-only")
+    check("with the scope declared and the required surfaces covered: VERIFIED-CURRENT-WITHIN-DECLARED-SCOPE (rc 0)",
+          rc == 0 and "WITHIN-DECLARED-SCOPE" in o and "not covered:" in o, o)
+    (r / "docs/extra.md").write_text("extra v2\n")
+    rc, o = tool("config", "check", str(cf))
+    check("an edit to an @-imported file is VERIFIED-CHANGED (rc 3)", rc == 3 and "VERIFIED-CHANGED" in o and "import" in o, o)
+    (r / "docs/extra.md").write_text("extra v1\n")
+    settings.write_text('{"synthetic": "a different and longer value"}')
+    rc, o = tool("config", "check", str(cf))
+    check("a change to a stat-only surface is VERIFIED-CHANGED (rc 3) by metadata alone", rc == 3 and "settings" in o, o)
+    settings.write_text('{"synthetic": "SETTINGS-CONTENT-NOT-READ"}')
+    if os.geteuid() != 0:
+        settings.chmod(0)
+        rc2, o2 = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "cfg2.json"), "--provider", "claude",
+                       "--stat-surface", f"settings={settings}")
+        st2 = json.loads((Path(td) / "cfg2.json").read_text())["stat_surfaces"].get("settings", {})
+        check("stat-only really never opens the file: an unreadable (mode 000) settings file still snapshots AND its size is recorded (a read would have failed)",
+              rc2 == 0 and st2.get("exists") is True and st2.get("size", -1) > 0 and "error" not in st2, (o2, st2))
+        settings.chmod(0o644)
+    rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "pristine.json"), "--provider", "claude")
+    pr = json.loads((Path(td) / "pristine.json").read_text())
+    pr["generation"] = "0" * 16
+    (Path(td) / "pristine-gen.json").write_text(json.dumps(pr))
+    rc, o = tool("config", "check", str(Path(td) / "pristine-gen.json"))
+    check("with nothing else changed, a tampered recorded generation alone is VERIFIED-CHANGED (rc 3) and says so",
+          rc == 3 and "generation" in o, o)
+    pr["generation"] = json.loads((Path(td) / "pristine.json").read_text())["generation"]
+    (Path(td) / "pristine-ok.json").write_text(json.dumps(pr))
+    rc, o = tool("config", "check", str(Path(td) / "pristine-ok.json"))
+    check("...and the untampered pristine snapshot is not VERIFIED-CHANGED (control)", rc != 3, o)
+    d = json.loads(cf.read_text())
+    d["generation"] = "0" * 16
+    cf2 = Path(td) / "gen.json"
+    cf2.write_text(json.dumps(d))
+    rc, o = tool("config", "check", str(cf2))
+    check("a recorded generation that no longer matches is VERIFIED-CHANGED, not silently ignored", rc == 3, o)
+    for bad, why in (([], "an array"), (None, "null"), (5, "a number"), ("x", "a string")):
+        cf2.write_text(json.dumps(bad))
+        rc, o = tool("config", "check", str(cf2))
+        check(f"config check on {why} is rc 2 with a message, never a traceback", rc == 2 and "Traceback" not in o, o)
+    for wt in ("", ".", "relative/path"):
+        d = json.loads(cf.read_text()); d["worktree"] = wt
+        cf2.write_text(json.dumps(d))
+        rc, o = tool("config", "check", str(cf2), cwd=r)
+        check(f"a recorded worktree {wt!r} is rc 2 (never read as the caller's checkout)", rc == 2 and "absolute" in o, o)
+    if os.geteuid() != 0:
+        (r / "CLAUDE.local.md").write_text("local\n")
+        (r / "CLAUDE.local.md").chmod(0)
+        rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "cfg3.json"), "--provider", "claude")
+        check("an unreadable instruction file does not crash the snapshot", rc == 0 and "Traceback" not in o, o)
+        rc, o = tool("config", "check", str(Path(td) / "cfg3.json"))
+        check("UNREADABLE on both sides is UNKNOWN (rc 6), never CURRENT/PARTIAL", rc == 6 and "UNKNOWN" in o, o)
+        (r / "CLAUDE.local.md").chmod(0o644)
+        rc, o = tool("config", "check", str(Path(td) / "cfg3.json"))
+        check("once readable, a file that was unreadable at snapshot is still not 'current' (sameness cannot be shown)", rc in (3, 6), o)
+        (r / "CLAUDE.local.md").chmod(0o644)
+        (r / ".claude").mkdir(exist_ok=True)
+        (r / ".gitignore").write_text(".claude/CLAUDE.local.md\nCLAUDE.local.md\n")
+        (r / ".claude/CLAUDE.local.md").write_text("one\n")
+        rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "cfgL.json"), "--provider", "claude")
+        (r / ".claude/CLAUDE.local.md").write_text("two\n")
+        rc, o = tool("config", "check", str(Path(td) / "cfgL.json"))
+        check("a gitignored .claude/CLAUDE.local.md is covered too (an edit is VERIFIED-CHANGED, rc 3)", rc == 3 and ".claude/CLAUDE.local.md" in o, o)
+        rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "cfg4.json"), "--provider", "claude", "--user-file", str(r / "nonexistent.md"))
+        check("a --user-file that does not exist is recorded as absent, not a crash", rc == 0, o)
+        (r / "CLAUDE.md").chmod(0)
+        rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "cfg5.json"), "--provider", "claude")
+        check("an unreadable CLAUDE.md does not crash the snapshot", rc == 0 and "Traceback" not in o, o)
+        (r / "CLAUDE.md").chmod(0o644)
+    rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "x.json"), "--provider", "claude", "--stat-surface", "bogus=/x")
+    check("--stat-surface only accepts the named unobserved surfaces", rc == 2, o)
+
+print()
+print("--- sensitive files are never OPENED (audit hook), trees, hostile input, relative worktrees ---")
+AUDIT = (
+    "import sys, runpy, json, os\n"
+    "log = open(os.environ['AUDIT_LOG'], 'a')\n"
+    "def hook(ev, args):\n"
+    "    if ev == 'open' and isinstance(args[0], (str, bytes)):\n"
+    "        log.write(os.fsdecode(args[0]) + '\\n'); log.flush()\n"
+    "sys.addaudithook(hook)\n"
+    "sys.argv = sys.argv[1:]\n"
+    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+
+def audited(td, *args):
+    """Run the tool with every open() recorded; return (rc, output, set of opened paths)."""
+    lg = Path(td) / "audit.log"
+    lg.write_text("")
+    h = Path(td) / "audit_run.py"
+    h.write_text(AUDIT)
+    env = {**os.environ, "AUDIT_LOG": str(lg)}
+    pr = subprocess.run([sys.executable, "-I", str(h), str(TOOL), *args], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=120)
+    return pr.returncode, pr.stdout + pr.stderr, set(lg.read_text().split("\n"))
+
+
+with tempfile.TemporaryDirectory() as td:
+    home = Path(td) / "home"
+    home.mkdir()
+    for n in (".netrc", ".npmrc"):
+        (home / n).write_text("SYNTHETIC-NOT-READ\n")
+    (home / ".ssh").mkdir()
+    (home / ".ssh/id_rsa").write_text("SYNTHETIC-NOT-READ\n")
+    (home / ".icn").mkdir()
+    (home / ".icn/identity.json").write_text("SYNTHETIC-NOT-READ\n")
+    r = repo(td)
+    (r / ".claude/hooks").mkdir(parents=True, exist_ok=True)
+    (r / ".claude/hooks/db_password.sh").write_text("SYNTHETIC-NOT-READ\n")
+    (r / ".claude/hooks/ok.sh").write_text("echo ok\n")
+    (r / ".claude/skills/x").mkdir(parents=True, exist_ok=True)
+    (r / ".claude/skills/x/credentials.json").write_text("SYNTHETIC-NOT-READ\n")
+    os.symlink(home / ".ssh/id_rsa", r / "CLAUDE.local.md")
+    (r / ".gitignore").write_text("CLAUDE.local.md\n")
+    (r / "CLAUDE.md").write_text("@" + str(home / ".netrc") + " @" + str(home / ".npmrc") + " @" + str(home / ".icn/identity.json") + " @~/.ssh/id_rsa\n")
+    sh(r, "add", "-A", "-f"); sh(r, "commit", "-q", "-m", "c")
+    old_home = os.environ.get("HOME")
+    os.environ["HOME"] = str(home)
+    try:
+        cfx = Path(td) / "cfg.json"
+        rc, o, opened = audited(td, "config", "snapshot", "--repo", str(r), "--out", str(cfx), "--provider", "claude",
+                                "--user-file", str(home / ".ssh/id_rsa"), "--user-file", str(home / ".netrc"))
+        bad = sorted(x for x in opened if x and any(s in x for s in ("db_password", "credentials.json", ".netrc", ".npmrc", "id_rsa", "identity.json", "CLAUDE.local.md")))
+        check("snapshot never OPENS a sensitive-looking file (tree files, symlinked instruction files, --user-file, imports: .netrc .npmrc id_rsa .icn)", rc == 0 and not bad, (rc, o[:200], bad))
+        snap = cfx.read_text()
+        check("none of their content is in the record", "SYNTHETIC-NOT-READ" not in snap)
+        rec = json.loads(snap)
+        check("the skipped tree files are NAMED in the record and the hooks/prompt-trees surfaces are PARTIAL",
+              any("db_password" in s for s in rec["skipped_sensitive"]) and rec["surfaces"]["hook-scripts"] == "partial" and rec["surfaces"]["prompt-trees"] == "partial", rec)
+        rc, o, opened = audited(td, "config", "check", str(cfx))
+        bad = sorted(x for x in opened if x and any(s in x for s in ("db_password", "credentials.json", ".netrc", ".npmrc", "id_rsa", "identity.json")))
+        check("config check never opens them either", rc == 11 and not bad, (rc, o[:200], bad))
+        forged = dict(rec, user_files={str(r / ".env"): "abc"})
+        (r / ".env").write_text("SYNTHETIC-NOT-READ\n")
+        (Path(td) / "forged.json").write_text(json.dumps(forged))
+        rc, o, opened = audited(td, "config", "check", str(Path(td) / "forged.json"))
+        check("a record that NAMES a sensitive file in user_files does not make check open it", str(r / ".env") not in opened, (rc, o[:200]))
+        (Path(td) / "badsp.json").write_text(json.dumps(dict(rec, stat_paths={"settings": "/tmp/a\u0000b"})))
+        rc, o = tool("config", "check", str(Path(td) / "badsp.json"))
+        check("a NUL byte in stat_paths is rc 2, not a ValueError traceback", rc == 2 and "Traceback" not in o, o)
+        (Path(td) / "badsp2.json").write_text(json.dumps(dict(rec, stat_paths={"settings": 5})))
+        rc, o = tool("config", "check", str(Path(td) / "badsp2.json"))
+        check("a non-string stat path is rc 2, not a TypeError traceback", rc == 2 and "Traceback" not in o, o)
+        gone = dict(rec, worktree=str(Path(td) / "no-such-dir"))
+        (Path(td) / "gone.json").write_text(json.dumps(gone))
+        rc, o = tool("config", "check", str(Path(td) / "gone.json"))
+        check("a recorded worktree that no longer exists is UNKNOWN (rc 6), not VERIFIED-CHANGED", rc == 6 and "UNKNOWN" in o and "VERIFIED-CHANGED" not in o, o)
+        (r / "CLAUDE.md").write_text("see @" + "a" * 5000 + ".md and @locked/x.md\n")
+        (r / "locked").mkdir(exist_ok=True)
+        (r / "locked/x.md").write_text("x\n")
+        (r / "locked").chmod(0)
+        rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "hostile.json"), "--provider", "claude")
+        (r / "locked").chmod(0o755)
+        check("an over-long or permission-denied @import is recorded, never a traceback", rc == 0 and "Traceback" not in o, o)
+        chain = ["see @c1.md\n"] + [f"@c{i + 1}.md\n" for i in range(1, 9)] + ["end\n"]
+        (r / "CLAUDE.md").write_text(chain[0])
+        for i in range(1, 10):
+            (r / f"c{i}.md").write_text(chain[i] if i < len(chain) else "end\n")
+        rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "chain.json"), "--provider", "claude")
+        ch = json.loads((Path(td) / "chain.json").read_text())
+        check("a 9-link import chain hits the depth bound: recorded as truncated and the imports surface is PARTIAL (not silently shortened)",
+              ch["imports"].get("(truncated)") == "depth-limit" and ch["surfaces"]["imports"] == "partial", ch["imports"])
+    finally:
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    (r / ".claude/hooks").mkdir(parents=True, exist_ok=True)
+    (r / ".claude/hooks/pre.sh").write_text("echo a\n")
+    sh(r, "add", "-A", "-f"); sh(r, "commit", "-q", "-m", "c")
+    cf = Path(td) / "t.json"
+    if os.geteuid() != 0:
+        (r / ".claude/hooks/pre.sh").chmod(0)
+        tool("config", "snapshot", "--repo", str(r), "--out", str(cf), "--provider", "claude")
+        rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+        check("an UNREADABLE file inside a tree on both sides is UNKNOWN (rc 6), never CURRENT", rc == 6 and "VERIFIED-CURRENT" not in o, o)
+        (r / ".claude/hooks/pre.sh").chmod(0o755)
+        (r / ".claude/hooks/pre.sh").write_text("EVIL\n")
+        (r / ".claude/hooks/pre.sh").chmod(0)
+        rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
+        check("...and still UNKNOWN after the unreadable file's content changed (sameness cannot be shown)", rc == 6 and "VERIFIED-CURRENT" not in o, o)
+        (r / ".claude/hooks/pre.sh").chmod(0o755)
+    for kind, mk in (("frame", lambda: ["frame", "snapshot", "--repo", str(r), "--out", str(Path(td) / "fr.json")]),):
+        tool(*mk())
+    fr = json.loads((Path(td) / "fr.json").read_text())
+    for bad in ("", ".", "relative/dir"):
+        (Path(td) / "frb.json").write_text(json.dumps(dict(fr, worktree=bad)))
+        rc, o = tool("frame", "check", str(Path(td) / "frb.json"), cwd=r)
+        check(f"frame check with recorded worktree {bad!r} run FROM INSIDE a checkout is rc 2, never VALID", rc == 2 and "VALID" not in o, o)
+    for br in ("master", "main"):
+        sh(r, "config", f"branch.{br}.pushRemote", "https://u:S3cr3tX@h.example/o/r.git")
+    rc, o = tool("frame", "snapshot", "--repo", str(r), "--out", str(Path(td) / "fr2.json"))
+    check("frame snapshot redacts a credential in branch.*.pushRemote (push_guard)", "S3cr3tX" not in (Path(td) / "fr2.json").read_text(), o)
+
+for u, want in [("https://u@h:S3cr3tX/p", "https://<userinfo-redacted>/p"), ("https://[::1]:S3cr3tX/p", "https://<userinfo-redacted>/p"),
+                ("https://user:12 34@host/p", "https://<userinfo-redacted>@host/p"), ("https://[::1]:8443/p", "https://[::1]:8443/p"),
+                ("https://[::1]/p", "https://[::1]/p"), (b"https://u:S3cr3tX@h/p", "https://<userinfo-redacted>@h/p")]:
+    got = _m.redact_url(u)
+    check(f"redact_url({u!r}) = {want!r}, no secret, idempotent", got == want and "S3cr3tX" not in got and _m.redact_url(got) == got, got)
+with tempfile.TemporaryDirectory() as td:
+    nf = Path(td) / "nan.json"
+    nf.write_text('{"this_host": "h", "now": NaN, "sessions": []}')
+    rc, o = tool("session-state", str(nf))
+    check("a NaN `now` is rejected (it would make every session live), rc 2", rc == 2 and "finite" in o, o)
+    nf.write_text(json.dumps({"this_host": "h", "now": 1, "sessions": [{"id": "a", "host": "h", "worktree": "/tmp/a\u0000b", "registration": "ok", "last_seen": 1}]}))
+    rc, o = tool("session-state", str(nf))
+    check("a NUL byte in a session worktree is reported as invalid (rc 0, resolution invalid), never a traceback", rc == 0 and "invalid" in o and "Traceback" not in o, o)
+
+print("--- remaining checks reject a relative worktree; import bounds ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    rv = Path(td) / "rv2.json"
+    tool("review", "bind", "--repo", str(r), "--out", str(rv), "--reviewer", "agent-b", "--author", "agent-a")
+    d = json.loads(rv.read_text())
+    for bad in ("", ".", "rel"):
+        (Path(td) / "rvb.json").write_text(json.dumps(dict(d, worktree=bad)))
+        rc, o = tool("review", "check", str(Path(td) / "rvb.json"), cwd=r)
+        check(f"review check with recorded worktree {bad!r} from INSIDE a checkout is rc 2, never VALID", rc == 2 and "VALID" not in o, o)
+    out = Path(td) / "recs"
+    rc, o, rec = run_record(r, out, sys.executable, "-c", "print('x')")
+    recf = sorted(out.glob("t1.*.json"))[-1]
+    for bad in ("", ".", "rel"):
+        (Path(td) / "rcb.json").write_text(json.dumps(dict(rec, worktree=bad)))
+        rc, o = tool("record", "check", str(Path(td) / "rcb.json"), cwd=r)
+        check(f"record check with recorded worktree {bad!r} from INSIDE a checkout is rc 2, never VALID", rc == 2 and "VALID" not in o, o)
+    (r / "CLAUDE.md").write_text("see @/etc/hostname and " + " ".join(f"@m{i}.md" for i in range(80)) + "\n")
+    for i in range(80):
+        (r / f"m{i}.md").write_text("x\n")
+    tool("config", "snapshot", "--repo", str(r), "--out", str(Path(td) / "lim.json"), "--provider", "claude")
+    lim = json.loads((Path(td) / "lim.json").read_text())
+    check("an @import outside the checkout and the home directory is recorded skipped-outside-root and makes the imports surface PARTIAL",
+          lim["imports"].get("/etc/hostname") == "skipped-outside-root" and lim["surfaces"]["imports"] == "partial", lim["imports"].get("/etc/hostname"))
+    check("more imports than the count bound: truncation is recorded as count-limit, not silently dropped",
+          lim["imports"].get("(truncated)") == "count-limit" and len(lim["imports"]) <= 66, (lim["imports"].get("(truncated)"), len(lim["imports"])))
+
+print("--- lifecycle: each claim needs its own evidence ---")
+def life(ev):
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "l.json"
+        p.write_text(json.dumps(ev))
+        rc, o = tool("lifecycle", str(p))
+        return rc, json.loads(o)
+rc, d = life({"change_exists": True, "record_accepted_for_head": True, "claims": ["locally_tested"]})
+check("locally tested is supported by an accepted record", rc == 0 and d["highest_supported"] == "locally_tested")
+rc, d = life({"change_exists": True, "record_accepted_for_head": True, "claims": ["locally_tested", "published"]})
+check("'published' without a matching remote head is unsupported (rc 9)", rc == 9 and d["unsupported_claims"] == ["published"])
+rc, d = life({"change_exists": True, "record_accepted_for_head": True, "review_independent_for_head": False,
+              "remote_head_equals_local": True, "required_checks_pass_on_head": True, "claims": ["remote_ci_qualified"]})
+check("a skipped step blocks every later state even when later evidence exists",
+      rc == 9 and d["highest_supported"] == "locally_tested")
+full = {k: True for k in ["change_exists", "record_accepted_for_head", "review_independent_for_head",
+        "remote_head_equals_local", "required_checks_pass_on_head", "icn_merge_pr_ready", "merged_on_default_branch"]}
+rc, d = life({**full, "claims": ["merged", "deployed"]})
+check("scenario R: merged is not deployed; no deployment identity -> 'deployed' unsupported",
+      rc == 9 and d["highest_supported"] == "merged" and d["unsupported_claims"] == ["deployed"])
+rc, d = life({**full, "deployment_identity_matches_commit": True, "claims": ["deployed"]})
+check("with a deployment identity matching the commit, deployed is supported", rc == 0)
+rc, d = life({"change_exists": True, "claims": ["shipped"]})
+check("an unknown claim is never supported", rc == 9)
+
+print()
+print("--- seal: an incomplete seal is not a seal ---")
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td) / "ev"
+    (d / "sub/deeper").mkdir(parents=True)
+    (d / "a.txt").write_text("a\n")
+    (d / "sub/SEAL.sha256").write_text("a nested file that shares the manifest's NAME\n")
+    (d / "sub/deeper/b.txt").write_text("b\n")
+    rc, o = tool("seal", "create", str(d))
+    check("seal covers nested files, including one with the manifest's own name", rc == 0 and "files=3" in o, o)
+    rc, o = tool("seal", "verify", str(d))
+    check("a fresh seal verifies", rc == 0 and "SEAL OK: files=3" in o, o)
+    (d / "sub/deeper/b.txt").write_text("tampered\n")
+    rc, o = tool("seal", "verify", str(d))
+    check("scenario K: a changed nested file breaks the seal (rc 10)", rc == 10 and "changed: sub/deeper/b.txt" in o, o)
+    (d / "sub/deeper/b.txt").write_text("b\n")
+    (d / "late.log").write_text("added after sealing\n")
+    rc, o = tool("seal", "verify", str(d))
+    check("scenario K: a file added after sealing is reported as not sealed", rc == 10 and "extra (not sealed): late.log" in o, o)
+    (d / "late.log").unlink()
+    (d / "a.txt").unlink()
+    rc, o = tool("seal", "verify", str(d))
+    check("scenario K: a sealed file that vanished is reported", rc == 10 and "missing: a.txt" in o, o)
+    (d / "a.txt").write_text("a\n")
+    ml = (d / "SEAL.sha256").read_text().splitlines()
+    (d / "SEAL.sha256").write_text("\n".join(ml[:-1]) + "\n")
+    rc, o = tool("seal", "verify", str(d))
+    check("scenario K: a truncated manifest (count no longer matches) is not a seal", rc == 10, o)
+    tool("seal", "create", str(d))                      # a fresh, correct seal over the restored tree
+    mf = d / "SEAL.sha256"
+    mf.write_text(mf.read_text().replace("# files=3", "# files=7", 1))   # same entries, wrong declared count
+    rc, o = tool("seal", "verify", str(d))
+    check("a manifest whose declared count disagrees with its entries is not a seal", rc == 10 and "manifest count" in o, o)
+    bare = Path(td) / "bare"
+    bare.mkdir()
+    (bare / "x").write_text("x\n")
+    rc, o = tool("seal", "verify", str(bare))
+    check("a directory with no manifest is NOT SEALED", rc == 10 and "no manifest" in o, o)
+    rc, o = tool("seal", "verify", str(d / "sub"))
+    check("a manifest-named file with no file count is not accepted as a seal", rc == 10 and "no file count" in o, o)
+    os.symlink("/etc/hostname", d / "link")
+    rc, o = tool("seal", "create", str(d))
+    check("a directory containing a symlink refuses to be sealed", rc == 10 and "symlink" in o, o)
+
+print()
+print("--- regressions: gaps in earlier checks ---")
+rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass", head=None)]})
+check("a pass with no head bound to it is PASS_UNBOUND (rc 15), not PASS_ALL", rc == 15 and d["verdict"] == "PASS_UNBOUND", str(d))
+rc, d = ci({"default_branch": "main", "base": "main", "required": ["fmt"], "checks": [chk("fmt", "pass")]})
+check("no PR head at all is PASS_UNBOUND too", rc == 15)
+rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "fail"), chk("fmt", "pass")]})
+check("two runs of one check: the WORST decides, not the last listed", rc == 13 and d["verdict"] == "FAIL")
+rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), chk("fmt", "skipping")]})
+check("a skipped re-run beside a pass is NOT_QUALIFIED", rc == 11)
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / "l.json"
+    p.write_text(json.dumps([chk("fmt", "pass")]))
+    rc, o = tool("ci-classify", str(p))
+    check("gh's bare list shape is accepted and, with no required set, is UNKNOWN (rc 14)", rc == 14, o)
+
+def own2(a, b):
+    return own([{"id": "a", "agent": "x", "worktree": "/w", "paths": [a]},
+                {"id": "b", "agent": "y", "worktree": "/w", "paths": [b]}])[0]
+check("a directory and a glob beneath it overlap", own2("src/foo", "src/foo/**") == 8)
+check("a directory and a single-star glob inside it overlap", own2("src", "src/*.rs") == 8)
+check("./src and src are the same path", own2("./src", "src") == 8)
+check("the same overlaps are found with the glob listed first", own2("src/foo/**", "src/foo") == 8
+      and own2("src/*.rs", "src") == 8 and own2("src/foobar/**", "src/foo") == 0)
+check("a sibling glob does not overlap", own2("src/foo", "src/foobar/**") == 0)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    (r / "src").mkdir()
+    (r / "allowed").mkdir()
+    (r / "src/a.rs").write_text("x\n")
+    sh(r, "add", "-A")
+    sh(r, "commit", "-q", "-m", "files")
+    sh(r, "mv", "src/a.rs", "allowed/a.rs")
+    rc, o = tool("scope", "--repo", str(r), "--allow", "allowed/**")
+    check("a staged rename out of an unallowed path reports the deleted source", rc == 7 and "src/a.rs" in o, o)
+
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / "s.json"
+    p.write_text(json.dumps({"this_host": "dev", "sessions": [{"id": "a", "host": "dev", "registration": "ok", "last_seen": 1}]}))
+    rc, o = tool("session-state", str(p))
+    check("session-state without `now` refuses rather than skipping staleness", rc != 0 and "needs `now`" in o, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    rv = Path(td) / "rv.json"
+    tool("review", "bind", "--repo", str(r), "--out", str(rv), "--reviewer", "Agent-A", "--author", "agent-a ")
+    rc, o = tool("review", "check", str(rv))
+    check("reviewer/author names that differ only in case or spacing are not independent", rc == 5, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
+    big = r / "big.bin"
+    big.write_bytes(b"A" * (6 * 1024 * 1024))
+    f = Path(td) / "f.json"
+    snapshot(r, f)
+    big.write_bytes(b"B" * (6 * 1024 * 1024))
+    rc, o = tool("frame", "check", str(f))
+    check("a large untracked file replaced by different same-size content is STALE", rc == 3, o)
+    (r / ".git" / "index").write_bytes(b"garbage, not an index")
+    rc, o = tool("frame", "check", str(f))
+    check("when `git diff` itself fails the tool refuses instead of calling the tree clean", rc not in (0, 3) , o)
+    broken = Path(td) / "notrepo"
+    broken.mkdir()
+    rc, o = tool("frame", "snapshot", "--repo", str(broken), "--out", str(Path(td) / "x.json"))
+    check("snapshotting a non-repository fails instead of fingerprinting nothing", rc != 0, o)
+
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td) / "ev"
+    d.mkdir()
+    rc, o = tool("seal", "create", str(d))
+    rc2, o2 = tool("seal", "verify", str(d))
+    check("an empty directory seals and verifies (files=0)", rc == 0 and rc2 == 0 and "files=0" in o2, o + o2)
+    (d / "a").write_text("a\n")
+    rc, o = tool("seal", "create", str(d), "--manifest", "../escape.sha")
+    check("a manifest path that leaves the sealed directory is refused", rc == 10 and not (Path(td) / "escape.sha").exists(), o)
+
+print()
+print("--- record assurance: what `record check` proves, and which tampering only an independent digest can catch ---")
+import hashlib
+import shutil
+
+
+def digest_of(rec: dict) -> str:       # the algorithm is public and trivial: that is why self_digest is not authenticity
+    body = {k: v for k, v in rec.items() if k != "self_digest"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def rewrite(path: Path, mutate, redigest: bool = False) -> dict:
+    rec = json.loads(path.read_text())
+    mutate(rec)
+    if redigest and "self_digest" in rec:
+        rec["self_digest"] = digest_of(rec)
+    path.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+    return rec
+
+
+def fresh(td: str, script: str, *extra: str):
+    r = repo(td)
+    out = Path(td) / "ev"
+    rc, o, rec = run_record(r, out, sys.executable, "-c", script, *extra)
+    f = sorted(out.glob("t1.*.json"))[-1]
+    return r, out, f, rec, hashlib.sha256(f.read_bytes()).hexdigest(), o
+
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_GOOD, "test")
+    check("record run prints the record's own sha256 so it can be retained elsewhere", good in o and "keep this" in o, o)
+    rc, o = tool("record", "check", str(f))
+    check("untouched: VALID at assurance level 2, integrity explicitly NOT verified",
+          rc == 0 and "VALID" in o and "level 2 of 5" in o and "integrity: NOT verified" in o and "not authenticated" in o and "not reproduced" in o, o)
+    check("level 2 is described as internal consistency, never as proof of authenticity", "authentic" not in o.replace("not authenticated", "").lower(), o)
+    rc, o = tool("record", "check", str(f), "--require-assurance", "3")
+    check("MISSING independent evidence: --require-assurance 3 is rc 6 (MISSING-REQUIRED-EVIDENCE)", rc == 6 and "MISSING-REQUIRED-EVIDENCE" in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", good)
+    check("a valid, independently verified record: level 3, rc 0", rc == 0 and "level 3 of 5" in o and "VERIFIED against the digest you supplied" in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", "0" * 64)
+    check("INCORRECT independent evidence: INTEGRITY-MISMATCH, rc 10", rc == 10 and "INTEGRITY-MISMATCH" in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", good, "--require-assurance", "3")
+    check("--require-assurance 3 is satisfied by a matching digest", rc == 0, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, "import sys; sys.exit(7)")
+    check("setup: a failing command is NOT accepted", rec["accepted"] is False and rec["exit_status"] == 7)
+    rewrite(f, lambda x: x.update(accepted=True))
+    rc, o = tool("record", "check", str(f))
+    check("modified ACCEPTANCE only: caught at level 2 (accepted contradicts exit_status), rc 5", rc == 5 and "INCONSISTENT" in o and "contradicts" in o, o)
+    rewrite(f, lambda x: x.update(accepted=False))
+    rewrite(f, lambda x: x.update(exit_status=0))
+    rc, o = tool("record", "check", str(f))
+    check("modified EXIT STATUS only: caught at level 2, rc 5", rc == 5 and "INCONSISTENT" in o, o)
+    rewrite(f, lambda x: x.update(exit_status=0, accepted=True))
+    rc, o = tool("record", "check", str(f))
+    check("BOTH fields modified consistently, self_digest NOT recomputed: caught by the record's own digest, rc 5",
+          rc == 5 and "self_digest" in o, o)
+    rewrite(f, lambda x: x.update(exit_status=0, accepted=True), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("...but a forger who recomputes self_digest PASSES level 2: it states level 2 and that integrity is NOT verified",
+          rc == 0 and "level 2 of 5" in o and "integrity: NOT verified" in o, o)
+    # isolate the CONSISTENCY rules: with self_digest recomputed, only the recompute-from-evidence checks can object
+    rewrite(f, lambda x: x.update(exit_status=7, accepted=True), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("accepted=true over exit_status=7 with the digest recomputed: caught by the acceptance rule alone, rc 5", rc == 5 and "contradicts" in o and "self_digest" not in o, o)
+    rewrite(f, lambda x: x.update(accepted=False, flags=["invented-flag: not supported by the log"]), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("a flag the log does not support, digest recomputed: caught by the unsupported-flag rule alone, rc 5", rc == 5 and "does not support" in o and "self_digest" not in o, o)
+    rewrite(f, lambda x: x.update(accepted=False, flags=["intended-gate-not-reached: forged"]), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("a /2 record claiming a legacy-only flag the log does not support is caught (the legacy allowance never applies to /2), rc 5", rc == 5 and "does not support" in o, o)
+    rewrite(f, lambda x: x.update(exit_status=0, accepted=True, flags=[]), redigest=True)
+    rc, o = tool("record", "check", str(f), "--expect-digest", good)
+    check("...and is caught ONLY by the independently retained digest (rc 10)", rc == 10 and "INTEGRITY-MISMATCH" in o, o)
+    rc, o = tool("record", "check", str(f), "--require-assurance", "3")
+    check("...and --require-assurance 3 refuses to call it verified (rc 6)", rc == 6, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_GOOD, "test")
+    rewrite(f, lambda x: x.update(command=["true"]), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("modified COMMAND with the digest recomputed: passes level 2 (nothing in the evidence contradicts it)", rc == 0 and "level 2 of 5" in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", good)
+    check("...only level 3 catches a rewritten command", rc == 10, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_GOOD, "test")
+    rewrite(f, lambda x: x.update(commit="0" * 40), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("modified REVISION: STALE at every level (it is compared with the real tree), rc 3", rc == 3 and "no longer the one" in o, o)
+    # a forger who also claims the CURRENT revision and tree: the claim now matches reality, so only level 3 can object
+    rewrite(f, lambda x: x.update(commit=rec["commit"]), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("...restoring the true revision makes it pass again at level 2 (honest limit)", rc == 0, o)
+    other = Path(td) / "other"
+    other.mkdir()
+    sh(other, "init", "-q", "-b", "main", ".")
+    (other / "z").write_text("z\n")
+    sh(other, "add", "-A")
+    sh(other, "commit", "-q", "-m", "z")
+    rewrite(f, lambda x: x.update(worktree=str(other)), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("modified WORKTREE IDENTITY to another checkout: STALE (that tree is not the one recorded), rc 3", rc == 3, o)
+    rewrite(f, lambda x: x.update(worktree="relative/path"), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("a relative worktree is rc 2, never VALID", rc == 2 and "VALID" not in o, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_VACUOUS, "test")
+    check("setup: a vacuous run is NOT accepted and carries the vacuous flag", rec["accepted"] is False and any(x.startswith("vacuous") for x in rec["flags"]))
+    rewrite(f, lambda x: x.update(flags=[], accepted=True), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("clearing a flag the LOG implies is caught at level 2 even with the digest recomputed (it is recomputable from the log), rc 5",
+          rc == 5 and "flag(s) the evidence implies" in o, o)
+    rewrite(f, lambda x: x.update(flags=["vacuous: a test command ran no tests"], accepted=False), redigest=True)
+    rewrite(f, lambda x: x["tests"].update(passed=30), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("inflating the recorded test counts is caught at level 2 (the log says otherwise), rc 5", rc == 5 and "test counts" in o, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_GOOD, "test")
+    d = Path(td) / "ev"
+    rc, o = tool("seal", "create", str(d), "--manifest", "SEAL.sha256")
+    rc, o = tool("record", "check", str(f), "--sealed-by", str(d))
+    check("sealed by the evidence directory's manifest: level 3, rc 0 (and the log is reported covered)",
+          rc == 0 and "level 3 of 5" in o and "VERIFIED by seal" in o and "covered" in o, o)
+    import shutil as _sh
+    outside = Path(td) / "outside-copy.json"
+    _sh.copyfile(f, outside)
+    rc, o = tool("record", "check", str(outside), "--sealed-by", str(d))
+    check("a record that is NOT inside the sealed directory is never 'verified by' that seal, rc 10", rc == 10 and "not inside the sealed directory" in o, o)
+    rewrite(f, lambda x: x.update(task="renamed"), redigest=True)
+    rc, o = tool("record", "check", str(f), "--sealed-by", str(d))
+    check("editing the record after sealing: INTEGRITY-NOT-VERIFIED (the seal names the change), rc 10", rc == 10 and "INTEGRITY-NOT-VERIFIED" in o and "changed" in o, o)
+    rc, o = tool("record", "check", str(f), "--sealed-by", str(d), "--manifest", str(d / "SEAL.sha256"))
+    check("--manifest given as a path is refused with a message that says so, rc 10", rc == 10 and "plain file name" in o, o)
+    rc, o = tool("record", "check", str(f), "--sealed-by", str(Path(td)))
+    check("a seal that does not exist is rc 10, never a pass", rc == 10, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_GOOD, "test")
+
+    def legacy(x):
+        x["schema"] = "icn-verification-record/1"
+        x.pop("self_digest", None)
+        x.pop("expect_markers", None)
+    rewrite(f, legacy)
+    rc, o = tool("record", "check", str(f))
+    check("a HISTORICAL /1 record (no self_digest, no markers) still checks: level 2, labelled legacy", rc == 0 and "level 2 of 5" in o and "legacy" in o, o)
+    check("...and says its integrity is not verified", "integrity: NOT verified" in o, o)
+    check("a historical record has no newer fields to forge: the same label applies to a hand-edited one (level 3 is the only defence)",
+          "self_digest" not in f.read_text())
+    rewrite(f, lambda x: x.update(exit_status="0"))
+    rc, o = tool("record", "check", str(f))
+    check("a wrongly typed field (exit_status \"0\") is rc 2 (not a well-formed record), never VALID", rc == 2 and "VALID" not in o, o)
+
+print("--- record tampering: relabelling, wording, hostile fields, empty evidence, malformed seals ---")
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, "import sys; sys.exit(7)")
+    rewrite(f, lambda x: x.update(exit_status=0, accepted=True, schema="icn-verification-record/1"))
+    rc, o = tool("record", "check", str(f))
+    check("a /2 record RELABELLED /1 while still carrying self_digest is INCONSISTENT (rc 5), not a legacy pass", rc == 5 and "relabelled" in o, o)
+    def strip_to_v1(x):
+        x["schema"] = "icn-verification-record/1"; x.pop("self_digest", None); x.pop("expect_markers", None); x.update(exit_status=0, accepted=True)
+    rewrite(f, strip_to_v1)
+    rc, o = tool("record", "check", str(f))
+    check("...a forger who also DELETES the new fields gets a legacy record that passes level 2, but it is labelled WEAK and says only level 3 protects it",
+          rc == 0 and "NOT detectable at level 2" in o and "relabelled /1 looks the same" in o, o)
+    rc, o = tool("record", "check", str(f), "--require-assurance", "2")
+    check("...and --require-assurance 2 REFUSES a legacy record without independent evidence (rc 6): the downgrade cannot satisfy a gate", rc == 6 and "legacy" in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", hashlib.sha256(f.read_bytes()).hexdigest(), "--require-assurance", "3")
+    check("...while a digest the reader holds still lifts it to level 3", rc == 0 and "level 3 of 5" in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", hashlib.sha256(f.read_bytes()).hexdigest())
+    check("level 3 says the digest or seal matches what you SUPPLIED and that its independence is not checked (no 'independently retained' claim)",
+          "independently retained digest" not in o.replace("--expect-digest", "") and "not checked" in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", "")
+    check("an EMPTY --expect-digest is rc 2, never 'not supplied'", rc == 2, o)
+    rc, o = tool("record", "check", str(f), "--sealed-by", "")
+    check("an EMPTY --sealed-by is rc 2", rc == 2, o)
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_GOOD, "test")
+    for name, mut in {
+        "command holding integers": lambda x: x.update(command=[1, 2]),
+        "tree_before without head": lambda x: x["tree_before"].pop("head", None),
+        "flags holding an integer": lambda x: x.update(flags=[1]),
+        "expect_markers of the wrong type": lambda x: x.update(expect_markers="abc"),
+        "an invalid marker regex": lambda x: x.update(expect_markers=["("]),
+    }.items():
+        rewrite(f, lambda x, m=mut: m(x), redigest=True)
+        rc, o = tool("record", "check", str(f))
+        check(f"hostile record field ({name}) is rc 2 with a message, never a traceback", rc == 2 and "Traceback" not in o, o)
+        rewrite(f, lambda x: None)
+        f.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+    rewrite(f, lambda x: x.update(expect_markers=["(a+)+$"]), redigest=True)
+    lg = Path(rec["log"]["path"]); orig_log = lg.read_text(); lg.write_text("a" * 40 + "b\n")
+    rewrite(f, lambda x: x["log"].update(sha256=hashlib.sha256(lg.read_bytes()).hexdigest()), redigest=True)
+    rc, o = tool("record", "check", str(f), env={**os.environ, "ICN_EVIDENCE_RECOMPUTE_TIMEOUT": "2"})
+    check("a catastrophic-backtracking marker regex is cut off by the recompute timeout: rc 2, not a hang", rc == 2 and "exceeded" in o, o)
+    lg.write_text(orig_log)
+    f.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+    rewrite(f, lambda x: x.update(describes_this_tree_only_while="0" * 64), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("describes_this_tree_only_while that disagrees with tree_before is INCONSISTENT (rc 5)", rc == 5 and "describes_this_tree_only_while" in o, o)
+    f.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+    rewrite(f, lambda x: x.update(commit="0" * 40), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("commit that disagrees with tree_before.head is rejected on its own (STALE or INCONSISTENT, never VALID)", rc in (3, 5) and "VALID" not in o.split("\n")[0], o)
+    f.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+    rewrite(f, lambda x: x["tree_before"].update(head="0" * 40), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("tree_before.head edited away from the (still-current) commit is INCONSISTENT on the consistency rule itself (rc 5, named)",
+          rc == 5 and "commit differs from tree_before.head" in o, o)
+    f.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+
+with tempfile.TemporaryDirectory() as td:
+    r, out, f, rec, good, o = fresh(td, FAKE_GOOD, "test")
+    d = Path(td) / "ev"
+    tool("seal", "create", str(d), "--manifest", "SEAL.sha256")
+    (d / "SEAL.sha256").write_bytes(b"\xff\xfe\x00bad")
+    rc, o = tool("record", "check", str(f), "--sealed-by", str(d))
+    check("a non-UTF8 seal manifest is rc 10 (NOT SEALED), never a traceback", rc == 10 and "Traceback" not in o, o)
+    (d / "SEAL.sha256").write_text("# files=" + "9" * 5000 + "\n")
+    rc, o = tool("record", "check", str(f), "--sealed-by", str(d))
+    check("a manifest with a 5000-digit count is rc 10, never a traceback", rc == 10 and "Traceback" not in o, o)
+    tool("seal", "create", str(d), "--manifest", "SEAL.sha256")
+    (d / "link.json").symlink_to(f)
+    rc, o = tool("seal", "verify", str(d), "--manifest", "SEAL.sha256")
+    check("a symlink added to a sealed directory is refused by seal verify (the symlink rule is pinned)", rc == 10 and "symlink" in o, o)
+    (d / "link.json").unlink()
+    tool("seal", "create", str(d), "--manifest", "SEAL.sha256")
+    rc, o = tool("record", "check", str(f), "--sealed-by", str(d))
+    check("the 'log is covered' claim is true when the log is inside the sealed directory", rc == 0 and "log is covered" in o, o)
+    other = Path(td) / "other"; other.mkdir(); shutil.copyfile(f, other / f.name)
+    tool("seal", "create", str(other), "--manifest", "SEAL.sha256")
+    rc, o = tool("record", "check", str(other / f.name), "--sealed-by", str(other))
+    check("...and says the log is NOT in the seal when it is outside it", rc == 0 and "NOT in this seal" in o, o)
+
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td) / "ev"
+    d.mkdir()
+    (d / "a").write_text("a\n")
+    tool("seal", "create", str(d), "--manifest", "S.sha")
+    rc, o = tool("seal", "verify", str(d), "--manifest", str(d / "S.sha"))
+    check("`seal verify --manifest <path>` is refused with an explicit message, not 'extra (not sealed)'",
+          rc == 10 and "plain file name" in o and "extra" not in o, o)
+    rc, o = tool("seal", "verify", str(d), "--manifest", "S.sha")
+    check("the plain file name still verifies", rc == 0 and "SEAL OK" in o, o)
+
+print()
+print(f"{'FAILED: ' + str(len(FAIL)) if FAIL else 'all checks passed'}")
+sys.exit(1 if FAIL else 0)

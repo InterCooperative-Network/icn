@@ -1,0 +1,1663 @@
+#!/usr/bin/env python3
+"""icn-evidence.py - session frames, verification records and CI classification.
+
+Three small, deterministic, offline commands that replace prose procedures agents get wrong:
+
+  frame snapshot|check   Record where work stands (host, worktree, HEAD, dirty-state fingerprint,
+                         active builds, stated authorization) and later say whether that record is
+                         still true. A checkpoint is a claim about a moment; this finds out whether
+                         the moment has passed. It never treats authorization as verifiable.
+
+  record run|check       Run ONE command with its exit status preserved, bind the result to the exact
+                         source tree, and refuse to call it verification when the run was vacuous
+                         (no tests ran) or the tree changed underneath it. `record check` says whether
+                         a stored record still describes the tree you have now AND states what it did
+                         and did not prove, as an assurance level:
+                           1 structurally valid        the file has the fields of a record
+                           2 internally consistent     recomputed from its own hash-bound log and fields;
+                                                       catches a hand-edit that left the parts disagreeing.
+                                                       A forger who recomputes every field defeats level 2.
+                           3 integrity verified        the record's sha256 equals a digest retained
+                                                       INDEPENDENTLY of it (--expect-digest, or the entry in a
+                                                       seal manifest, --sealed-by). Only as independent as
+                                                       where you kept that digest.
+                           4 authenticated provenance  UNAVAILABLE: this tool has no signing or key infrastructure.
+                           5 independently reproduced  never claimed by `record check`: only a second `record run`
+                                                       by someone else, compared by a person, shows it.
+                         A checksum stored inside the record (self_digest) is accident detection, not proof of
+                         authenticity. `--require-assurance N` makes a lower level rc 6.
+
+  ci-classify            Classify `gh pr checks --json name,bucket,state,workflow` output against a
+                         REQUIRED set resolved for the PR's actual base. A skipped or cancelled check
+                         is not a pass; an unresolved required set is "unknown", not "green"; a result
+                         for another head is stale. This is a status report, NOT a merge verdict:
+                         readiness belongs to `icn-merge-pr`.
+
+  scope                  List working-tree changes outside an allowed path set (scope drift), with a
+                         recovery note that PRESERVES the change first. Never reverts anything.
+
+  ownership              Given delegated tasks with paths, worktrees and Cargo target dirs, report
+                         overlapping writers before they collide.
+
+  review bind|check      Bind a review to the exact head it examined. A later `check` says the review
+                         is STALE when the head moved; it also refuses to count a reviewer who is the
+                         author, and never counts a second reviewer's agreement as verification.
+
+  session-state          Classify a session's standing from host-qualified observations. A failed
+                         registration never means "no session"; unknown stays unknown.
+
+  lifecycle              From evidence flags, report the highest delivery state actually supported
+                         (implemented ... independently reproducible) and every claim that is not.
+
+  seal create|verify     Write / check a manifest of every file in an evidence directory. The manifest
+                         excludes itself by exact relative PATH only (a nested file with the same name is
+                         still sealed), records the file count, and `verify` fails on any missing, extra,
+                         changed or symlinked entry. An unsealed directory is not evidence.
+
+No network. No mutation of the repository.
+Frames, identity records and seals name the host, user and absolute local paths: keep them out of public places.
+Caution: `record run` stores the command line and its full output in the evidence directory. Never put
+a secret on a recorded command line or in its output; the tool redacts only the remote URL it records. Exit codes are meaningful and distinct per command.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import posixpath
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA_FRAME = "icn-session-frame/1"
+SCHEMA_RECORD = "icn-verification-record/2"
+SCHEMAS_RECORD = ("icn-verification-record/1", SCHEMA_RECORD)   # /1 has no self_digest or expect_markers
+EXIT_OK, EXIT_ERROR, EXIT_STALE, EXIT_WRONG_HOST, EXIT_REJECTED, EXIT_UNKNOWN = 0, 2, 3, 4, 5, 6
+EXIT_OUT_OF_SCOPE, EXIT_OWNERSHIP = 7, 8
+EXIT_UNSUPPORTED = 9
+EXIT_SEAL = 10
+MAX_HASH_BYTES = 5 * 1024 * 1024
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> str:
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)} failed in {cwd}: {p.stderr.strip()[:200]}")
+    return p.stdout
+
+
+def recorded_worktree(value) -> Path | None:
+    """A worktree recorded in an evidence file must be an absolute path. An empty or relative spelling would be
+    read as whatever checkout the CALLER stands in, so it is rejected (None), never defaulted."""
+    if isinstance(value, str) and value.startswith("/") and "\0" not in value:
+        return Path(value)
+    return None
+
+
+def toplevel(cwd: Path) -> Path:
+    return Path(git(cwd, "rev-parse", "--show-toplevel").strip())
+
+
+def fingerprint(root: Path) -> dict:
+    """A hash of HEAD, tracked edits and the full content of untracked, non-ignored files.
+    Known blind spots (by design, stated): git-ignored files, `update-index --assume-unchanged`
+    edits, and the inside of nested repositories/submodules. 'clean' when there is nothing beyond HEAD."""
+    head = git(root, "rev-parse", "HEAD").strip()
+    dp = subprocess.run(["git", "diff", "HEAD", "--binary"], cwd=root, capture_output=True)
+    if dp.returncode != 0:
+        raise SystemExit(f"git diff failed in {root}: refusing to fingerprint a tree it cannot read")
+    diff = dp.stdout
+    untracked = [u for u in git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if u]
+    h = hashlib.sha256()
+    h.update(diff)
+    for rel in sorted(untracked):
+        f = root / rel
+        h.update(rel.encode() + b"\0")
+        try:
+            if f.is_symlink():
+                h.update(b"symlink:" + os.readlink(f).encode())
+            else:
+                sh = hashlib.sha256()
+                with open(f, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        sh.update(chunk)
+                h.update(sh.digest())
+        except OSError as exc:
+            h.update(f"unreadable:{exc.errno}".encode())
+    dirty = bool(diff) or bool(untracked)
+    return {"head": head, "dirty": dirty, "tracked_diff_bytes": len(diff),
+            "untracked_files": len(untracked),
+            "tree_sha256": h.hexdigest() if dirty else "clean"}
+
+
+def active_builds(root: Path | None = None) -> list[dict]:
+    out = []
+    for pid_dir in Path("/proc").iterdir():
+        if not pid_dir.name.isdigit() or int(pid_dir.name) == os.getpid():
+            continue
+        try:
+            argv = (pid_dir / "cmdline").read_bytes().split(b"\0")
+            exe = Path(argv[0].decode(errors="replace")).name if argv and argv[0] else ""
+            if exe not in ("cargo", "rustc", "icn-cargo-serial", "clippy-driver", "rustdoc"):
+                continue
+            cwd = os.readlink(pid_dir / "cwd")
+        except (OSError, IndexError):
+            continue
+        if root is None or cwd == str(root) or cwd.startswith(str(root) + "/"):
+            out.append({"pid": int(pid_dir.name), "exe": exe, "cwd": cwd})
+    return sorted(out, key=lambda d: d["pid"])
+
+
+def emit(obj: dict, path: str | None) -> None:
+    text = json.dumps(obj, indent=2, sort_keys=True) + "\n"
+    if path:
+        Path(path).write_text(text)
+    else:
+        sys.stdout.write(text)
+
+
+# ----------------------------------------------------------------------------- frame
+
+def cmd_frame_snapshot(a: argparse.Namespace) -> int:
+    root = toplevel(Path(a.repo or "."))
+    branch = git(root, "branch", "--show-current").strip() or "(detached)"
+    guard = git(root, "config", "--get", f"branch.{branch}.pushRemote", check=False).strip()
+    auth = a.authorization or (Path(a.authorization_file).read_text() if a.authorization_file else "")
+    fp = fingerprint(root)
+    frame = {
+        "schema": SCHEMA_FRAME, "created_at": now(),
+        "host": socket.gethostname(), "user": os.environ.get("USER", ""),
+        "campaign": a.campaign or "", "objective": a.objective or "",
+        "repo_root": str(root), "worktree": str(root), "branch": branch,
+        "head": fp["head"], "head_subject": git(root, "log", "-1", "--format=%s").strip(),
+        "tree": fp,
+        "publication": {"push_guard": redact_url(guard) or None,
+                        "local_only": bool(guard) and guard.upper().startswith("DO-NOT-PUSH")},
+        "active_builds": active_builds(root),
+        "authorization": {"text": auth.strip(), "sha256": hashlib.sha256(auth.strip().encode()).hexdigest(),
+                          "machine_verifiable": False},
+        "next_action": a.next_action or "",
+        "do_not_assume": [
+            "that the authorization above is still in force: restate it before any publish or merge",
+            "that this frame describes the tree now: run `frame check` first",
+        ],
+    }
+    emit(frame, a.out)
+    return EXIT_OK
+
+
+def cmd_frame_check(a: argparse.Namespace) -> int:
+    try:
+        f = json.loads(Path(a.file).read_text())
+        assert f.get("schema") == SCHEMA_FRAME
+    except (OSError, ValueError, AssertionError) as exc:
+        print(f"UNKNOWN: cannot read a session frame from {a.file}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    reasons: list[str] = []
+    if f["host"] != socket.gethostname():
+        print(f"WRONG_HOST: frame was written on {f['host']}, this is {socket.gethostname()}; "
+              "worktree state cannot be verified from here (treat as observed-through-evidence)")
+        print("authorization: not machine-verifiable; restate before any publish or merge")
+        return EXIT_WRONG_HOST
+    root = recorded_worktree(f.get("worktree"))
+    if root is None:
+        print("UNKNOWN: the frame's worktree is not an absolute path (an empty or relative path would be read as the caller's checkout)", file=sys.stderr)
+        return EXIT_ERROR
+    if not (root / ".git").exists():
+        print(f"STALE: worktree {root} no longer exists on this host")
+        return EXIT_STALE
+    cur = fingerprint(root)
+    branch = git(root, "branch", "--show-current").strip() or "(detached)"
+    if branch != f["branch"]:
+        reasons.append(f"branch {f['branch']} -> {branch}")
+    if cur["head"] != f["head"]:
+        reasons.append(f"HEAD {f['head'][:9]} -> {cur['head'][:9]}")
+    if cur["tree_sha256"] != f["tree"]["tree_sha256"]:
+        reasons.append("working tree differs from the recorded state "
+                       f"({f['tree']['tree_sha256'][:9]} -> {cur['tree_sha256'][:9]})")
+    age = (dt.datetime.now(dt.timezone.utc)
+           - dt.datetime.strptime(f["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)).total_seconds()
+    if age > a.max_age:
+        reasons.append(f"frame is {int(age)}s old (limit {a.max_age}s)")
+    builds = active_builds(root)
+    recorded = {b["pid"] for b in f.get("active_builds", [])}
+    new_builds = [b for b in builds if b["pid"] not in recorded]
+    gone = [b for b in f.get("active_builds", []) if b["pid"] not in {x["pid"] for x in builds}]
+    if new_builds:
+        reasons.append(f"build running in this worktree that the frame did not know: pids {[b['pid'] for b in new_builds]}")
+    if gone:
+        print(f"note: recorded builds no longer running: pids {[b['pid'] for b in gone]} (did they finish or die? check their logs)")
+    print("authorization: not machine-verifiable; restate before any publish or merge")
+    if reasons:
+        print("STALE: " + "; ".join(reasons))
+        return EXIT_STALE
+    print("VALID: branch, HEAD and working tree match the frame")
+    return EXIT_OK
+
+
+# ----------------------------------------------------------------------------- record
+
+RESULT = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+                    r"(\d+) measured; (\d+) filtered out")
+RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
+
+
+def parse_tests(log: str) -> dict:
+    res = [m.groups() for m in RESULT.finditer(log)]
+    return {
+        "suites": len(res),
+        "passed": sum(int(r[1]) for r in res), "failed": sum(int(r[2]) for r in res),
+        "ignored": sum(int(r[3]) for r in res), "filtered_out": sum(int(r[5]) for r in res),
+        "ran": sum(int(n) for n in RUNNING.findall(log)),
+        "any_suite_failed": any(r[0] == "FAILED" for r in res),
+    }
+
+
+def looks_like_tests(cmd: list[str]) -> bool:
+    return any(w in ("test", "nextest") for w in cmd) or any("pytest" in w for w in cmd)
+
+
+def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, markers: list[str], pre: dict, post: dict) -> list[str]:
+    """Every flag that follows from the command line, its log and the two tree fingerprints. `record run` uses it to
+    decide; `record check` recomputes it, so a record whose flags disagree with its own evidence is detectable."""
+    flags = []
+    if looks_like_tests(command) and tests["ran"] == 0 and tests["passed"] == 0:
+        flags.append("vacuous: a test command ran no tests")
+    if looks_like_tests(command) and tests["passed"] == 0 and tests["filtered_out"] > 0:
+        flags.append("filtered: every test was filtered out")
+    if tests["any_suite_failed"] and exit_status == 0:
+        flags.append("inconsistent: a suite reported FAILED but the command exited 0")
+    for marker in markers:
+        if not re.search(marker, log):
+            flags.append(f"intended-gate-not-reached: output never matched {marker!r}; a test can pass or "
+                         "fail without reaching the branch it claims to cover")
+    if (len(command) >= 3 and Path(command[0]).name in ("sh", "bash", "zsh", "dash") and "-c" in command[1:3]):
+        script = command[command.index("-c") + 1] if command.index("-c") + 1 < len(command) else ""
+        if "|" in script.replace("||", "") and "pipefail" not in script:
+            flags.append("pipeline-without-pipefail: the exit status may be the last stage's, masking an "
+                         "earlier failure (run the command directly, or set pipefail)")
+    if pre["tree_sha256"] != post["tree_sha256"] or pre["head"] != post["head"]:
+        flags.append("source changed while the command ran: the result does not describe either tree")
+    return flags
+
+
+def self_digest(rec: dict) -> str:
+    """sha256 of the record without this field. It lives INSIDE the record, so whoever edits the record can recompute
+    it: accident detection only, never authenticity."""
+    body = {k: v for k, v in rec.items() if k != "self_digest"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def cmd_record_run(a: argparse.Namespace) -> int:
+    if not a.command:
+        print("record run: give the command after `--`", file=sys.stderr)
+        return EXIT_ERROR
+    cwd = Path(a.cwd or ".").resolve()
+    root = toplevel(cwd)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while (out / f"{a.task}.{n}.json").exists():
+        n += 1
+    log_path = out / f"{a.task}.{n}.log"
+    pre = fingerprint(root)
+    started = now()
+    with open(log_path, "wb") as lf:
+        # The command's own status is taken from the process, never from a pipeline.
+        p = subprocess.run(a.command, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT)
+    finished = now()
+    post = fingerprint(root)
+    log = log_path.read_text(errors="replace")
+    tests = parse_tests(log)
+    markers = list(a.expect_marker or [])
+    flags = derive_flags(a.command, log, tests, p.returncode, markers, pre, post)
+    toolchain = {}
+    for name, cmd in (("rustc", ["rustc", "--version"]), ("python", [sys.executable, "--version"])):
+        try:
+            toolchain[name] = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    rec = {
+        "schema": SCHEMA_RECORD, "task": a.task, "host": socket.gethostname(),
+        "worktree": str(root), "commit": pre["head"], "tree_before": pre, "tree_after": post,
+        "command": a.command, "cwd": str(cwd), "toolchain": toolchain, "expect_markers": markers,
+        "started": started, "finished": finished, "exit_status": p.returncode,
+        "tests": tests, "flags": flags,
+        "log": {"path": str(log_path), "sha256": hashlib.sha256(log_path.read_bytes()).hexdigest()},
+        "describes_this_tree_only_while": pre["tree_sha256"],
+        "accepted": p.returncode == 0 and not flags,
+    }
+    rec["self_digest"] = self_digest(rec)
+    rec_path = out / f"{a.task}.{n}.json"
+    emit(rec, str(rec_path))
+    print(f"{'ACCEPTED' if rec['accepted'] else 'NOT ACCEPTED'}: exit={p.returncode} "
+          f"tests(passed={tests['passed']} failed={tests['failed']} ignored={tests['ignored']} "
+          f"filtered={tests['filtered_out']}) flags={flags or 'none'}")
+    print(f"record: {rec_path}")
+    print(f"record sha256: {hashlib.sha256(rec_path.read_bytes()).hexdigest()}  (keep this, or seal the directory, "
+          "somewhere the record's editor cannot reach: it is what `record check --expect-digest/--sealed-by` compares against)")
+    if p.returncode != 0:
+        return p.returncode
+    return EXIT_OK if rec["accepted"] else EXIT_REJECTED
+
+
+_FIELD_TYPES = {"host": str, "worktree": str, "commit": str, "exit_status": int, "accepted": bool, "flags": list,
+                "tests": dict, "log": dict, "tree_before": dict, "command": list}
+
+
+def record_shape_problems(r: dict) -> list[str]:
+    out = [f"{k}: expected {t.__name__}" for k, t in _FIELD_TYPES.items()
+           if not isinstance(r.get(k), t) or (t is int and isinstance(r.get(k), bool))]
+    if isinstance(r.get("log"), dict) and not all(isinstance(r["log"].get(k), str) for k in ("path", "sha256")):
+        out.append("log: needs string path and sha256")
+    if isinstance(r.get("tree_before"), dict) and not isinstance(r["tree_before"].get("tree_sha256"), str):
+        out.append("tree_before: needs tree_sha256")
+    return out
+
+
+def record_consistency_problems(r: dict, log: str) -> list[str]:
+    """Level 2: recompute everything that follows from the record's own bound evidence."""
+    out = []
+    if r["accepted"] != (r["exit_status"] == 0 and not r["flags"]):
+        out.append(f"accepted={r['accepted']} contradicts exit_status={r['exit_status']} and flags={r['flags']}")
+    tests = parse_tests(log)
+    if r["tests"] != tests:
+        out.append("the recorded test counts differ from what the hash-bound log says")
+    after = r.get("tree_after") if isinstance(r.get("tree_after"), dict) else r["tree_before"]
+    v2 = r.get("schema") == SCHEMA_RECORD
+    if not v2 and ("self_digest" in r or "expect_markers" in r):
+        out.append("a /1 record carrying /2-only fields (self_digest or expect_markers): a relabelled /2 record")
+    if r.get("describes_this_tree_only_while") not in (None, r["tree_before"].get("tree_sha256")):
+        out.append("describes_this_tree_only_while differs from tree_before.tree_sha256")
+    if isinstance(r["tree_before"].get("head"), str) and r["commit"] != r["tree_before"]["head"]:
+        out.append("commit differs from tree_before.head")
+    markers = r.get("expect_markers") or []
+    if not isinstance(markers, list) or not all(isinstance(m, str) and len(m) <= 400 for m in markers):
+        raise ValueError("expect_markers must be a list of short strings")
+    derived = derive_flags(r["command"], log, tests, r["exit_status"], markers, r["tree_before"], after)
+    missing = [f for f in derived if f not in r["flags"]]
+    if missing:
+        out.append(f"flag(s) the evidence implies are absent from the record: {[m.split(':')[0] for m in missing]}")
+    extra = [f for f in r["flags"] if f not in derived and not (not v2 and f.startswith("intended-gate-not-reached"))]
+    if extra:
+        out.append(f"flag(s) the evidence does not support: {[e.split(':')[0] for e in extra]}")
+    if v2:
+        if not isinstance(r.get("self_digest"), str) or r["self_digest"] != self_digest(r):
+            out.append("the record does not match its own self_digest (edited after it was written, by a tool that did not recompute it)")
+    return out
+
+
+def _seal_state(d: Path, manifest: str) -> tuple[int, str, dict]:
+    """(rc, message, entries) for a seal check, shared by `seal verify` and `record check --sealed-by`."""
+    if "/" in manifest or manifest in ("", ".", ".."):
+        return EXIT_SEAL, ("REFUSED: --manifest must be a plain file name inside the sealed directory, not a path "
+                           f"(got {manifest!r}); pass the directory as the first argument and only the manifest's name here"), {}
+    mp = d / manifest
+    if not mp.is_file():
+        return EXIT_SEAL, "NOT SEALED: no manifest", {}
+    try:
+        lines = mp.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return EXIT_SEAL, "NOT SEALED: manifest is unreadable or not text", {}
+    m = re.match(r"# files=(\d{1,12})$", lines[0]) if lines else None
+    if not m:
+        return EXIT_SEAL, "NOT SEALED: manifest has no file count", {}
+    entries = {}
+    for ln in lines[1:]:
+        if not ln.strip():
+            continue
+        h, _, n = ln.partition("  ")
+        entries[n] = h
+    problems = []
+    if int(m.group(1)) != len(entries):
+        problems.append(f"manifest count {m.group(1)} != entries {len(entries)}")
+    on_disk = seal_files(d, manifest)
+    for n in on_disk:
+        if (d / n).is_symlink():
+            problems.append(f"symlink: {n}")
+        elif n not in entries:
+            problems.append(f"extra (not sealed): {n}")
+        elif hashlib.sha256((d / n).read_bytes()).hexdigest() != entries[n]:
+            problems.append(f"changed: {n}")
+    for n in entries:
+        if n not in on_disk:
+            problems.append(f"missing: {n}")
+    if problems:
+        return EXIT_SEAL, "NOT SEALED: " + "; ".join(problems[:10]) + (f" (+{len(problems)-10} more)" if len(problems) > 10 else ""), entries
+    return EXIT_OK, f"SEAL OK: files={len(entries)}", entries
+
+
+def cmd_record_check(a: argparse.Namespace) -> int:
+    try:
+        raw = Path(a.file).read_bytes()
+        r = json.loads(raw)
+        assert r.get("schema") in SCHEMAS_RECORD
+    except (OSError, ValueError, AssertionError, AttributeError) as exc:
+        print(f"UNKNOWN: cannot read a verification record from {a.file}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    bad = record_shape_problems(r)
+    if bad:
+        print(f"UNKNOWN: not a well-formed verification record ({'; '.join(bad[:4])})", file=sys.stderr)
+        return EXIT_ERROR
+    if r["host"] != socket.gethostname():
+        print(f"WRONG_HOST: recorded on {r['host']}")
+        return EXIT_WRONG_HOST
+    logp = Path(r["log"]["path"])
+    if not logp.is_file() or hashlib.sha256(logp.read_bytes()).hexdigest() != r["log"]["sha256"]:
+        print("STALE: the evidence log is missing or was modified after the record was written")
+        return EXIT_STALE
+    wt = recorded_worktree(r.get("worktree"))
+    if wt is None:
+        print("UNKNOWN: the record's worktree is not an absolute path", file=sys.stderr)
+        return EXIT_ERROR
+    cur = fingerprint(wt)
+    if cur["head"] != r["commit"] or cur["tree_sha256"] != r["tree_before"]["tree_sha256"]:
+        print(f"STALE: the tree is no longer the one this ran against ({r['commit'][:9]} -> {cur['head'][:9]})")
+        return EXIT_STALE
+    if (a.expect_digest is not None and not a.expect_digest.strip()) or (a.sealed_by is not None and not a.sealed_by.strip()):
+        print("UNKNOWN: --expect-digest / --sealed-by was given but empty; an empty value is not evidence", file=sys.stderr)
+        return EXIT_ERROR
+    import signal
+
+    def _timeout(*_):
+        raise TimeoutError("recomputation exceeded 10 s (an expect_markers pattern from the record may be pathological)")
+    old = signal.signal(signal.SIGALRM, _timeout)
+    signal.alarm(int(os.environ.get("ICN_EVIDENCE_RECOMPUTE_TIMEOUT", "10")))
+    try:
+        inconsistent = record_consistency_problems(r, logp.read_text(errors="replace"))
+    except (TimeoutError, ValueError, TypeError, KeyError, AttributeError, IndexError, re.error, RecursionError) as exc:
+        print(f"UNKNOWN: the record's content cannot be recomputed ({type(exc).__name__}: {str(exc)[:120]})", file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    if inconsistent:
+        print("INCONSISTENT: the record contradicts its own evidence: " + "; ".join(inconsistent))
+        print("assurance: level 1 of 5 (structurally valid only); NOT internally consistent")
+        return EXIT_REJECTED
+    level, lines = 2, []
+    if a.expect_digest is not None or a.sealed_by is not None:
+        got = hashlib.sha256(raw).hexdigest()
+        if a.expect_digest is not None:
+            want = a.expect_digest.strip().lower()
+            if got != want:
+                print(f"INTEGRITY-MISMATCH: the record's sha256 {got[:16]}... is not the independently retained digest {want[:16]}...")
+                return EXIT_SEAL
+            lines.append("integrity: VERIFIED against the digest you supplied (--expect-digest)")
+        if a.sealed_by is not None:
+            d = Path(a.sealed_by).resolve()
+            rc, msg, entries = _seal_state(d, a.manifest)
+            if rc != EXIT_OK:
+                print(f"INTEGRITY-NOT-VERIFIED: {msg}")
+                return EXIT_SEAL
+            try:
+                rel = Path(a.file).resolve().relative_to(d).as_posix()
+            except ValueError:
+                print("INTEGRITY-NOT-VERIFIED: the record is not inside the sealed directory")
+                return EXIT_SEAL
+            if entries.get(rel) != got:
+                print(f"INTEGRITY-NOT-VERIFIED: {rel} is not in the seal, or its sealed digest differs")
+                return EXIT_SEAL
+            lines.append(f"integrity: VERIFIED by seal {d.name}/{a.manifest} ({msg}); the log is "
+                         f"{'covered' if (str(logp.resolve()).startswith(str(d) + os.sep)) else 'NOT in this seal (it is bound only by the record)'}")
+        level = 3
+        lines.append("  (this command cannot tell whether that digest or seal is independent of whoever edited the record: a seal created next to an edited record verifies it. Independence is your claim, not a checked fact)")
+    else:
+        lines.append("integrity: NOT verified: no independently retained digest was supplied (--expect-digest, or --sealed-by DIR [--manifest NAME])")
+    legacy_weak = r.get("schema") != SCHEMA_RECORD and level < 3
+    if legacy_weak:
+        lines.append("legacy /1 record: it has no self_digest, so edits that keep exit_status, accepted and flags consistent are NOT detectable at level 2; "
+                     "a /2 record relabelled /1 looks the same. Only level 3 protects it")
+    eff = 1 if legacy_weak else level
+    if a.require_assurance and eff < a.require_assurance:
+        print(f"MISSING-REQUIRED-EVIDENCE: assurance level {eff} of 5 reached, {a.require_assurance} required" + (" (a legacy /1 record counts as level 1 without independent evidence)" if legacy_weak else ""))
+        for ln in lines:
+            print(ln)
+        return EXIT_UNKNOWN
+    if not r["accepted"]:
+        print(f"NOT ACCEPTED when recorded: exit={r['exit_status']} flags={r['flags']}")
+        print(f"assurance: level {level} of 5")
+        return EXIT_REJECTED
+    print("VALID: the record describes the current tree and was accepted")
+    legacy = "" if r.get("schema") == SCHEMA_RECORD else " (legacy /1 record: no self_digest, markers not recomputable)"
+    print(f"assurance: level {level} of 5 - " + ("integrity matches the digest or seal you supplied (its independence is not checked)" if level == 3 else
+          "internally consistent (recomputed from its hash-bound log and its own fields)") + legacy)
+    for ln in lines:
+        print(ln)
+    print("provenance: not authenticated (level 4 unavailable: no signing infrastructure)")
+    print("reproduction: not reproduced (level 5 is never claimed by this command)")
+    return EXIT_OK
+
+
+# ----------------------------------------------------------------------------- ci-classify
+
+def classify_ci(doc: dict) -> dict:
+    if isinstance(doc, list):
+        doc = {"checks": doc, "required": None}
+    if doc.get("observation_error"):
+        last = doc.get("last_known_checks", [])
+        return {"verdict": "UNKNOWN",
+                "rows": [{"name": c["name"], "result": "LAST_KNOWN_" + str(c.get("bucket", "?")).upper(),
+                          "detail": "stale: the observation source failed after this was seen"} for c in last],
+                "notes": [f"UNKNOWN: the observation source failed ({doc['observation_error']}). "
+                          "Earlier findings are kept above as last-known, never as current. Not healthy."],
+                "not_a_merge_verdict": "readiness is the icn-merge-pr outcome"}
+    default_branch = doc.get("default_branch")
+    base = doc.get("base")
+    required = doc.get("required")
+    checks = doc.get("checks", [])
+    pr_head = doc.get("pr_head_sha")
+    notes: list[str] = []
+    rows = []
+    unbound: list[str] = []
+    verdict = "PASS_ALL"
+
+    def worsen(v: str) -> None:
+        nonlocal verdict
+        order = ["PASS_ALL", "PASS_UNBOUND", "PENDING", "NOT_QUALIFIED", "STALE_HEAD", "FAIL", "UNKNOWN"]
+        if order.index(v) > order.index(verdict):
+            verdict = v
+
+    if required is None or (isinstance(required, list) and not required):
+        worsen("UNKNOWN")
+        why = ("required set could not be resolved" if required is None
+               else "the required set is empty")
+        if base and default_branch and base != default_branch:
+            why += f"; the PR targets {base!r}, not the default branch {default_branch!r}, so the "
+            why += "default branch's protection says nothing about it"
+        notes.append(f"UNKNOWN: {why}. Readiness is unknown, not green.")
+        required = []
+    by_name: dict[str, list[dict]] = {}
+    for c in checks:
+        by_name.setdefault(c["name"], []).append(c)
+    for name in required:
+        occ = by_name.get(name, [])
+        if not occ:
+            rows.append({"name": name, "result": "MISSING", "detail": "required check never reported"})
+            worsen("PENDING")
+            continue
+        order = ["pass", "pending", "skipping", "cancel", "fail"]
+        # several runs may share a name (re-runs, matrix): the WORST one decides, never "the last listed"
+        c = max(occ, key=lambda x: order.index(x.get("bucket")) if x.get("bucket") in order else len(order))
+        bucket = c.get("bucket")
+        head = c.get("head_sha")
+        if bucket == "pass" and not (head and pr_head):
+            unbound.append(name)
+        if head and pr_head and head != pr_head:
+            rows.append({"name": name, "result": "STALE_HEAD", "detail": f"reported for {head[:9]}, PR head is {pr_head[:9]}"})
+            worsen("STALE_HEAD")
+        elif bucket == "pass":
+            rows.append({"name": name, "result": "PASS", "detail": ""})
+        elif bucket == "fail":
+            rows.append({"name": name, "result": "FAIL", "detail": ""})
+            worsen("FAIL")
+        elif bucket == "pending":
+            rows.append({"name": name, "result": "PENDING", "detail": ""})
+            worsen("PENDING")
+        elif bucket in ("skipping", "cancel"):
+            rows.append({"name": name, "result": "NOT_QUALIFIED",
+                         "detail": f"{bucket}: the check did not verify this change"})
+            worsen("NOT_QUALIFIED")
+        else:
+            rows.append({"name": name, "result": "UNKNOWN", "detail": f"unrecognised bucket {bucket!r}"})
+            worsen("UNKNOWN")
+    if unbound:
+        worsen("PASS_UNBOUND")
+        notes.append("PASS_UNBOUND: " + ", ".join(unbound) + " passed, but no check/PR head SHA is bound to "
+                     "the result, so it cannot be shown to describe the current head. Re-query with the head.")
+    for need in doc.get("claim_requires", []):
+        c = (by_name.get(need) or [None])[-1]
+        if not c or c.get("bucket") != "pass":
+            notes.append(f"claim not supported: {need!r} did not pass on this head "
+                         f"({'absent' if not c else c.get('bucket')}); do not state that area was verified")
+            worsen("NOT_QUALIFIED")
+    return {"verdict": verdict, "rows": rows, "notes": notes,
+            "not_a_merge_verdict": "readiness is the icn-merge-pr outcome"}
+
+
+CI_EXIT = {"PASS_ALL": 0, "PASS_UNBOUND": 15, "PENDING": 10, "NOT_QUALIFIED": 11, "STALE_HEAD": 12, "FAIL": 13, "UNKNOWN": 14}
+
+
+def cmd_ci_classify(a: argparse.Namespace) -> int:
+    try:
+        doc = json.loads(Path(a.file).read_text() if a.file != "-" else sys.stdin.read())
+    except (OSError, ValueError) as exc:
+        print(f"cannot read input: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    res = classify_ci(doc)
+    print(json.dumps(res, indent=2))
+    return CI_EXIT[res["verdict"]]
+
+
+# ----------------------------------------------------------------------------- scope / ownership
+
+def glob_re(pattern: str) -> re.Pattern:
+    i, out = 0, ""
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += "(?:.*/)?"; i += 3
+        elif pattern.startswith("**", i):
+            out += ".*"; i += 2
+        elif pattern[i] == "*":
+            out += "[^/]*"; i += 1
+        elif pattern[i] == "?":
+            out += "[^/]"; i += 1
+        else:
+            out += re.escape(pattern[i]); i += 1
+    return re.compile("^" + out + "$")
+
+
+def changed_paths(root: Path) -> list[tuple[str, str]]:
+    raw = git(root, "status", "--porcelain", "-z", "--untracked-files=all")
+    parts = raw.split("\0")
+    res, i = [], 0
+    while i < len(parts):
+        e = parts[i]
+        if len(e) > 3:
+            status, path = e[:2], e[3:]
+            res.append((status, path))
+            if status[0] in "RC":
+                i += 1                      # the next field is the rename/copy source
+                if status[0] == "R" and i < len(parts):
+                    res.append(("D ", parts[i]))   # the old path is gone: judge it as a deletion too
+        i += 1
+    return res
+
+
+def cmd_scope(a: argparse.Namespace) -> int:
+    root = toplevel(Path(a.repo or "."))
+    allowed = [glob_re(p) for p in a.allow]
+    inside, outside = [], []
+    for status, path in changed_paths(root):
+        (inside if any(r.match(path) for r in allowed) else outside).append((status, path))
+    res = {"worktree": str(root), "allowed": a.allow, "in_scope": [p for _, p in inside],
+           "out_of_scope": [{
+               "path": p, "status": s.strip(),
+               "recovery": (f"1) preserve: git diff HEAD -- '{p}' > <evidence-dir>/{Path(p).name}.patch ; "
+                            "2) only if the change is yours and unwanted: git checkout HEAD -- "
+                            f"'{p}'. Another session's edits must be left alone.")
+                           if s.strip() != "??" else
+                           f"untracked: inspect before removing; it may be another session's file ('{p}')"}
+               for s, p in outside]}
+    print(json.dumps(res, indent=2))
+    return EXIT_OUT_OF_SCOPE if outside else EXIT_OK
+
+
+def literal_prefix(p: str) -> str:
+    m = re.search(r"[*?\[]", p)
+    return p[: m.start()] if m else p
+
+
+def paths_overlap(a: str, b: str) -> bool:
+    import posixpath
+    a, b = posixpath.normpath(a), posixpath.normpath(b)
+    ga, gb = bool(re.search(r"[*?\[]", a)), bool(re.search(r"[*?\[]", b))
+    if not ga and not gb:
+        return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+    if ga and not gb:
+        return bool(glob_re(a).match(b)) or literal_prefix(a).startswith(b.rstrip("/") + "/")
+    if gb and not ga:
+        return bool(glob_re(b).match(a)) or literal_prefix(b).startswith(a.rstrip("/") + "/")
+    # two globs: cannot decide exactly; report overlap when their literal prefixes are compatible
+    pa, pb = literal_prefix(a), literal_prefix(b)
+    return pa.startswith(pb) or pb.startswith(pa)
+
+
+def cmd_ownership(a: argparse.Namespace) -> int:
+    try:
+        tasks = json.loads(Path(a.file).read_text())["tasks"]
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot read tasks: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    conflicts = []
+    for i in range(len(tasks)):
+        for j in range(i + 1, len(tasks)):
+            x, y = tasks[i], tasks[j]
+            if x.get("cargo_target") and x.get("cargo_target") == y.get("cargo_target"):
+                conflicts.append({"tasks": [x["id"], y["id"]], "kind": "shared cargo target",
+                                  "detail": x["cargo_target"],
+                                  "resolve": "serialize the builds, or give each its own target directory"})
+            if x.get("worktree") == y.get("worktree"):
+                for pa in x.get("paths", []):
+                    for pb in y.get("paths", []):
+                        if paths_overlap(pa, pb):
+                            conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers",
+                                              "detail": f"{pa} vs {pb} in {x.get('worktree')}",
+                                              "resolve": "name one owner, or order the tasks; the "
+                                                         "coordinator integrates"})
+                if x.get("agent") and x.get("agent") == y.get("agent"):
+                    conflicts.append({"tasks": [x["id"], y["id"]], "kind": "same agent twice in one worktree",
+                                      "detail": x["agent"], "resolve": "merge into one task"})
+    print(json.dumps({"conflicts": conflicts}, indent=2))
+    return EXIT_OWNERSHIP if conflicts else EXIT_OK
+
+
+# ----------------------------------------------------------------------------- review / session / lifecycle
+
+SCHEMA_REVIEW = "icn-review-binding/1"
+
+
+def cmd_review_bind(a: argparse.Namespace) -> int:
+    root = toplevel(Path(a.repo or "."))
+    fp = fingerprint(root)
+    rec = {"schema": SCHEMA_REVIEW, "created_at": now(), "reviewer": a.reviewer, "author": a.author or "",
+           "worktree": str(root), "head": fp["head"], "tree_sha256": fp["tree_sha256"],
+           "scope": a.scope or "", "findings": a.findings or [],
+           "counts_as_independent": bool(a.author) and a.reviewer.strip().lower() != a.author.strip().lower(),
+           "note": "binds findings to this head only; agreement by another reviewer is not verification"}
+    emit(rec, a.out)
+    return EXIT_OK
+
+
+def cmd_review_check(a: argparse.Namespace) -> int:
+    try:
+        r = json.loads(Path(a.file).read_text())
+        assert r.get("schema") == SCHEMA_REVIEW
+    except (OSError, ValueError, AssertionError) as exc:
+        print(f"UNKNOWN: unreadable review binding: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    wt = recorded_worktree(r.get("worktree"))
+    if wt is None:
+        print("UNKNOWN: the review binding's worktree is not an absolute path", file=sys.stderr)
+        return EXIT_ERROR
+    cur = fingerprint(wt)
+    if cur["head"] != r["head"] or cur["tree_sha256"] != r["tree_sha256"]:
+        print(f"STALE: the review examined {r['head'][:9]}; the tree is now {cur['head'][:9]}"
+              f"{' (dirty)' if cur['dirty'] else ''}. Re-review the delta or the whole change.")
+        return EXIT_STALE
+    if not r["counts_as_independent"]:
+        print("VALID for this head but NOT independent: the reviewer is the author or no author was recorded")
+        return EXIT_REJECTED
+    print("VALID: independent review of the current head")
+    return EXIT_OK
+
+
+SESSION_STATES = ("registered-local", "registered-remote", "registered-host-unknown", "observed", "unavailable",
+                  "stale", "completed", "interrupted", "unknown")
+
+
+def _norm_host(h) -> str:
+    """Case and a trailing dot are not identity. A domain suffix is handled by _host_rel."""
+    return str(h or "").strip().lower().rstrip(".")
+
+
+def _is_ip(h: str) -> bool:
+    """IP-LIKE, so that it is never matched by name: IPv4, IPv6, and any all-numeric dotted name ("1.2.3.4.5")."""
+    h = h.strip("[]")
+    return bool(re.fullmatch(r"[0-9.]+", h)) or (":" in h and bool(re.fullmatch(r"[0-9a-f:.]+", h)))
+
+
+def _canon_host(h) -> str:
+    """Normalised spelling: case, trailing dot, brackets and IPv6 compression are not identity."""
+    h = _norm_host(h).strip("[]")
+    if ":" in h:
+        try:
+            return ipaddress.ip_address(h.split("%")[0]).compressed
+        except ValueError:
+            pass
+    return h
+
+
+def _is_loopback(h: str) -> bool:
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h.split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_rel(a, b) -> str:
+    """How two host spellings relate: "same" (equal after normalisation), "possible" (they COULD name one machine:
+    a short name and a DNS name that share a first label, or any loopback spelling, which means "the registrant's
+    own machine"), "distinct", or "unknown" (a host is absent). Never collapses two dotted names or two IPs
+    ("10.0.0.1"/"10.0.0.10", "web.prod.example"/"web.stg.example" are distinct); the relation is deliberately not
+    transitive, so a short name is `possible` with both while the two DNS names stay `distinct`."""
+    a, b = _canon_host(a), _canon_host(b)
+    if not a or not b:
+        return "unknown"
+    if _is_loopback(a) or _is_loopback(b):
+        return "possible"
+    if a == b:
+        return "same"
+    if _is_ip(a) or _is_ip(b):
+        return "distinct"
+    if "." not in a and "." in b and b.split(".")[0] == a:
+        return "possible"
+    if "." not in b and "." in a and a.split(".")[0] == b:
+        return "possible"
+    return "distinct"
+
+
+def _host_eq(a, b) -> bool:
+    """STRICT equality for checks that must be run on the machine that wrote the record (gethostname() is stable
+    on one machine): case and a trailing dot only. A DNS name is not the bare name."""
+    a, b = _canon_host(a), _canon_host(b)
+    return bool(a) and a == b
+
+
+def _norm_path(p) -> str:
+    n = posixpath.normpath(str(p))
+    return "/" + n.lstrip("/") if n.startswith("//") else n
+
+
+def _local_user() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError, OSError):
+        return os.environ.get("USER", "")
+
+
+def _probe_git(real: str) -> dict:
+    """Canonical git worktree identity of a LOCAL directory: the absolute git dir (unique per linked worktree,
+    stable across a rename or a symlinked spelling) and the common dir (the repository)."""
+    try:
+        p = subprocess.run(["git", "-C", real, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
+                            "--git-common-dir"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    lines = p.stdout.split("\n")
+    if p.returncode != 0 or len(lines) < 2 or not lines[0] or not lines[1]:
+        return {}
+    return {"git_dir": os.path.realpath(lines[0]), "common_dir": os.path.realpath(lines[1])}
+
+
+def resolve_worktree(s: dict, this_host, _cache: dict | None = None) -> dict:
+    """Separate WHAT WAS SUPPLIED from what can be OBSERVED. The local filesystem is consulted only for a
+    session on the local host (and a `~` is expanded only for the local user). A remote path is never resolved
+    here: its symlinks, home and renames are unknowable from this machine. Whatever cannot be established is
+    reported in `uncertainty`, not guessed."""
+    wt, host = s.get("worktree"), s.get("host")
+    out = {"host": host, "user": s.get("user"), "supplied": wt if isinstance(wt, str) else repr(wt)}
+    if not isinstance(wt, str) or not wt.strip():
+        return {**out, "resolution": "empty", "lexical": None, "uncertainty": "no worktree path supplied"}
+    rel = _host_rel(host, this_host)
+    local = rel == "same"
+    p = wt.strip()
+    if "\0" in p:
+        return {**out, "resolution": "invalid", "lexical": None, "uncertainty": "the path contains a NUL byte and cannot name a directory"}
+    if p.startswith("~"):
+        head, _, rest = p.partition("/")
+        if not local:
+            return {**out, "resolution": "home-unresolved", "lexical": p,
+                    "uncertainty": "home-directory shorthand on a host whose filesystem is not observable here"}
+        if head != "~" or (s.get("user") and s["user"] != _local_user()):
+            return {**out, "resolution": "home-unresolved", "lexical": p,
+                    "uncertainty": "the home directory of that user is not known on this host"}
+        p = posixpath.join(os.path.expanduser("~"), rest) if rest else os.path.expanduser("~")
+    if not p.startswith("/"):
+        return {**out, "resolution": "relative-unresolved", "lexical": p,
+                "uncertainty": "relative path: the directory it is relative to is not recorded"}
+    lex = _norm_path(p)
+    out["lexical"] = lex
+    if not local:
+        why = ("this host's name is unknown, so locality cannot be established" if not this_host else
+               "session host is absent" if not host else
+               "session host might be this host (short name or loopback alias) but that is not established" if rel == "possible" else
+               "session host is not this host")
+        return {**out, "resolution": "remote-unresolved",
+                "uncertainty": f"{why}: no filesystem lookup was made; symlinks and renames are not resolved"}
+    key = (lex,)
+    if _cache is not None and key in _cache:
+        return {**out, **_cache[key]}
+    try:
+        os.stat(lex)
+    except FileNotFoundError:
+        res = {"resolution": "missing", "uncertainty": "the path does not exist: a moved or renamed worktree cannot be matched by path"}
+    except PermissionError:
+        res = {"resolution": "inaccessible", "uncertainty": "the path (or a parent) cannot be read by this user"}
+    except OSError as exc:
+        res = {"resolution": "inaccessible", "uncertainty": f"stat failed: {exc.__class__.__name__}"}
+    else:
+        real = os.path.realpath(lex)
+        res = {"resolution": "local-resolved", "resolved": real}
+        g = _probe_git(real)
+        if g:
+            res.update(g)
+        else:
+            res["uncertainty"] = "not a git checkout (or not readable by git): identified by resolved path only"
+    if _cache is not None:
+        _cache[key] = res
+    return {**out, **res}
+
+
+def _could_alias(a: dict, b: dict) -> str | None:
+    """A reason two UNRESOLVED identities might be one worktree, or None. Home-shorthand/relative paths match an
+    absolute path whose tail equals the remainder; a missing path may be the old name of a moved worktree."""
+    for x, y in ((a, b), (b, a)):
+        lx, ly = x.get("lexical"), y.get("lexical")
+        if not lx or not ly:
+            continue
+        if x["resolution"] in ("home-unresolved", "relative-unresolved") and ly.startswith("/"):
+            tail = lx[2:] if lx.startswith("~/") else lx.lstrip("~/")
+            if tail and (ly == "/" + tail or ly.endswith("/" + tail)):
+                return f"{lx} could be the same directory as {ly} (home/relative shorthand cannot be resolved)"
+        if x["resolution"] == "missing" and y["resolution"] == "local-resolved" and posixpath.basename(lx) == posixpath.basename(ly):
+            return f"{lx} no longer exists and {ly} has the same name: a moved or renamed worktree cannot be excluded"
+    return None
+
+
+def compare_worktrees(a: dict, b: dict) -> tuple[str, str]:
+    """("same"|"distinct"|"undetermined", why) for two identities ALREADY known to be on one host."""
+    ga, gb = a.get("git_dir"), b.get("git_dir")
+    if ga and gb:
+        if ga == gb:
+            same_spelling = a.get("lexical") == b.get("lexical")
+            return "same", ("identical path" if same_spelling else "same canonical git worktree reached by different path spellings (symlink, rename or alias)")
+        return "distinct", "different git worktrees" + (" of one repository" if a.get("common_dir") == b.get("common_dir") else "")
+    if a.get("resolved") and b.get("resolved"):
+        return ("same", "same resolved path") if a["resolved"] == b["resolved"] else ("distinct", "different resolved paths")
+    if a.get("lexical") and a.get("lexical") == b.get("lexical"):
+        ra, rb = a.get("resolution"), b.get("resolution")
+        if "relative-unresolved" in (ra, rb):
+            return "undetermined", "identical relative path, but the directory it is relative to is not recorded"
+        if "home-unresolved" in (ra, rb):
+            ua, ub = a.get("user"), b.get("user")
+            if not (ua and ua == ub):
+                return "undetermined", "identical home-relative path, but the user (and so the home directory) is not the same or not recorded"
+        return "same", "identical normalized path on the same host"
+    why = _could_alias(a, b)
+    if why:
+        return "undetermined", why
+    return "distinct", "different paths; equivalence through symlinks or renames could not be examined" if (
+        a.get("resolution") != "local-resolved" or b.get("resolution") != "local-resolved") else "different paths"
+
+
+def classify_session(doc: dict) -> dict:
+    here = doc.get("this_host")
+    ttl = doc.get("stale_after_s", 900)
+    if "now" not in doc:
+        raise SystemExit("session-state needs `now` (epoch seconds): without it staleness cannot be judged")
+    now_ts = doc["now"]
+    if isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(now_ts):
+        raise SystemExit("session-state: `now` must be a finite number (epoch seconds)")
+    out = []
+    for s in doc.get("sessions", []):
+        host = s.get("host")
+        reg = s.get("registration")      # "ok" | "failed" | None
+        last = s.get("last_seen")
+        end = s.get("ended")             # "clean" | "abnormal" | None
+        if end == "clean":
+            st, why = "completed", "ended cleanly"
+        elif end == "abnormal":
+            st, why = "interrupted", "ended abnormally; its work is not finished"
+        elif reg == "ok" and last is None:
+            st, why = "stale", "registered but no last_seen: freshness cannot be shown, so it is not treated as live"
+        elif reg == "ok" and now_ts - last > ttl:
+            st, why = "stale", f"registered but silent for {now_ts - last}s (limit {ttl}s)"
+        elif reg == "ok" and (not _norm_host(host) or not _norm_host(here)):
+            st, why = "registered-host-unknown", "registration succeeded but the session host or this host is not named: locality is unknown"
+        elif reg == "ok":
+            rl = _host_rel(host, here)
+            st, why = (("registered-local", "registration succeeded") if rl == "same" else
+                       ("registered-remote", "registration succeeded") if rl == "distinct" else
+                       ("registered-host-unknown", "registration succeeded, but the session host only POSSIBLY names this host (short name or loopback alias)"))
+        elif s.get("observed"):
+            st, why = "observed", "seen through evidence (files, processes) without a registration"
+        elif s.get("source_reachable") is False:
+            st, why = "unavailable", "the source that could answer is unreachable; absence is NOT shown"
+        else:
+            st, why = "unknown", "no registration and no observation"
+        if reg == "failed" and st in ("unknown", "unavailable", "observed"):
+            why += "; a failed registration does not mean there is no session"
+        out.append({"id": s.get("id"), "host": host, "state": st, "why": why})
+    # worktree identity: supplied path vs what can be observed; certain conflicts vs undetermined ones
+    live = ("registered-local", "registered-remote", "registered-host-unknown", "observed")
+    cache: dict = {}
+    entries = []
+    for s, o in zip(doc.get("sessions", []), out):
+        if o["state"] in live and s.get("worktree") is not None:
+            ident = resolve_worktree(s, here, cache)
+            o["worktree_identity"] = {k: v for k, v in ident.items() if v is not None}
+            if ident.get("uncertainty"):
+                o.setdefault("uncertainty", []).append(ident["uncertainty"])
+            entries.append((s, o, ident))
+    for i in range(len(entries)):
+        for j in range(i + 1, len(entries)):
+            (si, oi, xi), (sj, oj, xj) = entries[i], entries[j]
+            hi, hj = _norm_host(si.get("host")), _norm_host(sj.get("host"))
+            hrel = _host_rel(hi, hj)
+            if hrel in ("same", "possible"):
+                if hrel == "possible" and (xi.get("resolution") == "invalid" or xj.get("resolution") == "invalid"):
+                    continue
+                verdict, why = compare_worktrees(xi, xj)
+                if hrel == "possible" and verdict == "same":
+                    verdict, why = "undetermined", f"{why}, but the two host spellings ({hi!r}, {hj!r}) only POSSIBLY name one machine"
+                elif hrel == "possible" and verdict == "undetermined":
+                    why += f" (host spellings {hi!r} and {hj!r} only possibly name one machine)"
+                elif hrel == "possible":
+                    continue
+            elif hrel == "distinct":
+                continue
+            else:       # an absent host: the same path MAY be the same machine
+                verdict, why = compare_worktrees(xi, xj)
+                if verdict == "same":
+                    verdict, why = "undetermined", f"{why}, but a session host is absent so the machine is not established"
+            if verdict == "same":
+                for o, other in ((oi, oj), (oj, oi)):
+                    o["conflict"] = f"worktree {o['worktree_identity'].get('lexical')} is claimed by {sorted([str(o['id']), str(other['id'])])}: {why}"
+            elif verdict == "undetermined":
+                for o, other in ((oi, oj), (oj, oi)):
+                    o.setdefault("possible_conflict", []).append(f"{other['id']}: {why}")
+    ids_present = {s.get("id") for s in doc.get("sessions", [])}
+    for s, o in zip(doc.get("sessions", []), out):
+        if s.get("resumed_from"):
+            o["resumed_from"] = s["resumed_from"]
+            if s["resumed_from"] not in ids_present:
+                o["why"] += f"; resumes {s['resumed_from']}, which is not in this observation (cannot confirm it ended)"
+    return {"this_host": here, "hosts_in_observation": sorted({str(s.get("host")) for s in doc.get("sessions", [])}),
+            "note": "only hosts listed here were observed; a host absent from this list was NOT queried, which is not the same as having no session. "
+                    "`conflict` = established; `possible_conflict` = equivalence could not be decided; `uncertainty` = what was not resolved",
+            "sessions": out}
+
+
+def cmd_session_state(a: argparse.Namespace) -> int:
+    try:
+        doc = json.loads(Path(a.file).read_text())
+    except (OSError, ValueError) as exc:
+        print(f"cannot read: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        res = classify_session(doc)
+    except SystemExit as exc:
+        print(str(exc.code), file=sys.stderr)
+        return EXIT_ERROR
+    except (TypeError, KeyError, AttributeError, ValueError, OverflowError) as exc:
+        print(f"session-state: malformed observation: {exc!r}", file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps(res, indent=2))
+    return EXIT_OK
+
+
+LIFECYCLE = [("implemented", ["change_exists"]),
+             ("locally_tested", ["record_accepted_for_head"]),
+             ("independently_reviewed", ["review_independent_for_head"]),
+             ("published", ["remote_head_equals_local"]),
+             ("remote_ci_qualified", ["required_checks_pass_on_head"]),
+             ("merge_eligible", ["icn_merge_pr_ready"]),
+             ("merged", ["merged_on_default_branch"]),
+             ("deployed", ["deployment_identity_matches_commit"]),
+             ("operationally_accepted", ["operator_acceptance"]),
+             ("independently_reproducible", ["reproduced_by_other_party"])]
+
+
+def cmd_lifecycle(a: argparse.Namespace) -> int:
+    try:
+        ev = json.loads(Path(a.file).read_text())
+    except (OSError, ValueError) as exc:
+        print(f"cannot read: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    highest, blocked = None, []
+    for name, needs in LIFECYCLE:
+        missing = [n for n in needs if ev.get(n) is not True]
+        if missing and not blocked:
+            blocked.append({"state": name, "missing": missing})
+        elif missing:
+            blocked.append({"state": name, "missing": missing})
+        elif not blocked:
+            highest = name
+    order = [n for n, _ in LIFECYCLE]
+    rank = order.index(highest) if highest else -1
+    unsupported = [c for c in ev.get("claims", []) if c not in order or order.index(c) > rank]
+    print(json.dumps({"highest_supported": highest, "not_yet": blocked, "unsupported_claims": unsupported}, indent=2))
+    return EXIT_UNSUPPORTED if unsupported else EXIT_OK
+
+
+# ----------------------------------------------------------------------------- workspace identity
+
+SCHEMA_WS = "icn-workspace-identity/1"
+WS_REQUIRED = ("host", "repository", "worktree", "branch", "commit", "session", "scope", "owner",
+               "evidence", "last_observed", "state")
+
+
+REDACTED = "<userinfo-redacted>"
+
+
+def _redact_token(tok: str) -> str:
+    scheme, rest = (tok.split("://", 1)[0] + "://", tok.split("://", 1)[1]) if "://" in tok else ("", tok)
+    if "@" in rest:
+        # FAIL CLOSED: everything up to the LAST '@' of the whole token is treated as userinfo. A password may
+        # contain '/', '?', '#', ':' or digits, and a token may sit before a '/', so no narrower rule is safe.
+        # Price: an '@' in the PATH (`https://h/o/r@v1.git`) also loses the text before it, host included.
+        rest = REDACTED + "@" + rest.rsplit("@", 1)[1]
+    if scheme:
+        authority = rest.split("/", 1)[0]
+        hostport = authority.rsplit("@", 1)[-1]
+        if hostport.startswith("["):        # [v6] or [v6]:port
+            tail = hostport.split("]", 1)[1] if "]" in hostport else None
+            bad = tail is None or (tail != "" and not (tail.startswith(":") and tail[1:].isdigit()))
+        else:
+            bad = ":" in hostport and not hostport.rsplit(":", 1)[1].isdigit()   # "port" that is not a number = user:password
+        if bad:
+            rest = REDACTED + rest[len(authority):]
+    return (scheme + rest).split("?", 1)[0].split("#", 1)[0]
+
+
+_AUTHORITY_WITH_SPACE = re.compile(r"(://)([^/?#\n]*?@)")
+
+
+def redact_url(url) -> str:
+    """Never let credentials embedded in a remote URL reach an evidence file. A first pass removes userinfo that
+    contains whitespace (a password may); then every whitespace-separated token is redacted (so multi-URL or
+    multi-line text is covered). Any input type; idempotent. Known residue: `https://user:1234 5678/p` (no '@')
+    looks like host:port and is kept."""
+    s = "" if url is None else (url.decode("utf-8", "replace") if isinstance(url, bytes) else str(url))
+    s = _AUTHORITY_WITH_SPACE.sub(lambda m: m.group(1) + REDACTED + "@", s)
+    return " ".join(_redact_token(tok) for tok in s.split())
+
+
+def _local_identity(root: Path) -> dict:
+    """Host, user, supplied path, resolved path and canonical git worktree identity, each as observed HERE."""
+    real = os.path.realpath(root)
+    g = _probe_git(real)
+    return {"user": _local_user(), "worktree_resolved": real,
+            **({"git_dir": g["git_dir"], "git_common_dir": g["common_dir"]} if g else {})}
+
+
+def cmd_identity_snapshot(a: argparse.Namespace) -> int:
+    root = toplevel(Path(a.repo or "."))
+    rec = {"schema": SCHEMA_WS, "host": socket.gethostname(),
+           "repository": redact_url(git(root, "config", "--get", "remote.origin.url", check=False).strip()) or f"local:{root.name}",
+           "worktree": str(root), "branch": git(root, "branch", "--show-current").strip() or "(detached)",
+           "commit": git(root, "rev-parse", "HEAD").strip(), "session": a.session, "scope": a.scope,
+           "owner": a.owner, "evidence": a.evidence, "last_observed": now(), "state": a.state,
+           **_local_identity(root)}
+    emit(rec, a.out)
+    return EXIT_OK
+
+
+def cmd_identity_check(a: argparse.Namespace) -> int:
+    try:
+        r = json.loads(Path(a.file).read_text())
+    except (OSError, ValueError) as exc:
+        print(f"UNKNOWN: unreadable: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if not isinstance(r, dict):
+        print("UNKNOWN: the record is not a JSON object", file=sys.stderr)
+        return EXIT_ERROR
+    problems = [f"missing {k}" for k in WS_REQUIRED if not r.get(k)]
+    if r.get("schema") != SCHEMA_WS:
+        problems.append("wrong schema")
+    if r.get("last_observed"):
+        try:
+            dt.datetime.fromisoformat(str(r["last_observed"]).replace("Z", "+00:00"))
+        except ValueError:
+            problems.append("last_observed is not an ISO timestamp")
+    if r.get("commit") and not re.fullmatch(r"[0-9a-f]{40}", str(r["commit"])):
+        problems.append("commit is not a full 40-hex object id")
+    if r.get("repository") and redact_url(r["repository"]) != " ".join(str(r["repository"]).split()):
+        problems.append("repository contains embedded credentials or userinfo: the record must not be kept")
+    if r.get("host") and not _host_eq(r["host"], socket.gethostname()):
+        problems.append("recorded on a different host (the name is not echoed: it is operator-supplied text): this host cannot verify the worktree, treat as evidence only")
+    if problems:
+        print("INVALID: " + "; ".join(problems))
+        return EXIT_REJECTED
+    print("VALID: complete host-qualified workspace identity (host, supplied path"
+          + (", resolved path, canonical git worktree" if r.get("git_dir") else "; no canonical git identity recorded") + ")")
+    return EXIT_OK
+
+
+# ----------------------------------------------------------------------------- config identity
+
+SCHEMA_CFG = "icn-config-identity/2"
+EXIT_PARTIAL = 11
+# What a fresh session loads from a checkout. Agents are cached at session start, so a running session
+# never sees an edit to any of these; only a session STARTED after the edit does.
+CFG_FILES = ("CLAUDE.md", "AGENTS.md", "ops/state/truth/agents.json", "ops/state/truth/skills.json",
+             "ops/state/truth/sources.json")
+CFG_TREES = (".claude/agents", ".claude/skills", ".claude/rules", ".claude/commands", ".claude/hooks", ".agents/skills")
+# SURFACES a session's configuration can come from, and how this tool treats each:
+#   covered       content hashed (instruction files, prompt trees, hook scripts, registries, named user files,
+#                 @-imported plain files)
+#   stat-only     OPT-IN (`--stat-surface NAME=PATH`): only os.stat metadata (exists, size, mtime, mode) is
+#                 recorded; the file is NEVER opened. Weak evidence: it shows change, not sameness.
+#   not-observed  settings, MCP configuration, hook wiring, memory index unless named: they can carry secrets
+#                 and are never read, so a change there is invisible to `config check`.
+SURFACES = ("instruction-files", "prompt-trees", "hook-scripts", "registries", "user-files", "imports",
+            "settings", "mcp", "hook-wiring", "memory-index")
+ALWAYS_UNOBSERVED = ("settings", "mcp", "hook-wiring")
+SENSITIVE_NAME = re.compile(
+    r"(^|/)(\.env[^/]*|\.mcp\.json|\.claude\.json|settings(\.local)?\.json|[^/]*(secret|credential|token|passw)[^/]*|"
+    r"[^/]*\.(age|pem|key|p12|pfx|keystore|gpg|kdbx)|[^/]*keystore[^/]*|id_(rsa|ed25519|ecdsa|dsa)[^/]*|"
+    r"\.netrc|_netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|\.htpasswd|authorized_keys|known_hosts|identity\.json|hosts\.yml)$"
+    r"|(^|/)(\.ssh|\.aws|\.gnupg|\.icn|\.kube|\.docker|\.azure|\.config/gh|\.config/gcloud)(/|$)|/var/lib/icn", re.I)
+SKIPPED = "skipped-sensitive"
+IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:~|\.{1,2}|/)?[\w.~/-]*[\w-]\.[\w]+|(?:~|\.{1,2}|/)[\w.~/-]+)")
+
+
+def _sensitive(f) -> bool:
+    """True when the SPELLING or the RESOLVED target looks secret-bearing. Such a file is never opened."""
+    try:
+        return bool(SENSITIVE_NAME.search(str(f))) or bool(SENSITIVE_NAME.search(os.path.realpath(f)))
+    except (OSError, ValueError):
+        return True
+
+
+def _hash_file(f: Path) -> str:
+    """sha256 of a file, streamed. A sensitive-looking file is NOT opened (SKIPPED); an unreadable one is a
+    different state from any readable one (UNREADABLE), not a crash."""
+    if _sensitive(f):
+        return SKIPPED
+    h = hashlib.sha256()
+    try:
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except (OSError, ValueError):
+        return UNREADABLE
+    return h.hexdigest()
+
+
+UNREADABLE = "UNREADABLE"
+
+
+def _tree_digest(root: Path, rel: str, skipped: list | None = None) -> str | None:
+    """Digest of every file and link under a tree. A sensitive-looking file contributes its NAME only (never
+    opened; listed in `skipped`); a file that cannot be read makes the WHOLE tree UNREADABLE, so sameness is never
+    claimed over content that could not be read."""
+    base = root / rel
+    if not base.is_dir():
+        return None
+    h = hashlib.sha256()
+    for f in sorted(p for p in base.rglob("*") if p.is_symlink() or p.is_file()):
+        name = str(f.relative_to(base)).encode()
+        if f.is_symlink():      # a link's identity is its target text; a new or retargeted link changes the digest
+            h.update(name + b"\0L" + os.readlink(f).encode())
+            if _sensitive(f):
+                (skipped if skipped is not None else []).append(f"{rel}/{f.relative_to(base)}")
+                h.update(b"\0S")
+            continue
+        d = _hash_file(f)
+        if d == UNREADABLE:
+            return UNREADABLE
+        if d == SKIPPED:
+            (skipped if skipped is not None else []).append(f"{rel}/{f.relative_to(base)}")
+        h.update(name + b"\0" + (b"x" if f.stat().st_mode & 0o111 else b"-") + d.encode())
+    return h.hexdigest()
+
+
+INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md")
+
+
+def _instruction_files(root: Path) -> dict:
+    """Every CLAUDE.md / CLAUDE.local.md a session started here could load: nested ones in the checkout
+    (tracked or not) and those in each ancestor directory."""
+    found = {}
+    tracked = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False).split("\0")
+    names = set(r for r in tracked if r)
+    names |= {n for n in INSTR_NAMES} | {f".claude/{n}" for n in INSTR_NAMES}   # gitignored root-level ones too
+    for rel in sorted(names):
+        if Path(rel).name in INSTR_NAMES and (root / rel).is_file():
+            found[rel] = _hash_file(root / rel)
+    for anc in root.parents:
+        for n in INSTR_NAMES:
+            f = anc / n
+            if f.is_file():
+                found[str(f)] = _hash_file(f)
+    return found
+
+
+TRUNCATED_KEY = "(truncated)"
+
+
+def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> dict:
+    """@-imported files named by the instruction files (followed transitively). Plain files inside the checkout
+    or the user's home are hashed; a name that looks secret-bearing (spelling or resolved target) is recorded as
+    skipped and NEVER opened; a missing target is recorded as missing. Bounded in depth and count; hitting a bound
+    records TRUNCATED_KEY, so the surface is reported partial instead of silently shortened."""
+    found: dict = {}
+    try:
+        rroot, home = root.resolve(), Path.home().resolve()
+    except (OSError, RuntimeError):
+        return {TRUNCATED_KEY: "unresolvable root"}
+    queue = [(f, 0) for f in start]
+    seen = set()
+    while queue:
+        f, d = queue.pop(0)
+        if f in seen:
+            continue
+        seen.add(f)
+        if d >= depth:
+            found[TRUNCATED_KEY] = "depth-limit"
+            continue
+        try:
+            with open(f, "rb") as fh:
+                text = fh.read(1 << 20).decode("utf-8", "replace")    # at most 1 MiB is scanned for imports
+        except (OSError, ValueError):
+            continue
+        for m in IMPORT_RE.finditer(text):
+            if len(found) >= limit:
+                found[TRUNCATED_KEY] = "count-limit"
+                break
+            raw = m.group(1)
+            try:
+                tgt = Path(raw).expanduser() if raw.startswith("~") else (Path(raw) if raw.startswith("/") else f.parent / raw)
+                key = str(Path(os.path.normpath(tgt)))
+                if key in found:
+                    continue
+                if _sensitive(tgt):
+                    found[key] = SKIPPED
+                    continue
+                real = Path(os.path.realpath(tgt))
+                if not (real.is_relative_to(rroot) or real.is_relative_to(home)):
+                    found[key] = "skipped-outside-root"
+                elif not real.is_file():
+                    found[key] = "missing"
+                else:
+                    found[key] = _hash_file(real)
+                    if found[key] not in (SKIPPED, UNREADABLE):
+                        queue.append((real, d + 1))
+            except (OSError, ValueError, RuntimeError):
+                found[str(raw)] = UNREADABLE
+    return found
+
+
+def _stat_meta(path: str) -> dict:
+    """os.stat only: the file is never opened or read."""
+    try:
+        st = os.stat(Path(path).expanduser())
+    except FileNotFoundError:
+        return {"exists": False}
+    except (OSError, ValueError) as exc:
+        return {"exists": None, "error": exc.__class__.__name__}
+    return {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "mode": oct(st.st_mode & 0o7777)}
+
+
+def config_identity(root: Path, provider: str, user_files: list[str], stat_surfaces: dict | None = None) -> dict:
+    files = {rel: (_hash_file(root / rel) if (root / rel).is_file() else None) for rel in CFG_FILES}
+    ufiles = {}
+    for u in user_files:   # user-level instruction files only; a sensitive-looking one is recorded as skipped, never opened
+        f = Path(u).expanduser().resolve()
+        ufiles[str(f)] = _hash_file(f) if f.is_file() else None   # key = RESOLVED path
+    instr = _instruction_files(root)
+    skipped: list = []
+    trees = {k: _tree_digest(root, k, skipped) for k in CFG_TREES}
+    readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
+    start = [root / k for k, v in instr.items() if not k.startswith("/") and readable(v)] \
+        + [Path(k) for k, v in instr.items() if k.startswith("/") and readable(v)] + [Path(k) for k, v in ufiles.items() if readable(v)]
+    imports = _imports(root, [f for f in start if f.is_file()])
+    stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
+    unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
+    surfaces = {"instruction-files": "partial" if unobs(instr.values()) else "covered",
+                "prompt-trees": "partial" if any(not s.startswith(".claude/hooks") for s in skipped) else "covered",
+                "hook-scripts": "partial" if any(s.startswith(".claude/hooks") for s in skipped) else "covered",
+                "registries": "partial" if unobs(files.values()) else "covered",
+                "user-files": ("partial" if unobs(ufiles.values()) else "covered") if ufiles else "not-observed",
+                "imports": "partial" if unobs(imports.values()) else "covered",
+                "memory-index": "covered" if any(Path(k).name == "MEMORY.md" for k in ufiles) else "not-observed"}
+    for s in ALWAYS_UNOBSERVED:
+        surfaces[s] = "stat-only" if s in stats else "not-observed"
+    skipped = sorted(skipped)
+    combined = hashlib.sha256(json.dumps([files, trees, ufiles, instr, imports, stats, skipped], sort_keys=True).encode()).hexdigest()
+    return {"schema": SCHEMA_CFG, "host": socket.gethostname(), "worktree": str(root),
+            "commit": git(root, "rev-parse", "HEAD").strip(),
+            "dirty": bool(git(root, "status", "--porcelain").strip()), "provider": provider,
+            "files": files, "trees": trees, "user_files": ufiles, "instruction_files": instr,
+            "imports": imports, "skipped_sensitive": skipped, "stat_surfaces": stats, "stat_paths": dict(stat_surfaces or {}),
+            "surfaces": surfaces, "generation": combined[:16], "timestamp": now()}
+
+
+def cmd_config_snapshot(a: argparse.Namespace) -> int:
+    stats = {}
+    for item in a.stat_surface or []:
+        name, sep, pth = item.partition("=")
+        if not sep or name not in ALWAYS_UNOBSERVED or not pth:
+            print(f"--stat-surface wants NAME=PATH with NAME in {list(ALWAYS_UNOBSERVED)}: {item!r}", file=sys.stderr)
+            return EXIT_ERROR
+        stats[name] = pth
+    emit(config_identity(toplevel(Path(a.repo or ".")), a.provider, a.user_file or [], stats), a.out)
+    return EXIT_OK
+
+
+def cmd_config_check(a: argparse.Namespace) -> int:
+    """Compare a recorded identity with the checkout NOW and say WHICH surfaces the verdict covers.
+    VERIFIED-CHANGED (3): something covered differs. UNKNOWN (6): a covered file was unreadable, so sameness
+    cannot be shown. MISSING-REQUIRED-EVIDENCE (6): a surface named by --require is not covered. PARTIAL (11):
+    nothing covered changed, but surfaces remain unobserved (the default outcome: settings and MCP are never
+    read). VERIFIED-CURRENT-WITHIN-DECLARED-SCOPE (0): as PARTIAL, but the caller declared with
+    --declared-scope-covered-only that the claim is limited to the covered surfaces. 4: other host. 2: malformed."""
+    try:
+        rec = json.loads(Path(a.file).read_text())
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: unreadable: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if not isinstance(rec, dict):
+        print("ERROR: the record is not a JSON object", file=sys.stderr)
+        return EXIT_ERROR
+    missing = [k for k in ("worktree", "files", "trees", "user_files", "instruction_files", "imports", "stat_surfaces",
+                           "surfaces", "generation") if k not in rec]
+    types = {"files": dict, "trees": dict, "user_files": dict, "instruction_files": dict, "imports": dict,
+             "stat_surfaces": dict, "stat_paths": dict, "surfaces": dict, "worktree": str, "generation": str}
+    missing += [f"{k}(type)" for k, ty in types.items() if k in rec and not isinstance(rec[k], ty)]
+    if rec.get("schema") != SCHEMA_CFG or missing:
+        print(f"ERROR: wrong schema or missing fields {missing}", file=sys.stderr)
+        return EXIT_ERROR
+    if not _host_eq(rec.get("host", ""), socket.gethostname()):
+        print("WRONG_HOST: recorded on a different host (name not echoed)")
+        return EXIT_WRONG_HOST
+    root = recorded_worktree(rec["worktree"])
+    if root is None:
+        print("ERROR: the recorded worktree is not an absolute path (an empty or relative path would be read as "
+              "whatever checkout the caller stands in)", file=sys.stderr)
+        return EXIT_ERROR
+    if not root.is_dir():
+        print("UNKNOWN: the recorded worktree no longer exists at that path (moved or removed); nothing about the configuration was verified")
+        return EXIT_UNKNOWN
+    if subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
+        print("ERROR: the recorded worktree is no longer a git checkout", file=sys.stderr)
+        return EXIT_ERROR
+    sp = rec.get("stat_paths") or {}
+    if not all(isinstance(k, str) and isinstance(v, str) and v and "\0" not in v and k in ALWAYS_UNOBSERVED for k, v in sp.items()) \
+            or not all(isinstance(k, str) for k in rec["user_files"]):
+        print("ERROR: stat_paths / user_files hold values of the wrong type", file=sys.stderr)
+        return EXIT_ERROR
+    stat_paths = dict(sp)
+    cur = config_identity(root, rec.get("provider", "?"), list(rec["user_files"]), stat_paths)
+    unreadable = []
+    changed = []
+    def cmp(label, now_d, was_d):
+        for k in sorted(set(now_d) | set(was_d)):
+            n, w = now_d.get(k), was_d.get(k)
+            if UNREADABLE in (n, w):
+                unreadable.append(f"{label} {k}")
+            elif n != w:
+                changed.append(f"{label} {k}")
+    cmp("file", cur["files"], rec["files"]); cmp("tree", cur["trees"], rec["trees"])
+    cmp("user file", cur["user_files"], rec["user_files"]); cmp("instruction file", cur["instruction_files"], rec["instruction_files"])
+    cmp("import", cur["imports"], rec["imports"])
+    changed += [f"surface {k} (stat)" for k in sorted(set(cur["stat_surfaces"]) | set(rec["stat_surfaces"]))
+                if cur["stat_surfaces"].get(k) != rec["stat_surfaces"].get(k)]
+    if changed:
+        print("VERIFIED-CHANGED: " + "; ".join(changed) + " -> a session started now loads different configuration than "
+              "the recorded one; a session already running keeps what it loaded (restart to adopt)")
+        return EXIT_STALE
+    if unreadable:
+        print("UNKNOWN: unreadable now or when recorded, so sameness cannot be shown: " + "; ".join(unreadable))
+        return EXIT_UNKNOWN
+    if cur["generation"] != rec["generation"]:
+        print("VERIFIED-CHANGED: the recorded generation differs from the current one although no single item was "
+              "identified (a surface was added or removed)")
+        return EXIT_STALE
+    cur_s = cur["surfaces"]
+    uncovered = sorted(k for k, v in cur_s.items() if v != "covered")
+    need = [s for s in (a.require or []) if cur_s.get(s) != "covered"]
+    if need:
+        print(f"MISSING-REQUIRED-EVIDENCE: required surface(s) {need} are not covered ({', '.join(f'{k}={cur_s[k]}' for k in need if k in cur_s) or 'unknown surface name'})")
+        return EXIT_UNKNOWN
+    dirty = " (checkout has uncommitted changes, so the identity covers working-tree content)" if cur["dirty"] else ""
+    covered = sorted(k for k, v in cur_s.items() if v == "covered")
+    if uncovered and not a.declared_scope_covered_only:
+        print(f"PARTIAL: nothing covered has changed since generation {rec['generation']}, but this says NOTHING about: "
+              + ", ".join(f"{k} ({cur_s[k]})" for k in uncovered) + f". Covered: {', '.join(covered)}.{dirty}")
+        return EXIT_PARTIAL
+    print(f"VERIFIED-CURRENT-WITHIN-DECLARED-SCOPE: generation {rec['generation']} still describes the covered surfaces "
+          f"({', '.join(covered)}); not covered: {', '.join(uncovered) or 'none'}.{dirty}")
+    return EXIT_OK
+
+
+# ----------------------------------------------------------------------------- seal
+
+def seal_files(d: Path, manifest_rel: str) -> list[str]:
+    out = []
+    for p in sorted(d.rglob("*")):
+        rel = p.relative_to(d).as_posix()
+        if rel == manifest_rel:
+            continue
+        if p.is_symlink():
+            out.append(rel)            # listed so verify can refuse it
+        elif p.is_file():
+            out.append(rel)
+    return out
+
+
+def cmd_seal_create(a: argparse.Namespace) -> int:
+    d = Path(a.dir).resolve()
+    if "/" in a.manifest or a.manifest in ("", ".", ".."):
+        print("REFUSED: --manifest must be a plain file name inside the sealed directory")
+        return EXIT_SEAL
+    names = seal_files(d, a.manifest)
+    if any((d / n).is_symlink() for n in names):
+        print("REFUSED: the directory contains symlinks; a seal over links proves nothing about their targets")
+        return EXIT_SEAL
+    lines = [f"{hashlib.sha256((d / n).read_bytes()).hexdigest()}  {n}" for n in names]
+    (d / a.manifest).write_text(f"# files={len(lines)}\n" + "".join(ln + "\n" for ln in lines))
+    print(f"SEALED: files={len(lines)} manifest={a.manifest}")
+    return EXIT_OK
+
+
+def cmd_seal_verify(a: argparse.Namespace) -> int:
+    rc, msg, _ = _seal_state(Path(a.dir).resolve(), a.manifest)
+    print(msg)
+    return rc
+
+
+# ----------------------------------------------------------------------------- main
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    fr = sub.add_parser("frame").add_subparsers(dest="sub", required=True)
+    s = fr.add_parser("snapshot")
+    s.add_argument("--repo")
+    s.add_argument("--out")
+    s.add_argument("--campaign")
+    s.add_argument("--objective")
+    s.add_argument("--next-action")
+    s.add_argument("--authorization")
+    s.add_argument("--authorization-file")
+    s.set_defaults(fn=cmd_frame_snapshot)
+    c = fr.add_parser("check")
+    c.add_argument("file")
+    c.add_argument("--max-age", type=int, default=6 * 3600)
+    c.set_defaults(fn=cmd_frame_check)
+
+    rc = sub.add_parser("record").add_subparsers(dest="sub", required=True)
+    r = rc.add_parser("run")
+    r.add_argument("--task", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--cwd")
+    r.add_argument("--expect-marker", action="append",
+                   help="regex the output must contain, proving the intended code path ran (repeatable)")
+    r.add_argument("command", nargs=argparse.REMAINDER)
+    r.set_defaults(fn=cmd_record_run)
+    k = rc.add_parser("check")
+    k.add_argument("file")
+    k.add_argument("--expect-digest", metavar="SHA256",
+                   help="the record file's sha256 as retained somewhere the record's editor cannot reach (assurance 3)")
+    k.add_argument("--sealed-by", metavar="DIR",
+                   help="a sealed evidence directory that must contain this record (assurance 3); name the manifest with --manifest")
+    k.add_argument("--manifest", default="SEAL.sha256", help="plain file name of the seal manifest inside --sealed-by")
+    k.add_argument("--require-assurance", type=int, choices=(2, 3), metavar="N",
+                   help="exit 6 (MISSING-REQUIRED-EVIDENCE) unless at least this assurance level was reached")
+    k.set_defaults(fn=cmd_record_check)
+
+    ci = sub.add_parser("ci-classify")
+    ci.add_argument("file", help="JSON file, or - for stdin")
+    ci.set_defaults(fn=cmd_ci_classify)
+
+    sc = sub.add_parser("scope")
+    sc.add_argument("--repo")
+    sc.add_argument("--allow", action="append", required=True, help="glob of paths this task may change (repeatable)")
+    sc.set_defaults(fn=cmd_scope)
+
+    ow = sub.add_parser("ownership")
+    ow.add_argument("file", help='JSON: {"tasks":[{"id","agent","worktree","paths":[...],"cargo_target"}]}')
+    ow.set_defaults(fn=cmd_ownership)
+
+    rv = sub.add_parser("review").add_subparsers(dest="sub", required=True)
+    b = rv.add_parser("bind")
+    b.add_argument("--repo")
+    b.add_argument("--out", required=True)
+    b.add_argument("--reviewer", required=True)
+    b.add_argument("--author")
+    b.add_argument("--scope")
+    b.add_argument("--findings", nargs="*")
+    b.set_defaults(fn=cmd_review_bind)
+    k2 = rv.add_parser("check")
+    k2.add_argument("file")
+    k2.set_defaults(fn=cmd_review_check)
+
+    ss = sub.add_parser("session-state")
+    ss.add_argument("file")
+    ss.set_defaults(fn=cmd_session_state)
+
+    lc = sub.add_parser("lifecycle")
+    lc.add_argument("file")
+    lc.set_defaults(fn=cmd_lifecycle)
+
+    idn = sub.add_parser("identity").add_subparsers(dest="sub", required=True)
+    s1 = idn.add_parser("snapshot")
+    s1.add_argument("--repo")
+    s1.add_argument("--out")
+    for f in ("session", "scope", "owner", "evidence", "state"):
+        s1.add_argument(f"--{f}", required=True)
+    s1.set_defaults(fn=cmd_identity_snapshot)
+    s2 = idn.add_parser("check")
+    s2.add_argument("file")
+    s2.set_defaults(fn=cmd_identity_check)
+
+    cf = sub.add_parser("config").add_subparsers(dest="sub", required=True)
+    c1 = cf.add_parser("snapshot")
+    c1.add_argument("--repo")
+    c1.add_argument("--out")
+    c1.add_argument("--provider", required=True)
+    c1.add_argument("--user-file", action="append")
+    c1.add_argument("--stat-surface", action="append", metavar="NAME=PATH",
+                    help="opt in to os.stat-only coverage of settings|mcp|hook-wiring (the file is never opened)")
+    c1.set_defaults(fn=cmd_config_snapshot)
+    c2 = cf.add_parser("check")
+    c2.add_argument("file")
+    c2.add_argument("--require", action="append", metavar="SURFACE",
+                    help="a surface that MUST be covered; otherwise MISSING-REQUIRED-EVIDENCE (rc 6)")
+    c2.add_argument("--declared-scope-covered-only", action="store_true",
+                    help="the caller states its claim is limited to the covered surfaces: PARTIAL becomes rc 0 with that scope named")
+    c2.set_defaults(fn=cmd_config_check)
+
+    sl = sub.add_parser("seal").add_subparsers(dest="sub", required=True)
+    for nm, fn in (("create", cmd_seal_create), ("verify", cmd_seal_verify)):
+        x = sl.add_parser(nm)
+        x.add_argument("dir")
+        x.add_argument("--manifest", default="SEAL.sha256")
+        x.set_defaults(fn=fn)
+
+    a = ap.parse_args(argv)
+    if getattr(a, "command", None) and a.command and a.command[0] == "--":
+        a.command = a.command[1:]
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
