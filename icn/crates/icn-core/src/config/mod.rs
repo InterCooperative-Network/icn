@@ -264,6 +264,27 @@ pub fn config_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("icn.toml")
 }
 
+/// Create `path` with `contents`, failing if ANYTHING is already there.
+///
+/// `create_new` is `O_CREAT | O_EXCL`: the kernel refuses an existing regular file, a directory, and any symlink
+/// (including a dangling one, which a plain create would follow and populate at its target). Two racing callers
+/// cannot both succeed. If the write itself fails after the file was created, the partial file this call created is
+/// removed again, so a failure never leaves a half-written file behind. Nothing else is touched.
+pub fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
+        // This call created the file (create_new succeeded), so removing it is removing our own partial write.
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Config {
     /// Load configuration from a TOML file
     pub fn from_file(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
@@ -276,6 +297,16 @@ impl Config {
     pub fn to_file(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<()> {
         let contents = toml::to_string_pretty(self)?;
         std::fs::write(path, contents)?;
+        Ok(())
+    }
+
+    /// Save configuration to a TOML file that must NOT already exist.
+    ///
+    /// Unlike [`Self::to_file`], this never replaces and never writes through a symlink (see [`write_new_file`]):
+    /// it is for first-time creation, where an existing file is somebody else's state.
+    pub fn to_file_new(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<()> {
+        let contents = toml::to_string_pretty(self)?;
+        write_new_file(path.as_ref(), contents.as_bytes())?;
         Ok(())
     }
 
@@ -1577,5 +1608,66 @@ enabled = false
         config_federated.replication.min_replica_trust = 0.8;
         let manager_federated = config_federated.replication.to_manager_config();
         assert_eq!(manager_federated.min_trust_score, 0.8);
+    }
+
+    #[test]
+    fn write_new_file_creates_exactly_once_and_never_replaces() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("f");
+        write_new_file(&p, b"first").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
+        let err = write_new_file(&p, b"second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&p).unwrap(), b"first", "must not replace");
+    }
+
+    #[test]
+    fn write_new_file_refuses_symlinks_and_directories_and_never_writes_through() {
+        let d = tempfile::TempDir::new().unwrap();
+        let target = d.path().join("target");
+        let dangling = d.path().join("dangling");
+        std::os::unix::fs::symlink(&target, &dangling).unwrap();
+        assert!(write_new_file(&dangling, b"x").is_err());
+        assert!(
+            std::fs::symlink_metadata(&target).is_err(),
+            "wrote through a dangling symlink"
+        );
+        std::fs::write(&target, b"keep").unwrap();
+        let live = d.path().join("live");
+        std::os::unix::fs::symlink(&target, &live).unwrap();
+        assert!(write_new_file(&live, b"x").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let dir = d.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(write_new_file(&dir, b"x").is_err());
+    }
+
+    #[test]
+    fn genesis_to_file_new_does_not_replace_and_round_trips_when_fresh() {
+        let d = tempfile::TempDir::new().unwrap();
+        let existing = d.path().join("genesis.json");
+        std::fs::write(&existing, b"{}").unwrap();
+        let bundle = GenesisBundle::new_single_node("n", "did:icn:zTest".to_string())
+            .seal()
+            .unwrap();
+        assert!(bundle.to_file_new(&existing).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"{}");
+        let fresh = d.path().join("fresh.json");
+        bundle.to_file_new(&fresh).unwrap();
+        GenesisBundle::from_file(&fresh).unwrap();
+    }
+
+    #[test]
+    fn to_file_new_does_not_replace_an_existing_configuration() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("icn.toml");
+        std::fs::write(&p, b"# existing\n").unwrap();
+        assert!(Config::default().to_file_new(&p).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"# existing\n");
+        let fresh = d.path().join("fresh.toml");
+        Config::default().to_file_new(&fresh).unwrap();
+        assert!(std::fs::read_to_string(&fresh)
+            .unwrap()
+            .contains("[rate_limiting]"));
     }
 }
