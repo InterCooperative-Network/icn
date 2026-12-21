@@ -210,6 +210,11 @@ print()
 print("--- record check: a stored result describes one tree, no other ---")
 with tempfile.TemporaryDirectory() as td:
     r = repo(td)
+    tool("record", "run", "--task", "rel", "--out", "ev", "--cwd", str(r), "--", "true", cwd=Path(td))
+    rc, o = tool("record", "check", str(Path(td) / "ev/rel.1.json"), cwd=Path("/"))
+    check("a record written with a relative --out can be checked from another directory", rc == 0 and "VALID" in o, o)
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td)
     out = Path(td) / "ev"
     rc, o, rec = run_record(r, out, sys.executable, "-c", FAKE_GOOD, "test")
     recfile = sorted(out.glob("t1.*.json"))[-1]
@@ -265,6 +270,14 @@ rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), chk("rus
             "claim_requires": ["rust-test"]})
 check("scenario D: 'Rust was tested' is unsupported when the Rust job was skipped",
       rc == 11 and any("claim not supported" in n for n in d["notes"]))
+
+for label, rust in (("for another head", [chk("rust-test", "pass", head="b" * 40)]),
+                    ("not bound to a head", [chk("rust-test", "pass", head=None)]),
+                    ("listed after a failure", [chk("rust-test", "fail"), chk("rust-test", "pass")])):
+    rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), *rust], "claim_requires": ["rust-test"]})
+    check(f"a claim is not supported by a pass {label}", rc == 11 and any("claim not supported" in n for n in d["notes"]), d)
+rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), chk("rust-test", "pass")], "claim_requires": ["rust-test"]})
+check("a claim IS supported by a pass bound to this head", rc == 0 and d["verdict"] == "PASS_ALL", d)
 
 rc, d = ci({"default_branch": "main", "base": "feature/stack-base", "pr_head_sha": "a" * 40,
             "required": [], "checks": [chk("fmt", "pass"), chk("test", "pass")]})
@@ -371,6 +384,18 @@ check("a directory owns the files beneath it", rc == 8, str(c))
 rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["icn/crates-extra/x.rs"]},
              {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["icn/crates"]}])
 check("a sibling that merely shares a name prefix is not a conflict", rc == 0, str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["src/**/*.rs"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["src/foo"]}])
+check("a glob that can match beneath an owned directory conflicts", rc == 8, str(c))
+rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["src/*/lib.rs"]},
+             {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["docs/foo"]}])
+check("a glob rooted elsewhere does not", rc == 0, str(c))
+with tempfile.TemporaryDirectory() as td:
+    (Path(td) / "src").mkdir()
+    (Path(td) / "src/notes.md").write_text("x")
+    rc, c = own([{"id": "a", "agent": "x", "worktree": td, "paths": ["src/**/*.rs"]},
+                 {"id": "b", "agent": "y", "worktree": td, "paths": ["src/notes.md"]}])
+    check("a path known to be a plain file has nothing beneath it (no false conflict)", rc == 0, str(c))
 rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["a/**"], "cargo_target": "/t"},
              {"id": "b", "agent": "y", "worktree": "/w2", "paths": ["b/**"], "cargo_target": "/t"}])
 check("scenario F: two builds sharing one Cargo target conflict even in different worktrees",
@@ -529,6 +554,31 @@ with tempfile.TemporaryDirectory() as td:
     uf.write_text("user v1\n")
     rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")
     check("reverting every edit makes the identity CURRENT again", rc == 0, o)
+    ext = Path(td) / "shared"
+    ext.mkdir()
+    (ext / "agent.md").write_text("shared v1\n")
+    (r / ".claude/agents/linked.md").symlink_to(ext / "agent.md")
+    (r / "nested").mkdir()
+    (r / "nested/AGENTS.md").write_text("nested v1\n")
+    c2 = Path(td) / "cfg2.json"
+    tool("config", "snapshot", "--repo", str(r), "--out", str(c2), "--provider", "codex")
+    rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only", "--require", "prompt-trees", "--require", "instruction-files")
+    check("a linked agent file and a nested AGENTS.md are covered", rc == 0, o)
+    (ext / "agent.md").write_text("shared v2\n")
+    rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only")
+    check("changing the content behind an unchanged link is detected", rc == 3 and "tree .claude/agents" in o, o)
+    (ext / "agent.md").write_text("shared v1\n")
+    (r / "nested/AGENTS.md").write_text("nested v2\n")
+    rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only")
+    check("editing a nested AGENTS.md is detected and named", rc == 3 and "nested/AGENTS.md" in o, o)
+    (r / "nested/AGENTS.md").write_text("nested v1\n")
+    (r / ".claude/skills/linkdir").symlink_to(ext)
+    tool("config", "snapshot", "--repo", str(r), "--out", str(c2), "--provider", "codex")
+    rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only", "--require", "prompt-trees")
+    check("a linked directory is not read, so prompt-trees is not covered (rc 6)", rc == 6 and "prompt-trees" in o, o)
+    (r / ".claude/skills/linkdir").unlink()
+    (r / ".claude/agents/linked.md").unlink()
+    (r / "nested/AGENTS.md").unlink()
     rec["host"] = "hostb"
     cf.write_text(json.dumps(rec))
     rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only")

@@ -305,7 +305,7 @@ def cmd_record_run(a: argparse.Namespace) -> int:
         return EXIT_ERROR
     cwd = Path(a.cwd or ".").resolve()
     root = toplevel(cwd)
-    out = Path(a.out)
+    out = Path(a.out).resolve()        # the record stores the log's path: it must not depend on the checker's cwd
     out.mkdir(parents=True, exist_ok=True)
     n = 1
     while (out / f"{a.task}.{n}.json").exists():
@@ -581,15 +581,18 @@ def classify_ci(doc: dict) -> dict:
     by_name: dict[str, list[dict]] = {}
     for c in checks:
         by_name.setdefault(c["name"], []).append(c)
+
+    def deciding(occ: list[dict]) -> dict:
+        """Several runs may share a name (re-runs, matrix): the WORST one decides, never "the last listed"."""
+        order = ["pass", "pending", "skipping", "cancel", "fail"]
+        return max(occ, key=lambda x: order.index(x.get("bucket")) if x.get("bucket") in order else len(order))
     for name in required:
         occ = by_name.get(name, [])
         if not occ:
             rows.append({"name": name, "result": "MISSING", "detail": "required check never reported"})
             worsen("PENDING")
             continue
-        order = ["pass", "pending", "skipping", "cancel", "fail"]
-        # several runs may share a name (re-runs, matrix): the WORST one decides, never "the last listed"
-        c = max(occ, key=lambda x: order.index(x.get("bucket")) if x.get("bucket") in order else len(order))
+        c = deciding(occ)
         bucket = c.get("bucket")
         head = c.get("head_sha")
         if bucket == "pass" and not (head and pr_head):
@@ -617,10 +620,15 @@ def classify_ci(doc: dict) -> dict:
         notes.append("PASS_UNBOUND: " + ", ".join(unbound) + " passed, but no check/PR head SHA is bound to "
                      "the result, so it cannot be shown to describe the current head. Re-query with the head.")
     for need in doc.get("claim_requires", []):
-        c = (by_name.get(need) or [None])[-1]
-        if not c or c.get("bucket") != "pass":
-            notes.append(f"claim not supported: {need!r} did not pass on this head "
-                         f"({'absent' if not c else c.get('bucket')}); do not state that area was verified")
+        occ = by_name.get(need) or []
+        c = deciding(occ) if occ else None
+        other = next((x["head_sha"] for x in occ if x.get("head_sha") and pr_head and x["head_sha"] != pr_head), None)
+        why = ("absent" if not c else str(c.get("bucket")) if c.get("bucket") != "pass" else
+               f"a result is for another head, {other[:9]}" if other else
+               "passed, but not bound to a head SHA" if not pr_head or any(not x.get("head_sha") for x in occ) else None)
+        if why:
+            notes.append(f"claim not supported: {need!r} is not shown to have passed on this head "
+                         f"({why}); do not state that area was verified")
             worsen("NOT_QUALIFIED")
     return {"verdict": verdict, "rows": rows, "notes": notes,
             "not_a_merge_verdict": "readiness is the icn-merge-pr outcome"}
@@ -699,16 +707,31 @@ def literal_prefix(p: str) -> str:
     return p[: m.start()] if m else p
 
 
-def paths_overlap(a: str, b: str) -> bool:
-    import posixpath
+def glob_reaches_below(glob: str, directory: str) -> bool:
+    """Could `glob` match something BENEATH `directory`? Segment by segment; undecidable cases answer yes."""
+    def go(gs: list[str], ds: list[str]) -> bool:
+        if not gs:
+            return False
+        if not ds:
+            return True
+        if gs[0] == "**":
+            return go(gs[1:], ds) or go(gs, ds[1:])
+        if "**" in gs[0]:
+            return True
+        return bool(glob_re(gs[0]).match(ds[0])) and go(gs[1:], ds[1:])
+    return go(glob.split("/"), directory.split("/"))
+
+
+def paths_overlap(a: str, b: str, is_file=lambda p: False) -> bool:
+    """`is_file` says whether a literal path is known to be a plain file, which has nothing beneath it."""
     a, b = posixpath.normpath(a), posixpath.normpath(b)
     ga, gb = bool(re.search(r"[*?\[]", a)), bool(re.search(r"[*?\[]", b))
     if not ga and not gb:
         return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
     if ga and not gb:
-        return bool(glob_re(a).match(b)) or literal_prefix(a).startswith(b.rstrip("/") + "/")
+        return bool(glob_re(a).match(b)) or (not is_file(b) and glob_reaches_below(a, b))
     if gb and not ga:
-        return bool(glob_re(b).match(a)) or literal_prefix(b).startswith(a.rstrip("/") + "/")
+        return bool(glob_re(b).match(a)) or (not is_file(a) and glob_reaches_below(b, a))
     # two globs: cannot decide exactly; report overlap when their literal prefixes are compatible
     pa, pb = literal_prefix(a), literal_prefix(b)
     return pa.startswith(pb) or pb.startswith(pa)
@@ -729,9 +752,11 @@ def cmd_ownership(a: argparse.Namespace) -> int:
                                   "detail": x["cargo_target"],
                                   "resolve": "serialize the builds, or give each its own target directory"})
             if x.get("worktree") == y.get("worktree"):
+                wt = recorded_worktree(x.get("worktree"))
+                is_file = (lambda p, wt=wt: wt is not None and (wt / p).is_file())
                 for pa in x.get("paths", []):
                     for pb in y.get("paths", []):
-                        if paths_overlap(pa, pb):
+                        if paths_overlap(pa, pb, is_file):
                             conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers",
                                               "detail": f"{pa} vs {pb} in {x.get('worktree')}",
                                               "resolve": "name one owner, or order the tasks; the "
@@ -1263,21 +1288,32 @@ def _hash_file(f: Path) -> str:
 UNREADABLE = "UNREADABLE"
 
 
-def _tree_digest(root: Path, rel: str, skipped: list | None = None) -> str | None:
+def _tree_digest(root: Path, rel: str, skipped: list | None = None, linked: list | None = None) -> str | None:
     """Digest of every file and link under a tree. A sensitive-looking file contributes its NAME only (never
     opened; listed in `skipped`); a file that cannot be read makes the WHOLE tree UNREADABLE, so sameness is never
-    claimed over content that could not be read."""
+    claimed over content that could not be read. A linked file contributes its target's content as well as the link
+    text. A linked directory is not traversed: it is listed in `linked`, which makes its surface partial."""
     base = root / rel
     if not base.is_dir():
         return None
     h = hashlib.sha256()
     for f in sorted(p for p in base.rglob("*") if p.is_symlink() or p.is_file()):
         name = str(f.relative_to(base)).encode()
-        if f.is_symlink():      # a link's identity is its target text; a new or retargeted link changes the digest
+        if f.is_symlink():      # the target text (a retargeted link is a change), then the content it leads to
             h.update(name + b"\0L" + os.readlink(f).encode())
             if _sensitive(f):
                 (skipped if skipped is not None else []).append(f"{rel}/{f.relative_to(base)}")
                 h.update(b"\0S")
+            elif f.is_dir():
+                (linked if linked is not None else []).append(f"{rel}/{f.relative_to(base)}")
+                h.update(b"\0D")
+            elif f.is_file():
+                d = _hash_file(f)
+                if d == UNREADABLE:
+                    return UNREADABLE
+                h.update(b"\0F" + d.encode())
+            else:
+                h.update(b"\0M")        # dangling, or not a plain file: nothing a session could load
             continue
         d = _hash_file(f)
         if d == UNREADABLE:
@@ -1288,11 +1324,12 @@ def _tree_digest(root: Path, rel: str, skipped: list | None = None) -> str | Non
     return h.hexdigest()
 
 
-INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md")
+# Every provider's names, whatever --provider says: an extra file can only cause a report of change, a missing one hides it.
+INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md")
 
 
 def _instruction_files(root: Path) -> dict:
-    """Every CLAUDE.md / CLAUDE.local.md a session started here could load: nested ones in the checkout
+    """Every instruction file (INSTR_NAMES) a session started here could load: nested ones in the checkout
     (tracked or not) and those in each ancestor directory."""
     found = {}
     tracked = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False).split("\0")
@@ -1383,7 +1420,8 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
         ufiles[str(f)] = _hash_file(f) if f.is_file() else None   # key = RESOLVED path
     instr = _instruction_files(root)
     skipped: list = []
-    trees = {k: _tree_digest(root, k, skipped) for k in CFG_TREES}
+    linked: list = []                 # linked directories whose content was not read
+    trees = {k: _tree_digest(root, k, skipped, linked) for k in CFG_TREES}
     readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
     start = [root / k for k, v in instr.items() if not k.startswith("/") and readable(v)] \
         + [Path(k) for k, v in instr.items() if k.startswith("/") and readable(v)] + [Path(k) for k, v in ufiles.items() if readable(v)]
@@ -1391,21 +1429,21 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
     unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
     surfaces = {"instruction-files": "partial" if unobs(instr.values()) else "covered",
-                "prompt-trees": "partial" if any(not s.startswith(".claude/hooks") for s in skipped) else "covered",
-                "hook-scripts": "partial" if any(s.startswith(".claude/hooks") for s in skipped) else "covered",
+                "prompt-trees": "partial" if any(not s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
+                "hook-scripts": "partial" if any(s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
                 "user-files": ("partial" if unobs(ufiles.values()) else "covered") if ufiles else "not-observed",
                 "imports": "partial" if unobs(imports.values()) else "covered",
                 "memory-index": "covered" if any(Path(k).name == "MEMORY.md" for k in ufiles) else "not-observed"}
     for s in ALWAYS_UNOBSERVED:
         surfaces[s] = "stat-only" if s in stats else "not-observed"
-    skipped = sorted(skipped)
+    skipped, linked = sorted(skipped), sorted(linked)
     combined = hashlib.sha256(json.dumps([files, trees, ufiles, instr, imports, stats, skipped], sort_keys=True).encode()).hexdigest()
     return {"schema": SCHEMA_CFG, "host": socket.gethostname(), "worktree": str(root),
             "commit": git(root, "rev-parse", "HEAD").strip(),
             "dirty": bool(git(root, "status", "--porcelain").strip()), "provider": provider,
             "files": files, "trees": trees, "user_files": ufiles, "instruction_files": instr,
-            "imports": imports, "skipped_sensitive": skipped, "stat_surfaces": stats, "stat_paths": dict(stat_surfaces or {}),
+            "imports": imports, "skipped_sensitive": skipped, "linked_directories": linked, "stat_surfaces": stats, "stat_paths": dict(stat_surfaces or {}),
             "surfaces": surfaces, "generation": combined[:16], "timestamp": now()}
 
 
