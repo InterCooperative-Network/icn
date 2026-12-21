@@ -1,7 +1,7 @@
 ---
 name: merge-prs
-description: Merge one or more PRs with full stack-integration pipeline. Resolves branches, rebases, gates, pulls main.
-argument-hint: "[PR numbers...] [--admin] [--dry-run]"
+description: Merge a batch of PRs one at a time by running the merge-pr primitive for each, in dependency order, after per-PR authorization.
+argument-hint: "[PR numbers...] [--dry-run]"
 user-invocable: true
 allowed-tools: "Bash"
 truth_contract:
@@ -18,104 +18,101 @@ truth_contract:
     - sprint state
 ---
 
-Stack-integration merge pipeline. Not a thin `gh pr merge` wrapper. Owns branch resolution,
-merge ordering, post-merge rebases, local verification, and main sync.
+Ordering and bookkeeping for a batch of merges. Each merge itself is the `merge-pr` skill and the
+`icn-merge-pr` executable; this skill owns the order and the report, and nothing about readiness.
 
-For single quick merges when you already know the state is clean, this still works. For sprint
-batch closes, use `/integrate-pr-stack` instead (same logic, more verbose output).
+For a stack whose PRs target each other's branches, use `/integrate-pr-stack` for the order and
+retargeting, then come back here (or to `/merge-pr`) for each merge.
 
 ## Merge authorization boundary (non-negotiable)
 
 **Never merge without explicit, per-PR maintainer authorization.** Green required checks are a
 precondition for merging, not permission to merge. Authorization for one PR never carries to
-another, and never survives a change of scope. If you have not been told to merge *this* PR,
-stop after reporting readiness.
+another, and never survives a change of scope or of the PR head. If you have not been told to merge
+*this* PR, stop after reporting readiness.
 
 `ops/state/truth/policy.json` owns the merge strategy, the required-check set, and the admin-bypass
-rules; live branch protection is the second authority. This skill owns neither — read both at run
+rules; live branch protection is the second authority. This skill owns neither: read both at run
 time and never restate their contents or their count here.
 
-## Step 0 — Preflight (run first, always)
+There is no privileged path in this workflow. An administrative override of branch protection is a
+human maintainer's decision under the ADR named in `policy.json#merge.admin_bypass`; a queued or slow
+runner does not make it eligible, and an agent does not request it by argument.
+
+## Step 0 — Drift check (a failure stops the batch)
 
 ```bash
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-bash "${REPO_ROOT}/ops/scripts/what-matters-now.sh" 2>/dev/null || true
+OUT="$(mktemp)"
+bash "${REPO_ROOT}/ops/scripts/what-matters-now.sh" --drift > "${OUT}" 2>&1
+rc=$?
+tail -n 20 "${OUT}"
+[ "${rc}" -eq 0 ] || { echo "drift check failed (rc=${rc}): stop and report"; exit "${rc}"; }
 ```
 
-If `what-matters-now.sh` reports drift errors → **stop and fix drift before merging**.
-Drift in agent files (stale paths, missing truth_contracts, hardcoded check sets) means
-the tooling you're running may itself be unreliable.
+`--drift` checks local state only. Do not discard the script's output or its exit status: drift in
+agent files means the tooling in use may itself be stale.
 
 ## Steps
 
-1. **Resolve PRs to merge**:
-   - If `$ARGUMENTS` specifies numbers, use those.
-   - Otherwise list open PRs: `gh pr list --json number,title,headRefName,mergeable,mergeStateStatus`
-   - If zero open PRs, stop.
+1. **Resolve the PRs.** Use `$ARGUMENTS`; otherwise `gh pr list --json number,title,headRefName,baseRefName`.
+   If there are none, stop.
 
-2. **For each PR, resolve head branch from GitHub** (never trust plan names):
+2. **Resolve each head from GitHub, never from a plan:**
    ```bash
-   gh pr view <N> --json number,title,headRefName,baseRefName,mergeable,mergeStateStatus \
-     --jq '{pr:.number, head:.headRefName, base:.baseRefName, mergeable:.mergeable, state:.mergeStateStatus}'
+   gh pr view <N> --json number,title,headRefName,baseRefName,mergeable,mergeStateStatus
    ```
+   A PR whose `baseRefName` is not the default branch is a stacked PR: leave it to `/integrate-pr-stack`.
 
-3. **Classify check state** (required gates only — load from policy.json, never hardcode):
-   ```bash
-   REPO_ROOT="$(git rev-parse --show-toplevel)"
-   REQUIRED=$(python3 -c "import json; p=json.load(open('${REPO_ROOT}/ops/state/truth/policy.json')); print(','.join('\"'+c+'\"' for c in p['merge']['required_checks']))")
-   gh pr view <N> --json statusCheckRollup \
-     --jq ".statusCheckRollup[] | select(.name | IN(${REQUIRED})) | {name:.name, result:.conclusion}" 2>/dev/null
-   ```
+3. **Order** smallest and least risky first; a PR never precedes the PR it depends on. If `--dry-run`, print the order and stop.
 
-   - `UNSTABLE` mergeStateStatus + all required conclusions `SUCCESS` → treat as GREEN, safe to merge
-   - Any required conclusion empty/pending → use `--auto` or wait
-   - A failure whose check name is in `merge.non_blocking_checks` (read from `policy.json`,
-     never from memory) → **never blocks**; ignore it
+4. **For each PR in order, run `/merge-pr <N>`.** That skill evaluates readiness with
+   `icn-merge-pr check`, reports the outcome verbatim, and merges only after the maintainer's word for
+   *that* PR. Do not run a raw merge command from this skill, and do not re-derive readiness here: this
+   skill used to carry a copy of the check classification, and the copy is what rotted (icn#2651).
 
-4. **Merge** (in order provided; smallest/safest first for batch). This repo uses **squash merge**:
-   ```bash
-   gh pr merge <N> --squash             # green required checks (default)
-   gh pr merge <N> --squash --admin     # if $ARGUMENTS includes --admin (queue-stalled)
-   gh pr merge <N> --auto --squash      # pending required checks
-   ```
-   Exception: subtree merge commits require `--merge` — note the reason explicitly.
+5. **After each merge**, refresh the base and report. Do not rebase the remaining branches unless the
+   maintainer has asked for that branch by name (see below).
 
-5. **After each merge**:
-   ```bash
-   git checkout main && git pull
-   ```
+6. **Final**: one line per PR.
 
-6. **Rebase remaining PR branches** after each merge to keep them current:
-   ```bash
-   gh pr view <remaining-N> --json headRefName --jq '.headRefName'   # resolve branch
-   git checkout <branch> && git rebase origin/main
-   # Run scoped clippy before force-pushing — from the Cargo workspace root, never the monorepo root
-   (cd "$(git rev-parse --show-toplevel)/icn" && cargo clippy -p <affected-packages> --all-targets -- -D warnings)
-   git push --force-with-lease
-   ```
+## Rebasing a published branch
 
-7. **Final**: confirm main state, print one-line summary per PR.
+A rebase gives the branch a new head. Every earlier review and CI result described the old head and
+is now evidence about a different commit; say so in the report. Pushing it rewrites remote history,
+so it needs the maintainer's authorization for that branch, and it is never a way to occupy waiting
+time.
+
+```bash
+git fetch origin <branch>
+git rebase origin/<default-branch>
+# scoped verification from the Cargo workspace root, never the monorepo root
+(cd "$(git rev-parse --show-toplevel)/icn" && cargo clippy -p <affected-packages> --all-targets -- -D warnings)
+# only after verification passes and the push of this branch was authorized; pin the expected head
+git push --force-with-lease=<branch>:<sha-you-last-fetched> origin <branch>
+```
 
 ## Output format
 
 ```
-#<first>  merged · rebased [<branch-b>, <branch-c>]
-#<second> merged · rebased [<branch-c>]
-#<third>  merged · rebased []
+#<first>  merged
+#<second> not merged: <outcome code from icn-merge-pr>
+#<third>  not evaluated: awaiting authorization
 ```
 
 ## Rules
 
-- **No polling loops.** Use `--auto` for pending checks; use `--admin` for queue-stalled (not failing).
+- **No polling loops.** Check once, report, and advance other authorized work (`/watch-ci-and-advance`).
 - **No tabular parsing.** Always `--json` with `jq` or `python3`.
-- **UNSTABLE ≠ blocked.** Required checks green + `mergeable=MERGEABLE` → merge.
-- **Always resolve head branch from GitHub.** Never use plan-doc branch names directly.
-- **After each merge, rebase remaining branches.** Verify locally before force-push.
+- **`mergeStateStatus` alone is not a verdict.** Readiness is the `icn-merge-pr` outcome.
+- **Always resolve the head branch from GitHub.** Never use plan-doc branch names directly.
+- **Never discard a drift or readiness failure.** A failing command followed by a successful filter is a failure.
 
 ## Resolving the required-check set
 
 This skill deliberately contains no required-check list and no check count. Resolve both at run time.
 
 Verify live: `gh api repos/InterCooperative-Network/icn/branches/main/protection --jq '.required_status_checks.contexts'`
+(for a base other than `main`, name that branch; an empty answer means readiness is unknown, not met).
 
 Or read canonical: `python3 -c "import json; print(json.load(open('$(git rev-parse --show-toplevel)/ops/state/truth/policy.json'))['merge']['required_checks'])"`

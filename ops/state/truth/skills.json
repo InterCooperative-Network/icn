@@ -280,6 +280,22 @@
             {
               "pattern": "\\b(all\\s+)?\\d+\\s+required\\s+(CI\\s+)?checks\\b",
               "why": "a required-check count rots the moment branch protection changes"
+            },
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--auto\\b|--disable-auto\\b",
+              "why": "a merge completes or refuses under explicit per-PR authorization; this workflow never arms a merge to happen later"
+            },
+            {
+              "pattern": "gh\\s+pr\\s+merge",
+              "why": "a raw merge command bypasses every gate icn-merge-pr owns; each merge goes through the merge-pr skill"
+            },
+            {
+              "pattern": "--force(?!-with-lease)",
+              "why": "a bare force push rewrites remote history without checking what it overwrites"
             }
           ]
         }
@@ -364,6 +380,22 @@
             {
               "pattern": "\\b(all\\s+)?\\d+\\s+required\\s+(CI\\s+)?checks\\b",
               "why": "a required-check count rots the moment branch protection changes"
+            },
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--auto\\b|--disable-auto\\b",
+              "why": "a merge completes or refuses under explicit per-PR authorization; this workflow never arms a merge to happen later"
+            },
+            {
+              "pattern": "gh\\s+pr\\s+merge",
+              "why": "a raw merge command bypasses every gate icn-merge-pr owns; each merge goes through the merge-pr skill"
+            },
+            {
+              "pattern": "--force(?!-with-lease)",
+              "why": "a bare force push rewrites remote history without checking what it overwrites"
             }
           ]
         }
@@ -404,7 +436,21 @@
             "path": ".claude/skills/push/SKILL.md",
             "policy": "exact_mirror"
           }
-        ]
+        ],
+        "canonical_assertions": {
+          "rationale": "Pushing publishes; history rewrites are not a push-skill capability.",
+          "must_reference": [],
+          "must_not_match": [
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--force\\b|\\+refs/",
+              "why": "publishing history rewrites belongs to the stack-integration procedure under per-branch maintainer authorization, never to the push skill"
+            }
+          ]
+        }
       },
       {
         "name": "repair-gh-workflow",
@@ -525,7 +571,33 @@
             "path": ".claude/skills/watch-ci-and-advance/SKILL.md",
             "policy": "exact_mirror"
           }
-        ]
+        ],
+        "canonical_assertions": {
+          "rationale": "CI watching is read-only and delegates readiness to icn-merge-pr; it must not carry a merge, a bypass or a rewrite of the branch under test.",
+          "must_reference": [],
+          "must_not_match": [
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--auto\\b|--disable-auto\\b",
+              "why": "a merge completes or refuses under explicit per-PR authorization; this workflow never arms a merge to happen later"
+            },
+            {
+              "pattern": "gh\\s+pr\\s+merge",
+              "why": "a raw merge command bypasses every gate icn-merge-pr owns; each merge goes through the merge-pr skill"
+            },
+            {
+              "pattern": "--force(?!-with-lease)",
+              "why": "a bare force push rewrites remote history without checking what it overwrites"
+            },
+            {
+              "pattern": "git\\s+rebase|git\\s+push",
+              "why": "this skill reports and advances read-only work; changing a head invalidates the evidence being watched"
+            }
+          ]
+        }
       }
     ],
     "project_level_only": []
