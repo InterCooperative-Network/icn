@@ -85,7 +85,7 @@ time.
 
 ```bash
 git fetch origin <branch>
-git rebase origin/<default-branch>
+git rebase origin/<default-branch> <branch>   # names the branch: a bare rebase would rewrite whatever is checked out
 # scoped verification from the Cargo workspace root, never the monorepo root
 (cd "$(git rev-parse --show-toplevel)/icn" && cargo clippy -p <affected-packages> --all-targets -- -D warnings)
 # only after verification passes and the push of this branch was authorized; pin the expected head

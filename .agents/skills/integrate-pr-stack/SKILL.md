@@ -70,7 +70,7 @@ cannot be read, report readiness as unknown.
 For each PR in order:
 
 1. **Evaluate and ask.** Run `/merge-pr <N>`. It reports the outcome and waits for per-PR authorization.
-2. **After a merge**, update the local default branch: `git fetch origin && git merge --ff-only origin/<default-branch>`.
+2. **After a merge**, refresh the remote-tracking default branch: `git fetch origin`. The steps below use `origin/<default-branch>`; do not merge it into whatever branch is checked out.
 3. **Retarget** the next stacked PR onto the default branch (`gh pr edit <N> --base <default-branch>`), only after the PR it was stacked on has merged. A squash merge leaves the dependent branch carrying the old commits; the rebase below removes them.
 4. **Rebase** a dependent branch only if the maintainer has authorized rewriting that branch:
    ```bash
