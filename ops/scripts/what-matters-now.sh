@@ -82,7 +82,7 @@ if [[ -d "${PROJECT_SKILLS}" ]]; then
       canonical="${REPO_ROOT}/ops/automation/skills/${skill}"
       if [[ "${resolved}" == "${canonical}" ]]; then
         :
-      elif [[ -d "${resolved}" && "${resolved}" == */ops/automation/skills/"${skill}" ]]; then
+      elif [[ -f "${resolved}/SKILL.md" && "${resolved}" == */ops/automation/skills/"${skill}" ]]; then
         # PROJECT_SKILLS is the parent directory shared by every worktree of this repository, so
         # its links can name only one checkout. A link to another checkout's real skill is machine
         # state, not drift in THIS tree (drift-check.sh reports the same condition as a warning).

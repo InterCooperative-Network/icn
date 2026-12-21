@@ -169,6 +169,15 @@ with tempfile.TemporaryDirectory() as tmp:
     rc2, out2 = run_drift(root)
     check("a link to a directory that is not a skill is still drift (rc=%d)" % rc2, rc2 != 0)
 
+    # The right path suffix is not enough: an emptied checkout has the directory and no SKILL.md.
+    hollow = Path(tmp) / "hollow-checkout" / "ops" / "automation" / "skills" / "status"
+    hollow.mkdir(parents=True)
+    (skills / "status").unlink()
+    (skills / "status").symlink_to(hollow)
+    rc3, out3 = run_drift(root)
+    check("a matching directory without SKILL.md is still drift (rc=%d)" % rc3, rc3 != 0)
+    check("...reported as WRONG TARGET", "WRONG TARGET" in out3)
+
 print()
 print("--- no counter in this script can abort under `set -e` ---")
 script = (REPO_ROOT / SCRIPT_REL).read_text()
