@@ -70,7 +70,7 @@ The publication contract is `AGENTS.md` §9; this section only maps it onto Clau
 - Pushing Rust changes goes through the `push` skill; opening a PR goes through `pr-create`. Do not pass `--force-with-lease` unless the maintainer explicitly asked for a force-push.
 - Stage with explicit paths (`git add -- <paths>`), and read `git diff --cached` before committing.
 - Confirm the remote with `git ls-remote origin refs/heads/<branch>` and compare it with `git rev-parse HEAD`.
-- A PR whose base is another feature branch receives no required CI. Say so in the report rather than reading its green checks as verification.
+- For a PR whose base is another feature branch, do not assume which checks ran or were required. Read the workflow triggers, the checks on the exact head, and the base branch's protection, and report what each one shows.
 
 ## Scope overlays
 
