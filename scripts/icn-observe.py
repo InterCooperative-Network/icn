@@ -517,7 +517,7 @@ def _words(text: str) -> list[str]:
 # options that make a read-only command run a program or write a file
 _NOT_READ_ONLY = {"rg": re.compile(r"--pre|--hostname-bin"), "file": re.compile(r"-[A-Za-z]*C|--co")}
 # git has too many options (and accepts them shortened) to list the bad ones: anything not written here in full is not read-only
-_GIT_OPTION = re.compile(r"-\d+|-[nspvarzbuwtLSGU]\S*|--(?:abbrev-commit|abbrev-ref|after|all|always|ancestry-path|author|before|branch|cached|"
+_GIT_OPTION = re.compile(r"-\d+|-[nspvarzbuwt]+|-n\d+|-u(?:no|normal|all)|-[LSGU]\S*|--(?:abbrev-commit|abbrev-ref|after|all|always|ancestry-path|author|before|branch|cached|"
                          r"check|color|contains|count|decorate|deleted|diff-filter|dirty|error-unmatch|exclude-standard|first-parent|follow|format|"
                          r"get|get-all|get-regexp|get-urlmatch|git-common-dir|git-dir|graph|grep|ignored|is-inside-work-tree|left-right|"
                          r"line-porcelain|list|long|max-count|merges|modified|name-only|name-status|no-color|no-ext-diff|no-merges|no-patch|"
