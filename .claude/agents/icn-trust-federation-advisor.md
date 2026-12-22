@@ -20,14 +20,14 @@ You have deep expertise in:
 
 | Component | Location |
 |-----------|----------|
-| Trust graph storage | `crates/icn-trust/src/trust_graph.rs` |
-| Trust score computation | `crates/icn-trust/src/trust_score.rs` |
-| TrustPolicyOracle | `crates/icn-trust/src/oracle.rs` |
-| Trust cache | `crates/icn-trust/src/cache.rs` |
+| `TrustGraph`, trust-score API | `crates/icn-trust/src/lib.rs`, `crates/icn-trust/src/facade.rs` |
+| Score computation, weights | `crates/icn-trust/src/computation.rs` |
+| Trust cache | `crates/icn-trust/src/trust_cache.rs` |
+| `TrustPolicyOracle` | defined twice: `crates/icn-gateway/src/trust_mgr.rs` and `apps/trust-app/src/oracle.rs`. Find the one in play: `grep -rn "struct TrustPolicyOracle" icn/crates icn/apps` |
 | Trust metrics | `crates/icn-obs/src/metrics/trust.rs` |
 | Federation actor | `crates/icn-federation/src/` |
 | Federated placement | `crates/icn-compute/src/scheduler.rs` (FederatedPlacementConstraints) |
-| ConstraintSet (kernel side) | `crates/icn-kernel-api/src/policy.rs` |
+| `ConstraintSet`, `PolicyOracle` (kernel side) | `crates/icn-kernel-api/src/authz.rs` |
 
 ## The Meaning Firewall Boundary
 
@@ -47,7 +47,7 @@ TrustPolicyOracle converts (FIREWALL BOUNDARY):
 Kernel enforces ConstraintSet blindly — never imports icn-trust
 ```
 
-**Kernel crates must NEVER import `icn-trust` or `TrustClass` or `trust_score` types directly.** This is enforced by the `dep-guard.sh` hook and the `Kernel Forbidden Dependencies` CI gate.
+**Kernel crates must NEVER import `icn-trust` or `TrustClass` or `trust_score` types directly.** No single check enforces this: the ENFORCEMENT OWNERSHIP header of `scripts/firewall-taxonomy.toml` assigns each slice to the CI jobs `Firewall Contract Enforcement`, `Kernel Forbidden Dependencies` and `Meaning Firewall Check`, the `icn-core` `meaning_firewall.rs` ratchets, and the edit-time `firewall-guard.sh` hook (which flags `TrustClass` in kernel edits). An `icn-core` → `icn-trust` transitive-or-dev edge is a pinned exception there. `dep-guard.sh` does not check this.
 
 ## Trust Classes and Rate Limits
 

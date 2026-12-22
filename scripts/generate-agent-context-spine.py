@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import posixpath
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -702,7 +704,8 @@ def compute_brief(spine: dict, paths: list[str]) -> dict:
     crates = [n for n in nodes if n.get("type") == "crate" and n.get("path")]
 
     def norm(p: str) -> str:
-        return p.strip().lstrip("./") if p not in ("", ".") else p
+        # Not lstrip("./"): that also eats the dot of `.claude/` and `.github/`.
+        return posixpath.normpath(p.strip()) if p.strip() else p
 
     per_path = []
     for raw in paths:
@@ -802,7 +805,9 @@ def main() -> int:
 
     if args.brief:
         data = json.loads(ARTIFACT.read_text(encoding="utf-8")) if ARTIFACT.is_file() else spine
-        print(json.dumps(compute_brief(data, args.brief), indent=2, ensure_ascii=False))
+        paths = [os.path.relpath(p, ROOT) if os.path.isabs(p) and Path(p).is_relative_to(ROOT) else p
+                 for p in args.brief]
+        print(json.dumps(compute_brief(data, paths), indent=2, ensure_ascii=False))
         return 0
 
     if args.write:

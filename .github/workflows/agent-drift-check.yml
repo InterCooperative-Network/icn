@@ -96,6 +96,11 @@ jobs:
       - name: Verify canonical truth files exist
         run: bash ops/scripts/drift-check.sh
 
+      - name: Files named in agent instructions exist
+        run: |
+          python3 scripts/check-prompt-path-refs.py
+          python3 scripts/tests/test_check_prompt_path_refs.py
+
       - name: Preflight/root guidance consistency (Refs icn#2140)
         run: bash scripts/check-preflight-consistency.sh
 
@@ -165,6 +170,9 @@ jobs:
       - name: Context spine enforcement binds on the required path
         run: python3 scripts/tests/test_context_spine_enforcement.py
 
+      - name: The context brief looks up the path it was given
+        run: python3 scripts/tests/test_context_brief_paths.py
+
       # icn#2651: the canonical merge policy must not name a field that cannot hold the value it
       # is compared against, and must not duplicate values it owns. Both got past every other gate
       # because prose is not type-checked. Structured validation only — no Markdown is parsed.
@@ -207,6 +215,9 @@ jobs:
             || { echo "session-orient.sh did not emit the orientation line"; exit 1; }
           echo "$out" | grep -qE 'sprint: (none active|[0-9]+ \(|unresolved)' \
             || { echo "session-orient.sh emitted no resolvable sprint state"; exit 1; }
+
+      - name: A failed coverage run is reported as failed, and does not block
+        run: python3 scripts/tests/test_ci_coverage_result.py
 
       - name: Validate JSON truth files are parseable
         run: |

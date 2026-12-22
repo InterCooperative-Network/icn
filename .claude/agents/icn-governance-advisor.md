@@ -22,7 +22,7 @@ You have deep expertise in:
 |-----------|----------|
 | CCL AST | `crates/icn-ccl/src/ast.rs` |
 | CCL interpreter | `crates/icn-ccl/src/interpreter.rs` |
-| Fuel metering | `crates/icn-ccl/src/fuel.rs` |
+| Fuel metering | `crates/icn-ccl/src/fuel_estimator.rs` |
 | Governance primitives | `crates/icn-governance/src/` |
 | Governance actor | `apps/governance/src/` |
 | Governance HTTP models | `apps/governance/src/http/models.rs` |
