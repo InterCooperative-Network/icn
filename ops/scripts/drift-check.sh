@@ -348,7 +348,9 @@ print('\n'.join(sorted(names)))
 
   for agent_file in "${AGENTS_DIR}"/*.md; do
     agent_name=$(basename "${agent_file}" .md)
-    if ! echo "${registered}" | grep -qx "${agent_name}"; then
+    # Here-string, not `echo | grep -q`: under pipefail grep -q may exit on its first match and kill
+    # the writer with SIGPIPE, so this gate failed intermittently for a registered agent.
+    if ! grep -qxF -- "${agent_name}" <<<"${registered}"; then
       fail "Agent not in registry: ${agent_name} (add to ops/state/truth/agents.json)"
     else
       ok "Agent registered: ${agent_name}"

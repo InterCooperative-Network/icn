@@ -459,6 +459,13 @@ jobs:
         run: cargo test --workspace --lib
         working-directory: ./icn
 
+      # `--lib` and `--test '*'` both leave out unit tests that live inside a binary, and icnd and icnctl have no
+      # library target, so theirs never ran in a check that could fail.
+      - name: Run binary unit tests
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+        run: cargo test --workspace --bins
+        working-directory: ./icn
+
       - name: Run integration tests (serial to avoid port conflicts)
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
         run: cargo test --workspace --test '*' -- --test-threads=1
