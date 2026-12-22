@@ -1094,7 +1094,7 @@ impl GatewayServer {
             (None, None) => {
                 let db = if let Some(ref data_dir) = self.data_dir {
                     let db_path = data_dir.join(crate::shared_store::GATEWAY_STORE_DIR);
-                    match sled::open(&db_path) {
+                    match icn_store::sled_open::open(&db_path) {
                         Ok(db) => {
                             info!("Opened gateway storage at {:?}", db_path);
                             db

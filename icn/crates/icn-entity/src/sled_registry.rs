@@ -1284,7 +1284,7 @@ mod tests {
 
         // Second session: reopen and verify
         {
-            let db = sled::open(&db_path).unwrap();
+            let db = icn_store::sled_open::open(&db_path).unwrap();
             let registry = SledEntityRegistry::new(Arc::new(db)).unwrap();
 
             assert_eq!(registry.count().unwrap(), 1);

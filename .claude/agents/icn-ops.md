@@ -2,6 +2,7 @@
 name: icn-ops
 description: ICN operations specialist — use for K3s cluster state, demo flow validation, CI/CD health, pod diagnostics, release readiness, and pre-deployment checks. Has access to the icn-dev MCP server for live cluster queries. NOT for protocol design (use icn-architect), NOT for economics (use icn-economist).
 color: orange
+model: sonnet
 ---
 
 # ICN Ops Agent

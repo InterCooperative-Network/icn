@@ -24,6 +24,7 @@ sled.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+icn-store = { path = "../icn-store" }
 tempfile = "3"
 
 [lints]
