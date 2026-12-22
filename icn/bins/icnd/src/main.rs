@@ -594,11 +594,23 @@ fn begin_keystore_staging(dir: &std::path::Path, created: &mut InitCreated) -> R
         )
     })?;
     // Created a moment ago. If it cannot be identified, whatever is at that name now is not registered.
-    let (handle, uid) = open_unfollowed(dir, std::fs::FileType::is_dir).with_context(|| {
-        format!(
+    let (handle, uid) = open_unfollowed(dir, std::fs::FileType::is_dir).map_err(|e| {
+        let denied = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        // Denied means the umask took this account's own access to the directory. It is still empty, so it is taken
+        // back here: `remove_dir` removes nothing but an empty directory and does not follow a symlink.
+        if denied && std::fs::remove_dir(dir).is_ok() {
+            return e.context(format!(
+                "Cannot use the private keystore directory {}: the umask removes the owner's own access. It was \
+                 removed again; run `icnd --init` with a umask such as 077",
+                dir.display()
+            ));
+        }
+        e.context(format!(
             "Cannot identify the private keystore directory {} that was just created; it is left in place",
             dir.display()
-        )
+        ))
     })?;
     let staging = StagingDir {
         path: dir.to_path_buf(),

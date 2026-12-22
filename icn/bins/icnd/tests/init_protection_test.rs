@@ -602,6 +602,41 @@ fn a_keystore_write_failure_leaves_nothing_behind_and_a_retry_succeeds() {
 /// state is what a `kill -9` at that point would leave; a power cut can additionally lose unsynced data, which this
 /// test does NOT cover). The canonical `identity.age` must never be partial; the unfinished
 /// keystore is identifiable by name; a retry refuses with a recovery diagnostic that names it and deletes nothing.
+/// A umask can take away the owner's own access to what `--init` creates.
+#[test]
+fn a_umask_that_denies_the_owner_leaves_nothing_behind_and_a_retry_succeeds() {
+    use std::os::unix::fs::MetadataExt as _;
+    for umask in ["0777", "0700", "0400", "0300", "0200", "0100"] {
+        let fx = fx();
+        if std::fs::metadata(&fx.data).unwrap().uid() == 0 {
+            eprintln!("skipped: permissions do not bind root");
+            return;
+        }
+        let mut c = base_command(&fx, Path::new("/bin/sh"));
+        c.arg("-c")
+            .arg(format!("umask {umask}; exec \"$@\""))
+            .arg("sh")
+            .arg(icnd_bin())
+            .arg("--init")
+            .arg("--data-dir")
+            .arg(&fx.data);
+        let out = c.output().unwrap();
+        assert!(!out.status.success(), "umask {umask}: {}", text(&out));
+        let left: Vec<_> = std::fs::read_dir(&fx.data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != ".icn-data-dir.lock")
+            .collect();
+        assert!(
+            left.is_empty(),
+            "umask {umask} left {left:?}: {}",
+            text(&out)
+        );
+        let again = run_init(&fx);
+        assert!(again.status.success(), "umask {umask}: {}", text(&again));
+    }
+}
+
 #[test]
 fn an_interrupted_init_never_leaves_a_partial_identity_and_the_retry_explains_itself() {
     use std::os::unix::process::ExitStatusExt;
