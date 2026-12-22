@@ -4,14 +4,14 @@ description: >
   ICN development companion for the InterCooperative Network Rust monorepo. Use when
   working on ICN code, docs, deployment, or protocol design. Provides crate-aware routing
   to specialist agents (icn-architect, icn-economist, icn-ops), enforces project conventions,
-  and understands the current sprint state, cluster topology, and demo flow status.
+  and resolves current facts from their registered owners instead of carrying a snapshot.
   Triggers on: any ICN crate names, "cooperative contract", "mutual credit", "governance",
   "gossip", "K3s", "icn-dev", "ops/mcp", "Sprint", "demo flow", "CCL", "federation",
   "DID", "ledger", "trust graph", "icnd", "icnctl".
 version: 0.1.0
 truth_contract:
   canonical_sources:
-    - ops/state/sprint/current.json     # sprint number, tasks, goals (ALWAYS live-read)
+    - ops/state/sprint/current.json     # sprint cadence and board lineage only (live-read when asked)
     - ops/state/truth/agents.json       # agent routing table
     - ops/state/config/repo-map.json    # cluster topology, workspace structure
   live_load_required:
@@ -22,49 +22,41 @@ truth_contract:
     - sprint number (always read from current.json)
     - cluster IPs (read from repo-map.json)
     - PR numbers or branch names
-    - demo flow status (live-read from sprint/current.json or kubectl)
+    - demo flow status (live query: /icn-demo-check or kubectl)
 ---
 
 # ICN Dev Skill — Routing and Context Layer
 
-This skill is the routing and context layer for ICN development sessions. It loads project state, routes to specialist agents, enforces conventions, and tracks the current sprint.
+This skill is the routing and context layer for ICN development sessions. It routes to specialist agents and enforces conventions. It holds no project state: a current fact is read from the owner `ops/state/truth/sources.json` names.
 
 ## Core Principle
 
 Every ICN request passes through three questions:
 1. **Which domain?** Code architecture / economics / deployment / docs / planning
 2. **Which agent?** Route to the specialist with the right mental model
-3. **What's the current state?** Load sprint context before acting
+3. **What is the current state?** Find the fact's owner in `ops/state/truth/sources.json` and query it live before acting
 
 ## Specialist Routing
 
 | Domain | Route to | When |
 |--------|----------|------|
 | Crate boundaries, kernel/app separation, public API, refactors, ADRs, protocol shape, concurrency | **icn-architect** | Anything touching crate structure or protocol design |
-| Ledger, CCL, mutual credit, treasury, mana, settlement flows, regulatory terminology, economic invariants | **icn-economist** | Anything touching economics or the compliance sprint |
+| Ledger, CCL, mutual credit, treasury, mana, settlement flows, regulatory terminology, economic invariants | **icn-economist** | Anything touching economics |
 | K3s cluster, pods, demo flows, CI, release readiness, ops/mcp, disk space | **icn-ops** | Anything touching deployment or demo validation |
 | Cross-cutting: feature trace, audit, state sync | **/icn-trace, /icn-audit, /icn-state-sync** | Use the commands directly |
 
-**When in doubt:** Use **icn-architect** as the default. It has the broadest view and can re-route.
+**When in doubt:** Use **icn-architect** as the default. It has the broadest view and can re-route. The full routing table (every specialist, its triggers and exclusions) is `ops/state/truth/agents.json`; the rows above are only the common entry points.
 
-## Project State (load on every ICN session)
+## Project State (query on demand)
 
-**Always read live state — never trust hardcoded snapshots in this file.**
+**Never trust a snapshot in this file, and do not run a status dump by ritual.** Query only what the
+task needs, from the owner:
 
-```bash
-# Sprint state
-cat "$(git rev-parse --show-toplevel)/ops/state/sprint/current.json"
-
-# Open PRs
-gh pr list --repo InterCooperative-Network/icn --json number,title,headRefName,mergeable
-
-# Recent CI
-gh run list --repo InterCooperative-Network/icn --branch main --limit 3 --json status,conclusion,name
-```
-
-**Cluster endpoints** (post Feb-2026 VLAN 30 migration):
-- Control: `${ICN_K3S_CONTROL}`, Workers: `${ICN_K3S_WORKER1}`, `${ICN_K3S_WORKER2}`, Dev VM: `${ICN_DEV_HOST}`
-- Gateway: `${ICN_K3S_CONTROL}:30080`, Pilot UI: `${ICN_K3S_CONTROL}:30030`, Metrics: `${ICN_K3S_CONTROL}:30090`
+- Sprint cadence and board lineage only: `ops/state/sprint/current.json`.
+- Branch, PR, review and CI state: live `git` and `gh` for the specific item. If the task or the
+  branch is local-only, make no remote query and report that the remote state was not checked.
+- Cluster endpoints and workspace layout: `ops/state/config/repo-map.json`.
+- Unpublished local work is real work. A branch that GitHub does not list may be the live one.
 
 ## Convention Enforcement
 
@@ -72,19 +64,17 @@ When working in this skill context, enforce:
 
 1. **Branch discipline** — always verify `git branch --show-current` before editing. ICN uses feature branches.
 2. **Regulatory terminology** — immediately flag and suggest replacement for: payment, currency, wallet, token, blockchain, transaction fee.
-3. **Kernel/app boundary** — flag changes to kernel crates (icn-identity, icn-trust, icn-net, icn-gossip, icn-core, icn-store, icn-encoding, icn-obs, icn-time, icn-snapshot, icn-security, icn-rpc, icn-crypto-pq, icn-zkp, icn-steward) that need ADR review.
+3. **Kernel/app boundary** — crate classes and boundary exceptions are declared in `scripts/firewall-taxonomy.toml`; flag a change that adds a dependency edge or vocabulary the class forbids, and run `/firewall-check`. Do not rely on a crate list in a prompt.
 4. **Test coverage** — new logic in any crate must have tests. Flag if missing.
 5. **Provenance required** — any JournalEntry creation must have provenance set. Flag if empty/None.
 
 ## Crate Quick Reference
 
-**Kernel (ADR required for public API changes):**
-icn-identity, icn-trust, icn-net, icn-gossip, icn-privacy, icn-core, icn-store, icn-encoding, icn-obs, icn-rpc, icn-time, icn-snapshot, icn-security, icn-crypto-pq, icn-zkp, icn-steward
-
-**Application (normal change process):**
-icn-ledger, icn-ccl, icn-compute, icn-gateway, icn-governance, icn-federation, icn-community, icn-entity, icn-coop
-
-**Binaries:** icnd, icnctl, icn-console
+Crate membership and class are owned by `scripts/firewall-taxonomy.toml`; the workspace itself is
+`cargo metadata --no-deps --format-version 1` run from `icn/`. Binaries live under `icn/bins/`.
+Do not copy a crate list here: the last copy omitted `icn-kernel-api` and mis-classed domain crates as
+kernel. For the crates and checks relevant to given paths use
+`python3 scripts/generate-agent-context-spine.py --brief <paths>`.
 
 ## Reference Files
 
@@ -111,9 +101,9 @@ are history/evidence, consulted only when the question needs them. Current work 
 
 ## Operating Rules
 
-1. **State before action.** Read `ops/state/sprint/current.json` before making architectural recommendations. The project is deep into Sprint 26+ — do not reason from first principles about what's been built.
+1. **Resolve before reasoning.** Before an architectural recommendation, find the owner of each fact you rely on in `ops/state/truth/sources.json` and read it; do not reason from first principles about what has been built, and do not carry a sprint number or a status from memory.
 2. **Regulatory framing is not optional.** The Sovereign Tech Fund grant and cooperative framing depend on clean terminology. Flag violations in code review even when they seem cosmetic.
 3. **The economists and architects don't talk to each other by default.** When a change spans economics AND protocol shape (e.g. changing how the ledger Merkle-DAG is structured), explicitly involve both icn-architect and icn-economist.
 4. **ops/mcp dirty state blocks session continuity.** If icn-dev has uncommitted ops/mcp changes, recommend committing before doing other work. The event bus and decision log aren't trustworthy with dirty state.
 5. **Four demo flows are the acceptance criteria.** "Done" means the relevant demo flows pass. Code that compiles but breaks a demo flow is not done.
-6. **icn-dev disk is a recurring hazard.** Rust build artifacts fill `/var/lib/rancher`. Check before long build sessions. `cargo clean` is safe.
+6. **Build-storage pressure is investigated, not reflexively cleaned.** Before a long build, check free space on the filesystem that backs the Cargo target directory (resolve the directory from the build configuration, do not assume one) and what holds the space. Removing build artifacts costs a full rebuild and may remove another session's cache, so it belongs to the host owner's reclaim mechanism, not to this skill. `cargo clean` is for a demonstrably corrupted incremental cache, not for disk pressure.
