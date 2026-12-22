@@ -86,7 +86,7 @@ fn test_receipt_store_persistence_across_restart() {
 
     // === Phase 2: Reopen and verify ===
     {
-        let db = sled::open(&db_path).expect("Failed to reopen db");
+        let db = icn_store::sled_open::open(&db_path).expect("Failed to reopen db");
         let store = ReceiptStore::new(db);
 
         // Retrieve and verify intent
@@ -186,7 +186,7 @@ fn test_multiple_receipts_persist_across_restart() {
 
     // Reopen and verify all receipts
     {
-        let db = sled::open(&db_path).expect("Failed to reopen db");
+        let db = icn_store::sled_open::open(&db_path).expect("Failed to reopen db");
         let store = ReceiptStore::new(db);
 
         for (i, (intent_hash, alloc_hash)) in stored_hashes.iter().enumerate() {
