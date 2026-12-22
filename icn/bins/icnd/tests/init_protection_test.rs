@@ -212,7 +212,7 @@ fn init_refuses_over_an_existing_identity_whatever_its_contents() {
 }
 
 #[test]
-fn init_refuses_over_the_exact_f15_layout_an_established_root_with_no_identity() {
+fn init_refuses_over_an_established_root_with_no_identity() {
     let fx = fx();
     std::fs::create_dir_all(fx.data.join("store/authority")).unwrap();
     std::fs::write(fx.data.join("store/authority/marker"), b"institutional").unwrap();
