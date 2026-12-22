@@ -572,11 +572,15 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Gate is observational — job failure must never block CI or merges.
     # Previously ran on [self-hosted, linux, x64, homelab] (ci-runner, 6GB RAM),
-    # which OOMed on instrumented workspace compilation. Moved to ubuntu-latest
+    # which OOMed on instrumented workspace compilation. Moved to a GitHub-hosted runner
     # with rust-cache to remove homelab runner dependency for coverage entirely.
     continue-on-error: true
-    timeout-minutes: 60
-    runs-on: ubuntu-latest
+    # Tests run one at a time here, and instrumented, so allow longer than they take in parallel.
+    timeout-minutes: 90
+    # Same image and one test at a time, as in the Test job. On ubuntu-26 the icnctl systemd test sees an
+    # unrelated runner unit warning. In parallel, a test that starts a child process can keep another test's
+    # data-directory lock open for a moment, and that test then fails to reopen its store.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -604,8 +608,10 @@ jobs:
 
       # No step-level continue-on-error: it turned a failed test run into a green check. The job-level
       # setting above is what keeps this job from blocking the workflow.
-      - name: Generate coverage
-        run: cargo llvm-cov --workspace --lcov --output-path ./lcov.info
+      # --no-fail-fast: without it the first failing test binary left every later one unrun.
+      - name: Run the tests and generate coverage
+        id: tests
+        run: cargo llvm-cov --workspace --no-fail-fast --lcov --output-path ./lcov.info -- --test-threads=1
         working-directory: ./icn
 
       - name: Upload coverage to Codecov
@@ -614,6 +620,19 @@ jobs:
         with:
           files: ./icn/lcov.info
           fail_ci_if_error: false
+
+      - name: Say what this run shows
+        if: always()
+        env:
+          OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          case "$OUTCOME" in
+            success) m="PASSED: every test in this run passed." ;;
+            failure) m="FAILED: a test failed, the workspace did not build, or the report could not be written." ;;
+            cancelled) m="NOT FINISHED: the run was cancelled or timed out. It says nothing about the tests." ;;
+            *) m="NOT EXECUTED: a setup step failed before the tests. It says nothing about the tests." ;;
+          esac
+          echo "Coverage $m" | tee -a "$GITHUB_STEP_SUMMARY"
 
   security:
     name: Security Audit
