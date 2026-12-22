@@ -378,9 +378,13 @@ WORDS = {"passed": "passed", "xfailed": "ignored", "xpassed": "passed", "failed"
 UNITTEST = re.compile(r"^Ran (\d+) tests? in [^\n]*\n\s*^(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?", re.M)
 
 
+COLOUR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
 def parse_tests(log: str) -> dict:
     """Counts from every libtest, nextest, pytest and unittest summary in the log. `ran` is what libtest DISCOVERED (ignored
     tests included), so whether anything was executed is judged from passed + failed, never from `ran`."""
+    log = COLOUR.sub("", log)
     res = [m.groups() for m in RESULT.finditer(log)]
     out = {
         "suites": len(res),
@@ -420,7 +424,7 @@ TAKES_SCRIPT = JOINS_WORDS + ("script", "su", "runuser", "sg", "flock")
 _ONE_PIPE = r"(?<!\|)\|(?!\|)"
 SHELL_INSIDE = re.compile(rf"(?<![\w.-]){_SHELL}(?:(?=\s)(?:\\\n|[^\n;&|]){{0,300}}?\s['\"]?-[a-zA-Z]{{0,30}}c[a-zA-Z]{{0,30}}(?!\w)|\s*<<)"
                           rf"|(?<![\w.-])(?:{'|'.join(TAKES_SCRIPT)})(?=\s)(?:[^\n;&|'\"\\]|\\.|\\\n|'[^']*'|\"(?:[^\"\\]|\\.|\\\n)*\"){{0,300}}?"
-                          rf"(?:'[^'|]*(?:\|\|[^'|]*)*{_ONE_PIPE}|\"[^\"|]*(?:\|\|[^\"|]*)*{_ONE_PIPE})")
+                          rf"(?:'[^'|]*(?:\|\|[^'|]*)*{_ONE_PIPE}|\"(?:[^\"\\|]|\\.|\\\n|\|\|)*{_ONE_PIPE})")
 UNDOES_PIPEFAIL = re.compile(r"pipefail|setopt|\bemulate\b|\beval\b|(?<!\S)\+[a-z]*o\b|\bshopt\s+(?:-\w+\s+)*-\w*u")
 
 
@@ -428,25 +432,59 @@ def has_pipe(text: str) -> bool:
     return "|" in text.replace("||", "")
 
 
+def drops_status(script: str) -> bool:
+    """Is there a pipeline whose status the shell drops even with pipefail: `<(a | b)`, `echo $(a | b)`, `export x=$(a | b)`,
+    `x=$(a | b) command`? Only a plain assignment, `x=$(a | b)`, keeps it. Bash does not pass `set -e` on into `$(...)`, so there a
+    command after the pipeline hides it too."""
+    if not has_pipe(script):
+        return False
+    found = list(re.finditer(r"[<>]\(|\$\((?!\()", script))
+    if "`" in script or len(found) > 200:
+        return True
+    outer = 0
+    for m in found:
+        depth, end = 1, m.end()
+        while end < len(script) and depth:
+            depth += {"(": 1, ")": -1}.get(script[end], 0)
+            end += 1
+        body = script[m.end():end - 1]
+        if not has_pipe(body):
+            continue
+        if m.start() < outer or re.search(r"(?<!\|)\|(?!\|)[^;\n]*[;\n]\s*\S", body):
+            return True
+        outer = end
+        before = script[:m.start()]
+        assigns = (m.group(0) == "$(" and re.search(r"(?:^|[\n;&|({]|\b(?:then|do|else)\s)\s*\w+\+?=\"?\Z", before[-200:])
+                   and len(re.findall(r'(?<!\\)"', before.removesuffix('"'))) % 2 == 0)       # not within a quoted text
+        if not assigns or not re.match(r'"?[ \t]*(?:\Z|[\n;&|)])', script[end:]):
+            return True
+    return False
+
+
 def _dash_c(w: str) -> bool:
     return bool(DASH_C.fullmatch(w) or has_pipe(w) and re.match(r"-[a-zA-Z]*c", w))      # also `-c'a | b'` as one word
 
 
+ENV_PLAIN = re.compile(r"-[i0v]*|-[i0v]*[uCa].+|--(?:ignore-environment|null|debug|list-signal-handling)|--(?:unset|chdir|argv0|(?:default|ignore|block)-signal)=.*|\w+=.*", re.S)
+
+
 def _env_splits(words: list[str]) -> bool:
-    """Do env's own options hold `-S`, which makes a command line out of one word?"""
+    """Might env's own options hold `-S`, which makes a command line out of one word? An option that is not known counts as one."""
     value = False
     for w in words:
-        if not value and re.match(r"-[a-zA-Z0]*S|--s", w):
-            return True
-        if not value and not re.match(r"-|\w+=", w):
-            return False
-        value = not value and bool(re.fullmatch(r"-[a-zA-Z0]*[uC]|--unset|--chdir", w))
+        if value:
+            value = False
+        elif re.fullmatch(r"-[i0v]*[uCa]|--unset|--chdir|--argv0", w):
+            value = True
+        elif not ENV_PLAIN.fullmatch(w):
+            return w.startswith("-")
     return False
 
 
 def masked_pipeline(cmd: list[str]) -> bool:
     """Might a pipeline in this command hide a failure? A shell is cleared only when it is understood completely: plain options that leave
     pipefail on (or a script that begins by setting it), and nothing later that could turn it off or start another shell. Not looked into:
+    a failure that a later command of the script hides, as any failing command without `set -e` is;
     what a script file, a sourced file or text piped into a shell does, and a pipeline that a program not named above hands to a shell itself."""
     last = max((i for i, w in enumerate(cmd) if has_pipe(w)), default=None)
     if last is None:
@@ -458,8 +496,10 @@ def masked_pipeline(cmd: list[str]) -> bool:
         return True
     if any(_env_splits(cmd[i + 1:]) for i, n in enumerate(names[:last]) if n == "env") or {"npx", "npm"} & before and any(_dash_c(w) for w in cmd):
         return True
-    if any(SHELL.fullmatch(n) for n in names[last:]) and any(re.search(r"\beval\b", w) for w in cmd[last + 1:]):
-        return True         # the pipeline came in as a variable
+    for i, w in enumerate(cmd):         # a pipeline that comes in as a variable, named again after a program that could run it
+        if has_pipe(w) and (m := re.match(r"(\w+)=", w)) and any(SHELL.fullmatch(n) or n in TAKES_SCRIPT for n in names[i + 1:]):
+            if any(re.search(rf"\b{m.group(1)}\b", re.sub(r"[\\'\"]", "", x)) for x in cmd[i + 1:]):
+                return True
     if any((m := re.match(r"--[\w-]+=(.+)", w, re.S)) and SHELL.fullmatch(Path(m.group(1)).name) for w in cmd):
         return True         # `--entrypoint=bash`: what follows is for that shell, in an order only the program knows
     for i in [k for k, n in enumerate(names[:last]) if n == "flock"]:
@@ -495,7 +535,7 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
         return True
     rest = re.sub(r"\\\n|[_\\'\"]", "", script[len(first):].lower())
     given = any(has_pipe(w) for w in args) and any(Path(w).name in TAKES_SCRIPT for w in [*args, *re.split(r"[\s;&|()]+", script)])
-    return given or bool(UNDOES_PIPEFAIL.search(rest) or SHELL_INSIDE.search(" ".join([script, *args])))
+    return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or SHELL_INSIDE.search(" ".join([script, *args])))
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
@@ -521,7 +561,8 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
                      "not shown that any test ran")
     elif tests["suites"] > 0 and tests["passed"] + tests["failed"] == 0:
         flags.append("vacuous: a test run executed no tests (ignored, xfailed and filtered tests do not count)")
-    if len(RUNNING.findall(log)) > len(RESULT.findall(log)):
+    plain = COLOUR.sub("", log)         # the stored log keeps its colours
+    if len(RUNNING.findall(plain)) > len(RESULT.findall(plain)):
         flags.append("unfinished: a suite announced its tests but never reported a result, so some of them may not have run")
     if tests["passed"] == 0 and tests["filtered_out"] > 0:
         flags.append("filtered: every test was filtered out")
@@ -530,7 +571,7 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
     for marker in markers:
         if re.search(marker, ""):
             flags.append(f"intended-gate-not-reached: {marker!r} also matches an empty output, so it shows nothing")
-        elif not re.search(marker, log):
+        elif not (re.search(marker, log) or re.search(marker, plain)):
             flags.append(f"intended-gate-not-reached: output never matched {marker!r}; a test can pass or "
                          "fail without reaching the branch it claims to cover")
     if masked_pipeline(command):
