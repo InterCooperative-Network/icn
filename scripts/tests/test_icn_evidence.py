@@ -418,6 +418,20 @@ with tempfile.TemporaryDirectory() as td:
     check("a file name that holds brackets is allowed by its own name", rc == 0, o)
 
 print()
+with tempfile.TemporaryDirectory() as td:
+    r, hidden, seen = repo(td), Path(td) / ".ssh/MEMORY.md", Path(td) / "notes/MEMORY.md"
+    for f in (hidden, seen):
+        f.parent.mkdir()
+        f.write_text("one\n")
+    for what, files, state, code in (("read", [seen], "covered", 0), ("skipped as sensitive", [hidden], "partial", 6),
+                                     ("read once and skipped once", [seen, hidden], "partial", 6)):
+        cf = Path(td) / "cfg-memory.json"
+        tool("config", "snapshot", "--repo", str(r), "--out", str(cf), "--provider", "claude", *(x for f in files for x in ("--user-file", str(f))))
+        got = json.loads(cf.read_text())["surfaces"]["memory-index"]
+        rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only", "--require", "memory-index")
+        check(f"a MEMORY.md that was {what}: memory-index is {state}, and requiring it exits {code}", got == state and rc == code, (got, rc, o[:200]))
+
+print()
 print("--- ownership: overlapping writers are found before they collide ---")
 def own(tasks):
     with tempfile.TemporaryDirectory() as td:
@@ -453,6 +467,37 @@ check("a glob that can match beneath an owned directory conflicts", rc == 8, str
 rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["src/*/lib.rs"]},
              {"id": "b", "agent": "y", "worktree": "/w1", "paths": ["docs/foo"]}])
 check("a glob rooted elsewhere does not", rc == 0, str(c))
+with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as away:
+    r = repo(td)
+    for f in ("src/foo.rs", "src/deep/bar.rs", "other/x.rs", "docs/a.md"):
+        (r / f).parent.mkdir(parents=True, exist_ok=True)
+        (r / f).write_text("x\n")
+    for link, to in (("alias", "src"), ("again", "alias"), ("one.rs", "src/foo.rs"), ("src/in", "../other"), ("out1", away),
+                     ("out2", away), ("loop", "loop")):
+        (r / link).symlink_to(to)
+    for how in ("untracked links", "tracked links", "a directory that is no git checkout"):
+        if how == "tracked links":
+            sh(r, "add", "-A")
+            sh(r, "commit", "-q", "-m", "links")
+        elif how != "untracked links":
+            (r / ".git").rename(Path(td) / "moved.git")
+        for x, y, clash in (("src/foo.rs", "alias/foo.rs", True), ("src/foo.rs", "again/foo.rs", True), ("src/foo.rs", "one.rs", True),
+                            ("src/foo.rs", "alias/*.rs", True), ("src/foo.rs", "al*/foo.rs", True), ("src/**", "alias/deep/bar.rs", True),
+                            ("src/new.rs", "alias/new.rs", True), ("other/x.rs", "src/**", True), ("other/x.rs", "src", True),
+                            ("other/x.rs", "alias/in/x.rs", True), ("out1/f", "out2/f", True), ("loop/f", "docs/a.md", True),
+                            ("src/foo.rs", "alias/deep/bar.rs", False), ("docs/**", "alias/**", False), ("src/deep/bar.rs", "alias/*.rs", False), ("other/x.rs", "src/foo.rs", False),
+                            ("out1/f", "out2/g", False), ("docs/a.md", "other/x.rs", False)):
+            for p, q in ((x, y), (y, x)):
+                rc, c = own([{"id": "a", "agent": "x", "worktree": str(r), "paths": [p]},
+                             {"id": "b", "agent": "y", "worktree": str(r), "paths": [q]}])
+                check(f"{how}: {p} and {q} {'are one place' if clash else 'do not meet'}", rc == (8 if clash else 0), str(c))
+f = Path(tempfile.mkdtemp()) / "t.json"
+f.write_text(json.dumps({"tasks": [{"id": "a", "worktree": "/not/here", "paths": ["a"]}, {"id": "b", "worktree": "/not/here", "paths": ["b"]}]}))
+rc, o = tool("ownership", str(f))
+check("a worktree that is not on this host: the answer says that links were not checked",
+      rc == 0 and json.loads(o)["links_not_checked"]["worktrees"] == ["/not/here"], o)
+shutil.rmtree(f.parent)
+
 with tempfile.TemporaryDirectory() as td:
     (Path(td) / "src").mkdir()
     (Path(td) / "src/notes.md").write_text("x")

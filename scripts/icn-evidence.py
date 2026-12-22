@@ -862,13 +862,51 @@ def same_place(a, b) -> bool:
     return os.path.realpath(pa) == os.path.realpath(pb)
 
 
+def _links(wt: Path) -> dict[str, str]:
+    """Every link git does not ignore (all links, outside git) and the place it leads to, both relative to `wt`."""
+    if subprocess.run(["git", "-C", str(wt), "rev-parse", "--git-dir"], capture_output=True).returncode == 0:
+        names = git(wt, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0")
+    else:
+        names = [str(f.relative_to(wt)) for f in walk(wt)]
+    return {n: _real(wt, n) or "." for n in names if n and os.path.islink(wt / n)}      # "." owns everything
+
+
+def _real(wt: Path, rel: str) -> str | None:
+    """`rel` with links followed: relative to the worktree, or absolute when it leads out of it. None: cannot be followed."""
+    try:
+        real = os.path.realpath(wt / rel, strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        real = os.path.realpath(wt / rel)
+    except OSError:
+        return None
+    top = os.path.realpath(wt)
+    return os.path.relpath(real, top) if real == top or real.startswith(top.rstrip("/") + "/") else real
+
+
+def places(pattern: str, wt: Path, links: dict[str, str], is_file) -> list[str]:
+    """The pattern and every other way to say where its files really are. Whoever owns a link, or may match one with a
+    wildcard, is taken to own all that it leads to."""
+    def head(p: str) -> str:        # the part before any wildcard: following its links is exact
+        lit = literal_prefix(p)
+        return lit if lit == p else lit[:lit.rfind("/") + 1]
+    found = []
+    for p in spellings(pattern):
+        real = _real(wt, head(p) or ".")
+        found += [p, "." if real is None else real + ("" if head(p) == p else "/" + p[len(head(p)):])]
+    for p in found:                 # grows while it is read: what a link leads to may hold further links
+        at = posixpath.normpath(head(p) or ".") + "/"
+        found += [to for link, to in links.items()
+                  if to not in found and not at.startswith(link + "/") and paths_overlap(p, link, is_file)]
+    return list(dict.fromkeys(found))
+
+
 def cmd_ownership(a: argparse.Namespace) -> int:
     try:
         tasks = json.loads(Path(a.file).read_text())["tasks"]
     except (OSError, ValueError, KeyError) as exc:
         print(f"cannot read tasks: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    conflicts = []
+    conflicts, not_checked, links = [], [], {}
     for i in range(len(tasks)):
         for j in range(i + 1, len(tasks)):
             x, y = tasks[i], tasks[j]
@@ -879,9 +917,15 @@ def cmd_ownership(a: argparse.Namespace) -> int:
             if same_place(x.get("worktree"), y.get("worktree")):
                 wt = recorded_worktree(x.get("worktree"))
                 is_file = (lambda p, wt=wt: wt is not None and (wt / p).is_file())
+                here = wt is not None and wt.is_dir()
+                if here and wt not in links:
+                    links[wt] = _links(wt)
+                elif not here and str(wt) not in not_checked:
+                    not_checked.append(str(wt))
+                where = (lambda p: places(p, wt, links[wt], is_file)) if here else (lambda p: [p])
                 for pa in x.get("paths", []):
                     for pb in y.get("paths", []):
-                        if paths_overlap(pa, pb, is_file):
+                        if any(paths_overlap(m, n, is_file) for m in where(pa) for n in where(pb)):
                             conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers",
                                               "detail": f"{pa} vs {pb} in {x.get('worktree')}",
                                               "resolve": "name one owner, or order the tasks; the "
@@ -889,7 +933,10 @@ def cmd_ownership(a: argparse.Namespace) -> int:
                 if x.get("agent") and x.get("agent") == y.get("agent"):
                     conflicts.append({"tasks": [x["id"], y["id"]], "kind": "same agent twice in one worktree",
                                       "detail": x["agent"], "resolve": "merge into one task"})
-    print(json.dumps({"conflicts": conflicts}, indent=2))
+    out = {"conflicts": conflicts}
+    if not_checked:
+        out["links_not_checked"] = {"worktrees": not_checked, "why": "not on this host, so only the spelling of the paths was compared"}
+    print(json.dumps(out, indent=2))
     return EXIT_OWNERSHIP if conflicts else EXIT_OK
 
 
@@ -1574,13 +1621,14 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     imports = _imports(root, start)
     stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
     unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
+    memory = [v for k, v in ufiles.items() if Path(k).name == "MEMORY.md"]
     surfaces = {"instruction-files": "partial" if unobs(instr.values()) else "covered",
                 "prompt-trees": "partial" if any(not s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
                 "hook-scripts": "partial" if any(s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
                 "user-files": ("partial" if unobs(ufiles.values()) else "covered") if ufiles else "not-observed",
                 "imports": "partial" if unobs(imports.values()) else "covered",
-                "memory-index": "covered" if any(Path(k).name == "MEMORY.md" for k in ufiles) else "not-observed"}
+                "memory-index": ("partial" if unobs(memory) else "covered") if memory else "not-observed"}
     for s in ALWAYS_UNOBSERVED:
         surfaces[s] = "stat-only" if s in stats else "not-observed"
     skipped, linked = sorted(skipped), sorted(linked)
