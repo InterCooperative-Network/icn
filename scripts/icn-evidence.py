@@ -591,9 +591,9 @@ TEST_IN_SCRIPT = re.compile(r"""\b(?:cargo\S*(?:[ \t]+(?:\+\S+|--(?:locked|offli
         [ \t]+(?:(?:llvm-cov|miri|hack|careful)(?:[ \t]+-\S+)*[ \t]+)?(?:t|test|nextest)
     |(?:npm|pnpm|yarn)(?:[ \t]+(?:run|(?:workspace|-[CFw]|--(?:prefix|filter|dir|cwd|workspace))[ \t]+[^\s;&|]+|-w|-(?![CFw][ \t]|-(?:prefix|filter|dir|cwd|workspace)[ \t])[^\s;&|]+))*[ \t]+test
     )(?![\w./-])
-    |(?:^|[;&|(\n])[ \t]*(?:(?:time|sudo|env|nice|exec|then|do|else|if|!|timeout[ \t]+\S+|[A-Za-z_]\w*=[^\s;&|]*)[ \t]+){0,8}(?:[\w./-]*/)?(?:just|make)
+    |(?:^|[;&|({\n])[ \t]*(?:(?:exec|then|do|else|if|while|until|!|(?:time|sudo|env|nice|timeout)(?:[ \t]+(?:-\S+|\d\S*))*|sudo[ \t]+-u[ \t]+\S+|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|"'])*)[ \t]+){0,8}(?:[\w./-]*/)?(?:just|make)
         (?:[ \t]+(?:(?:-[CdfFjIo]|--(?:directory|file|makefile|jobs|justfile|working-directory))[ \t]+[^\s;&|]+
-                   |(?!(?:-[CdfFjIo]|--(?:directory|file|makefile|jobs|justfile|working-directory))[ \t])[\w.:=/%@+,-]+))*[ \t]+test(?![\w./=-])
+                   |(?!(?:-[CdfFjIo]|--(?:directory|file|makefile|jobs|justfile|working-directory))[ \t])(?:"[^"]*"|'[^']*'|[^\s;&|<>#"'])+))*[ \t]+test(?![\w./=-])
     |\bpytest\b|\bunittest\b""", re.X)
 
 
@@ -2246,7 +2246,7 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
                 else:
                     found[key] = _hash_file(real)
                     if found[key] not in (SKIPPED, UNREADABLE):
-                        queue.append((real, d + 1))
+                        queue += [(p, d + 1) for p in dict.fromkeys((Path(key), real))]     # its own imports: next to the link and to its target
             except (OSError, ValueError, RuntimeError):
                 found[name] = UNREADABLE
     return found
