@@ -358,7 +358,7 @@ impl RateLimit {
     }
 }
 
-/// Bounded constraint value - NOT Box<dyn Any>.
+/// Bounded constraint value - NOT `Box<dyn Any>`.
 ///
 /// This is serializable and has known size, unlike dynamic types.
 ///
