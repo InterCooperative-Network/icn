@@ -36,7 +36,7 @@ If drift-check reports FAIL → note it. Agent tooling drift may itself be causi
 - **No toolchain upgrades.** Do not touch `rust-toolchain.toml`.
 - **No unrelated clippy fixes.** Only fix lints in changed files.
 - **No new infrastructure files.** No justfiles, no CI config changes, no new scripts.
-- **SIGSEGV = `cargo clean` + retry once.** If it fails again, report and stop.
+- **A compiler SIGSEGV that reproduces on a second run (keep both logs) is the only case where a corrupted incremental cache is suspected.** Ask the operator before any `cargo clean`; if told yes, run `cargo clean -p <crate>` against this worktree's own target directory only (check `cargo metadata --format-version 1` and that `CARGO_TARGET_DIR` is unset or inside this worktree), then retry once. If it fails again, report and stop. Never `cargo clean` because of disk pressure or an ordinary failure.
 
 ## Steps
 
@@ -49,7 +49,7 @@ If drift-check reports FAIL → note it. Agent tooling drift may itself be causi
    - `fmt` → run `cargo fmt` on changed files
    - `clippy` → fix only lints in changed files
    - `test` → read failing test, fix in changed code
-   - `SIGSEGV` → `cargo clean && cargo check`
+   - `SIGSEGV` (reproduced twice) → ask the operator; scoped `cargo clean -p <crate>` only as the constraint above allows, then `cargo check`
    - `compile error` → fix in changed files
 
 3. **Fix**: Apply minimal fix. Stay in scope.

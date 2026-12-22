@@ -11,12 +11,17 @@ paths:
 
 # Kernel Crate Boundary Rules
 
-Kernel crates are `icn-core`, `icn-net`, `icn-gossip`, `icn-store`,
-`icn-kernel-api` — the class of record is `scripts/firewall-taxonomy.toml`
-(single source of truth; sync-checked in CI). `icn-gateway`/`icn-rpc`/`icn-api`
-are API-SHELL class (pinned, shrink-only domain coupling); `icn-ledger` is
-DOMAIN class (2026-07-22 reclassification). The meaning firewall applies
-strictly to kernel crates.
+The class of every crate, and the recorded boundary exceptions, are in
+`scripts/firewall-taxonomy.toml` (single source of truth; sync-checked in CI). This rule loads for
+several crates of different classes, so read the class before applying the prohibitions below:
+
+| Class (examples that load this rule) | What it means for your edit |
+|---|---|
+| **kernel** (`icn-core`, `icn-net`, `icn-gossip`, `icn-store`, `icn-kernel-api`) | The prohibitions below apply strictly. |
+| **api-shell** (`icn-gateway`) | Domain coupling is pinned and shrink-only (`strict_shell_import_violations`). Add no new domain import or domain-type reference; the existing ones are debt, not precedent. |
+| **domain** (`icn-ledger`) | Not a kernel crate: it may use kernel APIs. Protect the other direction: never make a kernel or substrate crate depend on it, and keep its economic semantics out of kernel-api types. |
+
+The meaning firewall applies strictly to kernel crates; the rest of this page is written for them.
 
 ## Forbidden
 
@@ -53,7 +58,5 @@ bash scripts/check-meaning-firewall.sh
 grep -rn --exclude=meaning_firewall.rs 'use icn_trust::' icn/crates/icn-{net,gossip,store,kernel-api,core}/src/
 ```
 
-Note: the pre-2026-07-22 version of this block grepped icn-gateway and
-icn-ledger as kernel — icn-gateway has 3 real `use icn_trust::` imports
-(api-shell class, pinned in `strict_shell_import_violations`), so that
-"should produce NO output" claim was failing the whole time.
+Do not extend that grep to `icn-gateway` or `icn-ledger`: the gateway has pinned `use icn_trust::`
+imports by design, so the grep would report violations that are not the rule.

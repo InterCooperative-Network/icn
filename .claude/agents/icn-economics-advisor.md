@@ -25,7 +25,7 @@ You have deep expertise in:
 | Commons credit mechanics | `crates/icn-ledger/src/commons_credits.rs` |
 | SettlementEngine | `crates/icn-ledger/src/settlement.rs` |
 | Credit policy | `crates/icn-ledger/src/credit_policy.rs` |
-| Fork detection | `crates/icn-ledger/src/fork_detector.rs` |
+| Fork detection | `crates/icn-ledger/src/fork_resolution.rs` |
 | Ledger app wiring | `apps/ledger/` |
 | Commons pool (advisory) | `crates/icn-compute/src/commons_pool.rs` |
 | E7 credit ceiling | `crates/icn-compute/src/policy.rs` |
@@ -101,7 +101,8 @@ ledger.append_entry(spend).await?;
 ## Verification
 
 ```bash
-cd icn/icn
+REPO_ROOT="$(git rev-parse --show-toplevel)" || exit 1
+cd "${REPO_ROOT}/icn" || exit 1
 cargo fmt --all --check
 cargo clippy -p icn-ledger --all-targets -- -D warnings
 cargo test -p icn-ledger --lib

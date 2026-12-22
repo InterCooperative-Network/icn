@@ -82,7 +82,7 @@ Full rejection floor: [MUST_NOT_SHIP.md](../../../docs/design/MUST_NOT_SHIP.md).
 
 When a Claude Design seed arrives:
 
-1. **Read live state first** — `git branch --show-current`, `git status --short`. Confirm working in a docs-PR-appropriate branch (typically `docs/claude-design-seed-review-protocol` for the first seed, scope-specific for follow-ups).
+1. **Read live state first** — `git branch --show-current`, `git status --short`. Confirm working in a docs-PR-appropriate branch (typically `docs/claude-design-seed-review-protocol` for the first seed, scope-specific for follow-ups). <!-- path-ok: branch name -->
 2. **Read the bundle's authoritative handoff docs in order:** `seed/CLAUDE_CODE_BUNDLE.md`, `seed/INVENTORY.md`, `seed/PROMOTION_MAP.md`, `seed/DRIFT_REPORT.md`, `seed/PRODUCTION_READINESS.md`, `seed/MUST_NOT_SHIP.md`. Open preview HTML last, not first.
 3. **Fill in [CLAUDE_DESIGN_HANDOFF_TEMPLATE.md](../../../docs/design/CLAUDE_DESIGN_HANDOFF_TEMPLATE.md)** for this seed. Enumerate allowed paths, forbidden paths, non-goals, promotion candidates, drift findings, unresolved decisions.
 4. **Walk the review gates in [CLAUDE_DESIGN_REVIEW_PROTOCOL.md](../../../docs/design/CLAUDE_DESIGN_REVIEW_PROTOCOL.md) §3.** Record findings in [REVIEW_NOTES.md](../../../docs/design/claude-design-seed/REVIEW_NOTES.md).

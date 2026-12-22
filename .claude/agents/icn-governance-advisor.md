@@ -22,7 +22,7 @@ You have deep expertise in:
 |-----------|----------|
 | CCL AST | `crates/icn-ccl/src/ast.rs` |
 | CCL interpreter | `crates/icn-ccl/src/interpreter.rs` |
-| Fuel metering | `crates/icn-ccl/src/fuel.rs` |
+| Fuel metering | `crates/icn-ccl/src/fuel_estimator.rs` |
 | Governance primitives | `crates/icn-governance/src/` |
 | Governance actor | `apps/governance/src/` |
 | Governance HTTP models | `apps/governance/src/http/models.rs` |
@@ -107,7 +107,8 @@ A parameter at a lower scope overrides the parent, but only if the parent scope 
 ## Verification
 
 ```bash
-cd icn/icn
+REPO_ROOT="$(git rev-parse --show-toplevel)" || exit 1
+cd "${REPO_ROOT}/icn" || exit 1
 cargo fmt --all --check
 cargo clippy -p icn-ccl -p icn-governance -p icn-community -p icn-coop -p icn-entity --all-targets -- -D warnings
 cargo test -p icn-ccl --lib

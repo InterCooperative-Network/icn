@@ -69,9 +69,7 @@ Four flows for the Pilot Genesis demo:
 
 **Flow 3 — Federation (STRUCTURALLY BLOCKED):**
 - Requires: P2P mesh working between coop nodes
-- Current blocker: nodes advertising 0.0.0.0 instead of real IP
-- Fix: IPv6 Happy Eyeballs work from Mar 21 PRs (needs verification)
-- PR #1381: service discovery persistence (needs merge)
+- Known failure mode: nodes advertise a loopback or wildcard address instead of a reachable one. Check the advertised addresses live before any federation demo.
 
 **Flow 4 — Reporting (PARTIALLY BLOCKED):**
 - Depends on Flow 3 mesh being operational
@@ -107,8 +105,9 @@ kubectl exec -n icn-alpha deployment/icn-node -- icnctl net peers
 **Check disk (recurring issue — Rust build artifacts fill icn-dev):**
 ```bash
 df -h / /var/lib/rancher
-du -sh ~/projects/icn/target  # usually the culprit
-cargo clean  # if > 20GB
+# Build output is spread across every agent worktree, not one tree, so a single `cargo clean` does not bound it.
+# It also forces a full rebuild and can remove another session's cache. Find out what holds the space and which
+# builds are active. Reclaim is the host owner's decision and mechanism.
 ```
 
 **Restart a stuck pod:**
@@ -118,7 +117,7 @@ kubectl rollout restart deployment/<name> -n <namespace>
 
 **Check ops/mcp state:**
 ```bash
-cd ~/projects/icn/ops/mcp && git status
+REPO_ROOT="$(git rev-parse --show-toplevel)" && cd "${REPO_ROOT}/ops/mcp" && git status
 ```
 
 ## Release Readiness Checklist
@@ -126,7 +125,7 @@ cd ~/projects/icn/ops/mcp && git status
 Before tagging a release:
 
 ```
-[ ] cargo test --workspace passes (all 1134+ tests)
+[ ] cargo test --workspace passes
 [ ] cargo clippy --workspace -- -D warnings passes
 [ ] All four demo flows operational (or blockers documented)
 [ ] ops/mcp changes committed and pushed
@@ -134,30 +133,30 @@ Before tagging a release:
 [ ] docs/ state documents current
 [ ] K3s cluster stable (no crash-looping pods)
 [ ] Backup validation: most recent Atlas snapshot < 24h old
-[ ] PR #1381 (service discovery persistence) merged
+[ ] Open release-blocking PRs and issues reviewed (live query, not this list)
 ```
 
 ## Known Recurring Issues
 
-1. **icn-dev disk fill** — Rust build artifacts grow unboundedly. Run `cargo clean` in `~/projects/icn/` when disk > 70%. Add to pre-session checklist.
-2. **P2P 0.0.0.0 advertisement** — Nodes advertise loopback. Fixed by IPv6 Happy Eyeballs (Mar 21). Verify fix is live before any federation demo.
-3. **ops/mcp dirty state** — 4 modified + 10 untracked files pending commit since Mar 13. Run `git status && git add -A && git commit` on icn-dev.
+1. **icn-dev disk fill** — every agent worktree builds into its own `icn/target`, so build output grows with the number of worktrees, not with one tree. Check free space before long build sessions, and investigate what holds it rather than deleting build output.
+2. **P2P address advertisement** — Nodes can advertise a loopback or wildcard address. Check the advertised addresses live before any federation demo.
+3. **ops/mcp dirty state** — Check `git status` in `ops/mcp` before relying on the event bus or decision log. Do not commit files you did not change.
 4. **ExecutionReceiptGate key** — Signing key not configured in K3s secrets. Required for Flow 1B.
 5. **NTP** — Cluster can't reach external NTP. Logical clocks free-running. Non-critical but track for production.
 6. **OTEL** — No Jaeger/Tempo configured. All spans dropped. Prometheus metrics working fine.
 
 ## ops/mcp Quick Reference
 
-The `@icn/ops-mcp` v0.1.0 server runs on icn-dev at `~/projects/icn/ops/mcp/`.
+The `@icn/ops-mcp` server lives at `ops/mcp/` inside the checkout. Resolve it as
+`"$(git rev-parse --show-toplevel)/ops/mcp"` — never a memorized machine path.
 
 **Tool sets:** sessions, tasks, repos, health, decisions, comms, events, watchers
 
 **Start/stop:**
 ```bash
 # On icn-dev
-cd ~/projects/icn/ops/mcp && node dist/index.js
+REPO_ROOT="$(git rev-parse --show-toplevel)" && cd "${REPO_ROOT}/ops/mcp" && node dist/index.js
 ```
 
 **Schema:** v2 — events, mailbox, watchers_process tables (SQLite)
 
-**Pending work:** commit 4 modified + 10 untracked files, add homelab tool set, add cross-project task tool set.
