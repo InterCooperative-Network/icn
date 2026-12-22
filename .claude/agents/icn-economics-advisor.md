@@ -101,7 +101,8 @@ ledger.append_entry(spend).await?;
 ## Verification
 
 ```bash
-cd "$(git rev-parse --show-toplevel)/icn"
+REPO_ROOT="$(git rev-parse --show-toplevel)" || exit 1
+cd "${REPO_ROOT}/icn" || exit 1
 cargo fmt --all --check
 cargo clippy -p icn-ledger --all-targets -- -D warnings
 cargo test -p icn-ledger --lib

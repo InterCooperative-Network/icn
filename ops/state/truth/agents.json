@@ -104,8 +104,8 @@
   ],
   "orchestrator": {
     "name": "orchestrator",
-    "location": "external",
-    "note": "Not in this repository: a user/project-level Claude agent outside the checkout, so there is no in-repo path to validate. Recorded for routing only. The previous value was a relative path escaping the repo root, which can never resolve from a worktree.",
+    "path": ".github/agents/icn-orchestrator.md",
+    "note": "Repo-local router and decomposer (a GitHub agent definition); a Codex counterpart lives at .codex/skills/icn-orchestrator. The earlier target, .claude/agents/orchestrator.md, never existed in this repository.",
     "routing_triggers": ["cross-repo task", "birds-eye view", "unfamiliar area", "multiple repos"]
   }
 }

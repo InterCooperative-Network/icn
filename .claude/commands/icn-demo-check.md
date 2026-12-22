@@ -91,10 +91,10 @@ icnctl federation ping --from alpha --to beta 2>/dev/null || echo "Federation no
 **Step 9: ops/mcp State**
 
 ```
-ssh icn-dev "cd \"\$(git rev-parse --show-toplevel)/ops/mcp\" && git status --short"
+REPO_ROOT="$(git rev-parse --show-toplevel)" && git -C "${REPO_ROOT}" status --short -- ops/mcp
 ```
 
-Flag if uncommitted changes (blocks session tracking and decision audit trail).
+Run this in the checkout the ops/mcp server uses. Flag if uncommitted changes (blocks session tracking and decision audit trail).
 
 **Output format:**
 ```

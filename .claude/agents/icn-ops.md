@@ -107,11 +107,9 @@ kubectl exec -n icn-alpha deployment/icn-node -- icnctl net peers
 **Check disk (recurring issue — Rust build artifacts fill icn-dev):**
 ```bash
 df -h / /var/lib/rancher
-# Build output is spread across every agent worktree, not one tree, so a single
-# `cargo clean` does not bound it. icn-disk-guard classifies each worktree and
-# reclaims only Cargo output from merged, inactive, clean ones.
-icn-disk-guard            # audit only; never deletes
-icn-disk-guard --auto     # reclaim what it classifies as safe
+# Build output is spread across every agent worktree, not one tree, so a single `cargo clean` does not bound it.
+# It also forces a full rebuild and can remove another session's cache. Find out what holds the space and which
+# builds are active. Reclaim is the host owner's decision and mechanism.
 ```
 
 **Restart a stuck pod:**
@@ -121,7 +119,7 @@ kubectl rollout restart deployment/<name> -n <namespace>
 
 **Check ops/mcp state:**
 ```bash
-cd "$(git rev-parse --show-toplevel)/ops/mcp" && git status
+REPO_ROOT="$(git rev-parse --show-toplevel)" && cd "${REPO_ROOT}/ops/mcp" && git status
 ```
 
 ## Release Readiness Checklist
@@ -142,7 +140,7 @@ Before tagging a release:
 
 ## Known Recurring Issues
 
-1. **icn-dev disk fill** — every agent worktree builds into its own `icn/target`, so build output grows with the number of worktrees, not with one tree. Run `icn-disk-guard` to audit and `icn-disk-guard --auto` to reclaim; it only removes Cargo output from worktrees it classifies merged-and-inactive and never touches source. A merged worktree still held by a live process reports as `MERGED-BUT-PROCESS-PINNED` — that is agent-lifecycle debt, not something the guard resolves.
+1. **icn-dev disk fill** — every agent worktree builds into its own `icn/target`, so build output grows with the number of worktrees, not with one tree. Check free space before long build sessions, and investigate what holds it rather than deleting build output.
 2. **P2P 0.0.0.0 advertisement** — Nodes advertise loopback. Fixed by IPv6 Happy Eyeballs (Mar 21). Verify fix is live before any federation demo.
 3. **ops/mcp dirty state** — 4 modified + 10 untracked files pending commit since Mar 13. Run `git status && git add -A && git commit` on icn-dev.
 4. **ExecutionReceiptGate key** — Signing key not configured in K3s secrets. Required for Flow 1B.
@@ -159,7 +157,7 @@ The `@icn/ops-mcp` server lives at `ops/mcp/` inside the checkout. Resolve it as
 **Start/stop:**
 ```bash
 # On icn-dev
-cd "$(git rev-parse --show-toplevel)/ops/mcp" && node dist/index.js
+REPO_ROOT="$(git rev-parse --show-toplevel)" && cd "${REPO_ROOT}/ops/mcp" && node dist/index.js
 ```
 
 **Schema:** v2 — events, mailbox, watchers_process tables (SQLite)

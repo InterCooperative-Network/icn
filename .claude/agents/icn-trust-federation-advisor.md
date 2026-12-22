@@ -106,11 +106,13 @@ Always try `try_read()` before `block_in_place()`. The `trust_oracle_block_in_pl
 ## Verification
 
 ```bash
-cd "$(git rev-parse --show-toplevel)/icn"
+REPO_ROOT="$(git rev-parse --show-toplevel)" || exit 1
+cd "${REPO_ROOT}/icn" || exit 1
 cargo fmt --all --check
 cargo clippy -p icn-trust -p icn-federation --all-targets -- -D warnings
 cargo test -p icn-trust --lib
 cargo test -p icn-federation --lib
-# Verify no kernel deps on icn-trust:
-bash .claude/hooks/dep-guard.sh
+# No kernel crate may depend on icn-trust. CI enforces this in the "Kernel Forbidden Dependencies" job
+# (.github/workflows/ci.yml), with crate classes from scripts/firewall-taxonomy.toml.
+# .claude/hooks/dep-guard.sh does not check it: it is an edit-time hook that only warns on pinned versions.
 ```
