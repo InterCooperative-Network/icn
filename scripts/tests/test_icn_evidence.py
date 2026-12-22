@@ -439,6 +439,14 @@ with tempfile.TemporaryDirectory() as td:
     rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["a/**"], "cargo_target": f"{td}/src"},
                  {"id": "b", "agent": "y", "worktree": "/w2", "paths": ["b/**"], "cargo_target": str(alias)}])
     check("one Cargo target under two spellings is still shared", rc == 8 and c[0]["kind"] == "shared cargo target", str(c))
+for x, y, want in (("src/[ab].rs", "src/a.rs", 8), ("src/[ab].rs", "src/c.rs", 0), ("src/[!ab].rs", "src/c.rs", 8), ("src/[!ab].rs", "src/a.rs", 0),
+                   ("src/[a-c]x/**", "src/bx", 8), ("src/[[:alpha:]].rs", "src/a.rs", 8), ("app/[id].ts", "app/[id].ts", 8),
+                   ("app/[id].ts", "app/i.ts", 8), ("src/{a,b}.rs", "src/a.rs", 8), ("src/{a,b}.rs", "src/c.rs", 0), ("{src,docs}/**", "docs/x.md", 8),
+                   ("src/{a,b{c,d}}.rs", "src/bd.rs", 8), ("src/{a}.rs", "src/{a}.rs", 8), ("src/\\a.rs", "src/a.rs", 8), ("src/\\a.rs", "docs/a.rs", 0),
+                   ("src/" + "{a,b}" * 12, "src/x", 8), ("src/a[.rs", "src/a[.rs", 8)):
+    for one, two in ((x, y), (y, x)):
+        rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": [one]}, {"id": "b", "agent": "y", "worktree": "/w1", "paths": [two]}])
+        check(f"{one!r} and {two!r}: {'conflict' if want else 'no conflict'}", rc == want, str(c))
 for whole in (".", "./", "src/.."):
     for part in ("src/foo.rs", "src/**/*.rs"):
         rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": [whole]},

@@ -684,6 +684,22 @@ def cmd_ci_classify(a: argparse.Namespace) -> int:
 
 # ----------------------------------------------------------------------------- scope / ownership
 
+_CLASS = re.compile(r"\[([!^]?)(\]?(?:\[[:.=]\w{1,12}[:.=]\]|[^\]/])*)\]")
+
+
+def class_re(m: re.Match) -> str:
+    """A `[..]` in a pattern: the character class it means to a shell, or those same characters as a file name (`[id].ts`)."""
+    neg, body = m.groups()
+    cls = "[" + ("^/" if neg else "") + re.sub(r"([\\\[\]^&~|])", r"\\\1", body) + "]"
+    try:
+        if not body or "[" in body:             # empty, or a named class such as [[:alpha:]]
+            raise re.error("not a plain class")
+        re.compile(cls)
+    except re.error:
+        cls = "[^/]"                             # cannot be read exactly: any one character
+    return f"(?:{cls}|{re.escape(m.group(0))})"
+
+
 def glob_re(pattern: str) -> re.Pattern:
     i, out = 0, ""
     while i < len(pattern):
@@ -695,6 +711,8 @@ def glob_re(pattern: str) -> re.Pattern:
             out += "[^/]*"; i += 1
         elif pattern[i] == "?":
             out += "[^/]"; i += 1
+        elif m := _CLASS.match(pattern, i):
+            out += class_re(m); i = m.end()
         else:
             out += re.escape(pattern[i]); i += 1
     return re.compile("^" + out + "$")
@@ -756,7 +774,30 @@ def glob_reaches_below(glob: str, directory: str) -> bool:
     return go(glob.split("/"), directory.split("/"))
 
 
+def spellings(pattern: str) -> list[str]:
+    """The pattern with `{a,b}` written out, plus the pattern itself (a file name may hold braces). A pattern with a backslash,
+    too many alternatives or an absurd length is cut at its first special character and owns everything that starts the same way."""
+    if "\\" in pattern or (len(pattern) > 500 and re.search(r"[*?\[{]", pattern)):
+        return [re.split(r"[*?\[{\\]", pattern)[0] + "**"]
+    done, todo = [pattern], [pattern]
+    while todo:
+        p = todo.pop()
+        m = re.search(r"\{([^{}]*,[^{}]*)\}", p)
+        if not m:
+            done.append(p)
+            continue
+        todo += [p[:m.start()] + x + p[m.end():] for x in m.group(1).split(",")]
+        if len(todo) + len(done) > 200:
+            return [pattern.split("{")[0] + "**"]
+    return done
+
+
 def paths_overlap(a: str, b: str, is_file=lambda p: False) -> bool:
+    """Could the two patterns name one file? Unsure cases answer yes."""
+    return any(_overlap(x, y, is_file) for x in spellings(a) for y in spellings(b))
+
+
+def _overlap(a: str, b: str, is_file) -> bool:
     """`is_file` says whether a literal path is known to be a plain file, which has nothing beneath it."""
     a, b = posixpath.normpath(a), posixpath.normpath(b)
     if "." in (a, b):               # the worktree root owns everything in it
