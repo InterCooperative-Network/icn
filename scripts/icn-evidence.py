@@ -259,7 +259,8 @@ RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 # ("Summary [   0.5s] 3 tests run: 2 passed, 1 failed, 4 skipped").
 PYTEST = re.compile(r"^(?:=+ )?((?:\d+ [a-z]+(?:, )?)+|no tests ran) in \d[\d.]*s\b", re.M)
 NEXTEST = re.compile(r"^\s*Summary \[[^\]]*\]\s+[\d/]+ tests? run: (.*)$", re.M)
-WORDS = {"passed": "passed", "xfailed": "passed", "xpassed": "passed", "failed": "failed", "error": "failed",
+# "xfailed" is not counted as passed: pytest prints the same word for `xfail(run=False)`, whose body never ran.
+WORDS = {"passed": "passed", "xfailed": "ignored", "xpassed": "passed", "failed": "failed", "error": "failed",
          "errors": "failed", "timed": "failed", "skipped": "ignored", "deselected": "filtered_out"}
 
 
@@ -296,7 +297,7 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
         flags.append("vacuous: no test summary was recognised (libtest, nextest and pytest are understood), so it is "
                      "not shown that any test ran")
     elif looks_like_tests(command) and tests["passed"] + tests["failed"] == 0:
-        flags.append("vacuous: a test command executed no tests (ignored and filtered tests do not count)")
+        flags.append("vacuous: a test command executed no tests (ignored, xfailed and filtered tests do not count)")
     if looks_like_tests(command) and tests["passed"] == 0 and tests["filtered_out"] > 0:
         flags.append("filtered: every test was filtered out")
     if tests["any_suite_failed"] and exit_status == 0:
@@ -749,6 +750,8 @@ def glob_reaches_below(glob: str, directory: str) -> bool:
 def paths_overlap(a: str, b: str, is_file=lambda p: False) -> bool:
     """`is_file` says whether a literal path is known to be a plain file, which has nothing beneath it."""
     a, b = posixpath.normpath(a), posixpath.normpath(b)
+    if "." in (a, b):               # the worktree root owns everything in it
+        return True
     ga, gb = bool(re.search(r"[*?\[]", a)), bool(re.search(r"[*?\[]", b))
     if not ga and not gb:
         return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
@@ -761,6 +764,15 @@ def paths_overlap(a: str, b: str, is_file=lambda p: False) -> bool:
     return pa.startswith(pb) or pb.startswith(pa)
 
 
+def same_place(a, b) -> bool:
+    """Do two recorded directories name one place? Absolute paths are compared after resolving links, `.`, `..` and
+    trailing slashes; a path that does not exist here resolves as far as it can. Relative ones only by spelling."""
+    pa, pb = recorded_worktree(a), recorded_worktree(b)
+    if pa is None or pb is None:
+        return a == b
+    return os.path.realpath(pa) == os.path.realpath(pb)
+
+
 def cmd_ownership(a: argparse.Namespace) -> int:
     try:
         tasks = json.loads(Path(a.file).read_text())["tasks"]
@@ -771,11 +783,11 @@ def cmd_ownership(a: argparse.Namespace) -> int:
     for i in range(len(tasks)):
         for j in range(i + 1, len(tasks)):
             x, y = tasks[i], tasks[j]
-            if x.get("cargo_target") and x.get("cargo_target") == y.get("cargo_target"):
+            if x.get("cargo_target") and same_place(x.get("cargo_target"), y.get("cargo_target")):
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "shared cargo target",
                                   "detail": x["cargo_target"],
                                   "resolve": "serialize the builds, or give each its own target directory"})
-            if x.get("worktree") == y.get("worktree"):
+            if same_place(x.get("worktree"), y.get("worktree")):
                 wt = recorded_worktree(x.get("worktree"))
                 is_file = (lambda p, wt=wt: wt is not None and (wt / p).is_file())
                 for pa in x.get("paths", []):
@@ -1336,7 +1348,7 @@ def _tree_digest(root: Path, rel: str, skipped: list | None = None, linked: list
                 d = _hash_file(f)
                 if d == UNREADABLE:
                     return UNREADABLE
-                h.update(b"\0F" + d.encode())
+                h.update(b"\0F" + (b"x" if f.stat().st_mode & 0o111 else b"-") + d.encode())
             else:
                 h.update(b"\0M")        # dangling, or not a plain file: nothing a session could load
             continue

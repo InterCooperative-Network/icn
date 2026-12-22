@@ -213,6 +213,8 @@ for label, line, want in (
         ("a passing pytest run", "==== 2 passed, 1 skipped in 0.03s ====", 0),
         ("a quiet passing pytest run", "1 passed in 0.01s", 0),
         ("a pytest run that only skipped", "=== 3 skipped in 0.02s ===", 5),
+        ("a pytest run that only xfailed (run=False reports the same word)", "=== 1 xfailed in 0.02s ===", 5),
+        ("a pytest run with an xfail beside a pass", "=== 1 passed, 1 xfailed in 0.02s ===", 0),
         ("a pytest run that collected nothing", "=== no tests ran in 0.01s ===", 5),
         ("a failing pytest summary behind exit 0", "=== 1 failed, 2 passed in 0.10s ===", 5),
         ("a passing nextest run", "     Summary [   0.512s] 3 tests run: 3 passed (1 slow), 4 skipped", 0),
@@ -428,6 +430,20 @@ with tempfile.TemporaryDirectory() as td:
     rc, c = own([{"id": "a", "agent": "x", "worktree": td, "paths": ["src/**/*.rs"]},
                  {"id": "b", "agent": "y", "worktree": td, "paths": ["src/notes.md"]}])
     check("a path known to be a plain file has nothing beneath it (no false conflict)", rc == 0, str(c))
+    alias = Path(td) / "alias"
+    alias.symlink_to(Path(td) / "src")
+    for what, other in (("a trailing slash", f"{td}/src/"), ("a dot segment", f"{td}/./src"), ("a symlink", str(alias))):
+        rc, c = own([{"id": "a", "agent": "x", "worktree": f"{td}/src", "paths": ["lib"]},
+                     {"id": "b", "agent": "y", "worktree": other, "paths": ["lib/foo.rs"]}])
+        check(f"one worktree spelled with {what} is still one worktree", rc == 8, str(c))
+    rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["a/**"], "cargo_target": f"{td}/src"},
+                 {"id": "b", "agent": "y", "worktree": "/w2", "paths": ["b/**"], "cargo_target": str(alias)}])
+    check("one Cargo target under two spellings is still shared", rc == 8 and c[0]["kind"] == "shared cargo target", str(c))
+for whole in (".", "./", "src/.."):
+    for part in ("src/foo.rs", "src/**/*.rs"):
+        rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": [whole]},
+                     {"id": "b", "agent": "y", "worktree": "/w1", "paths": [part]}])
+        check(f"owning {whole!r} owns {part!r}", rc == 8, str(c))
 rc, c = own([{"id": "a", "agent": "x", "worktree": "/w1", "paths": ["a/**"], "cargo_target": "/t"},
              {"id": "b", "agent": "y", "worktree": "/w2", "paths": ["b/**"], "cargo_target": "/t"}])
 check("scenario F: two builds sharing one Cargo target conflict even in different worktrees",
@@ -611,6 +627,17 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only")
     check("editing a Codex skill is detected", rc == 3 and "tree .codex/skills" in o, o)
     shutil.rmtree(r / ".codex")
+    (ext / "gate.sh").write_text("#!/bin/sh\nexit 0\n")
+    (ext / "gate.sh").chmod(0o755)
+    (r / ".claude/hooks").mkdir(exist_ok=True)
+    (r / ".claude/hooks/linked-gate.sh").symlink_to(ext / "gate.sh")
+    tool("config", "snapshot", "--repo", str(r), "--out", str(c2), "--provider", "claude")
+    rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only", "--require", "hook-scripts")
+    check("a linked hook script that has not changed is current", rc == 0, o)
+    (ext / "gate.sh").chmod(0o644)
+    rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only", "--require", "hook-scripts")
+    check("a linked hook whose target is no longer executable is a change", rc == 3 and "tree .claude/hooks" in o, o)
+    (r / ".claude/hooks/linked-gate.sh").unlink()
     (r / ".claude/skills/linkdir").symlink_to(ext)
     tool("config", "snapshot", "--repo", str(r), "--out", str(c2), "--provider", "codex")
     rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only", "--require", "prompt-trees")
