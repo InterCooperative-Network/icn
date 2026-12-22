@@ -40,6 +40,10 @@ Subsystem checks by change scope (see `AGENTS.md`):
 - React Native SDK: `cd sdk/react-native && npm test && npm run build`
 - Pilot UI: `cd web/pilot-ui && npm ci && npm run test && npm run test:e2e && npm run test:a11y`
 
+When every changed file is under `docs/` or `website/`, or is Markdown at the root or in `.github/`, the Rust
+and SDK checks report success without running anything. A Test check that finishes in seconds took that path; it
+is not evidence about code.
+
 ## Reporting Format
 
 When updating this file, include:
