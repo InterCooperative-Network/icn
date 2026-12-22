@@ -407,43 +407,87 @@ def parse_tests(log: str) -> dict:
     return out
 
 
-# pipefail counts only when the script starts by setting it (other `set` options may come first): further down, a mention could be a
-# comment, a string or a branch that is never taken.
-LEADING_SETS = re.compile(r"\s*(?:set(?:[ \t]+-(?:\w*o[ \t]+\w+|\w+))+[ \t]*(?:;|&&|\n)\s*)+")
+# What may stand between a shell's name and its script for pipefail to be believed. Everything else counts as not understood.
+_OPT_NAMES = r"(?:allexport|errexit|errtrace|functrace|noclobber|noglob|nounset|verbose|xtrace|pipefail)"
+SHELL_ARGS = re.compile(rf"(?:--(?:norc|noprofile|login|posix)\0|[-+]O\0[a-z_]+\0|[-+][abCcEefhilmTuvx]*(?:o[abCcEefhilmTuvx]*\0{_OPT_NAMES})?\0)*(?:--?\0)?")
+LEADING_SETS = re.compile(rf"\s*(?:set(?:[ \t]+-[abCEefhmTuvx]*(?:o[ \t]+{_OPT_NAMES})?(?=[\s;&]))+[ \t]*(?:;|&&|\n)\s*)+")
+_SHELL = r"r?(?:ba|z|da|k|mk|a|c|tc|fi|)sh(?:-static|[-.\d]*)"
+SHELL = re.compile(_SHELL + r"(?::[\w.-]+)?")                                 # `bash:5` is a container image
+DASH_C = re.compile(r"-[a-zA-Z]*c[a-zA-Z]*|--c(?:all|ommand)?(?:=.*)?", re.S)
+JOINS_WORDS = ("ssh", "watch", "parallel")                                 # these run their arguments, joined, through another shell
+TAKES_SCRIPT = JOINS_WORDS + ("script", "su", "runuser", "sg", "flock")
+# within a longer text: `bash ... -c`, `bash <<`, and a program that takes a script, with a quoted pipeline
+SHELL_INSIDE = re.compile(rf"(?<![\w.-]){_SHELL}(?:(?=\s)[^\n;&|]{{0,300}}?\s['\"]?-[a-zA-Z]*c[a-zA-Z]*(?!\w)|\s*<<)"
+                          rf"|(?<![\w.-])(?:{'|'.join(TAKES_SCRIPT)})\s[^\n;&|]{{0,300}}?['\"][^'\"\n]{{0,2000}}?\|")
+UNDOES_PIPEFAIL = re.compile(r"pipefail|setopt|\bemulate\b|\beval\b|(?<!\S)\+[a-z]*o\b|\bshopt\s+(?:-\w+\s+)*-\w*u")
 
 
-def shell_script(cmd: list[str]) -> tuple[str, bool]:
-    """(script, whether pipefail is in force) when the command hands a script to a shell, also behind `env`, `timeout` and the
-    like. Not looked into: a script file, and a shell started by the script."""
-    for i, w in enumerate(cmd):
-        if Path(w).name not in ("sh", "bash", "zsh", "dash", "ksh"):
-            continue
-        given, pipefail, ended, rest = False, False, False, iter(cmd[i + 1:])
-        for arg in rest:
-            if ended or arg[:1] not in ("-", "+"):
-                if given:
-                    first = m.group(0) if (m := LEADING_SETS.match(arg)) else ""
-                    pipefail |= bool(re.search(r"o\s+pipefail\b", first))
-                    return arg, pipefail and "pipefail" not in re.sub(r"[_\\'\"]", "", arg[len(first):].lower())     # may be turned off again
-                break
-            if arg in ("-", "--"):
-                ended = True
-            elif arg.startswith("--"):
-                if arg in ("--rcfile", "--init-file"):
-                    next(rest, None)
-            else:
-                given |= arg[0] == "-" and "c" in arg
-                for _ in range(arg.lower().count("o")):     # `-o name`, `-eo name`, `-O name`: the option's name follows
-                    name = next(rest, "").lower().replace("_", "")
-                    if name in ("pipefail", "nopipefail"):  # the last one wins; zsh also knows the `no` form
-                        pipefail = (arg[0] == "-") == (name == "pipefail")
-    return "", False
+def has_pipe(text: str) -> bool:
+    return "|" in text.replace("||", "")
+
+
+def masked_pipeline(cmd: list[str]) -> bool:
+    """Might a pipeline in this command hide a failure? A shell is cleared only when it is understood completely: plain options that leave
+    pipefail on (or a script that begins by setting it), and nothing later that could turn it off or start another shell. Not looked into:
+    what a script file, a sourced file or text piped into a shell does, and a pipeline that a program not named above hands to a shell itself."""
+    last = max((i for i, w in enumerate(cmd) if has_pipe(w)), default=None)
+    if last is None:
+        return False
+    names = ["" if re.match(r"\w+=", w) else Path(w).name for w in cmd]     # `SHELL=/bin/bash` names no program
+    shells = [i for i, n in enumerate(names[:last]) if SHELL.fullmatch(n)]
+    before = set(names[:last])
+    if before & {*TAKES_SCRIPT} - {"flock"} or any(SHELL_INSIDE.search(w) for w in cmd):
+        return True
+    if "env" in before and any(re.match(r"-[a-zA-Z0]*S|--s", w) for w in cmd) or {"npx", "npm"} & before and any(DASH_C.fullmatch(w) for w in cmd):
+        return True
+    if any((m := re.match(r"--[\w-]+=(.+)", w, re.S)) and SHELL.fullmatch(Path(m.group(1)).name) for w in cmd):
+        return True         # `--entrypoint=bash`: what follows is for that shell, in an order only the program knows
+    for i in [k for k, n in enumerate(names[:last]) if n == "flock"]:
+        if any(DASH_C.fullmatch(w) for w in cmd[i + 1:min([k for k in shells if k > i], default=len(cmd))]):
+            return True
+    for i, following in zip(shells, [*shells[1:], len(cmd)]):
+        verdict = _shell_masks(names[i], cmd[i + 1:])
+        if verdict is not None:
+            return verdict
+        # what looks like a script file may be a container's or a user's name (`--entrypoint bash alpine -c ...`)
+        if any(DASH_C.fullmatch(w) for w in cmd[i + 1:following]):
+            return True
+    return False
+
+
+def _shell_masks(name: str, words: list[str]) -> bool | None:
+    """The answer for one shell and the words after it; None when it runs a script file, which says nothing."""
+    text = "\0".join(words) + "\0"
+    m = SHELL_ARGS.match(text)
+    script, *args = text[m.end():-1].split("\0")
+    options = m.group(0).split("\0")
+    if not any(re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", o) for o in options):
+        return None if script and script[0] not in "-+" and not has_pipe(script) else True
+    if script[:1] in ("-", "+"):        # an option that is not understood, not the script
+        return True
+    on = False
+    for o, value in zip(options, options[1:]):
+        if value == "pipefail":
+            on = o[0] == "-"
+    first = lead.group(0) if (lead := LEADING_SETS.match(script)) else ""
+    on |= bool(re.search(r"o[ \t]+pipefail\b", first))
+    if not on or re.match(r"fi|t?c", name):         # fish and csh have no pipefail
+        return True
+    rest = re.sub(r"\\\n|[_\\'\"]", "", script[len(first):].lower())
+    given = any(has_pipe(w) for w in args) and any(Path(w).name in TAKES_SCRIPT for w in [*args, *re.split(r"[\s;&|()]+", script)])
+    return given or bool(UNDOES_PIPEFAIL.search(rest) or SHELL_INSIDE.search(" ".join([script, *args])))
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
+    at = next((i for i, w in enumerate(cmd) if SHELL.fullmatch(Path(w).name)), len(cmd))
+    c = next((k for k, o in enumerate(cmd[at + 1:], at + 2) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", o)), len(cmd))
     return (any(w in ("test", "nextest") or "pytest" in w or w == "unittest" for w in cmd)
             or any(b == "t" and "cargo" in Path(a).name for a, b in zip(cmd, cmd[1:]))
-            or bool(re.search(r"cargo\S*\s+(\+\S+\s+)?(t|test|nextest)\b|\bpytest\b|\bunittest\b", shell_script(cmd)[0])))
+            or bool(re.search(r"cargo\S*\s+(\+\S+\s+)?(t|test|nextest)\b|\bpytest\b|\bunittest\b", " ".join(cmd[c:]))))
+
+
+PIPELINE_FLAG = ("pipeline-without-pipefail: the exit status may be the last stage's, masking an "
+                 "earlier failure (run the command directly, or set pipefail)")      # records quote this text: do not reword it
 
 
 def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, markers: list[str], pre: dict, post: dict) -> list[str]:
@@ -469,10 +513,8 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
         elif not re.search(marker, log):
             flags.append(f"intended-gate-not-reached: output never matched {marker!r}; a test can pass or "
                          "fail without reaching the branch it claims to cover")
-    script, pipefail = shell_script(command)
-    if "|" in script.replace("||", "") and not pipefail:
-        flags.append("pipeline-without-pipefail: the exit status may be the last stage's, masking an "
-                     "earlier failure (run the command directly, or set pipefail)")
+    if masked_pipeline(command):
+        flags.append(PIPELINE_FLAG)
     if pre["tree_sha256"] != post["tree_sha256"] or pre["head"] != post["head"]:
         flags.append("source changed while the command ran: the result does not describe either tree")
     return flags
@@ -561,6 +603,10 @@ def record_shape_problems(r: dict) -> list[str]:
     return out
 
 
+STRICTER = ("the command has a pipeline that may hide a failure, and the record does not say so: it was written by an earlier version of this "
+            "tool, whose rule was looser, or edited since. Run the command again")
+
+
 def record_consistency_problems(r: dict, log: str) -> list[str]:
     """Level 2: recompute everything that follows from the record's own bound evidence."""
     out = []
@@ -582,9 +628,12 @@ def record_consistency_problems(r: dict, log: str) -> list[str]:
         raise ValueError("expect_markers must be a list of short strings")
     derived = derive_flags(r["command"], log, tests, r["exit_status"], markers, r["tree_before"], after)
     missing = [f for f in derived if f not in r["flags"]]
+    if PIPELINE_FLAG in missing:
+        missing.remove(PIPELINE_FLAG)
+        out.append(STRICTER)
     if missing:
         out.append(f"flag(s) the evidence implies are absent from the record: {[m.split(':')[0] for m in missing]}")
-    extra = [f for f in r["flags"] if f not in derived and not (not v2 and f.startswith("intended-gate-not-reached"))]
+    extra = [f for f in r["flags"] if f not in derived and not (f == PIPELINE_FLAG and any(map(has_pipe, r["command"]))) and not (not v2 and f.startswith("intended-gate-not-reached"))]
     if extra:
         out.append(f"flag(s) the evidence does not support: {[e.split(':')[0] for e in extra]}")
     if v2:
@@ -684,7 +733,7 @@ def cmd_record_check(a: argparse.Namespace) -> int:
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
-    if inconsistent:
+    if inconsistent and inconsistent != [STRICTER]:
         print("INCONSISTENT: the record contradicts its own evidence: " + "; ".join(inconsistent))
         print("assurance: level 1 of 5 (structurally valid only); NOT internally consistent")
         return EXIT_REJECTED
@@ -727,6 +776,10 @@ def cmd_record_check(a: argparse.Namespace) -> int:
         for ln in lines:
             print(ln)
         return EXIT_UNKNOWN
+    if inconsistent:            # said only here, after the digest: a record known to be edited is reported as that
+        print("NOT ACCEPTED by the present rules: " + STRICTER)
+        print(f"assurance: level {3 if level == 3 else 1} of 5")
+        return EXIT_REJECTED
     if not r["accepted"]:
         print(f"NOT ACCEPTED when recorded: exit={r['exit_status']} flags={r['flags']}")
         print(f"assurance: level {level} of 5")
@@ -882,7 +935,7 @@ def class_re(m: re.Match) -> str:
         re.compile(cls)
     except re.error:
         cls = "[^/]"                             # cannot be read exactly: any one character
-    return f"(?:{cls}|{re.escape(m.group(0))})"
+    return f"(?:{cls}|{re.escape(m.group(0))}|{re.escape(m.group(0).translate(_LITERAL))})"
 
 
 def glob_re(pattern: str, wide: bool = False) -> re.Pattern:
@@ -900,9 +953,11 @@ def glob_re(pattern: str, wide: bool = False) -> re.Pattern:
             out += "[^/]"; i += 1
         elif wide and (m := _CLASS.match(pattern, i)):
             out += class_re(m); i = m.end()
+        elif wide and ord(pattern[i]) in _LITERAL:      # a bracket on its own, as in `[[...slug]]`
+            out += f"[{re.escape(pattern[i])}{pattern[i].translate(_LITERAL)}]"; i += 1
         else:
             out += re.escape(pattern[i]); i += 1
-    return re.compile("^" + out + "$")
+    return re.compile("^(?:" + out + r")\Z", re.S)
 
 
 HIDDEN, HIDDEN_GONE = "hidden", "hidden deletion"      # stand where git gives a two-letter status
@@ -969,7 +1024,7 @@ def glob_reaches_below(glob: str, directory: str) -> bool:
 
 
 def spellings(pattern: str) -> list[str]:
-    """The pattern with `{a,b}` written out, plus the pattern itself (a file name may hold braces). A pattern with a backslash,
+    """The pattern with `{a,b}` written out, plus the pattern itself (a file name may hold braces; those are given as _LITERAL). A pattern with a backslash,
     a range such as `{1..3}`, too many alternatives or an absurd length is cut at its first special character and owns everything that starts the same way."""
     if "\\" in pattern or re.search(r"\{[^{}]*\.\.[^{}]*\}", pattern) or (len(pattern) > 500 and re.search(r"[*?\[{]", pattern)):
         return [re.split(r"[*?\[{\\]", pattern)[0] + "**"]
@@ -983,7 +1038,7 @@ def spellings(pattern: str) -> list[str]:
         todo += [p[:m.start()] + x + p[m.end():] for x in m.group(1).split(",")]
         if len(todo) + len(done) > 200:
             return [pattern.split("{")[0] + "**"]
-    return done
+    return [p.replace("{", "{".translate(_LITERAL)).replace("}", "}".translate(_LITERAL)) for p in done]
 
 
 def paths_overlap(a: str, b: str, is_file=lambda p: False) -> bool:
@@ -1048,7 +1103,10 @@ class Links:
         if place == "/" or not self.seen.isdisjoint([place, *map(str, Path(place).parents)]):
             return
         top = place.translate(_BACK)
-        if not os.path.isdir(top):
+        try:
+            if not stat.S_ISDIR(os.stat(top).st_mode):
+                return
+        except (FileNotFoundError, NotADirectoryError):
             return
         self.seen.add(place)
 
@@ -1061,7 +1119,11 @@ class Links:
                 self.too_large.append(top)
                 return
             for f in (os.path.join(d, n) for n in dirs + files):
-                if os.path.islink(f):
+                try:
+                    is_link = stat.S_ISLNK(os.lstat(f).st_mode)
+                except FileNotFoundError:       # gone since it was listed
+                    continue
+                if is_link:
                     self.to[f.translate(_LITERAL)] = _real(f)
 
 
@@ -1072,13 +1134,17 @@ def places(pattern: str, wt: Path, links: Links) -> list[str]:
         lit = literal_prefix(p)
         return lit if lit == p else lit[:lit.rfind("/") + 1]
     found, top = [], _real(wt)
-    for p in spellings(pattern):
-        found += [posixpath.join(top, p), _real(wt / head(p)) + ("" if head(p) == p else "/" + p[len(head(p)):])]
+    # `app/[id]` is a pattern, and also the name of a directory that is owned with all beneath it
+    for p in dict.fromkeys(q for p in spellings(pattern) for q in ([p] if re.search(r"[*?]", p) else [p, p.translate(_LITERAL)])):
+        base = _real(str(wt / head(p)).translate(_BACK))
+        found += [posixpath.join(top, p), base if head(p) == p or base == "/" else base + "/" + p[len(head(p)):]]
     seen, whole = set(found), set()
     for p in found:                 # grows while it is read: what a link leads to may hold further links
-        at, lit = posixpath.normpath(head(p)) + "/", literal_prefix(posixpath.normpath(p))
-        if posixpath.normpath(p) in (lit, lit + "**"):
-            whole.add(lit.rstrip("/") or "/")       # owned with all beneath it, so a link into it adds nothing
+        norm = posixpath.normpath(p)
+        at, lit = posixpath.normpath(head(p)) + "/", literal_prefix(norm)
+        if norm == lit or norm == lit + "**" and lit.endswith("/"):
+            whole.add(_real(literal_prefix(p).translate(_BACK)))       # owned with all beneath it, so a link into it adds nothing
+        at, lit = at.translate(_LITERAL), lit.translate(_LITERAL)
         links.look_below(_real(head(p).translate(_BACK)))
         for link, to in links.to.items():
             if to in seen or not (link.startswith(lit) or lit.startswith(link)) or at.startswith(link + "/"):
@@ -1089,6 +1155,17 @@ def places(pattern: str, wt: Path, links: Links) -> list[str]:
                 found.append(to)
                 seen.add(to)
     return list(dict.fromkeys(found))
+
+
+def meet(xs: list[str], ys: list[str]) -> bool:
+    """Do two tasks' places overlap? The same answer as paths_overlap on every pair, but quick when there are thousands of plain paths."""
+    def plain(ps: list[str]) -> set[str]:
+        return {posixpath.normpath(p) for p in ps if literal_prefix(p) == p}
+    px, py = plain(xs), plain(ys)
+    if any(not other.isdisjoint([p, *map(str, Path(p).parents)]) for mine, other in ((px, py), (py, px)) for p in mine):
+        return True
+    gx, gy = ([p for p in ps if literal_prefix(p) != p] for ps in (xs, ys))
+    return any(paths_overlap(a, b, _is_file) for ga, bs in ((gx, ys), (gy, xs)) for a in ga for b in bs)
 
 
 def _is_file(place: str) -> bool:
@@ -1105,6 +1182,16 @@ def task_problem(t) -> str | None:
         return "`paths` must list what it may write ([] when it writes nothing)"
     if any(x.startswith("~") for x in t["paths"]):
         return "`~` in `paths` is not expanded"
+    for x in [*t["paths"], t["worktree"], t.get("cargo_target")]:
+        if isinstance(x, str) and x != x.encode(errors="replace").decode():
+            return f"not valid text: {x!r}"
+    for x in t["paths"]:
+        special = re.search(r"[*?\[{\\]", x)
+        after = x[: special.start()].rfind("/") + 1 if special else len(x)
+        if special and (re.search(r"/\.\.(/|$)|[{,/]\.\.[/,}]", x[after:], re.S) or any(".." in p[after:].split("/") for p in spellings(x))):
+            return f"`..` after or within a wildcard has no one meaning: {x!r}"
+        if re.search(r"[@!+?*]\(", x):
+            return f"extended patterns such as `@(a|b)` are not understood: {x!r}"
     return "; ".join(misshapen(t, "it", agent="str?", cargo_target="str?")) or None
 
 
@@ -1122,9 +1209,9 @@ def cmd_ownership(a: argparse.Namespace) -> int:
     links = Links()
     for t in tasks:                 # where each path really is; in a worktree that is not on this host, where it is written to be
         wt = Path(t["worktree"])
-        if not wt.is_dir() and str(wt) not in not_checked:
-            not_checked.append(str(wt))
         try:
+            if not wt.is_dir() and str(wt) not in not_checked:
+                not_checked.append(str(wt))
             owned.append([(p, places(p, wt, links)) for p in t["paths"]])
         except OSError as exc:
             print(f"ownership cannot be judged: {exc.filename} may hold links that cannot be seen: {exc}", file=sys.stderr)
@@ -1141,7 +1228,7 @@ def cmd_ownership(a: argparse.Namespace) -> int:
                                   "resolve": "serialize the builds, or give each its own target directory"})
             same = same_place(x.get("worktree"), y.get("worktree"))
             for pa, pb in [(pa, pb) for pa, at in owned[i] for pb, bt in owned[j]      # whichever worktrees they are named in
-                           if any(paths_overlap(m, n, _is_file) for m in at for n in bt)]:
+                           if meet(at, bt)]:
                 at = f"in {x.get('worktree')}" if same else f"({x.get('worktree')} and {y.get('worktree')} lead to one place)"
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers", "detail": f"{pa} vs {pb} {at}",
                                   "resolve": "name one owner, or order the tasks; the coordinator integrates"})

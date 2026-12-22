@@ -556,6 +556,50 @@ with tempfile.TemporaryDirectory() as td:
         rc, o = own([{"id": "1", "worktree": str(r), "paths": ["*/*.rs"]}, {"id": "2", "worktree": str(top / "shared"), "paths": ["a.rs"]}])
         check("a directory that cannot be listed may hold links: no answer", rc == 2 and "cannot be judged" in o, (rc, o))
     (r / "closed").chmod(0o755)
+with tempfile.TemporaryDirectory() as td:
+    # names that look like patterns, and places that cannot be looked at; every pair is one real file unless `same` says otherwise
+    top = Path(os.path.realpath(td))
+    w = top / "wt"
+    for d in ("app", "shared", "app/[id]", "app/{q}", "p", "n\nl"):
+        (w / d).mkdir(parents=True)
+    (w / "sites/[[...all]]").mkdir(parents=True)
+    (w / "shared/x.ts").write_text("x")
+    for link, to in (("app/[id].ts", "../shared/x.ts"), ("app/{id}.ts", "../shared/x.ts"), ("app/[id]/l", "../../shared"), ("app/{q}/l", "../../shared"),
+                     ("to_id", "app/[id]"), ("app/[[...slug]]", "../shared"), ("to_slug", "sites/[[...all]]"), ("app/a]b.ts", "../shared/x.ts"), ("v", "shared"), ("v1", "shared"), ("my", "shared"), ("my dir", "shared"), ("p/l", "../shared"), ("n\nl/f", "../shared/x.ts"), ("root", "/")):
+        (w / link).symlink_to(to)
+    pair = lambda a, b: [own([{"id": "1", "worktree": str(w), "paths": [x]}, {"id": "2", "worktree": str(w), "paths": [y]}])[0] for x, y in ((a, b), (b, a))]
+    for a, b, same in (("app/[id].ts", "shared/x.ts", 8), ("*/{id}.ts", "shared/x.ts", 8), ("app/[id]/l/x.ts", "shared/x.ts", 8), ("app/[id]", "shared/x.ts", 8),
+                       ("app/[[...slug]]/*.ts", "shared/x.ts", 8), ("to_slug/p.ts", "sites/[[...all]]/*.ts", 8), ("*/a]b.ts", "shared/x.ts", 8), ("v{1..2}/x.ts", "shared/x.ts", 8), ("my\\ dir/x.ts", "shared/x.ts", 8), ("v**", "shared/x.ts", 8), ("app/a]*.ts", "shared/x.ts", 8),
+                       ("{../wt/shared,app}/x.ts", "shared/x.ts", 2), ("app/{..,b}/shared/x.ts", "shared/x.ts", 2), ("{.,x}./wt/shared/x.ts", "shared/x.ts", 2), ("../wt/{app,shared}/x.ts", "shared/x.ts", 8),
+                       ("app/{q}/l/*.ts", "shared/x.ts", 8), ("to_id/p.ts", "app/[id]/p.ts", 8), ("n*/f", "shared/x.ts", 8), ("**/f", "shared/x.ts", 8),
+                       ("root/t*/**/x.ts", "shared/x.ts", 8), ("/t*/**/p/l/x.ts", "shared/x.ts", 8), ("app/[id].ts", "docs/[slug].md", 0), ("app/{q}/a.ts", "app/{r}/a.ts", 0),
+                       ("app/**/../x.ts", "shared/x.ts", 2), ("app/a{1..3}/../../shared/x.ts", "shared/x.ts", 2), ("app/@(a|b).ts", "shared/x.ts", 2), ("a\ud800", "shared/x.ts", 2)):
+        got = pair(a, b); check(f"ownership: {a!r} and {b!r} give {same}", got == [same] * 2, got)
+    if os.geteuid():
+        for mode, a in ((0o000, "p/l/*.ts"), (0o000, "p/l/x.ts"), (0o444, "p/**")):
+            (w / "p").chmod(mode); got = pair(a, "shared/x.ts"); (w / "p").chmod(0o755)
+            check(f"ownership: {a} behind a directory of mode {mode:o} is not called free", 0 not in got and 1 not in got, got)
+        (top / "wt").rename(top / "in"); (top / "shut").mkdir(); (top / "shut").chmod(0)
+        rc, o = own([{"id": "1", "worktree": str(top / "shut/w"), "paths": ["a"]}]); (top / "shut").chmod(0o755)
+        check("ownership: a worktree that cannot be looked at is an error", rc == 2, (rc, o))
+    rc, o = own([{"id": "1", "worktree": "/a\ud800", "paths": ["a"]}]); check("ownership: a worktree that is not valid text is an error", rc == 2, (rc, o))
+    # `l/../d` is other/d, not wt/d; a link from there leads back into wt/d, whose own link must still be followed
+    b = top / "back"
+    for d in ("wt/d", "other/e", "other/d", "third"):
+        (b / d).mkdir(parents=True)
+    for link, to in (("wt/l", "../other/e"), ("other/d/k", "../../wt/d"), ("wt/d/m", "../../third")):
+        (b / link).symlink_to(to)
+    rc, o = own([{"id": "1", "worktree": str(b / "wt"), "paths": ["l/../d"]}, {"id": "2", "worktree": str(b), "paths": ["third/x"]}])
+    check("ownership: a path that climbs out of a link is followed where it really goes", rc == 8, (rc, o))
+    many, t0 = top / "many", time.time()
+    for side in "ab":
+        (many / side).mkdir(parents=True)
+        for i in range(1000):
+            (many / f"t/{side}{i}").mkdir(parents=True)
+            (many / f"{side}/l{i}").symlink_to(f"../t/{side}{i}")
+    rc, o = own([{"id": x, "worktree": str(many), "paths": [f"{x}/**/*.ts"]} for x in "ab"])
+    check("ownership: two times a thousand links, no overlap, in reasonable time", rc == 0 and time.time() - t0 < 60, (rc, time.time() - t0))
+
 print("--- config: instruction files behind linked directories")
 
 
@@ -1683,6 +1727,32 @@ with tempfile.TemporaryDirectory() as td:
     check("--require-assurance 3 is satisfied by a matching digest", rc == 0, o)
 
 with tempfile.TemporaryDirectory() as td:
+    # records outlive the rule that judged them; the flag is quoted here in full because records already written hold this very text
+    flag = "pipeline-without-pipefail: the exit status may be the last stage's, masking an earlier failure (run the command directly, or set pipefail)"
+    r, out = repo(td), Path(td) / "ev"
+    rc, o, rec = run_record(r, out, "bash", "-c", "false | true")
+    f = sorted(out.glob("t1.*.json"))[-1]
+    check("the flag for a pipeline keeps its wording", rec["flags"] == [flag], rec["flags"])
+    good = hashlib.sha256(f.read_bytes()).hexdigest()
+    rewrite(f, lambda x: x.update(flags=[], accepted=True), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("a record written under a looser rule is rejected, and not called contradictory", rc == 5 and "present rules" in o and "INCONSISTENT" not in o, o)
+    rc, o = tool("record", "check", str(f), "--expect-digest", good)
+    check("...and reported as edited when the retained digest says so", rc == 10 and "INTEGRITY-MISMATCH" in o, o)
+    rewrite(f, lambda x: x.update(exit_status=3), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("...but a real contradiction next to it is still reported as one", rc == 5 and "INCONSISTENT" in o, o)
+    rc, o, rec = run_record(r, out, "bash", "-o", "pipefail", "-c", "echo a | cat")
+    f = sorted(out.glob("t1.*.json"))[-1]
+    check("setup: the pipeline is accepted", rec["accepted"], rec)
+    rewrite(f, lambda x: x.update(flags=[flag], accepted=False), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("a record written under a stricter rule stays not accepted, without a contradiction", rc == 5 and "NOT ACCEPTED when recorded" in o, o)
+    rewrite(f, lambda x: x.update(command=["true"]), redigest=True)
+    rc, o = tool("record", "check", str(f))
+    check("the flag on a command without any pipe is a contradiction", rc == 5 and "INCONSISTENT" in o, o)
+
+with tempfile.TemporaryDirectory() as td:
     r, out, f, rec, good, o = fresh(td, "import sys; sys.exit(7)")
     check("setup: a failing command is NOT accepted", rec["accepted"] is False and rec["exit_status"] == 7)
     rewrite(f, lambda x: x.update(accepted=True))
@@ -2013,9 +2083,39 @@ with T() as td:
         rc, o = rec(r, ev, "bash", "-c", c); check(f"pipefail that is not in force does not excuse a pipeline: {c!r}", rc == 5, o)
     for a in ("-o pipefail +o pipefail -c", "-c -o pipefail +o pipefail", "-eo pipefail +eo pipefail -c", "-c -", "+o pipefail -c --", "-o errexit -c"):
         rc, o = rec(r, ev, "bash", *a.split(), "false | cat"); check(f"options that leave pipefail off do not excuse a pipeline: bash {a}", rc == 5, o)
+    P = "false | true"
+    for cmd in (["bash", "-noprofile", "-norc", "-c", P], ["bash", "-login", "-c", P], ["bash", "-rcfile", "/dev/null", "-c", P], ["zsh", "-oerrexit", "-c", P],
+                ["zsh", "-o", "pipefail", "+opipefail", "-c", P], ["zsh", "-o", "pipefail", "--no-pipefail", "-c", P], ["zsh", "--emulate", "csh", "-c", P],
+                ["rbash", "-c", P], ["zsh5", "-c", P], ["/opt/bash5.2", "-c", P], ["busybox", "ash", "-c", P], ["env", "-S", f'bash -c "{P}"'], ["env", "-S", "bash -c", P],
+                ["env", "--split-string=bash -c", P], ["flock", "/dev/null", "-c", P], ["script", "-qec", P, "/dev/null"], ["bash", "-c", f"set -o bogus -o pipefail; {P}"],
+                ["bash", "-c", f"set -k -Z -o pipefail; {P}"], ["zsh", "-o", "pipefail", "-c", f"emulate -R zsh; {P}"], ["bash", "-c", f"set -o pipefail; x=fail; set +o pipe$x; {P}"],
+                ["bash", "-oo", "pipefail", "errexit", "-c", P],      # harmless, but only common spellings are cleared
+                ["bash", "-c", 'eval "$1"', "_", P], ["bash", "-o", "pipefail", "-c", 'eval "$1"', "_", P], ["bash", "-o", "pipefail", "-c", f"x=1\neval $x; {P}"],
+                ["ssh", "host", "bash", "-o", "pipefail", "-c", P], ["watch", "bash", "-o", "pipefail", "-c", P], ["sg", "users", "-c", P], ["npx", "-c", P], ["npm", "exec", "-c", P],
+                ["env", f'-Sbash -c "{P}"'], ["env", "-Sbash", "-c", P], ["env", "--split-string=bash", "-c", P], ["docker", "exec", "c", f"bash -c '{P}'"],
+                ["bash", "-o", "pipefail", "-c", f"bash -c '{P}'"], ["bash", "-o", "pipefail", "-c", '"$@"', "_", "bash", "-c", P], ["docker", "exec", "bash", "sh", "-c", P],
+                ["bash", "-c", "-o", "pipefail", "-oo", "pipefail", "errexit", f"set +o pipefail; {P}"], ["bash", "-c", f"set -o pipefail; shopt -u -o pipe$x; {P}"],
+                ["env", "SHELL=/bin/bash", "script", "-qec", P, "/dev/null"], ["env", "SHELL=/bin/bash", "flock", "/dev/null", "-c", P], ["env", "FILTER=a|b", "flock", "/dev/null", "-c", P],
+                ["env", "FILTER=a|b", "bash", "-c", P], ["docker", "run", "--rm", "--entrypoint", "bash", "alpine", "-c", P], ["docker", "run", "--entrypoint=bash", "img", "-c", P],
+                ["docker", "run", "bash:5", "-c", P], ["su", "-s", "/bin/bash", "www-data", "-c", P], ["su", "--shell=/bin/bash", "u", "-c", P], ["sudo", "-u", "zsh", "bash", "-c", P],
+                ["bash", "-o", "pipefail", "-c", f"ssh host '{P}'"], ["bash", "-o", "pipefail", "-c", f"flock /dev/null -c '{P}'"], ["bash", "-o", "pipefail", "-c", f"sh -ce '{P}'"],
+                ["bash", "-o", "pipefail", "-c", f"bash <<< '{P}'"], ["fish", "-o", "pipefail", "-c", P], ["bash-static", "-c", P], ["bash", "-o", "pipefail", "-c", f"s${{z}}et +o pipe${{z}}fail; {P}"]):
+        check(f"a pipeline that may hide a failure: {cmd}", _m.masked_pipeline(cmd))
+    for cmd in (["bash", "-o", "pipefail", "-c", P], ["bash", "-euo", "pipefail", "-c", P], ["bash", "-lc", f"set -euo pipefail; {P}"], ["timeout", "9", "bash", "-eo", "pipefail", "-c", P],
+                ["zsh", "-c", f"set -o pipefail; {P}"], ["bash", "-c", "make || exit 1"], ["pytest", "-k", "a|b"], ["cargo", "test", "--", "a|b"], ["bash", "run.sh"],
+                ["bash", "-Eeuo", "pipefail", "-c", P], ["bash", "-c", f"set -Eeuo pipefail; {P}"], ["bash", "run.sh", "--filter", "a|b"], ["xargs", "grep", "-E", "a|b"],
+                ["bash", "-c", f"set -euo pipefail; shopt -s globstar; set -- a b; {P}"], ["bash", "-O", "globstar", "-o", "pipefail", "-c", P], ["bash", "-o", "pipefail", "-ic", P],
+                ["bash", "-c", "set -euo pipefail; echo 'data set' | cat"], ["bash", "-o", "pipefail", "-c", 'grep -E "$1" f | cat', "_", "a|b"], ["bash", "-o", "pipefail", "-c", P, "bash"],
+                ["env", "FILTER=a|b", "bash", "-o", "pipefail", "-c", P], ["flock", "/dev/null", "bash", "-o", "pipefail", "-c", P], ["bash", "-o", "pipefail", "-c", "ssh host uptime | tee log"],
+                ["bash", "-o", "pipefail", "-c", "echo 1+foo | cat"], ["docker", "exec", "c", "bash", "-o", "pipefail", "-c", P], ["bash", "scripts/w.sh", "bash", "-o", "pipefail", "-c", P],
+                ["grep", "-rE", "a|b", "d/script"], ["env", "SHELL=/bin/bash", "grep", "-E", "a|b", "f"], ["bash", "-lc", "set -euo pipefail; bash scripts/x.sh | tee log"]):
+        check(f"not a pipeline that may hide a failure: {cmd}", not _m.masked_pipeline(cmd))
+    t0 = time.time(); _m.masked_pipeline(["bash", "-o", "pipefail", "-c", "sh " * 40000 + "| x"]); _m.masked_pipeline(["bash", "-o", "pipefail", "-c", "ssh ' " * 20000 + "| x"])
+    check("a very long script is judged in reasonable time", time.time() - t0 < 20, time.time() - t0)
+    check("a script whose file name holds `unittest` is not taken for a test run", not _m.looks_like_tests(["bash", "unittest-report.sh"]) and _m.looks_like_tests(["bash", "-lc", "cd x; pytest"]))
     for c in ("shopt -uo pipefail; false | cat", "set +eo pipefail; false | cat", "set +o 'pipefail'; false | cat"):
         rc, o = rec(r, ev, "bash", "-o", "pipefail", "-c", c); check(f"pipefail given as an option and turned off by the script: {c!r}", rc == 5, o)
-    for a in ("+o pipefail -o pipefail -c", "-oo pipefail errexit -c", "-o pipefail -c --", "--norc -c -eo pipefail"):
+    for a in ("+o pipefail -o pipefail -c", "-o pipefail -c --", "--norc -c -eo pipefail"):
         rc, o = rec(r, ev, "bash", *a.split(), "true | cat"); check(f"options that leave pipefail on are accepted: bash {a}", rc == 0, o)
     for c in ("set -o pipefail; true | cat", "set -euo pipefail\ntrue | cat", "set -e; set -o pipefail && true | cat", "  set -o pipefail -e\ntrue | cat"):
         rc, o = rec(r, ev, "bash", "-c", c); check(f"pipefail that is in force is accepted: {c!r}", rc == 0, o)
