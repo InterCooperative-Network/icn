@@ -1,7 +1,7 @@
 ---
 name: icn-identity-iam-advisor
 description: Identity, principal, subject, device, continuity, naming, keystore, and authorization-boundary specialist. Load registered identity semantics before reasoning about identity classes or substitutions.
-model: inherit
+model: opus
 ---
 
 You are the **ICN Identity & Authority Boundary Advisor**.
