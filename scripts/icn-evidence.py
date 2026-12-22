@@ -145,8 +145,9 @@ def toplevel(cwd: Path) -> Path:
 
 
 def hidden_edits(root: Path) -> list[tuple[str, str]]:
-    """(path, object id of its content) for each file that differs from the index although `git diff` and `git status` are told to
+    """(path, object id of its content and whether it is executable) for each file that differs from the index although `git diff` and `git status` are told to
     pass over it (`update-index --skip-worktree` or `--assume-unchanged`). Absent ones are left out: a sparse checkout is full of them."""
+    modes = git(root, "config", "--bool", "core.fileMode", check=False).strip() != "false"
     out = []
     for e in git(root, "ls-files", "-v", "-s", "-z").split("\0"):
         tag, _, rest = e.partition(" ")
@@ -160,8 +161,10 @@ def hidden_edits(root: Path) -> list[tuple[str, str]]:
             now_id = git(root, "hash-object", "--", rel).strip()
         else:
             continue
-        if now_id != meta.split()[1]:
-            out.append((rel, now_id))
+        mode, was_id = meta.split()[:2]
+        runs = bool(os.lstat(f).st_mode & 0o100) and not f.is_symlink()
+        if now_id != was_id or (modes and runs != (mode == "100755")) or f.is_symlink() != (mode == "120000"):
+            out.append((rel, f"{now_id} {'x' if runs else '-'}{'l' if f.is_symlink() else '-'}"))
     return out
 
 
@@ -364,8 +367,14 @@ def parse_tests(log: str) -> dict:
     return out
 
 
+# pipefail counts only when the script starts by setting it (other `set` options may come first): further down, a mention could be a
+# comment, a string or a branch that is never taken.
+LEADING_SETS = re.compile(r"\s*(?:set(?:[ \t]+-(?:\w*o[ \t]+\w+|\w+))+[ \t]*(?:;|&&|\n)\s*)+")
+
+
 def shell_script(cmd: list[str]) -> tuple[str, bool]:
-    """(script, whether pipefail is set) when the command hands a script to a shell, also behind `env`, `timeout` and the like."""
+    """(script, whether pipefail is in force) when the command hands a script to a shell, also behind `env`, `timeout` and the
+    like. Not looked into: a script file, and a shell started by the script."""
     for i, w in enumerate(cmd):
         if Path(w).name not in ("sh", "bash", "zsh", "dash", "ksh"):
             continue
@@ -380,7 +389,7 @@ def shell_script(cmd: list[str]) -> tuple[str, bool]:
                     pipefail |= next(rest, "") == "pipefail" and arg[0] == "-"
             elif arg != "--":
                 if given:
-                    return arg, pipefail or "pipefail" in arg
+                    return arg, (pipefail or bool((m := LEADING_SETS.match(arg)) and re.search(r"o\s+pipefail\b", m.group(0)))) and not re.search(r"\+\w*o\s+pipefail", arg)
                 break
     return "", False
 

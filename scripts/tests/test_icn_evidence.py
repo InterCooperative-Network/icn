@@ -1932,6 +1932,11 @@ with T() as td:
     rc, o = rec(r, ev, str(fake), "t", "--no-run"); check("`cargo t --no-run` refused", rc == 5, o)
     rc, o = rec(r, ev, "printf", "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 40 tests\n")
     check("a suite that never reported its result is refused", rc == 5, o)
+    for c in ("false | cat # pipefail", "# set -o pipefail\nfalse | cat", "echo '; set -o pipefail;'; false | cat", "false | cat; set -o pipefail", "set -o pipefail; set +o pipefail; false | cat",
+              "if false; then set -o pipefail; fi; false | cat", "set -e; false | cat", "set -- -o pipefail; false | cat"):
+        rc, o = rec(r, ev, "bash", "-c", c); check(f"pipefail that is not in force does not excuse a pipeline: {c!r}", rc == 5, o)
+    for c in ("set -o pipefail; true | cat", "set -euo pipefail\ntrue | cat", "set -e; set -o pipefail && true | cat", "  set -o pipefail -e\ntrue | cat"):
+        rc, o = rec(r, ev, "bash", "-c", c); check(f"pipefail that is in force is accepted: {c!r}", rc == 0, o)
     rc, o = rec(r, ev, "bash", "-c", "echo cargo test"); check("a test command inside a shell script needs a summary too", rc == 5, o)
     rc, o = rec(r, ev, "bash", "-c", "test -e a.txt || exit 3"); check("the shell's own `test` is not a test run, and `||` is not a pipe", rc == 0, o)
     rc, o = tool("record", "run", "--task", "m", "--out", str(ev), "--cwd", str(r), "--expect-marker", "", "--", "true"); check("a marker that matches nothing at all is refused", rc == 5, o)
@@ -1970,7 +1975,12 @@ edits("submodule ignore=all", sub, mv)
 def sw(flag):
     def e(r): sh(r, "update-index", flag, "a.txt"); w2(r)
     return e
-for flag in ("--skip-worktree", "--assume-unchanged"): edits(f"{flag}", lambda r: None, sw(flag))
+def md(flag):
+    def e(r): sh(r, "update-index", flag, "a.txt"); (r / "a.txt").chmod(0o755)
+    return e
+for flag in ("--skip-worktree", "--assume-unchanged"):
+    edits(flag, lambda r: None, sw(flag))
+    edits(f"{flag}, executable bit only", lambda r: None, md(flag))
 
 with T() as td:
     r = repo(td); v = Path(td) / "v.json"
