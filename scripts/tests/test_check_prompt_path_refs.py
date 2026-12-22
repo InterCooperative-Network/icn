@@ -82,6 +82,9 @@ case("the file is reported with its line number",
      "ok\nok\nSee `docs/gone.md`.\n", 1, "a.md:3:")
 case("one dead member of a brace group is rejected",
      "See `docs/{a,b}.md`.\n", 1, "docs/b.md", must_not_mention="docs/a.md`")
+case("dead bins/ path is rejected (resolved under icn/)",
+     "Touching `bins/icnd/src/no_such_file.rs` needs the workspace.\n", 1, "bins/icnd/src/no_such_file.rs")
+case("dead path in another top-level directory is rejected", "See `web/gone/`.\n", 1, "web/gone/")
 case("a binary referenced without its bins/ directory is rejected",
      "Touching `icnd/src/main.rs` needs the workspace.\n", 1, "icnd/src/main.rs")
 

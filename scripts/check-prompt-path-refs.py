@@ -8,9 +8,9 @@ at all). This check resolves every backticked repository path in those files aga
 
 What counts as a reference
   A backtick span that, after stripping a trailing `:line`, `#anchor` or punctuation, either
-    - starts with a top-level repository directory (docs/, scripts/, ops/, icn/, crates/, apps/,
-      sdk/, website/, tools/, .claude/, .agents/, .github/, .codex/, deploy/),
-    - starts with `crates/` or `apps/` (these also resolve under `icn/`), or
+    - starts with a top-level repository directory (docs/, scripts/, icn/, web/ and so on: TOP_LEVEL),
+    - starts with a directory of the Cargo workspace such as `crates/`, `apps/` or `bins/` (UNDER_ICN;
+      these also resolve under `icn/`), or
     - starts with a crate directory name (`icn-net/src/actor.rs`, resolved under `icn/crates/`).
   Paths with a build-output component (dist, target, node_modules, build) are not checked.
   Brace groups (`a/{x,y}.json`) are expanded. A span containing `*`, `<`, `>`, `$`, `~`, spaces or a
@@ -59,11 +59,12 @@ DEFAULT_GLOBS = (
 )
 TOP_LEVEL = (
     "docs/", "scripts/", "ops/", "icn/", "crates/", "apps/", "sdk/", "website/",
-    "tools/", ".claude/", ".agents/", ".github/", ".codex/", "deploy/",
+    "tools/", ".claude/", ".agents/", ".github/", ".codex/", "deploy/", "bins/", "config/", "contracts/",
+    "demo/", "docker/", "examples/", "institutions/", "monitoring/", "sims/", "web/",
 )
 CRATE_RELATIVE = re.compile(r"^icn[\w-]*/")   # `icn-net/src/actor.rs` means icn/crates/icn-net/src/actor.rs
 GENERATED = {"dist", "target", "node_modules", "build"}  # build output: absent in a clean checkout
-UNDER_ICN = ("crates/", "apps/")
+UNDER_ICN = ("crates/", "apps/", "bins/", "config/", "examples/")   # also live in the Cargo workspace
 ALLOW_MARKER = "path-ok"
 VOLATILE_MARKER = "volatile-ok"
 # Claims that were true on one machine or one day and rot silently. Each rule is (id, pattern, line
