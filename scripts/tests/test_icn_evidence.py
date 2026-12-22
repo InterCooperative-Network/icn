@@ -1697,6 +1697,71 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = tool("seal", "verify", str(d), "--manifest", "S.sha")
     check("the plain file name still verifies", rc == 0 and "SEAL OK" in o, o)
 
+print("--- a directory that cannot be listed is never passed over in silence ---")
+if os.geteuid() == 0:
+    print("  skip  root can list every directory")
+else:
+    for where in (".claude/agents/private", ".claude/agents", "docs/private"):
+        for mode in (0o000, 0o100, 0o400):
+            with tempfile.TemporaryDirectory() as td:
+                r = repo(td)
+                hidden = r / where
+                hidden.mkdir(parents=True)
+                (hidden / "AGENTS.md").write_text("one\n")
+                cfg, fr, sealed = Path(td) / "cfg.json", Path(td) / "fr.json", Path(td) / "sealed"
+                tool("config", "snapshot", "--repo", str(r), "--out", str(cfg), "--provider", "claude")
+                snapshot(r, fr)
+                shutil.copytree(r / where.split("/")[0], sealed)
+                tool("seal", "create", str(sealed), "--manifest", "S.sha")
+                inner = sealed / "/".join(where.split("/")[1:])
+                closed = [hidden, inner]
+                what = f"{where} mode {mode:03o}"
+                try:
+                    for p in closed:
+                        p.chmod(mode)
+                    rc, o = tool("config", "check", str(cfg), "--declared-scope-covered-only")
+                    check(f"config check, {what}: unknown, not current (rc 6)", rc == 6 and "unreadable" in o, (rc, o))
+                    tool("config", "snapshot", "--repo", str(r), "--out", str(cfg), "--provider", "claude")
+                    rc, o = tool("config", "check", str(cfg), "--declared-scope-covered-only")
+                    check(f"config check of a snapshot taken then, {what}: also unknown", rc == 6 and "unreadable" in o, (rc, o))
+                    (r / "AGENTS.md").write_text("new\n")
+                    rc, o = tool("config", "check", str(cfg), "--declared-scope-covered-only")
+                    (r / "AGENTS.md").unlink()
+                    check(f"config check, {what}, and another file really changed: never current", rc in (3, 6), (rc, o))
+                    rc, o = tool("frame", "check", str(fr))
+                    check(f"frame check, {what}: not valid", rc != 0, (rc, o))
+                    rc, o = tool("frame", "snapshot", "--repo", str(r))
+                    check(f"frame snapshot, {what}: refused, and says why", rc != 0 and "unreadable" in o and "Traceback" not in o, (rc, o))
+                    rc, o = tool("scope", "--repo", str(r), "--allow", "**")
+                    check(f"scope, {what}: not a clean result", mode == 0o400 or rc not in (0, 7), (rc, o))
+                    rc, o = tool("seal", "verify", str(sealed), "--manifest", "S.sha")
+                    check(f"seal verify, {what}: not OK, and says why", rc == 10 and "cannot be read" in o and "Traceback" not in o, (rc, o))
+                    rc, o = tool("seal", "create", str(sealed), "--manifest", "T.sha")
+                    check(f"seal create, {what}: refused, no manifest written", rc == 10 and "cannot be read" in o and not (sealed / "T.sha").exists(), (rc, o))
+                finally:
+                    for p in closed:
+                        p.chmod(0o755)
+
+if os.geteuid() != 0:
+    with tempfile.TemporaryDirectory() as td:
+        r = repo(td)
+        (r / "AGENTS.md").write_text("one\n")
+        (r / "locked.txt").write_text("one\n")
+        (r / "ignored").mkdir()
+        (r / ".gitignore").write_text("ignored/\n")
+        cfg = Path(td) / "cfg.json"
+        tool("config", "snapshot", "--repo", str(r), "--out", str(cfg), "--provider", "claude")
+        (r / "AGENTS.md").write_text("two\n")
+        rc, o = tool("config", "check", str(cfg), "--declared-scope-covered-only")
+        check("a readable change is still VERIFIED-CHANGED (rc 3)", rc == 3 and "AGENTS.md" in o, (rc, o))
+        (r / "ignored").chmod(0)
+        rc, o = tool("frame", "snapshot", "--repo", str(r))
+        check("an ignored directory that cannot be listed does not stop a frame: ignored files are not covered", rc == 0, (rc, o))
+        (r / "ignored").chmod(0o755)
+        (r / "locked.txt").chmod(0)
+        rc, o = tool("frame", "snapshot", "--repo", str(r))
+        check("an untracked file that cannot be read: no frame, and it says which", rc != 0 and "locked.txt" in o and "Traceback" not in o, (rc, o))
+
 print("--- record: runs that overlap never share a log or a record ---")
 with tempfile.TemporaryDirectory() as td:
     r, ev, go = repo(td), Path(td) / "ev", Path(td) / "go"

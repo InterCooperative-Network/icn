@@ -72,6 +72,7 @@ import os
 import posixpath
 import re
 import socket
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -90,11 +91,36 @@ def now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def git(cwd: Path, *args: str, check: bool = True) -> str:
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+def git(cwd: Path, *args: str, check: bool = True, unlisted: list | None = None) -> str:
+    """git passes over a directory it cannot list with a warning and exit 0. That is an error here, unless the caller
+    takes the warnings in `unlisted` and reports them itself."""
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
     if check and p.returncode != 0:
         raise SystemExit(f"git {' '.join(args)} failed in {cwd}: {p.stderr.strip()[:200]}")
+    missed = [ln for ln in p.stderr.splitlines() if "could not open directory" in ln]
+    if unlisted is not None:
+        unlisted += missed
+    elif missed:
+        raise SystemExit(f"unreadable directory in {cwd}, so its content is unknown: {missed[0][:200]}")
     return p.stdout
+
+
+def walk(base: Path) -> list[Path]:
+    """Everything below `base`, sorted; linked directories are listed, not entered. Unlike rglob, a directory that cannot
+    be listed raises OSError instead of looking empty."""
+    def fail(exc: OSError):
+        raise exc
+    return sorted(Path(d) / n for d, dirs, files in os.walk(base, onerror=fail) for n in dirs + files)
+
+
+def is_kind(f: Path, test) -> bool:
+    """stat.S_ISREG / S_ISDIR of what `f` leads to. Absent is False; not being allowed to look raises PermissionError."""
+    try:
+        return test(os.stat(f).st_mode)
+    except PermissionError:
+        raise
+    except (OSError, ValueError):
+        return False
 
 
 def recorded_worktree(value) -> Path | None:
@@ -135,6 +161,8 @@ def fingerprint(root: Path) -> dict:
                 h.update(sh.digest())
                 if f.stat().st_mode & 0o111:
                     h.update(b"\0x")      # no path starts with NUL, so this cannot be read as the next file's name
+        except PermissionError as exc:
+            raise SystemExit(f"unreadable file in {root}, so its content is unknown: {rel}") from exc
         except OSError as exc:
             h.update(f"unreadable:{exc.errno}".encode())
     dirty = bool(diff) or bool(untracked)
@@ -433,6 +461,13 @@ def record_consistency_problems(r: dict, log: str) -> list[str]:
 
 def _seal_state(d: Path, manifest: str) -> tuple[int, str, dict]:
     """(rc, message, entries) for a seal check, shared by `seal verify` and `record check --sealed-by`."""
+    try:
+        return _seal_state_or_raise(d, manifest)
+    except OSError as exc:
+        return EXIT_SEAL, f"NOT SEALED: {exc.filename} cannot be read", {}
+
+
+def _seal_state_or_raise(d: Path, manifest: str) -> tuple[int, str, dict]:
     if "/" in manifest or manifest in ("", ".", ".."):
         return EXIT_SEAL, ("REFUSED: --manifest must be a plain file name inside the sealed directory, not a path "
                            f"(got {manifest!r}); pass the directory as the first argument and only the manifest's name here"), {}
@@ -1382,21 +1417,27 @@ def _tree_digest(root: Path, rel: str, skipped: list | None = None, linked: list
     opened; listed in `skipped`); a file that cannot be read makes the WHOLE tree UNREADABLE, so sameness is never
     claimed over content that could not be read. A linked file contributes its target's content as well as the link
     text. A linked directory is not traversed: it is listed in `linked`, which makes its surface partial."""
-    base = root / rel
-    if not base.is_dir():
+    try:
+        return _tree_digest_or_raise(root / rel, rel, skipped, linked)
+    except OSError:                 # a directory that cannot be listed, or a file that cannot be looked at
+        return UNREADABLE
+
+
+def _tree_digest_or_raise(base: Path, rel: str, skipped: list | None, linked: list | None) -> str | None:
+    if not is_kind(base, stat.S_ISDIR):
         return None
     h = hashlib.sha256()
-    for f in sorted(p for p in base.rglob("*") if p.is_symlink() or p.is_file()):
+    for f in (p for p in walk(base) if p.is_symlink() or is_kind(p, stat.S_ISREG)):
         name = str(f.relative_to(base)).encode()
         if f.is_symlink():      # the target text (a retargeted link is a change), then the content it leads to
             h.update(name + b"\0L" + os.readlink(f).encode())
             if _sensitive(f):
                 (skipped if skipped is not None else []).append(f"{rel}/{f.relative_to(base)}")
                 h.update(b"\0S")
-            elif f.is_dir():
+            elif is_kind(f, stat.S_ISDIR):
                 (linked if linked is not None else []).append(f"{rel}/{f.relative_to(base)}")
                 h.update(b"\0D")
-            elif f.is_file():
+            elif is_kind(f, stat.S_ISREG):
                 d = _hash_file(f)
                 if d == UNREADABLE:
                     return UNREADABLE
@@ -1413,8 +1454,19 @@ def _tree_digest(root: Path, rel: str, skipped: list | None = None, linked: list
     return h.hexdigest()
 
 
+def _hash_if_file(f: Path) -> str | None:
+    """None when there is no such file; UNREADABLE when that cannot be seen."""
+    try:
+        return _hash_file(f) if is_kind(f, stat.S_ISREG) else None
+    except PermissionError:
+        return UNREADABLE
+
+
 # Every provider's names, whatever --provider says: an extra file can only cause a report of change, a missing one hides it.
 INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md")
+
+
+UNLISTED_KEY = "(a directory that cannot be listed)"
 
 
 def _instruction_files(root: Path) -> dict:
@@ -1422,16 +1474,18 @@ def _instruction_files(root: Path) -> dict:
     (tracked, untracked or git-ignored) and those in each ancestor directory. Nested repositories are not entered."""
     found = {}
     # no --exclude-standard: a session loads an ignored instruction file like any other
-    listed = git(root, "ls-files", "-z", "--cached", "--others", "--", *(f":(glob)**/{n}" for n in INSTR_NAMES))
+    listed = git(root, "ls-files", "-z", "--cached", "--others", "--", *(f":(glob)**/{n}" for n in INSTR_NAMES), unlisted=(unlisted := []))
+    if unlisted:
+        found[UNLISTED_KEY] = UNREADABLE
     names = set(r for r in listed.split("\0") if r)
     for rel in sorted(names):
-        if Path(rel).name in INSTR_NAMES and (root / rel).is_file():
-            found[rel] = _hash_file(root / rel)
+        if Path(rel).name in INSTR_NAMES and (d := _hash_if_file(root / rel)):
+            found[rel] = d
     for anc in root.parents:
         for n in INSTR_NAMES:
             f = anc / n
-            if f.is_file():
-                found[str(f)] = _hash_file(f)
+            if d := _hash_if_file(f):
+                found[str(f)] = d
     return found
 
 
@@ -1479,7 +1533,7 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
                 real = Path(os.path.realpath(tgt))
                 if not (real.is_relative_to(rroot) or real.is_relative_to(home)):
                     found[key] = "skipped-outside-root"
-                elif not real.is_file():
+                elif not is_kind(real, stat.S_ISREG):
                     found[key] = "missing"
                 else:
                     found[key] = _hash_file(real)
@@ -1502,11 +1556,11 @@ def _stat_meta(path: str) -> dict:
 
 
 def config_identity(root: Path, provider: str, user_files: list[str], stat_surfaces: dict | None = None) -> dict:
-    files = {rel: (_hash_file(root / rel) if (root / rel).is_file() else None) for rel in CFG_FILES}
+    files = {rel: _hash_if_file(root / rel) for rel in CFG_FILES}
     ufiles = {}
     for u in user_files:   # user-level instruction files only; a sensitive-looking one is recorded as skipped, never opened
         f = Path(u).expanduser().absolute()      # the path as given: a link is followed anew on every check
-        ufiles[str(f)] = _hash_file(f) if f.is_file() else None
+        ufiles[str(f)] = _hash_if_file(f)
     instr = _instruction_files(root)
     skipped: list = []
     linked: list = []                 # linked directories whose content was not read
@@ -1515,7 +1569,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     start = [root / k for k, v in instr.items() if not k.startswith("/") and readable(v)] \
         + [Path(k) for k, v in instr.items() if k.startswith("/") and readable(v)] + [p for k, v in ufiles.items() if readable(v)
                                                                                  for p in dict.fromkeys((Path(k), Path(k).resolve()))]
-    imports = _imports(root, [f for f in start if f.is_file()])
+    imports = _imports(root, start)
     stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
     unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
     surfaces = {"instruction-files": "partial" if unobs(instr.values()) else "covered",
@@ -1531,7 +1585,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     combined = hashlib.sha256(json.dumps([files, trees, ufiles, instr, imports, stats, skipped], sort_keys=True).encode()).hexdigest()
     return {"schema": SCHEMA_CFG, "host": socket.gethostname(), "worktree": str(root),
             "commit": git(root, "rev-parse", "HEAD").strip(),
-            "dirty": bool(git(root, "status", "--porcelain").strip()), "provider": provider,
+            "dirty": bool(git(root, "status", "--porcelain", unlisted=[]).strip()), "provider": provider,
             "files": files, "trees": trees, "user_files": ufiles, "instruction_files": instr,
             "imports": imports, "skipped_sensitive": skipped, "linked_directories": linked, "stat_surfaces": stats, "stat_paths": dict(stat_surfaces or {}),
             "surfaces": surfaces, "generation": combined[:16], "timestamp": now()}
@@ -1598,7 +1652,8 @@ def cmd_config_check(a: argparse.Namespace) -> int:
     def cmp(label, now_d, was_d):
         for k in sorted(set(now_d) | set(was_d)):
             n, w = now_d.get(k), was_d.get(k)
-            if UNREADABLE in (n, w):
+            # with a directory unlisted on one side, a file missing there may only be out of sight
+            if UNREADABLE in (n, w) or (n is None and UNLISTED_KEY in now_d) or (w is None and UNLISTED_KEY in was_d):
                 unreadable.append(f"{label} {k}")
             elif n != w:
                 changed.append(f"{label} {k}")
@@ -1638,14 +1693,15 @@ def cmd_config_check(a: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------------- seal
 
 def seal_files(d: Path, manifest_rel: str) -> list[str]:
+    """Raises OSError when a directory cannot be listed or a file cannot be looked at: a seal must not miss anything."""
     out = []
-    for p in sorted(d.rglob("*")):
+    for p in walk(d):
         rel = p.relative_to(d).as_posix()
         if rel == manifest_rel:
             continue
         if p.is_symlink():
             out.append(rel)            # listed so verify can refuse it
-        elif p.is_file():
+        elif is_kind(p, stat.S_ISREG):
             out.append(rel)
     return out
 
@@ -1655,11 +1711,15 @@ def cmd_seal_create(a: argparse.Namespace) -> int:
     if "/" in a.manifest or a.manifest in ("", ".", ".."):
         print("REFUSED: --manifest must be a plain file name inside the sealed directory")
         return EXIT_SEAL
-    names = seal_files(d, a.manifest)
-    if any((d / n).is_symlink() for n in names):
-        print("REFUSED: the directory contains symlinks; a seal over links proves nothing about their targets")
+    try:
+        names = seal_files(d, a.manifest)
+        if any((d / n).is_symlink() for n in names):
+            print("REFUSED: the directory contains symlinks; a seal over links proves nothing about their targets")
+            return EXIT_SEAL
+        lines = [f"{hashlib.sha256((d / n).read_bytes()).hexdigest()}  {n}" for n in names]
+    except OSError as exc:
+        print(f"REFUSED: {exc.filename} cannot be read, so the seal would not cover it")
         return EXIT_SEAL
-    lines = [f"{hashlib.sha256((d / n).read_bytes()).hexdigest()}  {n}" for n in names]
     (d / a.manifest).write_text(f"# files={len(lines)}\n" + "".join(ln + "\n" for ln in lines))
     print(f"SEALED: files={len(lines)} manifest={a.manifest}")
     return EXIT_OK
