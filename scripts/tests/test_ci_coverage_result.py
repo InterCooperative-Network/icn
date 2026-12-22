@@ -12,6 +12,7 @@ reasons the Test job does not have.
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -62,12 +63,30 @@ def problems(text: str) -> list[str]:
     said = [s for s in re.split(r"(?m)^      - ", steps) if "steps.tests.outcome" in s]
     if len(said) != 1 or "        if: always()\n" not in said[0] or "steps.report.outcome" not in said[0]:
         out.append("no step that always says whether the tests passed, and whether the report was written")
+    if said and not all(f"steps.profiles.outputs.{k} " in said[0] for k in ("unreadable", "total")):
+        out.append("a partial report is not called partial")
+    if "hashFiles(" in re.sub(r"(?m)^ *#.*$", "", steps):
+        out.append("a step depends on hashFiles(), which failed in this job after the report was written")
     return out
+
+
+def summary(text: str, **env: str) -> str:
+    """What the last step prints for these outcomes: the step's own script, run."""
+    script = re.search(r"Say what this run shows\n.*?        run: \|\n((?:          .*\n)+)", job(text, "coverage"), re.S).group(1)
+    return subprocess.run(["bash", "-e", "-c", re.sub(r"(?m)^ {10}", "", script)], capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": "/dev/null", **env}).stdout
 
 
 def main() -> int:
     text = CI.read_text()
     check("a failed coverage run is reported, and does not block", problems(text) == [], problems(text))
+
+    s = summary(text, OUTCOME="success", REPORT="success", UNREADABLE="2", TOTAL="1105")
+    check("a report without some profiles is called partial, with the numbers", "PASSED" in s and "PARTIAL: 2 of 1105" in s, s)
+    s = summary(text, OUTCOME="success", REPORT="success", UNREADABLE="0", TOTAL="1105")
+    check("a complete one is not", "report written." in s and "PARTIAL" not in s, s)
+    s = summary(text, OUTCOME="failure", REPORT="skipped", UNREADABLE="", TOTAL="")
+    check("a failed test run has no report and says so", "FAILED" in s and "NOT WRITTEN" in s and "PARTIAL" not in s, s)
 
     run = "        run: cargo llvm-cov --workspace --no-fail-fast --no-report -- --test-threads=1\n"
     report = "        run: cargo llvm-cov report --lcov --output-path ./lcov.info\n"
@@ -83,6 +102,8 @@ def main() -> int:
             ("tests and report in one step", text.replace(run, run.replace("--no-report", "--lcov"))),
             ("no check of the profiles", re.sub(r"(?m)^        run: python3 \.\./scripts/ci-coverage-prof.*\n", "", text)),
             ("no word on the report", text.replace("          REPORT: ${{ steps.report.outcome }}\n", "")),
+            ("no word on left-out profiles", text.replace("          UNREADABLE: ${{ steps.profiles.outputs.unreadable }}\n", "")),
+            ("a condition with hashFiles()", text.replace("steps.report.outcome == 'success'", "hashFiles('./icn/lcov.info') != ''")),
             ("--ignore-run-fail", text.replace(run, run.replace("--no-fail-fast", "--no-fail-fast --ignore-run-fail"))),
             ("stopping at the first failure", text.replace(run, run.replace(" --no-fail-fast", ""))),
             ("parallel tests", text.replace(run, run.replace(" -- --test-threads=1", ""))),

@@ -8,12 +8,15 @@ a directory of its own, where the workflow keeps it.
 
 Leaving a profile out makes coverage slightly too low, never too high. More than one in twenty is no longer slight.
 
+In a workflow the counts are also given as the step outputs `unreadable` and `total`.
+
 Exit codes: 0 the remaining profiles can be merged; 1 there are none, or too many were unreadable; 2 usage error.
 
     python3 scripts/ci-coverage-profiles.py <directory with *.profraw> <path of llvm-profdata> <directory for unreadable ones>
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -54,6 +57,9 @@ def main(argv: list[str]) -> int:
         aside.mkdir(parents=True, exist_ok=True)
         shutil.move(f, aside / f.name)
     print(f"{len(bad)} of {len(profiles)} coverage profiles were unreadable and are left out of the report")
+    if out := os.environ.get("GITHUB_OUTPUT"):
+        with open(out, "a") as f:
+            f.write(f"unreadable={len(bad)}\ntotal={len(profiles)}\n")
     if len(bad) * LIMIT > len(profiles):
         print("that is too many for a report that means anything")
         return 1

@@ -20,6 +20,7 @@ case "$(cat "$3")" in
 esac
 """
 FAIL: list[str] = []
+OUT: list[str] = []      # what the last run gave as step outputs
 
 
 def run(files: dict[str, str]) -> tuple[int, str, set[str], set[str]]:
@@ -31,7 +32,9 @@ def run(files: dict[str, str]) -> tuple[int, str, set[str], set[str]]:
         stub = Path(td) / "llvm-profdata"
         stub.write_text(STUB)
         stub.chmod(0o755)
-        p = subprocess.run([sys.executable, "-I", str(SCRIPT), str(d), str(stub), str(Path(td) / "aside")], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, "-I", str(SCRIPT), str(d), str(stub), str(Path(td) / "aside")], capture_output=True, text=True,
+                           env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(Path(td) / "outputs")})
+        OUT[:] = (Path(td) / "outputs").read_text().split() if (Path(td) / "outputs").exists() else []
         return (p.returncode, p.stdout + p.stderr, {f.name for f in d.glob("*.profraw")},
                 {f.name for f in Path(td).glob("aside/*")})
 
@@ -50,10 +53,11 @@ check("one that crashes the tool and one that is malformed are set aside, not de
       r[0] == 0 and r[2] == set(good) and r[3] == {"c.profraw", "m.profraw"}, r)
 check("each is named with its reason, and the total is given",
       "c.profraw (5 bytes): llvm-profdata was killed by signal 4" in r[1] and "malformed" in r[1] and "2 of 42" in r[1], r)
+check("the counts are step outputs too", OUT == ["unreadable=2", "total=42"], OUT)
 r = run({**good, "e.profraw": ""})
 check("an empty profile is not a damaged one", r[0] == 0 and "e.profraw" in r[2], r)
 r = run({**good, **{f"b{i}.profraw": "damaged" for i in range(3)}})
-check("too many unreadable profiles fail the step", r[0] == 1 and "too many" in r[1], r)
+check("too many unreadable profiles fail the step", r[0] == 1 and "too many" in r[1] and OUT == ["unreadable=3", "total=43"], (r, OUT))
 r = run({})
 check("no profiles at all fails the step", r[0] == 1 and "no coverage data" in r[1], r)
 check("a missing directory is a usage error",

@@ -626,7 +626,8 @@ jobs:
         working-directory: ./icn
 
       - name: Keep unreadable coverage profiles
-        if: always() && hashFiles('icn/unreadable-coverage-profiles/*') != ''
+        # Not hashFiles(): it failed in this job and turned a finished run red.
+        if: always() && steps.profiles.outputs.unreadable > 0
         uses: actions/upload-artifact@v7
         with:
           name: unreadable-coverage-profiles
@@ -634,7 +635,7 @@ jobs:
           retention-days: 7
 
       - name: Upload coverage to Codecov
-        if: hashFiles('./icn/lcov.info') != ''
+        if: steps.report.outcome == 'success'
         uses: codecov/codecov-action@v6
         with:
           files: ./icn/lcov.info
@@ -645,6 +646,8 @@ jobs:
         env:
           OUTCOME: ${{ steps.tests.outcome }}
           REPORT: ${{ steps.report.outcome }}
+          UNREADABLE: ${{ steps.profiles.outputs.unreadable }}
+          TOTAL: ${{ steps.profiles.outputs.total }}
         run: |
           case "$OUTCOME" in
             success) m="PASSED: every test in this run passed." ;;
@@ -653,6 +656,7 @@ jobs:
             *) m="NOT EXECUTED: a setup step failed before the tests. It says nothing about the tests." ;;
           esac
           [ "$REPORT" = success ] && r="written." || r="NOT WRITTEN."
+          [ "${UNREADABLE:-0}" = 0 ] || r="$r PARTIAL: $UNREADABLE of $TOTAL profiles were unreadable and are left out."
           printf 'Coverage tests %s\n\nCoverage report %s\n' "$m" "$r" | tee -a "$GITHUB_STEP_SUMMARY"
 
   security:
