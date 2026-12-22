@@ -1728,11 +1728,40 @@ INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"
 
 
 UNLISTED_KEY = "(a directory that cannot be listed)"
+LINKED_LIMIT = 20000        # entries looked at in linked directories outside the checkout; beyond it the surface is partial
+
+
+def _linked_instruction_files(root: Path, links: list[str], direct: dict) -> dict:
+    """Instruction files below linked directories, each under the path that goes through the link: git lists the link only."""
+    found, left, rroot = {}, LINKED_LIMIT, Path(os.path.realpath(root))
+    queue = [(rel, ()) for rel in links]
+    for rel, chain in queue:
+        real = Path(os.path.realpath(root / rel))
+        try:
+            if real == rroot or real in chain or not is_kind(real, stat.S_ISDIR):
+                continue
+            if real.is_relative_to(rroot):      # known already under its own name
+                at = real.relative_to(rroot).as_posix() + "/"
+                found.update({f"{rel}/{k[len(at):]}": d for k, d in direct.items() if k.startswith(at)})
+                continue
+            def fail(exc: OSError):
+                raise exc
+            for d, dirs, files in os.walk(real, onerror=fail):
+                left -= len(dirs) + len(files)
+                if left < 0:
+                    found["(linked directories)"] = "count-limit"
+                    return found
+                here = f"{rel}/{Path(d).relative_to(real).as_posix()}".removesuffix("/.")
+                queue += [(f"{here}/{n}", (*chain, real)) for n in dirs if os.path.islink(os.path.join(d, n))]
+                found.update({f"{here}/{n}": h for n in files if n in INSTR_NAMES and (h := _hash_if_file(Path(d) / n))})
+        except OSError:
+            found[f"{rel} (a linked directory that cannot be listed)"] = UNREADABLE
+    return found
 
 
 def _instruction_files(root: Path) -> dict:
     """Every instruction file (INSTR_NAMES) a session started here could load: nested ones in the checkout
-    (tracked, untracked or git-ignored) and those in each ancestor directory. Nested repositories are not entered."""
+    (tracked, untracked or git-ignored), those below linked directories, and those in each ancestor directory. Nested repositories are not entered."""
     found = {}
     # no --exclude-standard: a session loads an ignored instruction file like any other
     listed = git(root, "ls-files", "-z", "--cached", "--others", "--", *(f":(glob)**/{n}" for n in INSTR_NAMES), unlisted=(unlisted := []))
@@ -1742,6 +1771,8 @@ def _instruction_files(root: Path) -> dict:
     for rel in sorted(names):
         if Path(rel).name in INSTR_NAMES and (d := _hash_if_file(root / rel)):
             found[rel] = d
+    links = [r for r in git(root, "ls-files", "-z", "--cached", "--others", unlisted=[]).split("\0") if r and os.path.islink(root / r)]
+    found.update(_linked_instruction_files(root, sorted(set(links)), dict(found)))
     for anc in root.parents:
         for n in (*INSTR_NAMES, ".claude/CLAUDE.md"):
             f = anc / n
@@ -1983,6 +2014,9 @@ def cmd_seal_create(a: argparse.Namespace) -> int:
         names = seal_files(d, a.manifest)
         if any((d / n).is_symlink() for n in names):
             print("REFUSED: the directory contains symlinks; a seal over links proves nothing about their targets")
+            return EXIT_SEAL
+        if odd := [n for n in names if len(n.splitlines()) != 1 or n != n.encode(errors="replace").decode()]:
+            print(f"REFUSED: a file name with a line break or bytes that are not UTF-8 cannot be listed in a seal: {odd[0]!r}")
             return EXIT_SEAL
         lines = [f"{hashlib.sha256((d / n).read_bytes()).hexdigest()}  {n}" for n in names]
     except OSError as exc:

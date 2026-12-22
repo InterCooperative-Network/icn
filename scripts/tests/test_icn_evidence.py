@@ -551,6 +551,64 @@ with tempfile.TemporaryDirectory() as td:
         rc, o = own([{"id": "1", "worktree": str(r), "paths": ["*/*.rs"]}, {"id": "2", "worktree": str(top / "shared"), "paths": ["a.rs"]}])
         check("a directory that cannot be listed may hold links: no answer", rc == 2 and "cannot be judged" in o, (rc, o))
     (r / "closed").chmod(0o755)
+print("--- config: instruction files behind linked directories")
+
+
+def linked_case(name, setup, edit, want):
+    with tempfile.TemporaryDirectory() as td:
+        top = Path(os.path.realpath(td))
+        r, e, rec = repo(str(top)), top / "ext", top / "c.json"
+        e.mkdir()
+        (e / "CLAUDE.md").write_text("one")
+        setup(r, e)
+        tool("config", "snapshot", "--repo", str(r), "--provider", "claude", "--out", str(rec))
+        got = []
+        for step in (lambda r, e: None, edit):
+            step(r, e)
+            got.append(tool("config", "check", str(rec), "--require", "instruction-files", "--declared-scope-covered-only")[0])
+        if (e / "shut").is_dir():
+            (e / "shut").chmod(0o755)
+        check(f"linked directory: {name}", tuple(got) == want, got)
+
+
+def far_link(r, e):
+    (e.parent / "far").mkdir()
+    (e.parent / "far/CLAUDE.md").write_text("1")
+    for link, to in ((e / "more", e.parent / "far"), (e / "back", r), (e / "loop", e), (r / "sub", e)):
+        link.symlink_to(to)
+
+
+def two_inside(r, e):
+    for n in "de":
+        (r / n).mkdir()
+        (r / n / "CLAUDE.md").write_text(n)
+    (r / "l").symlink_to("d")
+
+
+def many(r, e):
+    (e / "many").mkdir()
+    for i in range(20050):
+        (e / f"many/{i}").touch()
+    (r / "l").symlink_to(e)
+
+
+linked_case("`.claude` is a link, its CLAUDE.md is edited", lambda r, e: (r / ".claude").symlink_to(e), lambda r, e: (e / "CLAUDE.md").write_text("two"), (0, 3))
+linked_case("another file there is edited", lambda r, e: (r / "l").symlink_to(e), lambda r, e: (e / "notes.txt").write_text("two"), (0, 0))
+linked_case("an instruction file is added below it", lambda r, e: ((e / "a/b").mkdir(parents=True), (r / "l").symlink_to(e)), lambda r, e: (e / "a/b/AGENTS.md").write_text("two"), (0, 3))
+linked_case("git ignores the link", lambda r, e: ((r / ".gitignore").write_text("l\n"), (r / "l").symlink_to(e)), lambda r, e: (e / "CLAUDE.md").write_text("two"), (0, 3))
+linked_case("a link behind the link, with loops", far_link, lambda r, e: (e.parent / "far/CLAUDE.md").write_text("2"), (0, 3))
+linked_case("a link inside the checkout now leads elsewhere", two_inside, lambda r, e: ((r / "l").unlink(), (r / "l").symlink_to("e")), (0, 3))
+linked_case("too large to look through: not covered", many, lambda r, e: None, (6, 6))
+if os.geteuid():
+    linked_case("part of it cannot be listed any more", lambda r, e: ((e / "shut").mkdir(), (r / "l").symlink_to(e)), lambda r, e: (e / "shut").chmod(0), (0, 6))
+with tempfile.TemporaryDirectory() as td:
+    for n in (b"new\nline", b"nel\xc2\x85x", b"bad\xff", "\u00e9 ok".encode()):
+        d = Path(td) / str(len(os.listdir(td)))
+        d.mkdir()
+        Path(os.fsdecode(os.path.join(os.fsencode(d), n))).write_text("x")
+        rcs = tool("seal", "create", str(d))[0], tool("seal", "verify", str(d))[0]
+        check(f"seal: the file name {n!r} is {'sealed' if n.endswith(b'ok') else 'refused, not sealed in a way that cannot be verified'}", rcs == ((0, 0) if n.endswith(b"ok") else (10, 10)), rcs)
+
 f = Path(tempfile.mkdtemp()) / "t.json"
 f.write_text(json.dumps({"tasks": [{"id": "a", "worktree": "/not/here", "paths": ["a"]}, {"id": "b", "worktree": "/not/here", "paths": ["b"]}]}))
 rc, o = tool("ownership", str(f))
