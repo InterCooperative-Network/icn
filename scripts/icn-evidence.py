@@ -1483,11 +1483,11 @@ def resolve_worktree(s: dict, this_host, _cache: dict | None = None) -> dict:
                "session host is not this host")
         return {**out, "resolution": "remote-unresolved",
                 "uncertainty": f"{why}: no filesystem lookup was made; symlinks and renames are not resolved"}
-    key = (lex,)
+    key = (p,)                  # not `lex`: with a link in it, `a/link/..` is not `a`
     if _cache is not None and key in _cache:
         return {**out, **_cache[key]}
     try:
-        os.stat(lex)
+        os.stat(p)
     except FileNotFoundError:
         res = {"resolution": "missing", "uncertainty": "the path does not exist: a moved or renamed worktree cannot be matched by path"}
     except PermissionError:
@@ -1495,7 +1495,7 @@ def resolve_worktree(s: dict, this_host, _cache: dict | None = None) -> dict:
     except OSError as exc:
         res = {"resolution": "inaccessible", "uncertainty": f"stat failed: {exc.__class__.__name__}"}
     else:
-        real = os.path.realpath(lex)
+        real = os.path.realpath(p)
         res = {"resolution": "local-resolved", "resolved": real}
         g = _probe_git(real)
         if g:
@@ -1533,6 +1533,8 @@ def compare_worktrees(a: dict, b: dict) -> tuple[str, str]:
         return "distinct", "different git worktrees" + (" of one repository" if a.get("common_dir") == b.get("common_dir") else "")
     if a.get("resolved") and b.get("resolved"):
         return ("same", "same resolved path") if a["resolved"] == b["resolved"] else ("distinct", "different resolved paths")
+    if a.get("supplied") != b.get("supplied") and any(not x.get("resolved") and ".." in str(x.get("supplied")).split("/") for x in (a, b)):
+        return "undetermined", "a path that could not be resolved holds `..`: after a link it leads elsewhere than its spelling says"
     if a.get("lexical") and a.get("lexical") == b.get("lexical"):
         ra, rb = a.get("resolution"), b.get("resolution")
         if "relative-unresolved" in (ra, rb):
@@ -1999,6 +2001,8 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
             try:
                 tgt = Path(raw).expanduser() if raw.startswith("~") else (Path(raw) if raw.startswith("/") else f.parent / raw)
                 key = str(Path(os.path.normpath(tgt)))
+                if os.path.realpath(key) != os.path.realpath(tgt):      # `link/../x.md` is another file than `x.md`
+                    key = str(tgt)
                 if key in found:
                     continue
                 if _sensitive(tgt):

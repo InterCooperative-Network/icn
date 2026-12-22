@@ -1091,6 +1091,26 @@ def by(res):
 
 
 with tempfile.TemporaryDirectory() as td:
+    # `a/link/..` is the parent of what the link leads to, not `a`
+    top = Path(os.path.realpath(td))
+    for n in ("a", "b"):
+        (top / n).mkdir(); sh(top / n, "init", "-q", "-b", "main", ".")
+    (top / "b/child").mkdir(); (top / "a/link").symlink_to("../b/child")
+    rel = lambda x, y, **k: _m.compare_worktrees(*(_m.resolve_worktree({"host": k.get("host", "dev"), "worktree": str(w)}, "dev", {}) for w in (x, y)))[0]
+    check("session-state: a path through a link and `..` is the worktree it really leads to",
+          (rel(f"{top}/a/link/..", top / "b"), rel(f"{top}/a/link/..", top / "a"), rel(f"{top}/a/../a", top / "a")) == ("same", "distinct", "same"))
+    cache: dict = {}
+    got = [_m.resolve_worktree({"host": "dev", "worktree": w}, "dev", cache).get("resolved") for w in (f"{top}/a", f"{top}/a/link/..")]
+    check("session-state: the two spellings do not share a cached answer", got == [f"{top}/a", f"{top}/b"], got)
+    check("session-state: `..` on another host, or in a path that is gone, is undetermined unless the spelling is the same",
+          (rel("/x/link/..", "/x", host="far"), rel("/x/link/..", "/y", host="far"), rel("/x/link/..", "/x/link/..", host="far"), rel("/x", "/y", host="far"), rel(f"{top}/gone/..", top / "a"))
+          == ("undetermined", "undetermined", "same", "distinct", "undetermined"))
+    (top / "a/x.md").write_text("one\n"); (top / "b/x.md").write_text("two\n"); (top / "a/CLAUDE.md").write_text("@x.md and @link/../x.md\n")
+    got = _m._imports(top, [top / "a/CLAUDE.md"])
+    check("config: `@link/../x.md` is not taken for `@x.md`", len(got) == 2 and len(set(got.values())) == 2, got)
+
+
+with tempfile.TemporaryDirectory() as td:
     wtb = Path(td) / "wt"
     wtb.mkdir()
     r = wtb / "main"
