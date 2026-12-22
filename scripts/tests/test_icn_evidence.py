@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parents[1] / "icn-evidence.py"
@@ -804,7 +805,7 @@ with tempfile.TemporaryDirectory() as td:
     rec.update(scope="x", commit="abc123", host="hostb")
     idf.write_text(json.dumps(rec))
     rc, o = tool("identity", "check", str(idf))
-    check("a short commit and a foreign host are both reported", rc == 5 and "40-hex" in o and "evidence only" in o, o)
+    check("a short commit and a foreign host are both reported", rc == 5 and "not a full object id" in o and "evidence only" in o, o)
     check("scenario I: an unknown or unreachable host's record is evidence, never proof of absence",
           "evidence only" in o)
 
@@ -1081,7 +1082,8 @@ print("--- worktree identity: supplied vs resolved vs canonical; uncertainty is 
 import contextlib
 
 
-def S(sessions, here="dev", now=10000):
+def S(sessions, here="dev", now=10000, machine=None):
+    _m.socket = types.SimpleNamespace(gethostname=lambda: machine or here or "dev")       # the machine the tool believes it runs on
     return _m.classify_session({"this_host": here, "now": now, "sessions": [
         {"registration": "ok", "last_seen": 9990, **s} for s in sessions]})["sessions"]
 
@@ -1091,6 +1093,7 @@ def by(res):
 
 
 with tempfile.TemporaryDirectory() as td:
+    S([])           # this machine is "dev"
     # `a/link/..` is the parent of what the link leads to, not `a`
     top = Path(os.path.realpath(td))
     for n in ("a", "b"):
@@ -1099,6 +1102,9 @@ with tempfile.TemporaryDirectory() as td:
     rel = lambda x, y, **k: _m.compare_worktrees(*(_m.resolve_worktree({"host": k.get("host", "dev"), "worktree": str(w)}, "dev", {}) for w in (x, y)))[0]
     check("session-state: a path through a link and `..` is the worktree it really leads to",
           (rel(f"{top}/a/link/..", top / "b"), rel(f"{top}/a/link/..", top / "a"), rel(f"{top}/a/../a", top / "a")) == ("same", "distinct", "same"))
+    (top / "b ").mkdir(); sh(top / "b ", "init", "-q", "-b", "main", "."); (top / "alias").symlink_to("b ")
+    check("session-state: a directory whose name ends in a space is not the one without it",
+          (rel(f"{top}/b ", top / "alias"), rel(f"{top}/b ", top / "b")) == ("same", "distinct") and str(_m.toplevel(top / "b ")) == f"{top}/b ")
     cache: dict = {}
     got = [_m.resolve_worktree({"host": "dev", "worktree": w}, "dev", cache).get("resolved") for w in (f"{top}/a", f"{top}/a/link/..")]
     check("session-state: the two spellings do not share a cached answer", got == [f"{top}/a", f"{top}/b"], got)
@@ -1207,7 +1213,7 @@ with tempfile.TemporaryDirectory() as td:
         for a_, b_, want in (("::1", "[::1]", "possible"), ("::1", "0:0:0:0:0:0:0:1", "possible"), ("2001:db8::1", "[2001:DB8:0:0:0:0:0:1]", "same"),
                              ("web", "web.prod.example", "possible"), ("web", "web.stg.example", "possible"),
                              ("web.prod.example", "web.stg.example", "distinct"), ("10.0.0.1", "10.0.0.10", "distinct"), ("icn-dev", "icn-dev2", "distinct"),
-                             ("H1.", "h1", "same"), ("a", "10", "distinct")):
+                             ("H1.", "h1", "same"), ("a", "10", "possible"), ("icn-dev", "10.0.0.1", "possible"), ("ann@icn-dev", "icn-dev", "same")):
             check(f"_host_rel({a_!r}, {b_!r}) == {want}", _m._host_rel(a_, b_) == want, _m._host_rel(a_, b_))
         check("the short-name relation is not transitive: web~prod and web~stg are possible but prod/stg are distinct (no chained conflict)",
               _m._host_rel("web", "web.prod.example") == "possible" and _m._host_rel("web", "web.stg.example") == "possible"
@@ -1698,7 +1704,9 @@ with tempfile.TemporaryDirectory() as td:
     d.mkdir()
     rc, o = tool("seal", "create", str(d))
     rc2, o2 = tool("seal", "verify", str(d))
-    check("an empty directory seals and verifies (files=0)", rc == 0 and rc2 == 0 and "files=0" in o2, o + o2)
+    (d / "SEAL.sha256").write_text("# files=0\n")          # as an earlier version of the tool wrote it
+    rc3, o3 = tool("seal", "verify", str(d))
+    check("a directory without files is not evidence: it cannot be sealed, and a seal over nothing does not verify", (rc, rc2, rc3) == (10, 10, 10) and "no files" in o and "no files" in o3, o + o2 + o3)
     (d / "a").write_text("a\n")
     rc, o = tool("seal", "create", str(d), "--manifest", "../escape.sha")
     check("a manifest path that leaves the sealed directory is refused", rc == 10 and not (Path(td) / "escape.sha").exists(), o)
@@ -2276,7 +2284,7 @@ with T() as td:
             ("review check", rv, "reviewer", (1, ["b"], True)), ("review check", rv, "findings", (None, "", "x", {}, [1])), ("review check", rv, "head", (None, 1))):
         go = lambda doc: tool(*cmd.split(), j(Path(td) / "shape.json", doc))
         rc, o = go(good); bad = [(w, x) for w in wrong for x in [go({**good, at: w})[0]] if x != 2]
-        check(f"{cmd}: every wrong `{at}` is refused with an error", rc == 0 and not bad, (rc, bad, o[:300]))
+        check(f"{cmd}: every wrong `{at}` is refused with an error", rc in (0, 11) and not bad, (rc, bad, o[:300]))
         check(f"{cmd}: a whole input that is no object is refused", all(go(w)[0] != 0 for w in (None, 1, "x", [1])))
     idn = Path(td) / "idn.json"; tool("identity", "snapshot", "--repo", str(r), "--out", str(idn), *sum((["--" + k, "x"] for k in ("session", "scope", "owner", "evidence", "state")), [])); idn = json.loads(idn.read_text())
     rcs = [tool("identity", "check", j(Path(td) / "n.json", d))[0] for d in [idn] + [{**idn, k: ["x"]} for k in ("owner", "scope", "state", "session", "branch")]]; check("identity check: a field that is no text is refused", rcs[0] == 0 and 0 not in rcs[1:], rcs)
@@ -2290,6 +2298,136 @@ with T() as td:
     c = Path(td) / "ci.json"; row = lambda n, b: {"name": n, "bucket": b, "head_sha": "a" * 40}
     rc, o = tool("ci-classify", j(c, {"required": ["T"], "pr_head_sha": "a" * 40, "checks": [row("T", "pass"), row("Audit", "fail"), row("Docs", "skipping")]}))
     check("a failing check that is not required is named, without changing the verdict", rc == 0 and "not passing: Audit" in o, o)
+
+print()
+print("--- what the tool must not do, and must not claim: git's index, empty evidence, mistakes in the call ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td); ev = Path(td) / "ev"; f = Path(td) / "f.json"
+    (r / "test_x.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.fail()\n"); (r / "in").mkdir(); (r / "in/d.md").write_text("one\n")
+    sh(r, "add", "-A"); sh(r, "commit", "-qm", "more"); index = r / ".git/index"
+    def touched(*args):
+        os.utime(r / "a.txt", (time.time() + 5, time.time() + 5)); before = (index.read_bytes(), index.stat().st_mtime_ns); tool(*args)
+        return before != (index.read_bytes(), index.stat().st_mtime_ns)
+    wrote = [a[0] for a in (("scope", "--repo", str(r), "--allow", "x"), ("frame", "snapshot", "--repo", str(r), "--out", str(f)), ("frame", "check", str(f)),
+             ("record", "run", "--task", "i", "--out", str(ev), "--cwd", str(r), "--", "true"), ("record", "check", str(ev / "i.1.json")),
+             ("config", "snapshot", "--repo", str(r), "--provider", "claude")) if touched(*a)]
+    check("no command writes to the repository's index, not even a file time", not wrote, wrote)
+    # Staged and edited again within one second, at the same length: git sees the edit only because the index is not newer than the
+    # file, so the private copy must keep the original's time.
+    for _ in range(20):
+        (r / "a.txt").write_text("uno\n"); sh(r, "add", "a.txt"); (r / "a.txt").write_text("dos\n")
+        if int(index.stat().st_mtime) == int((r / "a.txt").stat().st_mtime) == int((r / "a.txt").stat().st_ctime):
+            break
+    time.sleep(1.1); seen = _m.git(r, "diff", "--name-only"); check("an edit made in the same second as the index is seen through its private copy", seen == "a.txt\n", seen)
+    sh(r, "reset", "-q", "--hard")
+
+    def rec(task, *cmd, extra=()):
+        return tool("record", "run", "--task", task, "--out", str(ev), "--cwd", str(r), *extra, "--", *cmd)
+    rc, o = rec("quiet", sys.executable, "-B", "test_x.py"); rc2, o2 = tool("record", "check", str(ev / "quiet.1.json"))
+    check("a test file that runs nothing is not passed off as tests: acceptance says none was seen", "No test summary was seen" in o and "No test summary was seen" in o2, o + o2)
+    rc, o = rec("some", "echo", "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"); check("...and is silent about it when tests were seen", rc == 0 and "No test summary" not in o, o)
+    missed = [c for c in ("cargo --locked test --no-run", "cargo --manifest-path x/Cargo.toml test", "just test", "npm run test > log", "cd x && cargo +nightly nextest run", "make -C x test")
+              if not _m.looks_like_tests(["bash", "-c", c])]
+    wrong = [c for c in ("cargo build && test -f x", "cargo build; test -d y", "cargo build --test-threads", "make all | tee test.log", "cargo run --bin test-server", "cat test/x") if _m.looks_like_tests(["bash", "-c", c])]
+    check("a test command inside `bash -c` is known as one, with options too, and `test -f` is not", not missed and not wrong, (missed, wrong))
+    for desc, args, want in (
+            ("a marker that is no regular expression", ("record", "run", "--task", "m", "--out", str(ev), "--cwd", str(r), "--expect-marker", "foo(bar", "--", "touch", str(Path(td) / "ran")), "not a regular expression"),
+            ("a command that does not exist", ("record", "run", "--task", "n", "--out", str(ev), "--cwd", str(r), "--", "no-such-command-x"), "cannot be started"),
+            ("a task name with a slash", ("record", "run", "--task", "fix/a", "--out", str(ev), "--cwd", str(r), "--", "true"), "--task"),
+            ("a repository that is not there", ("frame", "snapshot", "--repo", str(r / "nosuch")), "nosuch"), ("a directory that is no repository", ("frame", "snapshot", "--repo", td), "git"),
+            ("an authorization file that is not there", ("frame", "snapshot", "--repo", str(r), "--authorization-file", td + "/none"), "none"),
+            ("an unknown user's home", ("config", "snapshot", "--repo", str(r), "--provider", "claude", "--user-file", "~nosuchuser/CLAUDE.md"), "home"),
+            ("an output directory that is not there", ("config", "snapshot", "--repo", str(r), "--provider", "claude", "--out", td + "/no/c.json"), "no/c.json")):
+        rc, o = tool(*args); check(f"{desc} is an error (rc 2) that says so, not a traceback", rc == 2 and want in o and "Traceback" not in o, (rc, o))
+    check("...a bad marker stops the run before the command starts, and a failed start leaves no log", not (Path(td) / "ran").exists() and not (ev / "n.1.log").exists())
+    rc, o = rec("anchor", "printf", "a\\nb ok\\nc\\n", extra=("--expect-marker", "^b ok$")); check("a marker that would match one line is refused with the way to say so", rc == 5 and "(?m)" in o, o)
+    for desc, args in (("record run", ("record", "run", "--task", "t", "--out", str(r / "evid"), "--cwd", str(r), "--", "true")), ("frame snapshot", ("frame", "snapshot", "--repo", str(r), "--out", str(r / "fr.json"))),
+                       ("review bind", ("review", "bind", "--repo", str(r), "--reviewer", "x", "--author", "y", "--out", str(r / "rv.json")))):
+        rc, o = tool(*args); check(f"{desc}: writing evidence into the tree it describes is refused", rc == 2 and "inside the checkout" in o and not sh(r, "status", "--porcelain"), (rc, o))
+    (r / ".gitignore").write_text("evid/\n"); sh(r, "add", "-A"); sh(r, "commit", "-qm", "ignore")
+    rc, o = tool("record", "run", "--task", "t", "--out", str(r / "evid"), "--cwd", str(r), "--", "true"); check("...unless git ignores the place", rc == 0, o)
+    odd = os.fsencode(r) + b"/caf\xe9.txt"; open(odd, "wb").close()
+    rcs = [tool("scope", "--repo", str(r), "--allow", "x"), tool("frame", "snapshot", "--repo", str(r), "--out", str(f)), tool("frame", "check", str(f))]
+    check("a file name that is not UTF-8 is handled like any other", [x[0] for x in rcs] == [7, 0, 0], rcs)
+    os.unlink(odd); d = Path(td) / "sealed"; d.mkdir(); (d / "a").write_text("x"); tool("seal", "create", str(d)); open(os.fsencode(d) + b"/caf\xe9", "wb").close()
+    rc, o = tool("seal", "verify", str(d)); check("...and in a sealed directory it is reported as extra", rc == 10 and "extra" in o, (rc, o))
+    (r / "in/d.md").write_text("two\n"); got = {p: tool("scope", "--repo", str(r), "--allow", p)[0] for p in ("in/", "./in/**", "./in/d.md", "in", "./x", "x/")}
+    check("scope: `dir/` and a leading `./` mean what they say", got == {"in/": 0, "./in/**": 0, "./in/d.md": 0, "in": 7, "./x": 7, "x/": 7}, got)
+    (r / "new.txt").write_text("n\n"); sh(r, "add", "new.txt"); how = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "in/")[1])["out_of_scope"]][0]
+    check("scope: the advice for a newly added file is not to take it from HEAD, which has none", "restore --staged" in how and "checkout HEAD" not in how, how)
+    g = Path(td) / "gone"; sh(r, "worktree", "add", "-q", str(g), "-b", "g"); tool("record", "run", "--task", "g", "--out", str(ev), "--cwd", str(g), "--", "true")
+    tool("review", "bind", "--repo", str(g), "--reviewer", "x", "--author", "y", "--out", str(Path(td) / "g.json")); sh(r, "worktree", "remove", str(g))
+    got = [tool("record", "check", str(ev / "g.1.json")), tool("review", "check", str(Path(td) / "g.json"))]; check("a record or review of a worktree that is gone is STALE", all(x[0] == 3 and "no longer exists" in x[1] for x in got), got)
+P = lambda log: (lambda t: (t["suites"], t["passed"], t["failed"], t["any_suite_failed"]))(_m.parse_tests(log))
+check("pytest counts with a word before them are read, and another program's `12 files in 0.5s` is not a test run",
+      (P("2 passed, 3 subtests passed in 0.02s"), P("1 failed, 1 passed, 2 subtests failed in 0.1s"), P("12 files in 0.5s"), P("no tests ran in 0.01s")) == ((1, 5, 0, False), (1, 1, 3, True), (0, 0, 0, False), (1, 0, 0, False)))
+check("nextest: `exec failed` and `timed out` are failures", (P("  Summary [ 0.5s] 3 tests run: 2 passed, 1 exec failed, 0 skipped")[2:], P("  Summary [ 0.5s] 3 tests run: 2 passed, 1 timed out, 0 skipped")[2:]) == ((1, True), (1, True)))
+check("ci-classify: a pass whose state says otherwise is not a pass",
+      [_m.classify_ci({"required": ["T"], "pr_head_sha": "a", "checks": [{"name": "T", "bucket": "pass", "state": x, "head_sha": "a"}]})["verdict"] for x in ("SKIPPED", "SUCCESS", None)] == ["UNKNOWN", "PASS_ALL", "PASS_ALL"])
+
+print()
+print("--- sessions, reviews and identities: say what is not known ---")
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td); w = str(r)
+    x = by(S([{"id": "a", "host": "far", "worktree": "/w"}, {"id": "b", "host": "10.1.2.3", "worktree": "/w"}])); check("a name and an address may be one machine: a possible conflict", "possible_conflict" in x["a"], x)
+    x = by(S([{"id": "a", "host": "ann@far", "worktree": "/w"}, {"id": "b", "host": "far", "worktree": "/w"}])); check("`user@host` names the host", "conflict" in x["a"], x)
+    for how in ({"last_seen": 1}, {"ended": "abnormal"}, {"registration": "failed"}, {"registration": None, "source_reachable": False}):
+        x = by(S([{"id": "a", "host": "dev", "worktree": w}, {"id": "b", "host": "dev", "worktree": w, **how}]))
+        check(f"a session that is {x['b']['state']} may still hold its worktree: a possible conflict that names its state", "conflict" not in x["a"] and any(x["b"]["state"] in p for p in x["a"].get("possible_conflict", [])), x)
+    x = by(S([{"id": "a", "host": "dev", "worktree": w}, {"id": "b", "host": "dev", "worktree": w, "ended": "clean"}])); check("...one that ended cleanly does not", "possible_conflict" not in x["a"] and "conflict" not in x["a"], x)
+    x = by(S([{"id": "a", "host": "dev"}])); check("a live session without a worktree is said to be uncheckable", "no worktree" in str(x["a"].get("uncertainty")), x)
+    x = by(S([{"id": "a", "host": "dev", "worktree": w}], machine="laptop")); check("an observation made on another machine is not resolved on this one", x["a"]["worktree_identity"]["resolution"] == "remote-unresolved" and "other than" in str(x["a"]["uncertainty"]), x)
+    x = by(S([{"id": "a", "host": "dev", "registration": "failed", "observed": True, "last_seen": 1}])); check("an old observation gives its age", "last seen 9999s ago" in x["a"]["why"], x)
+    pair = lambda p, q: "possible_conflict" in by(S([{"id": "a", "host": "far", "user": "u", "worktree": p}, {"id": "b", "host": "far", "user": "u", "worktree": q}]))["a"]
+    got = [(p, q) for p, q in (("~/icn/", "icn"), ("~/icn", "./icn"), (".", "/srv/icn"), (".", "~/icn"), ("/srv/icn", "/srv/icn/crates"), ("~/icn", "~/icn/docs"), ("~", "/home/u")) if not pair(p, q)]
+    check("on another host, spellings that may be one directory are possible conflicts", not got, got)
+    got = [(p, q) for p, q in (("/srv/a", "/srv/b"), ("/srv/icn", "/srv/icn2"), ("~/a", "/home/u/b"), ("./a", "b")) if pair(p, q)]; check("...and unrelated ones are not", not got, got)
+    base = {"id": "a", "host": "h"}; doc = lambda **k: tool("session-state", str((Path(td) / "s.json").write_text(json.dumps({"now": 1000, "this_host": "h", "sessions": [{**base, **k}]})) and Path(td) / "s.json"))[0]
+    got = {k: doc(**{k: v}) for k, v in (("ended", "crashed"), ("observed", "no"), ("registration", "OK"), ("source_reachable", "false"))}; got["observed 1"] = doc(observed=1)
+    check("a word the tool does not know is an error, not `nothing known`", set(got.values()) == {2} and doc(ended=None, observed=False, registration="failed") == 0, got)
+
+    v = Path(td) / "v.json"; bind = lambda who, by_: tool("review", "bind", "--repo", w, "--out", str(v), "--reviewer", who, "--author", by_)
+    bind("@ann", "ann"); rc, o = tool("review", "check", str(v)); check("`@ann` and `ann` are one name", rc == 5, o)
+    (r / "a.txt").write_text("dirty\n"); bind("x", "y"); rc, o = tool("review", "check", str(v)); check("a review of uncommitted changes is not a review of the head", rc == 11 and "PLUS uncommitted" in o, (rc, o)); sh(r, "checkout", "-q", "--", "a.txt")
+    idf = Path(td) / "id.json"; ids = lambda **k: tool("identity", "snapshot", "--repo", w, "--out", str(idf), *sum(([f"--{n}", k.get(n, "x")] for n in ("session", "scope", "owner", "evidence", "state")), []))
+    check("an empty field is refused when the identity is made", ids(session="")[0] == 2 and ids()[0] == 0); good = json.loads(idf.read_text())
+    got = {str(k): tool("identity", "check", str((idf.write_text(json.dumps({**good, **k})), idf)[1]))[0] for k in ({}, {"commit": "a" * 64}, {"commit": "a" * 41}, {"owner": "  "}, {"git_dir": 7}, {"last_observed": "2999-01-01T00:00:00Z"})}
+    check("identity check: SHA-256 ids are ids; blank fields, a wrong git_dir and a time to come are not", list(got.values()) == [0, 0, 5, 5, 5, 5], got)
+    life = lambda d: tool("lifecycle", str((v.write_text(json.dumps(d)), v)[1]))[0]; check("lifecycle: a misspelt flag is an error", (life({"change_exist": True}), life({"change_exists": True, "note": "n"})) == (2, 0))
+
+print()
+print("--- config: every place an instruction can come from is read or named as unread ---")
+with tempfile.TemporaryDirectory() as td:
+    n = 0
+    def cfg(prepare, change, *args, provider="claude", require=(), snap=(), cwd=None):
+        """(rc, output) of `config check` after `change`, on a fresh checkout made ready by `prepare`."""
+        global n
+        n += 1; top = Path(td) / str(n); top.mkdir(); r = repo(str(top)); (r / "CLAUDE.md").write_text("root\n"); prepare(r); c = top / "c.json"
+        rc, o = tool("config", "snapshot", "--repo", str(r), "--out", str(c), "--provider", provider, *snap, cwd=r); assert rc == 0, o
+        change(r); return tool("config", "check", str(c), *sum((["--require", x] for x in require), []), "--declared-scope-covered-only", cwd=cwd)
+    def put(path, text="one\n"):
+        return lambda r: ((r / path).parent.mkdir(parents=True, exist_ok=True), (r / path).write_text(text))
+    def both(*fs):
+        return lambda r: [f(r) for f in fs]
+    def clone(path):
+        return lambda r: ((r / path).mkdir(), sh(r / path, "init", "-q", "."), (r / path / "f").write_text("f"), sh(r / path, "add", "-A"), sh(r / path, "commit", "-qm", "i"))
+    nothing = lambda r: None
+    rc, o = cfg(nothing, nothing, require=("memory-index",), snap=("--user-file", td + "/typo/MEMORY.md")); check("a memory index that is not there is not covered", rc == 6, o)
+    for desc, ready, change in (
+            ("in a nested repository", clone("vendor"), put("vendor/CLAUDE.md")), ("GEMINI.md", put("GEMINI.md"), put("GEMINI.md", "two")), (".cursorrules", nothing, put(".cursorrules")),
+            ("copilot-instructions.md", put(".github/copilot-instructions.md"), put(".github/copilot-instructions.md", "two")), (".github/instructions", nothing, put(".github/instructions/r.md")),
+            ("a skill further down", put("pkg/.claude/skills/x/SKILL.md"), put("pkg/.claude/skills/x/SKILL.md", "two")), ("a rule added further down", nothing, put("pkg/.claude/rules/x.md")),
+            ("an import with a space in its name", both(put("CLAUDE.md", "see @docs/my\\ rules.md now\n"), put("docs/my rules.md")), put("docs/my rules.md", "two")),
+            ("an import named c++.md", both(put("CLAUDE.md", "see @docs/c++.md.\n"), put("docs/c++.md")), put("docs/c++.md", "two")),
+            ("an import followed by punctuation", both(put("CLAUDE.md", "(see @docs/a.md), and\n"), put("docs/a.md")), put("docs/a.md", "two")),
+            ("an import inside a rule", both(put(".claude/rules/r.md", "@../../docs/a.md\n"), put("docs/a.md")), put("docs/a.md", "two")),
+            ("an import next to what a linked CLAUDE.md leads to", both(put("shared/c.md", "@extra.md\n"), put("shared/extra.md"), lambda r: ((r / "CLAUDE.md").unlink(), (r / "CLAUDE.md").symlink_to("shared/c.md"))), put("shared/extra.md", "two"))):
+        rc, o = cfg(ready, change); check(f"config: a change is seen {desc}", rc == 3, (rc, o)); rc, o = cfg(ready, nothing); check(f"config: ...and none is reported without one ({desc})", rc == 0, (rc, o))
+    rc, o = cfg(clone("vendor"), nothing, require=("prompt-trees",)); check("config: with a nested repository the prompt trees are not all read", rc == 6, o)
+    rc, o = cfg(nothing, nothing, require=("instruction-files",), provider="somebot"); check("config: of an unknown provider it is not known what it reads", rc == 6, o)
+    rc, o = cfg(nothing, nothing); check("config: the user's own agents and skills are named as not covered", "user-prompt-trees" in o, o)
+    stat_ = ("--stat-surface", "settings=.claude/settings.x"); rc, o = cfg(put(".claude/settings.x", "{}"), nothing, snap=stat_, cwd=Path(td)); rc2, o2 = cfg(put(".claude/settings.x", "{}"), put(".claude/settings.x", "{ }"), snap=stat_, cwd=Path(td))
+    check("config: a relative --stat-surface means the same file from any directory", (rc, rc2) == (0, 3), (o, o2))
 
 print()
 print(f"{'FAILED: ' + str(len(FAIL)) if FAIL else 'all checks passed'}")

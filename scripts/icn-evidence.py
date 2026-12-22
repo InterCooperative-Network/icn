@@ -73,10 +73,12 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SCHEMA_FRAME = "icn-session-frame/1"
@@ -99,23 +101,51 @@ GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.trustctime=true", "-c", 
 
 
 def git_env() -> dict:
-    """Without the variables that point git at a repository other than the directory it runs in (set inside git hooks)."""
+    """Without the variables that point git at a repository other than the directory it runs in (set inside git hooks).
+    GIT_OPTIONAL_LOCKS=0: `git status` does not write to an index, a submodule's included."""
     drop = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_NAMESPACE")
-    return {**{k: v for k, v in os.environ.items() if k not in drop}, "LC_ALL": "C"}
+    return {**{k: v for k, v in os.environ.items() if k not in drop}, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0"}
+
+
+def raw(name) -> bytes:
+    """A file name as the bytes it has on disk, which need not be UTF-8."""
+    return os.fsencode(str(name))
+
+
+def shown(name: str) -> str:
+    return name if name.isprintable() else repr(name)
+
+
+def run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    """`git diff` stores the file times it has looked up in the index, whatever GIT_OPTIONAL_LOCKS says, and this tool changes nothing in
+    a repository. So `diff` and `status` get a copy of the index. The copy keeps the original's time: git compares that time
+    with a file's to know which files it has to read again, and with a newer one it would pass over an edit."""
+    env = git_env()
+    if args[0] not in ("diff", "status"):
+        return subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, env=env)
+    index = subprocess.run([*GIT, "rev-parse", "--git-path", "index"], cwd=cwd, capture_output=True, env=env).stdout.removesuffix(b"\n")
+    with tempfile.TemporaryDirectory(prefix="icn-evidence-") as td:
+        try:
+            shutil.copy2(os.path.join(raw(cwd), index), os.path.join(raw(td), b"index"))
+            env["GIT_INDEX_FILE"] = os.path.join(td, "index")
+        except FileNotFoundError:
+            pass                    # nothing was ever staged here
+        return subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, env=env)
 
 
 def git(cwd: Path, *args: str, check: bool = True, unlisted: list | None = None) -> str:
     """git passes over a directory it cannot list with a warning and exit 0. That is an error here, unless the caller
     takes the warnings in `unlisted` and reports them itself."""
-    p = subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, text=True, env=git_env())
+    p = run_git(cwd, *args)
+    said = os.fsdecode(p.stderr)
     if check and p.returncode != 0:
-        raise SystemExit(f"git {' '.join(args)} failed in {cwd}: {p.stderr.strip()[:200]}")
-    missed = [ln for ln in p.stderr.splitlines() if "could not open directory" in ln]
+        raise SystemExit(f"git {' '.join(args)} failed in {cwd}: {said.strip()[:200]}")
+    missed = [ln for ln in said.splitlines() if "could not open directory" in ln]
     if unlisted is not None:
         unlisted += missed
     elif missed:
         raise SystemExit(f"unreadable directory in {cwd}, so its content is unknown: {missed[0][:200]}")
-    return p.stdout
+    return os.fsdecode(p.stdout)
 
 
 _KINDS = {"text": (lambda v: isinstance(v, str) and v.strip() != "", "a non-empty text"), "str": (lambda v: isinstance(v, str), "a text"),
@@ -160,7 +190,7 @@ def recorded_worktree(value) -> Path | None:
 
 
 def toplevel(cwd: Path) -> Path:
-    return Path(git(cwd, "rev-parse", "--show-toplevel").strip())
+    return Path(git(cwd, "rev-parse", "--show-toplevel").removesuffix("\n"))      # a directory's name may end in a space
 
 
 GONE = "gone"
@@ -187,7 +217,7 @@ def hidden_edits(root: Path) -> list[tuple[str, str]]:
         elif mode != "160000" and (f.is_symlink() or is_kind(f, stat.S_ISREG)):
             link = f.is_symlink()
             p = subprocess.run(["git", "hash-object", "--stdin"] if link else ["git", "hash-object", "--", rel], cwd=root,
-                               input=os.readlink(f).encode() if link else b"", capture_output=True, env=git_env())
+                               input=raw(os.readlink(f)) if link else b"", capture_output=True, env=git_env())
             if p.returncode != 0:
                 raise SystemExit(f"unreadable file in {root}, so its content is unknown: {rel}")
             now_id, runs = p.stdout.decode().strip(), not link and bool(os.lstat(f).st_mode & 0o100)
@@ -198,8 +228,8 @@ def hidden_edits(root: Path) -> list[tuple[str, str]]:
         else:
             out.append((rel, GONE))     # deleted, or something of another kind stands in its place
     if left_out:                        # of these, the ones the sparse rules do include were deleted (needs git 2.41 or later)
-        p = subprocess.run(["git", "sparse-checkout", "check-rules", "-z"], cwd=root, input="\0".join(left_out).encode() + b"\0", capture_output=True, env=git_env())
-        out += [(n, GONE) for n in p.stdout.decode().split("\0") if n] if p.returncode == 0 else []
+        p = subprocess.run(["git", "sparse-checkout", "check-rules", "-z"], cwd=root, input=raw("\0".join(left_out)) + b"\0", capture_output=True, env=git_env())
+        out += [(n, GONE) for n in os.fsdecode(p.stdout).split("\0") if n] if p.returncode == 0 else []
     return sorted(out)
 
 
@@ -213,22 +243,22 @@ def fingerprint(root: Path) -> dict:
     # Without these options the repository's own configuration can make an edit look like nothing.
     plain = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
     staged, unstaged = (set(git(root, "diff", *plain, "--no-renames", "--name-only", "-z", *w).split("\0")) - {""} for w in (("--cached", "HEAD"), ()))
-    dp = subprocess.run([*GIT, "diff", *plain, "--binary", "HEAD"], cwd=root, capture_output=True, env=git_env())
+    dp = run_git(root, "diff", *plain, "--binary", "HEAD")
     if dp.returncode != 0:
         raise SystemExit(f"git diff failed in {root}: refusing to fingerprint a tree it cannot read")
     diff = dp.stdout
     if both := staged & unstaged:
-        diff += "".join(f"staged {e}\n" for e in git(root, "ls-files", "-s", "-z").split("\0") if e.partition("\t")[2] in both).encode()
-    diff += b"".join(f"hidden {n} {oid}\n".encode() for n, oid in hidden_edits(root))
+        diff += "".join(f"staged {e}\n" for e in git(root, "ls-files", "-s", "-z").split("\0") if e.partition("\t")[2] in both).encode("utf-8", "surrogateescape")
+    diff += b"".join(raw(f"hidden {n} {oid}\n") for n, oid in hidden_edits(root))
     untracked = [u for u in git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if u]
     h = hashlib.sha256()
     h.update(diff)
     for rel in sorted(untracked):
         f = root / rel
-        h.update(rel.encode() + b"\0")
+        h.update(raw(rel) + b"\0")
         try:
             if f.is_symlink():
-                h.update(b"symlink:" + os.readlink(f).encode())
+                h.update(b"symlink:" + raw(os.readlink(f)))
             else:
                 sh = hashlib.sha256()
                 with open(f, "rb") as fh:
@@ -265,6 +295,16 @@ def active_builds(root: Path | None = None) -> list[dict]:
     return sorted(out, key=lambda d: d["pid"])
 
 
+def inside_tree(root: Path, out: str | None) -> str | None:
+    """Why a file must not be written at `out`: inside the checkout and not ignored, it is itself a change to the tree it describes."""
+    if not out:
+        return None
+    p, top = Path(os.path.realpath(out)), Path(os.path.realpath(root))
+    if not p.is_relative_to(top) or p.is_relative_to(top / ".git") or run_git(top, "check-ignore", "-q", "--", str(p)).returncode == 0:
+        return None
+    return f"{out} is inside the checkout and not ignored by git: writing it changes the tree it would describe. Give a place outside the checkout"
+
+
 def emit(obj: dict, path: str | None) -> None:
     text = json.dumps(obj, indent=2, sort_keys=True) + "\n"
     if path:
@@ -277,6 +317,8 @@ def emit(obj: dict, path: str | None) -> None:
 
 def cmd_frame_snapshot(a: argparse.Namespace) -> int:
     root = toplevel(Path(a.repo or "."))
+    if why := inside_tree(root, a.out):
+        raise SystemExit(f"frame snapshot: {why}")
     branch = git(root, "branch", "--show-current").strip() or "(detached)"
     guard = git(root, "config", "--get", f"branch.{branch}.pushRemote", check=False).strip()
     auth = a.authorization or (Path(a.authorization_file).read_text() if a.authorization_file else "")
@@ -367,7 +409,7 @@ RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 
 # The final line of a pytest run ("== 2 passed, 1 skipped in 0.03s ==", "no tests ran in 0.01s") and of a nextest run
 # ("Summary [   0.5s] 3 tests run: 2 passed, 1 failed, 4 skipped").
-PYTEST = re.compile(r"^(?:=+ )?((?:\d+ [a-z]+(?:, )?)+|no tests ran) in \d[\d.]*s\b", re.M)
+PYTEST = re.compile(r"^(?:=+ )?((?:\d+ [a-z]+(?: [a-z]+)?(?:, )?)+|no tests ran) in \d[\d.]*s\b", re.M)
 NEXTEST = re.compile(r"^\s*Summary \[[^\]]*\]\s+[\d/]+ tests? run: (.*)$", re.M)
 # "xfailed" is not counted as passed: pytest prints the same word for `xfail(run=False)`, whose body never ran.
 WORDS = {"passed": "passed", "xfailed": "ignored", "xpassed": "passed", "failed": "failed", "error": "failed",
@@ -394,12 +436,16 @@ def parse_tests(log: str) -> dict:
         "any_suite_failed": any(r[0] == "FAILED" for r in res),
     }
     for m in [*PYTEST.finditer(log), *NEXTEST.finditer(log)]:
+        # "3 passed", "1 timed out", and with a word before it: "2 subtests failed", "1 exec failed"
+        said = [(int(n), WORDS.get(one) or WORDS.get(two)) for n, one, two in re.findall(r"(\d+) ([a-z]+)(?: ([a-z]+))?", m.group(1))]
+        if not any(k for _, k in said) and m.group(1) != "no tests ran":
+            continue                # some other program's "12 files in 0.5s"
         out["suites"] += 1
-        for n, word in re.findall(r"(\d+) ([a-z]+)", m.group(1)):
-            if word in WORDS:
-                out[WORDS[word]] += int(n)
-                out["ran"] += int(n) if WORDS[word] in ("passed", "failed") else 0
-                out["any_suite_failed"] |= WORDS[word] == "failed" and int(n) > 0
+        for n, k in said:
+            if k:
+                out[k] += n
+                out["ran"] += n if k in ("passed", "failed") else 0
+                out["any_suite_failed"] |= k == "failed" and n > 0
     for m in UNITTEST.finditer(log):
         n = {k: int(v) for k, v in re.findall(r"([a-z ]+)=(\d+)", (m.group(3) or "").replace(", ", ","))}
         bad = n.get("failures", 0) + n.get("errors", 0) + n.get("unexpected successes", 0)
@@ -543,7 +589,13 @@ def looks_like_tests(cmd: list[str]) -> bool:
     c = next((k for k, o in enumerate(cmd[at + 1:], at + 2) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", o)), len(cmd))
     return (any(w in ("test", "nextest") or "pytest" in w or w == "unittest" for w in cmd)
             or any(b == "t" and "cargo" in Path(a).name for a, b in zip(cmd, cmd[1:]))
-            or bool(re.search(r"cargo\S*\s+(\+\S+\s+)?(t|test|nextest)\b|\bpytest\b|\bunittest\b", " ".join(cmd[c:]))))
+            or bool(re.search(r"\b(?:cargo\S*(?:\s[^;&|\n]*)?\s(?:t|test|nextest)|(?:just|npm|pnpm|yarn|make)(?:\s[^;&|\n]*)?\s(?:test|nextest))(?![\w./-])|\bpytest\b|\bunittest\b",
+                              " ".join(cmd[c:]))))
+
+
+def unseen(tests: dict) -> str:
+    """Said with every acceptance that rests on the exit status alone."""
+    return "" if tests["suites"] else " No test summary was seen: this shows that the command exited 0, not that any test ran."
 
 
 PIPELINE_FLAG = ("pipeline-without-pipefail: the exit status may be the last stage's, masking an "
@@ -571,7 +623,7 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
     for marker in markers:
         if re.search(marker, ""):
             flags.append(f"intended-gate-not-reached: {marker!r} also matches an empty output, so it shows nothing")
-        elif not (re.search(marker, log) or re.search(marker, plain)):
+        elif not (re.search(marker, log) or re.search(marker, plain)):      # not re.M: older records were judged so
             flags.append(f"intended-gate-not-reached: output never matched {marker!r}; a test can pass or "
                          "fail without reaching the branch it claims to cover")
     if masked_pipeline(command):
@@ -592,8 +644,17 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     if not a.command:
         print("record run: give the command after `--`", file=sys.stderr)
         return EXIT_ERROR
+    if "/" in a.task or a.task in ("", ".", ".."):
+        raise SystemExit(f"record run: --task names the record's file, so it cannot be {a.task!r}")
+    for m in a.expect_marker or []:         # before the command runs: afterwards its result would be lost
+        try:
+            re.compile(m)
+        except re.error as exc:
+            raise SystemExit(f"record run: --expect-marker {m!r} is not a regular expression: {exc}")
     cwd = Path(a.cwd or ".").resolve()
     root = toplevel(cwd)
+    if why := inside_tree(root, os.path.join(a.out, f"{a.task}.1.log")):
+        raise SystemExit(f"record run: {why}")
     out = Path(a.out).resolve()        # the record stores the log's path: it must not depend on the checker's cwd
     out.mkdir(parents=True, exist_ok=True)
     pre = fingerprint(root)
@@ -613,7 +674,11 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     started = now()
     with lf:
         # The command's own status is taken from the process, never from a pipeline.
-        p = subprocess.run(a.command, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT)
+        try:
+            p = subprocess.run(a.command, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT)
+        except OSError as exc:
+            log_path.unlink()           # made just above, and empty
+            raise SystemExit(f"record run: the command cannot be started: {exc}")
     finished = now()
     post = fingerprint(root)
     log = log_path.read_text(errors="replace")
@@ -641,7 +706,9 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     emit(rec, str(rec_path))
     print(f"{'ACCEPTED' if rec['accepted'] else 'NOT ACCEPTED'}: exit={p.returncode} "
           f"tests(passed={tests['passed']} failed={tests['failed']} ignored={tests['ignored']} "
-          f"filtered={tests['filtered_out']}) flags={flags or 'none'}")
+          f"filtered={tests['filtered_out']}) flags={flags or 'none'}" + (unseen(tests) if rec["accepted"] else ""))
+    if any(f.startswith("intended-gate-not-reached: output") for f in flags) and any(re.search(m, log, re.M) for m in markers if not re.search(m, log)):
+        print("hint: in --expect-marker, ^ and $ are the start and end of the whole output; begin the pattern with (?m) to make them those of a line")
     print(f"record: {rec_path}")
     print(f"record sha256: {hashlib.sha256(rec_path.read_bytes()).hexdigest()}  (keep this, or seal the directory, "
           "somewhere the record's editor cannot reach: it is what `record check --expect-digest/--sealed-by` compares against)")
@@ -734,17 +801,19 @@ def _seal_state_or_raise(d: Path, manifest: str) -> tuple[int, str, dict]:
     problems = []
     if int(m.group(1)) != len(entries):
         problems.append(f"manifest count {m.group(1)} != entries {len(entries)}")
+    if not entries:
+        problems.append("the seal covers no files")
     on_disk = seal_files(d, manifest)
     for n in on_disk:
         if (d / n).is_symlink():
-            problems.append(f"symlink: {n}")
+            problems.append(f"symlink: {shown(n)}")
         elif n not in entries:
-            problems.append(f"extra (not sealed): {n}")
+            problems.append(f"extra (not sealed): {shown(n)}")
         elif hashlib.sha256((d / n).read_bytes()).hexdigest() != entries[n]:
-            problems.append(f"changed: {n}")
+            problems.append(f"changed: {shown(n)}")
     for n in entries:
         if n not in on_disk:
-            problems.append(f"missing: {n}")
+            problems.append(f"missing: {shown(n)}")
     if problems:
         return EXIT_SEAL, "NOT SEALED: " + "; ".join(problems[:10]) + (f" (+{len(problems)-10} more)" if len(problems) > 10 else ""), entries
     return EXIT_OK, f"SEAL OK: files={len(entries)}", entries
@@ -773,6 +842,9 @@ def cmd_record_check(a: argparse.Namespace) -> int:
     if wt is None:
         print("UNKNOWN: the record's worktree is not an absolute path", file=sys.stderr)
         return EXIT_ERROR
+    if not (wt / ".git").exists():
+        print(f"STALE: worktree {wt} no longer exists on this host")
+        return EXIT_STALE
     cur = fingerprint(wt)
     if cur["head"] != r["commit"] or cur["tree_sha256"] != r["tree_before"]["tree_sha256"]:
         print(f"STALE: the tree is no longer the one this ran against ({r['commit'][:9]} -> {cur['head'][:9]})")
@@ -845,7 +917,7 @@ def cmd_record_check(a: argparse.Namespace) -> int:
         print(f"NOT ACCEPTED when recorded: exit={r['exit_status']} flags={r['flags']}")
         print(f"assurance: level {level} of 5")
         return EXIT_REJECTED
-    print("VALID: the record describes the current tree and was accepted")
+    print("VALID: the record describes the current tree and was accepted." + unseen(r["tests"]))
     legacy = "" if r.get("schema") == SCHEMA_RECORD else " (legacy /1 record: no self_digest, markers not recomputable)"
     print(f"assurance: level {level} of 5 - " + ("integrity matches the digest or seal you supplied (its independence is not checked)" if level == 3 else
           "internally consistent (recomputed from its hash-bound log and its own fields)") + legacy)
@@ -896,6 +968,8 @@ def classify_ci(doc: dict) -> dict:
         required = []
     by_name: dict[str, list[dict]] = {}
     for c in checks:
+        if c.get("bucket") == "pass" and str(c.get("state") or "SUCCESS").upper() not in ("SUCCESS", "PASS"):
+            c = {**c, "bucket": f"pass, but state {c['state']}"}       # the two contradict each other
         by_name.setdefault(c["name"], []).append(c)
 
     def deciding(occ: list[dict]) -> dict:
@@ -1043,8 +1117,12 @@ def recovery(status: str, path: str) -> str:
         return (f"git is told to pass over edits to this file (skip-worktree or assume-unchanged), so no diff shows them: copy {q} "
                 "to a safe place before anything else; another session's edits must be left alone")
     name = path.replace("%", "%25").replace("/", "%2F")      # one name per path, or a second file overwrites the first
-    save = [f"git diff {c}--binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(name + ext)}"
+    save = [f"git diff {c}--no-color --binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(name + ext)}"
             for c, ext in (("", ".patch"), ("--cached ", ".staged.patch"))]
+    if status[0] == "A":            # HEAD has no such file to go back to
+        return (f"1) preserve, from the top of the worktree: {save[0]} && {save[1]} ; "
+                f"2) only if the change is yours and unwanted: git restore --staged -- {q} leaves it as an untracked file. "
+                "It may be another session's: inspect it before removing.")
     return (f"1) preserve, from the top of the worktree: {save[0]} && {save[1]} ; "
             f"2) only if the change is yours and unwanted, and both files were written: git checkout HEAD -- {q}. "
             "Another session's edits must be left alone.")
@@ -1052,7 +1130,7 @@ def recovery(status: str, path: str) -> str:
 
 def cmd_scope(a: argparse.Namespace) -> int:
     root = toplevel(Path(a.repo or "."))
-    allowed = [glob_re(p) for p in a.allow]
+    allowed = [glob_re(p + "**" if p.endswith("/") else p) for p in (p.removeprefix("./") for p in a.allow)]
     inside, outside = [], []
     for status, path in changed_paths(root):
         (inside if any(r.match(path) for r in allowed) else outside).append((status, path))
@@ -1309,7 +1387,7 @@ SCHEMA_REVIEW = "icn-review-binding/1"
 
 
 def _independent(reviewer, author) -> bool:
-    who = [str(x or "").strip().lower() for x in (reviewer, author)]
+    who = [str(x or "").strip().lower().lstrip("@") for x in (reviewer, author)]
     return all(who) and who[0] != who[1]
 
 
@@ -1318,6 +1396,8 @@ def cmd_review_bind(a: argparse.Namespace) -> int:
         print("review bind: --reviewer must name someone", file=sys.stderr)
         return EXIT_ERROR
     root = toplevel(Path(a.repo or "."))
+    if why := inside_tree(root, a.out):
+        raise SystemExit(f"review bind: {why}")
     fp = fingerprint(root)
     rec = {"schema": SCHEMA_REVIEW, "created_at": now(), "reviewer": a.reviewer, "author": a.author or "",
            "worktree": str(root), "head": fp["head"], "tree_sha256": fp["tree_sha256"],
@@ -1342,6 +1422,9 @@ def cmd_review_check(a: argparse.Namespace) -> int:
     if wt is None:
         print("UNKNOWN: the review binding's worktree is not an absolute path", file=sys.stderr)
         return EXIT_ERROR
+    if not (wt / ".git").exists():
+        print(f"STALE: worktree {wt} no longer exists on this host, so what was reviewed cannot be compared")
+        return EXIT_STALE
     cur = fingerprint(wt)
     if cur["head"] != r["head"] or cur["tree_sha256"] != r["tree_sha256"]:
         print(f"STALE: the review examined {r['head'][:9]}; the tree is now {cur['head'][:9]}"
@@ -1351,9 +1434,14 @@ def cmd_review_check(a: argparse.Namespace) -> int:
     what = (f"scope: {r.get('scope') or 'not recorded'}; findings ({len(said)}): {' | '.join(said) or 'none'}; "
             "whether they are resolved is not checked")
     if not (r.get("counts_as_independent") is True and _independent(r.get("reviewer"), r.get("author"))):
-        print(f"VALID for this head but NOT independent: the reviewer is the author, or one of them was not recorded; {what}")
+        print(f"VALID for this tree but NOT independent: the reviewer is the author, or one of them was not recorded; {what}")
         return EXIT_REJECTED
-    print(f"VALID: independent review of the current head; {what}")
+    names = "independent by the two names given, which is all that can be checked"
+    if cur["dirty"]:
+        print(f"PARTIAL: the review is of head {cur['head'][:9]} PLUS uncommitted changes, which are still there: it is no review of that head alone, "
+              f"nor of a commit made from it; {names}; {what}")
+        return EXIT_PARTIAL
+    print(f"VALID: independent review of the current head ({names}); {what}")
     return EXIT_OK
 
 
@@ -1374,7 +1462,7 @@ def _is_ip(h: str) -> bool:
 
 def _canon_host(h) -> str:
     """Normalised spelling: case, trailing dot, brackets and IPv6 compression are not identity."""
-    h = _norm_host(h).strip("[]")
+    h = _norm_host(h).rsplit("@", 1)[-1].strip("[]")       # `user@host` names the host
     if ":" in h:
         try:
             return ipaddress.ip_address(h.split("%")[0]).compressed
@@ -1394,10 +1482,11 @@ def _is_loopback(h: str) -> bool:
 
 def _host_rel(a, b) -> str:
     """How two host spellings relate: "same" (equal after normalisation), "possible" (they COULD name one machine:
-    a short name and a DNS name that share a first label, or any loopback spelling, which means "the registrant's
-    own machine"), "distinct", or "unknown" (a host is absent). Never collapses two dotted names or two IPs
-    ("10.0.0.1"/"10.0.0.10", "web.prod.example"/"web.stg.example" are distinct); the relation is deliberately not
-    transitive, so a short name is `possible` with both while the two DNS names stay `distinct`."""
+    a short name and a DNS name that share a first label, an address and a name, or any loopback spelling, which means "the
+    registrant's own machine"), "distinct", or "unknown" (a host is absent). Two different dotted names, and two different
+    addresses, are taken as two machines ("10.0.0.1"/"10.0.0.10", "web.prod.example"/"web.stg.example"), although one machine can
+    have several of either; the relation is deliberately not transitive, so a short name is `possible` with both while the two
+    DNS names stay `distinct`."""
     a, b = _canon_host(a), _canon_host(b)
     if not a or not b:
         return "unknown"
@@ -1406,7 +1495,7 @@ def _host_rel(a, b) -> str:
     if a == b:
         return "same"
     if _is_ip(a) or _is_ip(b):
-        return "distinct"
+        return "distinct" if _is_ip(a) and _is_ip(b) else "possible"
     if "." not in a and "." in b and b.split(".")[0] == a:
         return "possible"
     if "." not in b and "." in a and a.split(".")[0] == b:
@@ -1458,8 +1547,9 @@ def resolve_worktree(s: dict, this_host, _cache: dict | None = None) -> dict:
     if not isinstance(wt, str) or not wt.strip():
         return {**out, "resolution": "empty", "lexical": None, "uncertainty": "no worktree path supplied"}
     rel = _host_rel(host, this_host)
-    local = rel == "same"
-    p = wt.strip()
+    elsewhere = bool(this_host) and not _host_eq(this_host, socket.gethostname())     # the observation was made on another machine
+    local = rel == "same" and not elsewhere
+    p = wt          # as given: a directory's name may end in a space
     if "\0" in p:
         return {**out, "resolution": "invalid", "lexical": None, "uncertainty": "the path contains a NUL byte and cannot name a directory"}
     if p.startswith("~"):
@@ -1479,6 +1569,7 @@ def resolve_worktree(s: dict, this_host, _cache: dict | None = None) -> dict:
     if not local:
         why = ("this host's name is unknown, so locality cannot be established" if not this_host else
                "session host is absent" if not host else
+               "the observation says it was made on a host other than the one this runs on" if elsewhere and rel == "same" else
                "session host might be this host (short name or loopback alias) but that is not established" if rel == "possible" else
                "session host is not this host")
         return {**out, "resolution": "remote-unresolved",
@@ -1507,6 +1598,12 @@ def resolve_worktree(s: dict, this_host, _cache: dict | None = None) -> dict:
     return {**out, **res}
 
 
+def _tail(p: str) -> str:
+    """What a path says of the directory whatever its start may be: `~/w`, `~ann/w`, `./w` and `w/` all end in `w`; `~` and `.` say nothing."""
+    n = posixpath.normpath((p.partition("/")[2] if p.startswith("~") else p) or ".")
+    return "" if n == "." else n.strip("/")
+
+
 def _could_alias(a: dict, b: dict) -> str | None:
     """A reason two UNRESOLVED identities might be one worktree, or None. Home-shorthand/relative paths match an
     absolute path whose tail equals the remainder; a missing path may be the old name of a moved worktree."""
@@ -1514,10 +1611,14 @@ def _could_alias(a: dict, b: dict) -> str | None:
         lx, ly = x.get("lexical"), y.get("lexical")
         if not lx or not ly:
             continue
-        if x["resolution"] in ("home-unresolved", "relative-unresolved") and ly.startswith("/"):
-            tail = lx[2:] if lx.startswith("~/") else lx.lstrip("~/")
-            if tail and (ly == "/" + tail or ly.endswith("/" + tail)):
+        if x["resolution"] in ("home-unresolved", "relative-unresolved"):
+            tail, other = (_tail(v) for v in (lx, ly))
+            if ly.startswith("/") and (not tail or f"{ly.rstrip('/')}/".endswith(f"/{tail}/")):
                 return f"{lx} could be the same directory as {ly} (home/relative shorthand cannot be resolved)"
+            if not ly.startswith("/") and (not tail or not other or f"/{other}/".endswith(f"/{tail}/")):
+                return f"{lx} could be the same directory as {ly} (neither says what it is relative to)"
+        if ly.startswith(lx.rstrip("/") + "/") and not (x.get("resolved") and y.get("resolved")):
+            return f"{ly} is inside {lx}: whether it is the same worktree or one of its own could not be examined"
         if x["resolution"] == "missing" and y["resolution"] == "local-resolved" and posixpath.basename(lx) == posixpath.basename(ly):
             return f"{lx} no longer exists and {ly} has the same name: a moved or renamed worktree cannot be excluded"
     return None
@@ -1551,6 +1652,11 @@ def compare_worktrees(a: dict, b: dict) -> tuple[str, str]:
         a.get("resolution") != "local-resolved" or b.get("resolution") != "local-resolved") else "different paths"
 
 
+# A value outside these is a mistake in the input. Passed over, it would read as "nothing known" or as "still running".
+SESSION_VALUES = {"ended": ("clean", "abnormal", None), "registration": ("ok", "failed", None), "observed": (True, False, None),
+                  "source_reachable": (True, False, None)}
+
+
 def classify_session(doc: dict) -> dict:
     if not isinstance(doc, dict):
         raise SystemExit("session-state: the input is not an object")
@@ -1559,7 +1665,9 @@ def classify_session(doc: dict) -> dict:
     if "now" not in doc:
         raise SystemExit("session-state needs `now` (epoch seconds): without it staleness cannot be judged")
     bad = misshapen(doc, "input", sessions="list", this_host="str?")
-    if bad := bad or [x for n, s in enumerate(doc["sessions"], 1) for x in misshapen(s, f"session {n}", id="text", host="str?", registration="str?", ended="str?", resumed_from="str?")]:
+    if bad := bad or [x for n, s in enumerate(doc["sessions"], 1) for x in misshapen(s, f"session {n}", id="text", host="str?", registration="str?", ended="str?", resumed_from="str?")
+                      + [f"session {n}: `{k}` must be {' or '.join(map(json.dumps, ok))}" for k, ok in SESSION_VALUES.items()
+                         if isinstance(s, dict) and json.dumps(s.get(k)) not in map(json.dumps, ok)]]:
         raise SystemExit("session-state: " + "; ".join(bad[:4]))
     now_ts = doc["now"]
     if isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(now_ts):
@@ -1592,6 +1700,8 @@ def classify_session(doc: dict) -> dict:
                        ("registered-host-unknown", "registration succeeded, but the session host only POSSIBLY names this host (short name or loopback alias)"))
         elif s.get("observed"):
             st, why = "observed", "seen through evidence (files, processes) without a registration"
+            if number(last) and now_ts - last > ttl:
+                why += f"; it was last seen {now_ts - last}s ago (limit {ttl}s), so it may be over"
         elif s.get("source_reachable") is False:
             st, why = "unavailable", "the source that could answer is unreachable; absence is NOT shown"
         else:
@@ -1600,11 +1710,15 @@ def classify_session(doc: dict) -> dict:
             why += "; a failed registration does not mean there is no session"
         out.append({"id": s.get("id"), "host": host, "state": st, "why": why})
     # worktree identity: supplied path vs what can be observed; certain conflicts vs undetermined ones
+    # Only a session that ended cleanly is known to have let go of its worktree. One that is stale, interrupted or unknown may
+    # still hold it, so it is compared too, and can give a possible conflict.
     live = ("registered-local", "registered-remote", "registered-host-unknown", "observed")
     cache: dict = {}
     entries = []
     for s, o in zip(doc.get("sessions", []), out):
-        if o["state"] in live and s.get("worktree") is not None:
+        if o["state"] != "completed" and s.get("worktree") is None:
+            o.setdefault("uncertainty", []).append("no worktree is recorded, so a conflict with this session cannot be seen")
+        elif o["state"] != "completed":
             ident = resolve_worktree(s, here, cache)
             o["worktree_identity"] = {k: v for k, v in ident.items() if v is not None}
             if ident.get("uncertainty"):
@@ -1631,6 +1745,8 @@ def classify_session(doc: dict) -> dict:
                 verdict, why = compare_worktrees(xi, xj)
                 if verdict == "same":
                     verdict, why = "undetermined", f"{why}, but a session host is absent so the machine is not established"
+            if verdict == "same" and (idle := [o for o in (oi, oj) if o["state"] not in live]):
+                verdict, why = "undetermined", f"{why}, and it is not known whether {' and '.join(str(o['id']) for o in idle)} ({', '.join(o['state'] for o in idle)}) still holds it"
             if verdict == "same":
                 for o, other in ((oi, oj), (oj, oi)):
                     o["conflict"] = f"worktree {o['worktree_identity'].get('lexical')} is claimed by {sorted([str(o['id']), str(other['id'])])}: {why}"
@@ -1643,7 +1759,7 @@ def classify_session(doc: dict) -> dict:
             o["resumed_from"] = s["resumed_from"]
             if s["resumed_from"] not in ids_present:
                 o["why"] += f"; resumes {s['resumed_from']}, which is not in this observation (cannot confirm it ended)"
-    return {"this_host": here, "hosts_in_observation": sorted({str(s.get("host")) for s in doc.get("sessions", [])}),
+    return {"this_host": here, "now": now_ts, "hosts_in_observation": sorted({str(s.get("host")) for s in doc.get("sessions", [])}),
             "note": "only hosts listed here were observed; a host absent from this list was NOT queried, which is not the same as having no session. "
                     "`conflict` = established; `possible_conflict` = equivalence could not be decided; `uncertainty` = what was not resolved",
             "sessions": out}
@@ -1687,6 +1803,10 @@ def cmd_lifecycle(a: argparse.Namespace) -> int:
         return EXIT_ERROR
     if bad := misshapen(ev, "input", claims="texts?"):
         print("lifecycle: " + "; ".join(bad), file=sys.stderr)
+        return EXIT_ERROR
+    known = [n for _, needs in LIFECYCLE for n in needs]
+    if odd := [k for k in ev if k not in (*known, "claims", "note")]:
+        print(f"lifecycle: unknown field(s) {odd}; the evidence flags are {known}", file=sys.stderr)
         return EXIT_ERROR
     highest, blocked = None, []
     for name, needs in LIFECYCLE:
@@ -1756,6 +1876,8 @@ def _local_identity(root: Path) -> dict:
 
 
 def cmd_identity_snapshot(a: argparse.Namespace) -> int:
+    if empty := [f"--{k}" for k in ("session", "scope", "owner", "evidence", "state") if not getattr(a, k).strip()]:
+        raise SystemExit(f"identity snapshot: empty: {', '.join(empty)}")
     root = toplevel(Path(a.repo or "."))
     rec = {"schema": SCHEMA_WS, "host": socket.gethostname(),
            "repository": redact_url(git(root, "config", "--get", "remote.origin.url", check=False).strip()) or f"local:{root.name}",
@@ -1776,19 +1898,22 @@ def cmd_identity_check(a: argparse.Namespace) -> int:
     if not isinstance(r, dict):
         print("UNKNOWN: the record is not a JSON object", file=sys.stderr)
         return EXIT_ERROR
-    problems = [f"missing {k}" for k in WS_REQUIRED if not r.get(k)]
+    problems = [f"missing {k}" for k in WS_REQUIRED if not r.get(k) or isinstance(r[k], str) and not r[k].strip()]
+    problems += [f"{k} is not an absolute path" for k in ("worktree_resolved", "git_dir", "git_common_dir") if k in r and recorded_worktree(r[k]) is None]
     problems += [f"{k} is not a text" for k in WS_REQUIRED if r.get(k) and not isinstance(r[k], str)]
     if r.get("schema") != SCHEMA_WS:
         problems.append("wrong schema")
     if r.get("last_observed"):
         try:
-            dt.datetime.fromisoformat(str(r["last_observed"]).replace("Z", "+00:00"))
+            seen = dt.datetime.fromisoformat(str(r["last_observed"]).replace("Z", "+00:00"))
+            if (seen if seen.tzinfo else seen.replace(tzinfo=dt.timezone.utc)) > dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=CLOCK_SKEW_S):
+                problems.append("last_observed is in the future")
         except ValueError:
             problems.append("last_observed is not an ISO timestamp")
     if r.get("worktree") and recorded_worktree(r["worktree"]) is None:
         problems.append("worktree is not an absolute path")
-    if r.get("commit") and not re.fullmatch(r"[0-9a-f]{40}", str(r["commit"])):
-        problems.append("commit is not a full 40-hex object id")
+    if r.get("commit") and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(r["commit"])):
+        problems.append("commit is not a full object id (40 hex digits, or 64 in a SHA-256 repository)")
     if r.get("repository") and redact_url(r["repository"]) != " ".join(str(r["repository"]).split()):
         problems.append("repository contains embedded credentials or userinfo: the record must not be kept")
     if r.get("host") and not _host_eq(r["host"], socket.gethostname()):
@@ -1811,16 +1936,20 @@ EXIT_PARTIAL = 11
 CFG_FILES = ("CLAUDE.md", "AGENTS.md", "ops/state/truth/agents.json", "ops/state/truth/skills.json",
              "ops/state/truth/sources.json")
 CFG_TREES = (".claude/agents", ".claude/skills", ".claude/rules", ".claude/commands", ".claude/hooks", ".agents/skills",
-             ".codex/skills", ".github/agents")
+             ".codex/skills", ".github/agents", ".github/instructions", ".github/prompts", ".cursor/rules", ".gemini/commands")
+NESTED_TREE = re.compile(r"(.+/(?:%s))/" % "|".join(map(re.escape, CFG_TREES)))       # the same trees further down: `pkg/.claude/skills`
+# The providers whose file names are listed here. Of any other it is not known what it reads.
+PROVIDERS = ("claude", "codex", "copilot", "cursor", "gemini")
 # SURFACES a session's configuration can come from, and how this tool treats each:
 #   covered       content hashed (instruction files, prompt trees, hook scripts, registries, named user files,
 #                 @-imported plain files)
 #   stat-only     OPT-IN (`--stat-surface NAME=PATH`): only os.stat metadata (exists, size, mtime, mode) is
 #                 recorded; the file is NEVER opened. Weak evidence: it shows change, not sameness.
 #   not-observed  settings, MCP configuration, hook wiring, memory index unless named: they can carry secrets
-#                 and are never read, so a change there is invisible to `config check`.
+#                 and are never read, so a change there is invisible to `config check`. The user's own agents, skills,
+#                 rules and commands (`~/.claude/agents` and the like) are not read either.
 SURFACES = ("instruction-files", "prompt-trees", "hook-scripts", "registries", "user-files", "imports",
-            "settings", "mcp", "hook-wiring", "memory-index")
+            "settings", "mcp", "hook-wiring", "memory-index", "user-prompt-trees")
 ALWAYS_UNOBSERVED = ("settings", "mcp", "hook-wiring")
 SENSITIVE_NAME = re.compile(
     r"(^|/)(\.env[^/]*|\.mcp\.json|\.claude\.json|settings(\.local)?\.json|[^/]*(secret|credential|token|passw)[^/]*|"
@@ -1828,7 +1957,8 @@ SENSITIVE_NAME = re.compile(
     r"\.netrc|_netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|\.htpasswd|authorized_keys|known_hosts|identity\.json|hosts\.yml)$"
     r"|(^|/)(\.ssh|\.aws|\.gnupg|\.icn|\.kube|\.docker|\.azure|\.config/gh|\.config/gcloud)(/|$)|/var/lib/icn", re.I)
 SKIPPED = "skipped-sensitive"
-IMPORT_RE = re.compile(r"(?<![\w`@/])@([\w.~/-]*[\w-])")
+IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:\\ |[^\s\\])+)")
+IMPORT_PLAIN = re.compile(r"[\w.~/-]*[\w-]")      # the part before any punctuation of the sentence around it
 
 
 def _sensitive(f) -> bool:
@@ -1873,9 +2003,9 @@ def _tree_digest_or_raise(base: Path, rel: str, skipped: list | None, linked: li
         return None
     h = hashlib.sha256()
     for f in (p for p in walk(base) if p.is_symlink() or is_kind(p, stat.S_ISREG)):
-        name = str(f.relative_to(base)).encode()
+        name = raw(f.relative_to(base))
         if f.is_symlink():      # the target text (a retargeted link is a change), then the content it leads to
-            h.update(name + b"\0L" + os.readlink(f).encode())
+            h.update(name + b"\0L" + raw(os.readlink(f)))
             if _sensitive(f):
                 (skipped if skipped is not None else []).append(f"{rel}/{f.relative_to(base)}")
                 h.update(b"\0S")
@@ -1908,29 +2038,32 @@ def _hash_if_file(f: Path) -> str | None:
 
 
 # Every provider's names, whatever --provider says: an extra file can only cause a report of change, a missing one hides it.
-INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md")
+INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "copilot-instructions.md", ".cursorrules")
 
 
 UNLISTED_KEY = "(a directory that cannot be listed)"
-LINKED_LIMIT = 20000        # entries looked at in linked directories outside the checkout; beyond it the surface is partial
+LINKED_LIMIT = 20000        # entries looked at in linked directories and nested repositories; beyond it the surface is partial
 
 
-def _linked_instruction_files(root: Path, links: list[str], direct: dict) -> dict:
-    """Instruction files below linked directories, each under the path that goes through the link: git lists the link only."""
+def _linked_instruction_files(root: Path, links: list[str], direct: dict, nested: tuple = ()) -> dict:
+    """Instruction files below linked directories, each under the path that goes through the link, and in `nested` repositories
+    (submodules, clones, worktrees kept inside the checkout): of both, git lists the name only."""
     found, left, rroot = {}, LINKED_LIMIT, Path(os.path.realpath(root))
-    queue = [(rel, ()) for rel in links]
+    queue = [(rel, ()) for rel in (*links, *nested)]
     for rel, chain in queue:
         real = Path(os.path.realpath(root / rel))
         try:
             if real == rroot or real in chain or not is_kind(real, stat.S_ISDIR):
                 continue
-            if real.is_relative_to(rroot):      # known already under its own name
+            if real.is_relative_to(rroot) and rel not in nested:      # known already under its own name
                 at = real.relative_to(rroot).as_posix() + "/"
                 found.update({f"{rel}/{k[len(at):]}": d for k, d in direct.items() if k.startswith(at)})
                 continue
             def fail(exc: OSError):
                 raise exc
             for d, dirs, files in os.walk(real, onerror=fail):
+                if ".git" in dirs:
+                    dirs.remove(".git")
                 left -= len(dirs) + len(files)
                 if left < 0:
                     found["(linked directories)"] = "count-limit"
@@ -1943,20 +2076,15 @@ def _linked_instruction_files(root: Path, links: list[str], direct: dict) -> dic
     return found
 
 
-def _instruction_files(root: Path) -> dict:
-    """Every instruction file (INSTR_NAMES) a session started here could load: nested ones in the checkout
-    (tracked, untracked or git-ignored), those below linked directories, and those in each ancestor directory. Nested repositories are not entered."""
+def _instruction_files(root: Path, listed: list[str], nested: list[str]) -> dict:
+    """Every instruction file (INSTR_NAMES) a session started here could load: nested ones in the checkout (tracked, untracked or
+    git-ignored), those below linked directories and in nested repositories, and those in each ancestor directory. `listed` is every name git has."""
     found = {}
-    # no --exclude-standard: a session loads an ignored instruction file like any other
-    listed = git(root, "ls-files", "-z", "--cached", "--others", "--", *(f":(glob)**/{n}" for n in INSTR_NAMES), unlisted=(unlisted := []))
-    if unlisted:
-        found[UNLISTED_KEY] = UNREADABLE
-    names = set(r for r in listed.split("\0") if r)
-    for rel in sorted(names):
+    for rel in listed:
         if Path(rel).name in INSTR_NAMES and (d := _hash_if_file(root / rel)):
             found[rel] = d
-    links = [r for r in git(root, "ls-files", "-z", "--cached", "--others", unlisted=[]).split("\0") if r and os.path.islink(root / r)]
-    found.update(_linked_instruction_files(root, sorted(set(links)), dict(found)))
+    links = [r for r in listed if os.path.islink(root / r)]
+    found.update(_linked_instruction_files(root, links, dict(found), tuple(nested)))
     for anc in root.parents:
         for n in (*INSTR_NAMES, ".claude/CLAUDE.md"):
             f = anc / n
@@ -1997,9 +2125,16 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
             if len(found) >= limit:
                 found[TRUNCATED_KEY] = "count-limit"
                 break
-            raw = m.group(1)
+            whole = m.group(1).replace("\\ ", " ")
+            plain = p.group(0) if (p := IMPORT_PLAIN.match(whole)) else ""
+            if not plain and not whole.startswith((".", "/", "~")):
+                continue                # `@{x}`, `@$1`: no file name
+            name = plain or whole
             try:
-                tgt = Path(raw).expanduser() if raw.startswith("~") else (Path(raw) if raw.startswith("/") else f.parent / raw)
+                at = lambda n: Path(n).expanduser() if n.startswith("~") else (Path(n) if n.startswith("/") else f.parent / n)
+                # the longest reading that is a file: `my rules.md` and `c++.md` whole, `x.md),` without what follows it
+                name = next((n for n in (whole, whole.rstrip(".,;:!?)]}'\"*_>")) if n and is_kind(at(n), stat.S_ISREG)), name)
+                tgt = at(name)
                 key = str(Path(os.path.normpath(tgt)))
                 if os.path.realpath(key) != os.path.realpath(tgt):      # `link/../x.md` is another file than `x.md`
                     key = str(tgt)
@@ -2018,7 +2153,7 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
                     if found[key] not in (SKIPPED, UNREADABLE):
                         queue.append((real, d + 1))
             except (OSError, ValueError, RuntimeError):
-                found[str(raw)] = UNREADABLE
+                found[name] = UNREADABLE
     return found
 
 
@@ -2039,25 +2174,36 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     for u in user_files:   # user-level instruction files only; a sensitive-looking one is recorded as skipped, never opened
         f = Path(u).expanduser().absolute()      # the path as given: a link is followed anew on every check
         ufiles[str(f)] = _hash_if_file(f)
-    instr = _instruction_files(root)
+    # no --exclude-standard: a session loads an ignored file like any other
+    unlisted: list = []
+    listed = sorted(set(git(root, "ls-files", "-z", "--cached", "--others", unlisted=unlisted).split("\0")) - {""})
+    nested = [r.rstrip("/") for r in listed if not os.path.islink(root / r.rstrip("/")) and os.path.isdir(root / r)]     # git lists a directory only if it is a repository
+    instr = _instruction_files(root, listed, nested)
+    if unlisted:
+        instr[UNLISTED_KEY] = UNREADABLE
+    known = any(p in provider.lower() for p in PROVIDERS)
     skipped: list = []
     linked: list = []                 # linked directories whose content was not read
-    trees = {k: _tree_digest(root, k, skipped, linked) for k in CFG_TREES}
+    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in map(NESTED_TREE.match, listed) if m}))}
     readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
-    start = [root / k for k, v in instr.items() if not k.startswith("/") and readable(v)] \
-        + [Path(k) for k, v in instr.items() if k.startswith("/") and readable(v)] + [p for k, v in ufiles.items() if readable(v)
-                                                                                 for p in dict.fromkeys((Path(k), Path(k).resolve()))]
+    # A relative import is looked for next to the file as named and, if that is a link, next to what it leads to.
+    rules = [r for r in listed if re.search(r"(^|/)\.claude/(rules|commands)/.*\.md$", r) and is_kind(root / r, stat.S_ISREG) and not _sensitive(root / r)]
+    start = [p for f in (*(root / k for k, v in instr.items() if readable(v)), *(Path(k) for k, v in ufiles.items() if readable(v)), *(root / r for r in rules))
+             for p in dict.fromkeys((f, f.resolve()))]
     imports = _imports(root, start)
     stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
     unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
     memory = [v for k, v in ufiles.items() if Path(k).name == "MEMORY.md"]
-    surfaces = {"instruction-files": "partial" if unobs(instr.values()) else "covered",
-                "prompt-trees": "partial" if any(not s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
-                "hook-scripts": "partial" if any(s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
+    hooks = lambda p: bool(re.search(r"(^|/)\.claude/hooks(/|$)", p))
+    surfaces = {"instruction-files": "partial" if unobs(instr.values()) or not known else "covered",
+                # of a nested repository only the instruction files are read
+                "prompt-trees": "partial" if nested or not known or any(not hooks(s) for s in skipped + linked) else "covered",
+                "hook-scripts": "partial" if nested or any(hooks(s) for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
                 "user-files": ("partial" if unobs(ufiles.values()) or None in ufiles.values() else "covered") if ufiles else "not-observed",
                 "imports": "partial" if unobs(imports.values()) else "covered",
-                "memory-index": ("partial" if unobs(memory) else "covered") if memory else "not-observed"}
+                "memory-index": ("partial" if unobs(memory) or None in memory else "covered") if memory else "not-observed",
+                "user-prompt-trees": "not-observed"}
     for s in ALWAYS_UNOBSERVED:
         surfaces[s] = "stat-only" if s in stats else "not-observed"
     skipped, linked = sorted(skipped), sorted(linked)
@@ -2066,7 +2212,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
             "commit": git(root, "rev-parse", "HEAD").strip(),
             "dirty": bool(git(root, "status", "--porcelain", unlisted=[]).strip()), "provider": provider,
             "files": files, "trees": trees, "user_files": ufiles, "instruction_files": instr,
-            "imports": imports, "skipped_sensitive": skipped, "linked_directories": linked, "stat_surfaces": stats, "stat_paths": dict(stat_surfaces or {}),
+            "imports": imports, "skipped_sensitive": skipped, "linked_directories": linked, "nested_repositories": nested, "stat_surfaces": stats, "stat_paths": dict(stat_surfaces or {}),
             "surfaces": surfaces, "generation": combined[:16], "timestamp": now()}
 
 
@@ -2077,7 +2223,7 @@ def cmd_config_snapshot(a: argparse.Namespace) -> int:
         if not sep or name not in ALWAYS_UNOBSERVED or not pth:
             print(f"--stat-surface wants NAME=PATH with NAME in {list(ALWAYS_UNOBSERVED)}: {item!r}", file=sys.stderr)
             return EXIT_ERROR
-        stats[name] = pth
+        stats[name] = str(Path(pth).expanduser().absolute())       # `config check` may run from another directory
     emit(config_identity(toplevel(Path(a.repo or ".")), a.provider, a.user_file or [], stats), a.out)
     return EXIT_OK
 
@@ -2198,6 +2344,9 @@ def cmd_seal_create(a: argparse.Namespace) -> int:
         return EXIT_SEAL
     try:
         names = seal_files(d, a.manifest)
+        if not names:
+            print(f"REFUSED: {d} holds no files, so there is nothing to seal")
+            return EXIT_SEAL
         if any((d / n).is_symlink() for n in names):
             print("REFUSED: the directory contains symlinks; a seal over links proves nothing about their targets")
             return EXIT_SEAL
@@ -2332,7 +2481,17 @@ def main(argv: list[str]) -> int:
     a = ap.parse_args(argv)
     if getattr(a, "command", None) and a.command and a.command[0] == "--":
         a.command = a.command[1:]
-    return a.fn(a)
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")       # a file name need not be text
+    try:
+        return a.fn(a)
+    except SystemExit as exc:
+        if not isinstance(exc.code, str):
+            raise
+        print(exc.code, file=sys.stderr)
+    except (OSError, RuntimeError, UnicodeError) as exc:
+        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return EXIT_ERROR
 
 
 if __name__ == "__main__":
