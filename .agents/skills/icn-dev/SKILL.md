@@ -3,7 +3,7 @@ name: icn-dev
 description: >
   ICN development companion for the InterCooperative Network Rust monorepo. Use when
   working on ICN code, docs, deployment, or protocol design. Provides crate-aware routing
-  to specialist agents (icn-architect, icn-economist, icn-ops), enforces project conventions,
+  to specialist agents (icn-architect, icn-economist, icn-economics-advisor, icn-trust-federation-advisor, icn-ops), enforces project conventions,
   and resolves current facts from their registered owners instead of carrying a snapshot.
   Triggers on: any ICN crate names, "cooperative contract", "mutual credit", "governance",
   "gossip", "K3s", "icn-dev", "ops/mcp", "Sprint", "demo flow", "CCL", "federation",
@@ -41,7 +41,9 @@ Every ICN request passes through three questions:
 | Domain | Route to | When |
 |--------|----------|------|
 | Crate boundaries, kernel/app separation, public API, refactors, ADRs, protocol shape, concurrency | **icn-architect** | Anything touching crate structure or protocol design |
-| Ledger, CCL, mutual credit, treasury, mana, settlement flows, regulatory terminology, economic invariants | **icn-economist** | Anything touching economics |
+| CCL, mutual-credit invariants, treasury, mana, regulatory terminology, economic invariants | **icn-economist** | Economic policy, invariants and vocabulary |
+| `icn-ledger`, `apps/ledger`, commons credit, `JournalEntry`, settlement code, `EarningTracker` | **icn-economics-advisor** | Ledger and commons-credit code changes |
+| `icn-trust`, `icn-federation`, `TrustPolicyOracle`, trust scores, federation treaties | **icn-trust-federation-advisor** | Trust-graph and inter-cooperative federation work |
 | K3s cluster, pods, demo flows, CI, release readiness, ops/mcp, disk space | **icn-ops** | Anything touching deployment or demo validation |
 | Cross-cutting: feature trace, audit, state sync | **/icn-trace, /icn-audit, /icn-state-sync** | Use the commands directly |
 
@@ -103,7 +105,7 @@ are history/evidence, consulted only when the question needs them. Current work 
 
 1. **Resolve before reasoning.** Before an architectural recommendation, find the owner of each fact you rely on in `ops/state/truth/sources.json` and read it; do not reason from first principles about what has been built, and do not carry a sprint number or a status from memory.
 2. **Regulatory framing is not optional.** The Sovereign Tech Fund grant and cooperative framing depend on clean terminology. Flag violations in code review even when they seem cosmetic.
-3. **The economists and architects don't talk to each other by default.** When a change spans economics AND protocol shape (e.g. changing how the ledger Merkle-DAG is structured), explicitly involve both icn-architect and icn-economist.
+3. **Specialists don't talk to each other by default, and one is usually enough.** Start with the single specialist the table names for the files being changed; do not send the same prompt to `icn-economist` and `icn-economics-advisor`. Involve a second only for a distinct question (e.g. a ledger code change that also alters a CCL invariant or the Merkle-DAG shape: `icn-economics-advisor` for the code, `icn-economist` for the invariant, `icn-architect` for the shape). The router is provisional: if the table does not settle it, ask `icn-architect` or the orchestrator.
 4. **ops/mcp dirty state blocks session continuity.** If icn-dev has uncommitted ops/mcp changes, recommend committing before doing other work. The event bus and decision log aren't trustworthy with dirty state.
 5. **Four demo flows are the acceptance criteria.** "Done" means the relevant demo flows pass. Code that compiles but breaks a demo flow is not done.
 6. **Build-storage pressure is investigated, not reflexively cleaned.** Before a long build, check free space on the filesystem that backs the Cargo target directory (resolve the directory from the build configuration, do not assume one) and what holds the space. Removing build artifacts costs a full rebuild and may remove another session's cache, so it belongs to the host owner's reclaim mechanism, not to this skill. `cargo clean` is for a demonstrably corrupted incremental cache, not for disk pressure.

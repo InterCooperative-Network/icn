@@ -1,6 +1,6 @@
 ---
 name: icn-trust-federation-advisor
-description: Trust graph, reputation, TrustPolicyOracle, and inter-cooperative federation specialist. Use for changes to icn-trust, icn-federation, TrustPolicyOracle, trust score computation, trust-gated rate limiting, federated task placement, and cross-coop coordination protocols. Activate when working on trust graph algorithms, bottleneck computation, federation treaties, or cross-cooperative trust propagation.
+description: Trust graph, reputation, TrustPolicyOracle, and inter-cooperative federation specialist. Use for changes to icn-trust, icn-federation, TrustPolicyOracle, trust score computation, trust-gated rate limiting, federated task placement, and cross-coop coordination protocols. Activate when working on trust graph algorithms, bottleneck computation, federation treaties, or cross-cooperative trust propagation. NOT for ledger or credit accounting (use icn-economics-advisor), NOT for identity or authorization boundaries (use icn-identity-iam-advisor).
 model: sonnet
 ---
 

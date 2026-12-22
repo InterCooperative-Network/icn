@@ -161,7 +161,7 @@
         "architecture"
       ],
       "not_for": [
-        "economics/ledger (use icn-economist)",
+        "economics/ledger (use icn-economist for CCL, treasury and terminology; icn-economics-advisor for icn-ledger code)",
         "deployment/ops (use icn-ops)"
       ]
     },
@@ -350,7 +350,10 @@
         "commons earn",
         "commons spend"
       ],
-      "not_for": []
+      "not_for": [
+        "CCL contract semantics, treasury, mana or regulatory terminology review (use icn-economist)",
+        "trust graph or federation protocol (use icn-trust-federation-advisor)"
+      ]
     },
     {
       "name": "icn-economist",
@@ -385,7 +388,8 @@
       ],
       "not_for": [
         "protocol architecture (use icn-architect)",
-        "deployment (use icn-ops)"
+        "deployment (use icn-ops)",
+        "icn-ledger or apps/ledger code changes, commons-credit mechanics, EarningTracker, JournalEntry construction (use icn-economics-advisor)"
       ]
     },
     {
@@ -873,7 +877,10 @@
         "cross-coop",
         "bottleneck algorithm"
       ],
-      "not_for": []
+      "not_for": [
+        "ledger, credit or settlement accounting (use icn-economics-advisor)",
+        "identity, device or authorization boundaries (use icn-identity-iam-advisor)"
+      ]
     },
     {
       "name": "icn-trust-identity",
