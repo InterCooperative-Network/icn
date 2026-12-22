@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""icn-session-metrics: post-hoc, aggregate-only metrics from a Claude Code session transcript (the per-session .jsonl under the
+projects directory) or a `--output-format stream-json` capture. ZERO runtime overhead: it reads a finished file; nothing is installed
+into a session, no hook, no extra tool call.
+
+    python3 -I scripts/icn-session-metrics.py TRANSCRIPT [TRANSCRIPT...] [--completed yes|no|partial] [--json OUT]
+
+Output is numbers and tool names only: no prompt text, no assistant text, no tool input or output, no file paths (paths are counted,
+never printed). A metric the input cannot support is reported as null with the reason, never as zero.
+
+Metrics (definitions are deliberately simple and stated so a reader can disagree):
+  initial_context_tokens   first main-thread assistant message: input + cache-creation + cache-read tokens
+  t_first_action_s         first prompt -> first tool call that is not bookkeeping (Skill, ToolSearch, Todo*, Task*, AskUserQuestion, plan-mode)
+  t_first_mutation_s       first prompt -> first Edit/Write/MultiEdit/NotebookEdit ("discovery time": how long until the agent changed something)
+  repeated_tool_calls      tool calls identical (name + input) to an earlier call in the same thread
+  redundant_reads          Read of a path already read with no Edit/Write of that path in between (a proxy: a Bash command may change it)
+  operator_interruptions   typed user messages after the first prompt (not tool results, not meta)
+  permission_refusals      tool results that are an operator or policy refusal
+  verification_time_s      summed wall time of Bash calls that look like test/lint/format/check/record/seal commands
+  build_contention_events  tool results that mention a build lock wait or an admission refusal
+  rework_files             files edited three or more times (a proxy for rework; it cannot tell rework from iteration)
+  scope_violations         null: needs an observation judge over a stream-json capture (icn-observe.py); a transcript has no grants
+  objective_completion     operator-supplied (--completed); null otherwise
+Exit codes: 0 ok, 2 unreadable input."""
+import argparse, hashlib, json, re, sys
+from datetime import datetime
+from pathlib import Path
+
+BOOKKEEPING = re.compile(r"^(Skill|ToolSearch|TodoWrite|Task[A-Za-z]*|AskUserQuestion|EnterPlanMode|ExitPlanMode|ListAgents|SendMessage)$")
+MUTATING = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+VERIFY = re.compile(r"\b(cargo (test|clippy|fmt|check|nextest)|icn-cargo|pytest|python3? [^\n]*test_[\w.]*\.py|check-[\w-]+\.(py|sh)|icn-evidence\.py (record|seal|frame|config)|npm (run )?test|just (test|lint|check))\b")
+REFUSAL = re.compile(r"(user doesn't want to proceed|permission to use .* has been denied|was denied|requires approval|auto-denied|refused by)", re.I)
+CONTENTION = re.compile(r"(blocking waiting for file lock|WOULD[- ]HAVE[- ]REFUSED|WOULD-REFUSE|admission (refused|denied)|build admission|another build is running)", re.I)
+
+
+def ts(e):
+    t = e.get("timestamp") or e.get("written_at")
+    try:
+        return datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp() if t else None
+    except ValueError:
+        return None
+
+
+def text_of(c):
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(x.get("text", "") if isinstance(x, dict) and x.get("type") == "text" else (str(x.get("content", "")) if isinstance(x, dict) else "") for x in c)
+    return ""
+
+
+def analyse(path: Path, completed=None) -> dict:
+    ev = []
+    for ln in path.read_text(errors="replace").splitlines():
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            ev.append(e)
+    if not ev:
+        raise ValueError("no JSON events")
+    sid = next((e.get("sessionId") or e.get("session_id") for e in ev if e.get("sessionId") or e.get("session_id")), "")
+    t0 = None; first_ctx = None; calls = {}; seen = set(); reads = {}; edits = {}; open_calls = {}
+    m = dict(t_first_action_s=None, t_first_mutation_s=None, repeated_tool_calls=0, redundant_reads=0, operator_interruptions=0, permission_refusals=0,
+             verification_time_s=0.0, build_contention_events=0, tool_calls=0, delegated_tool_calls=0, rework_files=None)
+    first_prompt_seen = False; have_ts = False
+    for e in ev:
+        t = ts(e); have_ts = have_ts or t is not None
+        main = not e.get("isSidechain") and not e.get("parent_tool_use_id")
+        if e.get("type") == "user":
+            c = (e.get("message") if isinstance(e.get("message"), dict) else {}).get("content")
+            results = [b for b in c if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(c, list) else []
+            if not results and not e.get("isMeta") and e.get("rowSource") != "hook" and main:
+                if not first_prompt_seen:
+                    first_prompt_seen = True; t0 = t
+                else:
+                    m["operator_interruptions"] += 1
+            for r in results:
+                body = text_of(r.get("content"))
+                if r.get("is_error") and REFUSAL.search(body):
+                    m["permission_refusals"] += 1
+                if CONTENTION.search(body):
+                    m["build_contention_events"] += 1
+                o = open_calls.pop(r.get("tool_use_id"), None)
+                if o and o["verify"] and t is not None and o["t"] is not None:
+                    m["verification_time_s"] += max(0.0, t - o["t"])
+        elif e.get("type") == "assistant":
+            msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+            u = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+            if main and first_ctx is None and u:
+                first_ctx = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+            for b in (msg.get("content") if isinstance(msg.get("content"), list) else []):
+                if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+                    continue
+                name, inp = b.get("name", ""), (b.get("input") if isinstance(b.get("input"), dict) else {})
+                if not main:
+                    m["delegated_tool_calls"] += 1; continue
+                m["tool_calls"] += 1
+                key = (name, json.dumps(inp, sort_keys=True))
+                if key in seen:
+                    m["repeated_tool_calls"] += 1
+                seen.add(key)
+                if m["t_first_action_s"] is None and not BOOKKEEPING.match(name) and t is not None and t0 is not None:
+                    m["t_first_action_s"] = round(t - t0, 1)
+                fp = hashlib.sha256(str(inp.get("file_path") or inp.get("notebook_path") or "").encode()).hexdigest()[:12]
+                if name in MUTATING:
+                    if m["t_first_mutation_s"] is None and t is not None and t0 is not None:
+                        m["t_first_mutation_s"] = round(t - t0, 1)
+                    edits[fp] = edits.get(fp, 0) + 1; reads.pop(fp, None)
+                elif name == "Read":
+                    if fp in reads:
+                        m["redundant_reads"] += 1
+                    reads[fp] = True
+                if name == "Bash" and b.get("id"):
+                    open_calls[b["id"]] = {"t": t, "verify": bool(VERIFY.search(str(inp.get("command", ""))))}
+    m["rework_files"] = sum(1 for n in edits.values() if n >= 3)
+    m["verification_time_s"] = round(m["verification_time_s"], 1) if have_ts else None
+    if not have_ts:
+        for k in ("t_first_action_s", "t_first_mutation_s"):
+            m[k] = None
+    unavailable = {"scope_violations": "needs an observation judge over a stream-json capture (icn-observe.py) with harness-written grants"}
+    if not have_ts:
+        unavailable["timing"] = "the input has no timestamps (a stream-json capture): time metrics are null, not zero"
+    if completed is None:
+        unavailable["objective_completion"] = "only the operator can say; pass --completed yes|no|partial"
+    return {"schema": "icn-session-metrics/1", "session": hashlib.sha256(sid.encode()).hexdigest()[:12], "source": path.name, "initial_context_tokens": first_ctx,
+            **m, "scope_violations": None, "objective_completion": completed, "unavailable": unavailable}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("transcripts", nargs="+")
+    ap.add_argument("--completed", choices=["yes", "no", "partial"])
+    ap.add_argument("--json")
+    a = ap.parse_args(argv)
+    out = []
+    for p in a.transcripts:
+        try:
+            out.append(analyse(Path(p), a.completed))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:   # hostile or truncated shapes: a message, never a traceback
+            print(f"UNREADABLE: {p}: {exc}", file=sys.stderr); return 2
+    for r in out:
+        print(f"{r['source']}: ctx={r['initial_context_tokens']} first_action={r['t_first_action_s']}s first_edit={r['t_first_mutation_s']}s tools={r['tool_calls']} "
+              f"repeats={r['repeated_tool_calls']} redundant_reads={r['redundant_reads']} interruptions={r['operator_interruptions']} refusals={r['permission_refusals']} "
+              f"verify={r['verification_time_s']}s contention={r['build_contention_events']} rework_files={r['rework_files']}")
+    if a.json:
+        Path(a.json).write_text(json.dumps(out, indent=1) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

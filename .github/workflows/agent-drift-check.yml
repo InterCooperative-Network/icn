@@ -19,6 +19,12 @@ on:
       - 'ops/mcp/src/**'
       - 'ops/scripts/**'
       - 'scripts/tests/test_skill_registry_invariants.py'
+      - 'scripts/icn-observe.py'
+      - 'scripts/icn-session-metrics.py'
+      - 'scripts/tests/test_agent_scenarios.py'
+      - 'scripts/tests/test_icn_observe.py'
+      - 'scripts/tests/test_icn_session_metrics.py'
+      - 'scripts/tests/test_scenario_observation.py'
       - 'scripts/check-merge-policy-schema.py'
       - 'scripts/tests/test_merge_policy_schema.py'
       - 'scripts/check-agent-registry.py'
@@ -167,6 +173,15 @@ jobs:
 
       - name: Systemic-leverage classification scenarios behave as specified
         run: python3 scripts/tests/test_engineering_leverage.py
+
+      # These read a finished session recording and never start one. The scenario map says, per rule, whether
+      # a tool test, a prompt sentence or nothing backs it; it is not proof of how an agent behaves.
+      - name: Session observation, metrics and scenario map
+        run: |
+          python3 scripts/tests/test_icn_observe.py
+          python3 scripts/tests/test_icn_session_metrics.py
+          python3 scripts/tests/test_scenario_observation.py
+          python3 scripts/tests/test_agent_scenarios.py
 
       # Registering a truth domain without regenerating the context spine must
       # fail a gate. generated-truth.yml only warns, does not watch
