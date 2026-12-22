@@ -168,6 +168,11 @@ jobs:
       - name: Delivery lifecycle gate rejects its own violations (Refs icn#2661)
         run: python3 scripts/tests/test_delivery_lifecycle.py
 
+      # ci.yml skips the required checks for docs-only changes. This runs on every pull request, so a
+      # filter that calls a mixed change docs-only fails here even when ci.yml itself skipped.
+      - name: Only a docs-only change takes the CI fast path
+        run: python3 scripts/tests/test_ci_change_scope.py
+
       - name: SessionStart hook runs and degrades honestly (Refs icn#2634)
         run: |
           set -euo pipefail

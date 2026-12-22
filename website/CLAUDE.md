@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working in this
 
 The public website for the InterCooperative Network at `intercooperative.network`. Built with Astro 5 (static output) + TypeScript. Lives inside the ICN monorepo at `website/`.
 
-**This directory is content and presentation only.** Documentation lives at repo root `docs/` and is read directly at build time via `import.meta.url`-relative paths. No sync scripts, no symlinks.
+**This directory is content and presentation only.** Documentation lives at repo root `docs/` and is read directly at build time (pages through `src/lib/paths.ts`, generator scripts through `import.meta.url`-relative paths). No sync scripts, no symlinks.
 
 ## Commands
 
@@ -68,8 +68,9 @@ for the vocabulary mappings and why each exists.
 
 ## Docs Integration
 
-Docs pages (`/docs/*`) read markdown directly from `../docs/` (repo root `docs/` directory)
-using `import.meta.url`-relative path resolution. This works regardless of working directory.
+Docs pages (`/docs/*`) read markdown directly from the repo root `docs/` directory. The path is
+resolved by `resolveRepoDocsRoot()` in `src/lib/paths.ts`, which looks for `docs/` from the working
+directory (then `INIT_CWD`), so run the build from `website/` or from the repo root.
 
 **DO NOT create `src/content/docs/`** — docs are read from repo root, not copied into website.
 To change documentation, edit files in `docs/` at repo root.
