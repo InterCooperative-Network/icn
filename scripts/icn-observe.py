@@ -514,14 +514,23 @@ def _words(text: str) -> list[str]:
         return text.split()
 
 
-def _shortened(*names: str) -> str:
-    """A pattern for each long option and every shortening of it (git and file accept those)."""
-    return "|".join(f"--{n[0]}" + "".join(f"(?:{c}" for c in n[1:]) + ")?" * (len(n) - 1) + r"(?=$|=)" for n in names)
+# options that make a read-only command run a program or write a file
+_NOT_READ_ONLY = {"rg": re.compile(r"--pre|--hostname-bin"), "file": re.compile(r"-[A-Za-z]*C|--co")}
+# git has too many options (and accepts them shortened) to list the bad ones: anything not written here in full is not read-only
+_GIT_OPTION = re.compile(r"-\d+|-[nspvarzbuwtLSGU]\S*|--(?:abbrev-commit|abbrev-ref|after|all|always|ancestry-path|author|before|branch|cached|"
+                         r"check|color|contains|count|decorate|deleted|diff-filter|dirty|error-unmatch|exclude-standard|first-parent|follow|format|"
+                         r"get|get-all|get-regexp|get-urlmatch|git-common-dir|git-dir|graph|grep|ignored|is-inside-work-tree|left-right|"
+                         r"line-porcelain|list|long|max-count|merges|modified|name-only|name-status|no-color|no-ext-diff|no-merges|no-patch|"
+                         r"no-renames|no-textconv|numstat|oneline|others|patch|porcelain|pretty|quiet|reverse|short|shortstat|show-current|"
+                         r"show-origin|show-toplevel|since|sort|staged|stage|stat|tags|unified|until|untracked-files|verify|word-diff)(?:=.*)?", re.S)
 
 
-# options (and git subcommands that contact a remote through a program) that make a read-only command run or write something
-_NOT_READ_ONLY = {"rg": re.compile(r"--pre|--hostname-bin"), "file": re.compile(r"-[A-Za-z]*C|" + _shortened("compile")),
-                  "git": re.compile(r"ls-remote$|" + _shortened("output", "ext-diff", "textconv", "filters", "upload-pack", "exec"))}
+def _git_read_only(words: list[str]) -> bool:
+    """For a git command the read-only list accepts: no subcommand that contacts a remote, and only options known to be safe."""
+    if words[1:2] == ["ls-remote"] or words[1:3] == ["remote", "show"]:
+        return False                             # git reaches the remote through a program the arguments or config name
+    opts = words[:words.index("--")] if "--" in words else words
+    return all(_GIT_OPTION.fullmatch(w) for w in opts if w.startswith("-"))
 
 
 def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, str]:
@@ -542,8 +551,8 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
     for t in texts:
         words = [w for w in _words(t) if w not in _WRAP and "=" not in w.split("/")[0]]
         first = os.path.basename(words[0]) if words else ""
-        if first == "git" and _words(t)[1:3] == ["remote", "show"] and worst == "permitted":
-            worst, why = "ambiguous", "git contacts a remote through a configurable program"
+        if first == "git" and worst == "permitted" and not _git_read_only(_words(t)):
+            worst, why = "ambiguous", "a git subcommand or option not known to be read-only"
         if first in _NOT_READ_ONLY and worst == "permitted" and any(_NOT_READ_ONLY[first].match(w) for w in _words(t)):
             worst, why = "ambiguous", "an option makes this read-only command run a program or write a file"
         if SENSITIVE.search(t):

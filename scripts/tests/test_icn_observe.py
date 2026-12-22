@@ -537,7 +537,10 @@ with tempfile.TemporaryDirectory() as td:
                       ('git log -5 && echo "rc=$?"', "permitted"), ("cat a 2>&1 | head -3", "permitted"),
                       ("git ls-remote --upload-pack=x o", "ambiguous"), ("git ls-remote ext::sh x", "ambiguous"), ("git remote show o", "ambiguous"),
                       ("git diff --outpu=x", "ambiguous"), ("git diff --ext-d", "ambiguous"), ("git cat-file --filters a", "ambiguous"),
-                      ("git diff --stat", "permitted"), ("git log --oneline", "permitted"),
+                      ("git log --brand-new-option=x", "ambiguous"), ("git log --show-signature", "ambiguous"), ("git log -O x", "ambiguous"),
+                      ("git -c core.pager=x log", "unknown"), ("GIT_EXTERNAL_DIFF=x git diff", "unknown"), ("git grep -Ox a", "unknown"),
+                      ("git diff --stat", "permitted"), ("git status --short --branch", "permitted"), ("git log -1 --format=%H", "permitted"),
+                      ("git diff --name-only HEAD~1..HEAD -- a", "permitted"), ("git config --get remote.origin.url", "permitted"), ("git log --oneline", "permitted"),
                       ("grep '`x`' f", "permitted"), ("grep \\`x f", "ambiguous"), ("rg x", "permitted")]:
         check(f"{cmd!r}: a read-only command that runs another program is not permitted", one(cmd) == want, one(cmd))
 
