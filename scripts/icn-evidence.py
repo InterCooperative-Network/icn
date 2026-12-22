@@ -110,7 +110,7 @@ def toplevel(cwd: Path) -> Path:
 
 
 def fingerprint(root: Path) -> dict:
-    """A hash of HEAD, tracked edits and the full content of untracked, non-ignored files.
+    """A hash of HEAD, tracked edits and the full content and executable bit of untracked, non-ignored files.
     Known blind spots (by design, stated): git-ignored files, `update-index --assume-unchanged`
     edits, and the inside of nested repositories/submodules. 'clean' when there is nothing beyond HEAD."""
     head = git(root, "rev-parse", "HEAD").strip()
@@ -133,6 +133,8 @@ def fingerprint(root: Path) -> dict:
                     for chunk in iter(lambda: fh.read(1 << 20), b""):
                         sh.update(chunk)
                 h.update(sh.digest())
+                if f.stat().st_mode & 0o111:
+                    h.update(b"\0x")      # no path starts with NUL, so this cannot be read as the next file's name
         except OSError as exc:
             h.update(f"unreadable:{exc.errno}".encode())
     dirty = bool(diff) or bool(untracked)
@@ -1353,11 +1355,11 @@ INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"
 
 def _instruction_files(root: Path) -> dict:
     """Every instruction file (INSTR_NAMES) a session started here could load: nested ones in the checkout
-    (tracked or not) and those in each ancestor directory."""
+    (tracked, untracked or git-ignored) and those in each ancestor directory. Nested repositories are not entered."""
     found = {}
-    tracked = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False).split("\0")
-    names = set(r for r in tracked if r)
-    names |= {n for n in INSTR_NAMES} | {f".claude/{n}" for n in INSTR_NAMES}   # gitignored root-level ones too
+    # no --exclude-standard: a session loads an ignored instruction file like any other
+    listed = git(root, "ls-files", "-z", "--cached", "--others", "--", *(f":(glob)**/{n}" for n in INSTR_NAMES))
+    names = set(r for r in listed.split("\0") if r)
     for rel in sorted(names):
         if Path(rel).name in INSTR_NAMES and (root / rel).is_file():
             found[rel] = _hash_file(root / rel)
@@ -1439,15 +1441,16 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     files = {rel: (_hash_file(root / rel) if (root / rel).is_file() else None) for rel in CFG_FILES}
     ufiles = {}
     for u in user_files:   # user-level instruction files only; a sensitive-looking one is recorded as skipped, never opened
-        f = Path(u).expanduser().resolve()
-        ufiles[str(f)] = _hash_file(f) if f.is_file() else None   # key = RESOLVED path
+        f = Path(u).expanduser().absolute()      # the path as given: a link is followed anew on every check
+        ufiles[str(f)] = _hash_file(f) if f.is_file() else None
     instr = _instruction_files(root)
     skipped: list = []
     linked: list = []                 # linked directories whose content was not read
     trees = {k: _tree_digest(root, k, skipped, linked) for k in CFG_TREES}
     readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
     start = [root / k for k, v in instr.items() if not k.startswith("/") and readable(v)] \
-        + [Path(k) for k, v in instr.items() if k.startswith("/") and readable(v)] + [Path(k) for k, v in ufiles.items() if readable(v)]
+        + [Path(k) for k, v in instr.items() if k.startswith("/") and readable(v)] + [p for k, v in ufiles.items() if readable(v)
+                                                                                 for p in dict.fromkeys((Path(k), Path(k).resolve()))]
     imports = _imports(root, [f for f in start if f.is_file()])
     stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
     unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
