@@ -37,26 +37,31 @@ def problems(text: str) -> list[str]:
     head, _, steps = body.partition("    steps:\n")
     if "    continue-on-error: true\n" not in head:
         out.append("job-level continue-on-error is gone: coverage would fail the workflow")
-    runs = [s for s in re.split(r"(?m)^      - ", steps) if re.search(r"^ +run: .*cargo llvm-cov", s, re.M)]
-    if len(runs) != 1:
-        out.append(f"expected one step that runs cargo llvm-cov, found {len(runs)}")
-    for s in runs:
+    every = [s for s in re.split(r"(?m)^      - ", steps)
+             if re.search(r"^ +run: .*(cargo llvm-cov|ci-coverage-profiles)", s, re.M)
+             and "cargo install" not in s]
+    for s in every:
         if re.search(r"^ +continue-on-error:", s, re.M):
-            out.append("the test step has continue-on-error: a failed run reports success")
+            out.append("a coverage step has continue-on-error: a failed run reports success")
         if re.search(r"\|\||;|\|(?!\|)|set \+e", re.search(r"^ +run: (.*)$", s, re.M).group(1)):
-            out.append("the test command can hide its exit status")
+            out.append("a coverage command can hide its exit status")
+    runs = [s for s in every if "cargo llvm-cov --" in s]
+    if [bool(re.search(p, s)) for p, s in zip(("cargo llvm-cov --", "ci-coverage-profiles", "cargo llvm-cov report"),
+                                              every)] != [True] * 3 or len(every) != 3:
+        out.append("expected three steps in this order: run the tests, set aside unreadable profiles, write the report")
+    for s in runs:
         command = re.search(r"^ +run: (.*)$", s, re.M).group(1)
         if "--ignore-run-fail" in command:
             out.append("--ignore-run-fail exits 0 when a test failed")
-        for flag in ("--workspace", "--no-fail-fast", "-- --test-threads=1"):
+        for flag in ("--workspace", "--no-fail-fast", "--no-report", "-- --test-threads=1"):
             if flag not in command:
                 out.append(f"the test command lacks {flag}")
     image = [re.search(r"^    runs-on: (.*)$", job(text, k), re.M).group(1) for k in ("coverage", "test")]
     if image[0] != image[1]:
         out.append(f"coverage runs on {image[0]}, the Test job on {image[1]}")
     said = [s for s in re.split(r"(?m)^      - ", steps) if "steps.tests.outcome" in s]
-    if len(said) != 1 or "        if: always()\n" not in said[0]:
-        out.append("no step that always says whether the tests passed, failed or did not run")
+    if len(said) != 1 or "        if: always()\n" not in said[0] or "steps.report.outcome" not in said[0]:
+        out.append("no step that always says whether the tests passed, and whether the report was written")
     return out
 
 
@@ -64,8 +69,8 @@ def main() -> int:
     text = CI.read_text()
     check("a failed coverage run is reported, and does not block", problems(text) == [], problems(text))
 
-    run = ("        run: cargo llvm-cov --workspace --no-fail-fast --lcov --output-path ./lcov.info"
-           " -- --test-threads=1\n")
+    run = "        run: cargo llvm-cov --workspace --no-fail-fast --no-report -- --test-threads=1\n"
+    report = "        run: cargo llvm-cov report --lcov --output-path ./lcov.info\n"
     old = job(text, "coverage")
     check("the coverage command is the one the controls below change", text.count(run) == 1)
     for name, bad in (
@@ -73,6 +78,11 @@ def main() -> int:
             ("a phase-dependent continue-on-error", text.replace(
                 run, run + "        continue-on-error: ${{ env.GATE_RATCHET_PHASE_COVERAGE != 'blocking' }}\n")),
             ("a swallowed exit status", text.replace(run, run.rstrip("\n") + " || true\n")),
+            ("a swallowed report failure", text.replace(report, report.rstrip("\n") + " || true\n")),
+            ("a report step that cannot fail", text.replace(report, report + "        continue-on-error: true\n")),
+            ("tests and report in one step", text.replace(run, run.replace("--no-report", "--lcov"))),
+            ("no check of the profiles", re.sub(r"(?m)^        run: python3 \.\./scripts/ci-coverage-prof.*\n", "", text)),
+            ("no word on the report", text.replace("          REPORT: ${{ steps.report.outcome }}\n", "")),
             ("--ignore-run-fail", text.replace(run, run.replace("--no-fail-fast", "--no-fail-fast --ignore-run-fail"))),
             ("stopping at the first failure", text.replace(run, run.replace(" --no-fail-fast", ""))),
             ("parallel tests", text.replace(run, run.replace(" -- --test-threads=1", ""))),
