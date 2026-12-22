@@ -71,6 +71,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import socket
 import stat
 import subprocess
@@ -774,6 +775,20 @@ def changed_paths(root: Path) -> list[tuple[str, str]]:
     return res
 
 
+def recovery(status: str, path: str) -> str:
+    """What to do about a change that is out of scope. Staged and unstaged edits are saved apart: `git diff HEAD` alone shows
+    nothing of a staged edit whose working file was put back, and the checkout in step 2 would lose it."""
+    q = shlex.quote(path)
+    if status == "??":
+        return f"untracked: inspect before removing; it may be another session's file ({q})"
+    name = path.replace("%", "%25").replace("/", "%2F")      # one name per path, or a second file overwrites the first
+    save = [f"git diff {c}--binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(name + ext)}"
+            for c, ext in (("", ".patch"), ("--cached ", ".staged.patch"))]
+    return (f"1) preserve, from the top of the worktree: {save[0]} && {save[1]} ; "
+            f"2) only if the change is yours and unwanted, and both files were written: git checkout HEAD -- {q}. "
+            "Another session's edits must be left alone.")
+
+
 def cmd_scope(a: argparse.Namespace) -> int:
     root = toplevel(Path(a.repo or "."))
     allowed = [glob_re(p) for p in a.allow]
@@ -782,12 +797,7 @@ def cmd_scope(a: argparse.Namespace) -> int:
         (inside if any(r.match(path) for r in allowed) else outside).append((status, path))
     res = {"worktree": str(root), "allowed": a.allow, "in_scope": [p for _, p in inside],
            "out_of_scope": [{
-               "path": p, "status": s.strip(),
-               "recovery": (f"1) preserve: git diff HEAD -- '{p}' > <evidence-dir>/{Path(p).name}.patch ; "
-                            "2) only if the change is yours and unwanted: git checkout HEAD -- "
-                            f"'{p}'. Another session's edits must be left alone.")
-                           if s.strip() != "??" else
-                           f"untracked: inspect before removing; it may be another session's file ('{p}')"}
+               "path": p, "status": s.strip(), "recovery": recovery(s, p)}
                for s, p in outside]}
     print(json.dumps(res, indent=2))
     return EXIT_OUT_OF_SCOPE if outside else EXIT_OK
@@ -862,42 +872,51 @@ def same_place(a, b) -> bool:
     return os.path.realpath(pa) == os.path.realpath(pb)
 
 
-def _links(wt: Path) -> dict[str, str]:
-    """Every link git does not ignore (all links, outside git) and the place it leads to, both relative to `wt`."""
+# A resolved path is literal: its `[`, `*` and so on must not be read as a pattern, so they get stand-ins.
+_LITERAL = {ord(c): 0xE000 + n for n, c in enumerate("*?[]{}\\")}
+_BACK = {v: chr(k) for k, v in _LITERAL.items()}
+
+
+def _real(path) -> str:
+    """The absolute place `path` leads to, links followed; "/" (which owns everything) when they cannot be followed."""
+    try:
+        real = os.path.realpath(path, strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        real = os.path.realpath(path)
+    except OSError:
+        return "/"
+    return real.translate(_LITERAL)
+
+
+def _links(wt: Path) -> list[tuple[str, str]]:
+    """(link, place it leads to) for every link git does not ignore, or all links outside git."""
     if subprocess.run(["git", "-C", str(wt), "rev-parse", "--git-dir"], capture_output=True).returncode == 0:
         names = git(wt, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0")
     else:
         names = [str(f.relative_to(wt)) for f in walk(wt)]
-    return {n: _real(wt, n) or "." for n in names if n and os.path.islink(wt / n)}      # "." owns everything
+    top = _real(wt)
+    return [(posixpath.join(top, n), _real(wt / name)) for name in names if name and os.path.islink(wt / name)
+            for n in dict.fromkeys((name, name.translate(_LITERAL)))]
 
 
-def _real(wt: Path, rel: str) -> str | None:
-    """`rel` with links followed: relative to the worktree, or absolute when it leads out of it. None: cannot be followed."""
-    try:
-        real = os.path.realpath(wt / rel, strict=True)
-    except (FileNotFoundError, NotADirectoryError):
-        real = os.path.realpath(wt / rel)
-    except OSError:
-        return None
-    top = os.path.realpath(wt)
-    return os.path.relpath(real, top) if real == top or real.startswith(top.rstrip("/") + "/") else real
-
-
-def places(pattern: str, wt: Path, links: dict[str, str], is_file) -> list[str]:
-    """The pattern and every other way to say where its files really are. Whoever owns a link, or may match one with a
-    wildcard, is taken to own all that it leads to."""
+def places(pattern: str, wt: Path, links: list[tuple[str, str]]) -> list[str]:
+    """The absolute pattern, and every other way to say where its files really are. Whoever owns a link, or may match one
+    with a wildcard, is taken to own all that it leads to."""
     def head(p: str) -> str:        # the part before any wildcard: following its links is exact
         lit = literal_prefix(p)
         return lit if lit == p else lit[:lit.rfind("/") + 1]
-    found = []
+    found, top = [], _real(wt)
     for p in spellings(pattern):
-        real = _real(wt, head(p) or ".")
-        found += [p, "." if real is None else real + ("" if head(p) == p else "/" + p[len(head(p)):])]
+        found += [posixpath.join(top, p), _real(wt / head(p)) + ("" if head(p) == p else "/" + p[len(head(p)):])]
     for p in found:                 # grows while it is read: what a link leads to may hold further links
-        at = posixpath.normpath(head(p) or ".") + "/"
-        found += [to for link, to in links.items()
-                  if to not in found and not at.startswith(link + "/") and paths_overlap(p, link, is_file)]
+        at = posixpath.normpath(head(p)) + "/"
+        found += [to for link, to in links
+                  if to not in found and not at.startswith(link + "/") and paths_overlap(p, link, _is_file)]
     return list(dict.fromkeys(found))
+
+
+def _is_file(place: str) -> bool:
+    return os.path.isfile(place.translate(_BACK))
 
 
 def cmd_ownership(a: argparse.Namespace) -> int:
@@ -906,7 +925,18 @@ def cmd_ownership(a: argparse.Namespace) -> int:
     except (OSError, ValueError, KeyError) as exc:
         print(f"cannot read tasks: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    conflicts, not_checked, links = [], [], {}
+    conflicts, not_checked, owned = [], [], []
+    links: dict[Path, list] = {}
+    for t in tasks:                 # where each path really is, or None when the worktree is not on this host
+        wt = recorded_worktree(t.get("worktree"))
+        if wt is None or not wt.is_dir():
+            if t.get("worktree") not in not_checked:
+                not_checked.append(t.get("worktree"))
+            owned.append(None)
+            continue
+        if wt not in links:
+            links[wt] = _links(wt)
+        owned.append([(p, places(p, wt, links[wt])) for p in t.get("paths", [])])
     for i in range(len(tasks)):
         for j in range(i + 1, len(tasks)):
             x, y = tasks[i], tasks[j]
@@ -914,25 +944,21 @@ def cmd_ownership(a: argparse.Namespace) -> int:
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "shared cargo target",
                                   "detail": x["cargo_target"],
                                   "resolve": "serialize the builds, or give each its own target directory"})
-            if same_place(x.get("worktree"), y.get("worktree")):
-                wt = recorded_worktree(x.get("worktree"))
-                is_file = (lambda p, wt=wt: wt is not None and (wt / p).is_file())
-                here = wt is not None and wt.is_dir()
-                if here and wt not in links:
-                    links[wt] = _links(wt)
-                elif not here and str(wt) not in not_checked:
-                    not_checked.append(str(wt))
-                where = (lambda p: places(p, wt, links[wt], is_file)) if here else (lambda p: [p])
-                for pa in x.get("paths", []):
-                    for pb in y.get("paths", []):
-                        if any(paths_overlap(m, n, is_file) for m in where(pa) for n in where(pb)):
-                            conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers",
-                                              "detail": f"{pa} vs {pb} in {x.get('worktree')}",
-                                              "resolve": "name one owner, or order the tasks; the "
-                                                         "coordinator integrates"})
-                if x.get("agent") and x.get("agent") == y.get("agent"):
-                    conflicts.append({"tasks": [x["id"], y["id"]], "kind": "same agent twice in one worktree",
-                                      "detail": x["agent"], "resolve": "merge into one task"})
+            same = same_place(x.get("worktree"), y.get("worktree"))
+            if owned[i] is not None and owned[j] is not None:       # whichever worktrees they are named in
+                met = [(pa, pb) for pa, at in owned[i] for pb, bt in owned[j]
+                       if any(paths_overlap(m, n, _is_file) for m in at for n in bt)]
+            elif same:
+                met = [(pa, pb) for pa in x.get("paths", []) for pb in y.get("paths", []) if paths_overlap(pa, pb)]
+            else:
+                met = []
+            for pa, pb in met:
+                at = f"in {x.get('worktree')}" if same else f"({x.get('worktree')} and {y.get('worktree')} lead to one place)"
+                conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers", "detail": f"{pa} vs {pb} {at}",
+                                  "resolve": "name one owner, or order the tasks; the coordinator integrates"})
+            if same and x.get("agent") and x.get("agent") == y.get("agent"):
+                conflicts.append({"tasks": [x["id"], y["id"]], "kind": "same agent twice in one worktree",
+                                  "detail": x["agent"], "resolve": "merge into one task"})
     out = {"conflicts": conflicts}
     if not_checked:
         out["links_not_checked"] = {"worktrees": not_checked, "why": "not on this host, so only the spelling of the paths was compared"}

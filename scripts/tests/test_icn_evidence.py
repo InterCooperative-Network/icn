@@ -431,6 +431,36 @@ with tempfile.TemporaryDirectory() as td:
         rc, o = tool("config", "check", str(cf), "--declared-scope-covered-only", "--require", "memory-index")
         check(f"a MEMORY.md that was {what}: memory-index is {state}, and requiring it exits {code}", got == state and rc == code, (got, rc, o[:200]))
 
+with tempfile.TemporaryDirectory() as td:
+    r, ev = repo(td), Path(td) / "ev dir"
+    ev.mkdir()
+    names = ("d/it's.txt", "e/it's.txt", "d%2Fit's.txt")
+    for n in names:
+        (r / n).parent.mkdir(exist_ok=True)
+        (r / n).write_text("one\n")
+    sh(r, "add", "-A")
+    sh(r, "commit", "-q", "-m", "names")
+    for n in names:
+        (r / n).write_text(f"staged {n}\n")
+        sh(r, "add", n)
+        (r / n).write_text("one\n")                # the staged edit is now visible in the index only
+    (r / "a.txt").write_text("not staged\n")
+    sh(r, "config", "diff.external", "true")
+    rc, o = tool("scope", "--repo", str(r), "--allow", "none")
+    todo = {x["path"]: x["recovery"] for x in json.loads(o)["out_of_scope"]}
+    check("staged edits whose working file was put back are out of scope too", rc == 7 and set(todo) == {*names, "a.txt"}, o)
+    for path, text in todo.items():
+        one, two = text.split("worktree: ")[1].split(" ; 2) ")
+        subprocess.run(["sh", "-c", one.replace("<evidence-dir>", "'" + str(ev) + "'")], cwd=r, check=True)
+        subprocess.run(["sh", "-c", two.split("written: ")[1].split(". Another")[0]], cwd=r, check=True, capture_output=True)
+    check("setup: following the advice removes every change", sh(r, "status", "--porcelain") == "")
+    check("each changed file got patches of its own", len(list(ev.iterdir())) == 8, sorted(f.name for f in ev.iterdir()))
+    for f in ev.iterdir():
+        if f.stat().st_size:
+            sh(r, "apply", str(f))
+    check("the saved patches bring back staged and unstaged edits alike",
+          (r / "a.txt").read_text() == "not staged\n" and all((r / n).read_text() == f"staged {n}\n" for n in names))
+
 print()
 print("--- ownership: overlapping writers are found before they collide ---")
 def own(tasks):
@@ -491,6 +521,23 @@ with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as away:
                 rc, c = own([{"id": "a", "agent": "x", "worktree": str(r), "paths": [p]},
                              {"id": "b", "agent": "y", "worktree": str(r), "paths": [q]}])
                 check(f"{how}: {p} and {q} {'are one place' if clash else 'do not meet'}", rc == (8 if clash else 0), str(c))
+with tempfile.TemporaryDirectory() as td:
+    top = Path(os.path.realpath(td))
+    for d in ("shared", "w1/sub", "w[2]", "plain1/src", "plain2/src"):
+        (top / d).mkdir(parents=True)
+    (top / "w1/src").symlink_to(top / "shared")
+    (top / "w[2]/lib").symlink_to(top / "shared")
+    for w1, p1, w2, p2, clash in (("w1", "src/a.rs", "w[2]", "lib/a.rs", True), ("w1", "src/*.rs", "w[2]", "lib/a.rs", True),
+                                  ("w1", "**", "w[2]", "lib/a.rs", True), ("w1", "sub/x.rs", "w1/sub", "x.rs", True),
+                                  ("w1", "src/a.rs", "shared", "a.rs", True), ("w1", ".", "w1/sub", "x.rs", True),
+                                  ("w1", "src/a.rs", "w[2]", "lib/b.rs", False), ("plain1", "src/**", "plain2", "src/**", False),
+                                  ("plain1", "src/a.rs", "plain2", "src/a.rs", False), ("w1", "other/x.rs", "w1/sub", "x.rs", False)):
+        for k in (1, -1):
+            one, two = [(w1, p1), (w2, p2)][::k]
+            rc, c = own([{"id": "a", "worktree": str(top / one[0]), "paths": [one[1]]},
+                         {"id": "b", "worktree": str(top / two[0]), "paths": [two[1]]}])
+            check(f"two worktrees, {one[0]}: {one[1]} and {two[0]}: {two[1]} {'are one place' if clash else 'do not meet'}",
+                  rc == (8 if clash else 0), str(c))
 f = Path(tempfile.mkdtemp()) / "t.json"
 f.write_text(json.dumps({"tasks": [{"id": "a", "worktree": "/not/here", "paths": ["a"]}, {"id": "b", "worktree": "/not/here", "paths": ["b"]}]}))
 rc, o = tool("ownership", str(f))
