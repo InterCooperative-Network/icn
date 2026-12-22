@@ -19,6 +19,11 @@ on:
       - 'scripts/tests/test_skill_registry_invariants.py'
       - 'scripts/check-merge-policy-schema.py'
       - 'scripts/tests/test_merge_policy_schema.py'
+      - 'scripts/check-agent-registry.py'
+      - 'scripts/tests/test_agent_registry_invariants.py'
+      - 'scripts/tests/test_agent_routing.py'
+      - 'scripts/requirements.txt'
+      - 'tools/claude-code/plugins/**'
       - 'scripts/tests/test_what_matters_now_json.py'
       - 'scripts/tests/test_what_matters_now_drift.py'
       - 'scripts/tests/test_what_matters_now_sprint_path.py'
@@ -76,6 +81,18 @@ jobs:
         with:
           node-version: '22'
 
+      # The registry checker delegates YAML PARSE VALIDITY to a real parser (icn#2632).
+      # It is a hard dependency, not an optional enhancement: the checker refuses to run
+      # without it rather than silently skipping the check that proves a provider can load
+      # a definition. Provisioned the way this repository already provisions Python tool
+      # dependencies (see docs-freshness.yml, ci.yml).
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Provision the YAML parser the registry checker requires
+        run: python3 -m pip install -r scripts/requirements.txt
+
       - name: Verify canonical truth files exist
         run: bash ops/scripts/drift-check.sh
 
@@ -92,6 +109,19 @@ jobs:
 
       - name: Skill registry enforcement rejects its own violations (Refs icn#2633)
         run: python3 scripts/tests/test_skill_registry_invariants.py
+
+      # icn#2632 stage 1. The v1 registry described 17 paths under one tree and called itself
+      # the list of all agents, while .github/agents/ held 21 live Copilot definitions and the
+      # icn-agent-pack plugin held 6 more. Nothing failed, because the only checks that existed
+      # walked a single tree in a single direction.
+      - name: Agent registry is true about every provider surface (Refs icn#2632)
+        run: python3 scripts/check-agent-registry.py --verbose
+
+      - name: Agent registry enforcement rejects its own violations (Refs icn#2632)
+        run: python3 scripts/tests/test_agent_registry_invariants.py
+
+      - name: Routing triggers select the intended specialist
+        run: python3 scripts/tests/test_agent_routing.py
 
       - name: Truth-spine validation (warning-mode, Refs icn#2141)
         run: python3 scripts/check-truth-spine.py
@@ -140,6 +170,9 @@ jobs:
       - name: Context spine enforcement binds on the required path
         run: python3 scripts/tests/test_context_spine_enforcement.py
 
+      - name: The context brief looks up the path it was given
+        run: python3 scripts/tests/test_context_brief_paths.py
+
       # icn#2651: the canonical merge policy must not name a field that cannot hold the value it
       # is compared against, and must not duplicate values it owns. Both got past every other gate
       # because prose is not type-checked. Structured validation only — no Markdown is parsed.
@@ -184,7 +217,9 @@ jobs:
             || { echo "session-orient.sh emitted no resolvable sprint state"; exit 1; }
 
       - name: A failed coverage run is reported as failed, and does not block
-        run: python3 scripts/tests/test_ci_coverage_result.py
+        run: |
+          python3 scripts/tests/test_ci_coverage_result.py
+          python3 scripts/tests/test_ci_coverage_profiles.py
 
       - name: Validate JSON truth files are parseable
         run: |
