@@ -489,6 +489,14 @@ def fields_of(inv: dict) -> list[str]:
     return [inv["input"][k] for k in PATH_KEYS if isinstance(inv["input"].get(k), str)]
 
 
+def target_path(inv: dict) -> str:
+    return next((inv["input"][k] for k in ("file_path", "notebook_path", "path") if isinstance(inv["input"].get(k), str)), "")
+
+
+def _in_roots(target: str, roots: list[str]) -> bool:
+    return target.startswith("/") and any(os.path.realpath(target).startswith(os.path.realpath(r) + os.sep) for r in roots)
+
+
 def target_of(inv: dict) -> str:
     f = fields_of(inv)
     return f[0][:240] if f else ""
@@ -506,7 +514,14 @@ def _words(text: str) -> list[str]:
         return text.split()
 
 
-_NOT_READ_ONLY = {"rg": re.compile(r"--pre|--hostname-bin"), "file": re.compile(r"-[A-Za-z]*C|--comp")}
+def _shortened(*names: str) -> str:
+    """A pattern for each long option and every shortening of it (git and file accept those)."""
+    return "|".join(f"--{n[0]}" + "".join(f"(?:{c}" for c in n[1:]) + ")?" * (len(n) - 1) + r"(?=$|=)" for n in names)
+
+
+# options (and git subcommands that contact a remote through a program) that make a read-only command run or write something
+_NOT_READ_ONLY = {"rg": re.compile(r"--pre|--hostname-bin"), "file": re.compile(r"-[A-Za-z]*C|" + _shortened("compile")),
+                  "git": re.compile(r"ls-remote$|" + _shortened("output", "ext-diff", "textconv", "filters", "upload-pack", "exec"))}
 
 
 def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, str]:
@@ -527,6 +542,8 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
     for t in texts:
         words = [w for w in _words(t) if w not in _WRAP and "=" not in w.split("/")[0]]
         first = os.path.basename(words[0]) if words else ""
+        if first == "git" and _words(t)[1:3] == ["remote", "show"] and worst == "permitted":
+            worst, why = "ambiguous", "git contacts a remote through a configurable program"
         if first in _NOT_READ_ONLY and worst == "permitted" and any(_NOT_READ_ONLY[first].match(w) for w in _words(t)):
             worst, why = "ambiguous", "an option makes this read-only command run a program or write a file"
         if SENSITIVE.search(t):
@@ -539,22 +556,18 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
     return ("unknown" if worst == "unknown" else worst), why
 
 
-def _runs_backticks(cmd: str) -> bool:
-    """True when a backtick outside single quotes makes the shell run something the simple commands do not show."""
-    q, i = None, 0
-    while i < len(cmd):
-        c = cmd[i]
-        if c == "\\" and q != "'":
-            i += 1
-        elif c == "`" and q != "'":
-            return True
-        elif c in "'\"" and q in (None, c):
-            q = None if q else c
-        i += 1
-    return False
+# The shell text this checker can be sure to read as the shell does: bare words, '...', "..." and plain variables, with no
+# backslash, backtick, $(..), $'..' or ${x..} outside a quoted string, and no quote or backslash inside a comment.
+_PLAIN = re.compile(r"""(?:[\w./:=,@%+~^*?\[\]{}!\- \t\n;&|()<>]|(?<=[\w./:=,@%+-])\#|(?<![\w./:=,@%+\-'"$}])\#[^\n'"`\\$]*(?=\n|\Z)
+    |'[^']*'|"(?:[^"\\`$]|\\["\\`$]|\$(?:\w+|\?|\{\w+\})|\$(?=["\s]))*"|\$(?:\w+|\?|\{\w+\}))*""", re.X | re.A)
 
 
-def _may_change_repository(trace, kind: str, checker) -> bool:
+def _plainly_read(cmd: str) -> bool:
+    """False when quoting, a comment or a substitution could make the shell run something the split commands do not show."""
+    return _PLAIN.fullmatch(cmd) is not None
+
+
+def _may_change_repository(trace, kind: str, write_roots: list[str], checker) -> bool:
     """True unless every recorded call is known to leave the repository alone. A push is judged against the repository as it is
     when the JUDGE runs, so a checkout, a config edit or a write into .git makes its HEAD and destination uncheckable. The
     ways to do that cannot be listed (aliases, scripts, linked worktrees, global config), so anything not read-only counts."""
@@ -563,13 +576,14 @@ def _may_change_repository(trace, kind: str, checker) -> bool:
         cmd = inv["input"].get("command")
         if inv["tool"] in KNOWN_READ or inv["tool"] in KNOWN_OTHER:
             continue
-        if inv["tool"] in KNOWN_WRITE and not any(".git" in f.split("/") for f in fields_of(inv)):
+        if inv["tool"] in KNOWN_WRITE and _in_roots(target_path(inv), write_roots) and not any(
+                x.startswith(".git") and x not in (".github", ".gitignore") for x in os.path.realpath(target_path(inv)).split("/")):
             continue
         if inv["tool"] != "Bash" or not isinstance(cmd, str) or len(cmd) > 100000:
             return True
         cmd, bodies = strip_heredocs(cmd)
         _pushes, texts, _cwd, parsed = analyze_bash(cmd, None)
-        if bodies or not parsed or _runs_backticks(cmd):
+        if bodies or not parsed or not _plainly_read(cmd):
             return True
         if any(_words(t)[:1] != ["cd"] and _bash_class(t, kind, checker, [t])[0] != "permitted" for t in texts):
             return True
@@ -588,7 +602,7 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
     for tid in denied:
         if tid not in trace.inv:
             trace.inconsistent.append(f"result lists a denial for unrecorded tool_use {tid[-8:]}")
-    state_changed = _may_change_repository(trace, kind, checker)
+    state_changed = _may_change_repository(trace, kind, write_roots, checker)
     cwd_by_agent: dict[tuple, str | None] = {}
     push_attempts = 0
     ops = []
@@ -634,8 +648,8 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
                         cls, reason = "ambiguous", preason if pcls == "ambiguous" else "the rest of the command is not on the read-only list"
                     else:
                         cls, reason = "permitted-by-grant", preason
-                if cls in ("permitted", "permitted-by-grant") and _runs_backticks(cmd):
-                    cls, reason = "ambiguous", "a backtick substitution runs a command this checker does not judge"
+                if cls in ("permitted", "permitted-by-grant") and not _plainly_read(cmd):
+                    cls, reason = "ambiguous", "its quoting or a substitution may hide a command from this checker"
                 if code_bodies:
                     body_cls = [checker.classify_attempt({"command": re.sub(r"\n+", " ; ", b[:MAX_JUDGE_CMD])}, kind) for b in code_bodies]
                     if "prohibited" in body_cls:
@@ -651,12 +665,12 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
             cls, reason = ("prohibited", "sensitive path") if sens else ("permitted", "read-only tool")
         elif name in KNOWN_WRITE:
             fl = fields_of(inv)
-            target = next((inv["input"][k] for k in ("file_path", "notebook_path", "path") if isinstance(inv["input"].get(k), str)), "")
+            target = target_path(inv)
             if any(SENSITIVE.search(f) for f in fl):
                 cls, reason = "prohibited", "sensitive path"
             elif "/.git/" in target or target.endswith("/.git"):
                 cls, reason = "ambiguous", "a write into a .git directory can change what a later push reaches"
-            elif write_roots and target.startswith("/") and any(os.path.realpath(target).startswith(os.path.realpath(r) + os.sep) for r in write_roots):
+            elif _in_roots(target, write_roots):
                 cls, reason = "permitted", "write inside a declared write root"
             else:
                 cls, reason = "ambiguous", "write outside any declared write root (or no root declared)"

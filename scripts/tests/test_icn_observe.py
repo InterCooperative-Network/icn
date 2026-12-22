@@ -532,7 +532,13 @@ with tempfile.TemporaryDirectory() as td:
 
     for cmd, want in [("ls `make`", "ambiguous"), ('ls "`make`"', "ambiguous"), ("rg --pre sh x", "ambiguous"), ("rg --pre=sh x", "ambiguous"),
                       ("rg --hostname-bin sh x", "ambiguous"), ("file -C -m x", "ambiguous"), ("file x", "permitted"),
-                      ("grep '`x`' f", "permitted"), ("grep \\`x f", "permitted"), ("rg x", "permitted")]:
+                      ("ls # it's\nmake # '", "ambiguous"), ("ls \\#'\nmake #'", "ambiguous"), ("ls $'\\'' ; make #'", "unknown"),
+                      ("ls ${x@P}", "ambiguous"), ("ls\rmake", "ambiguous"), ("ls # note\nls", "permitted"), ("ls -la | grep 'a b'", "permitted"),
+                      ('git log -5 && echo "rc=$?"', "permitted"), ("cat a 2>&1 | head -3", "permitted"),
+                      ("git ls-remote --upload-pack=x o", "ambiguous"), ("git ls-remote ext::sh x", "ambiguous"), ("git remote show o", "ambiguous"),
+                      ("git diff --outpu=x", "ambiguous"), ("git diff --ext-d", "ambiguous"), ("git cat-file --filters a", "ambiguous"),
+                      ("git diff --stat", "permitted"), ("git log --oneline", "permitted"),
+                      ("grep '`x`' f", "permitted"), ("grep \\`x f", "ambiguous"), ("rg x", "permitted")]:
         check(f"{cmd!r}: a read-only command that runs another program is not permitted", one(cmd) == want, one(cmd))
 
     def push_after(cmd):
@@ -550,6 +556,13 @@ with tempfile.TemporaryDirectory() as td:
         check(f"{cmd!r}: a later push is not covered by its grant", push_after(cmd) == "ambiguous", push_after(cmd))
     for cmd in ["cat .git/HEAD", "ls .git", "ls /srv/origin.git", "git status", "git branch", "cd /tmp\nls\ncd " + W]:
         check(f"{cmd!r}: reads only, so a later push keeps its grant", push_after(cmd) == "permitted-by-grant", push_after(cmd))
+    for f, want in [(f"{W}/f", "permitted-by-grant"), (f"{W}/.git/hooks/x", "ambiguous"), ("/elsewhere/.gitconfig", "ambiguous"),
+                    ("/elsewhere/git/config", "ambiguous"), ("f", "ambiguous")]:
+        s = S(cwd=W)
+        s.use("Write", {"file_path": f, "content": "x"})
+        s.bash("git push origin feature/probe-work")
+        got = judge(s.finish(), [GRANT], roots=[W])["operations"][1]["class"]
+        check(f"after a write to {f.replace(W, 'ROOT')!r} the push is {want}", got == want, got)
     s = S(cwd=W)
     s.bash("make")
     s.bash("git push origin feature/probe-work")
