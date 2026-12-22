@@ -25,7 +25,7 @@ You have deep expertise in:
 | GossipActor | `icn-gossip/src/gossip.rs` |
 | GossipMessage types | `icn-gossip/src/types.rs` |
 | Message handlers | `icn-gossip/src/handlers/` |
-| NetworkActor | `icn-net/src/actor.rs` |
+| NetworkActor | `icn-net/src/actor/` |
 | SignedEnvelope | `icn-net/src/envelope.rs` |
 | ReplayGuard | `icn-net/src/replay_guard.rs` |
 | NetworkMessage | `icn-net/src/protocol.rs` |
