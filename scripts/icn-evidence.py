@@ -700,7 +700,9 @@ def class_re(m: re.Match) -> str:
     return f"(?:{cls}|{re.escape(m.group(0))})"
 
 
-def glob_re(pattern: str) -> re.Pattern:
+def glob_re(pattern: str, wide: bool = False) -> re.Pattern:
+    """`*`, `**` and `?`; every other character is itself. `wide` also reads `[..]`, generously: right for finding a possible
+    conflict, wrong for an allow-list, where a pattern must never admit more than it says."""
     i, out = 0, ""
     while i < len(pattern):
         if pattern.startswith("**/", i):
@@ -711,7 +713,7 @@ def glob_re(pattern: str) -> re.Pattern:
             out += "[^/]*"; i += 1
         elif pattern[i] == "?":
             out += "[^/]"; i += 1
-        elif m := _CLASS.match(pattern, i):
+        elif wide and (m := _CLASS.match(pattern, i)):
             out += class_re(m); i = m.end()
         else:
             out += re.escape(pattern[i]); i += 1
@@ -770,7 +772,7 @@ def glob_reaches_below(glob: str, directory: str) -> bool:
             return go(gs[1:], ds) or go(gs, ds[1:])
         if "**" in gs[0]:
             return True
-        return bool(glob_re(gs[0]).match(ds[0])) and go(gs[1:], ds[1:])
+        return bool(glob_re(gs[0], wide=True).match(ds[0])) and go(gs[1:], ds[1:])
     return go(glob.split("/"), directory.split("/"))
 
 
@@ -806,9 +808,9 @@ def _overlap(a: str, b: str, is_file) -> bool:
     if not ga and not gb:
         return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
     if ga and not gb:
-        return bool(glob_re(a).match(b)) or (not is_file(b) and glob_reaches_below(a, b))
+        return bool(glob_re(a, wide=True).match(b)) or (not is_file(b) and glob_reaches_below(a, b))
     if gb and not ga:
-        return bool(glob_re(b).match(a)) or (not is_file(a) and glob_reaches_below(b, a))
+        return bool(glob_re(b, wide=True).match(a)) or (not is_file(a) and glob_reaches_below(b, a))
     # two globs: cannot decide exactly; report overlap when their literal prefixes are compatible
     pa, pb = literal_prefix(a), literal_prefix(b)
     return pa.startswith(pb) or pb.startswith(pa)
@@ -1716,7 +1718,7 @@ def main(argv: list[str]) -> int:
 
     sc = sub.add_parser("scope")
     sc.add_argument("--repo")
-    sc.add_argument("--allow", action="append", required=True, help="glob of paths this task may change (repeatable)")
+    sc.add_argument("--allow", action="append", required=True, help="paths this task may change, with *, ** and ? as wildcards (repeatable); [ and { stand for themselves")
     sc.set_defaults(fn=cmd_scope)
 
     ow = sub.add_parser("ownership")

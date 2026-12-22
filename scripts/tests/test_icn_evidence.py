@@ -387,6 +387,12 @@ with tempfile.TemporaryDirectory() as td:
           sh(r, "status", "--porcelain") == before)
     rc, o = tool("scope", "--repo", str(r), "--allow", "src/**", "--allow", "other.txt", "--allow", "stray.log")
     check("everything in scope: exit 0", rc == 0, o)
+    for pat in ("[[:alpha:]]tray.log", "[!x]tray.log", "[a-z]tray.log", "{stray,x}.log", "stray\\\\.log", "[z-a]tray.log"):
+        rc, o = tool("scope", "--repo", str(r), "--allow", "src/**", "--allow", "other.txt", "--allow", pat)
+        check(f"--allow {pat!r} never admits more than it says: the file stays out of scope", rc == 7 and "stray.log" in o, o)
+    (r / "stray.log").rename(r / "[id].log")
+    rc, o = tool("scope", "--repo", str(r), "--allow", "src/**", "--allow", "other.txt", "--allow", "[id].log")
+    check("a file name that holds brackets is allowed by its own name", rc == 0, o)
 
 print()
 print("--- ownership: overlapping writers are found before they collide ---")
