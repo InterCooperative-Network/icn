@@ -151,6 +151,39 @@ def mirror_retired_machine_path(root: Path) -> None:
                                        "cd /home/ubuntu/projects/icn/deploy/devnet && make up", 1))
 
 
+def _append(root: Path, skill: str, text: str) -> None:
+    p = root / ".agents" / "skills" / skill / "SKILL.md"
+    p.write_text(p.read_text() + text)
+
+
+def merge_prs_regrows_admin(root: Path) -> None:
+    _append(root, "merge-prs", "\nIf the queue is stalled, merge with --admin.\n")
+
+
+def merge_prs_regrows_a_raw_merge(root: Path) -> None:
+    _append(root, "merge-prs", "\nThen run gh pr merge $PR --squash.\n")
+
+
+def integrate_regrows_admin(root: Path) -> None:
+    _append(root, "integrate-pr-stack", "\nSafe to merge with --admin.\n")
+
+
+def integrate_regrows_a_bare_force_push(root: Path) -> None:
+    _append(root, "integrate-pr-stack", "\nIf rejected, git push --force origin $BRANCH.\n")
+
+
+def watch_ci_regrows_admin(root: Path) -> None:
+    _append(root, "watch-ci-and-advance", "\nAfter 30 minutes use --admin.\n")
+
+
+def watch_ci_regrows_a_rebase(root: Path) -> None:
+    _append(root, "watch-ci-and-advance", "\nWhile waiting, git rebase origin/main on the other branches.\n")
+
+
+def push_regrows_a_force_option(root: Path) -> None:
+    _append(root, "push", "\ngit push --force-with-lease  # after rebase\n")
+
+
 def merge_prs_hardcodes_check_count(root: Path) -> None:
     p = root / ".agents" / "skills" / "merge-prs" / "SKILL.md"
     p.write_text(p.read_text() + "\nMerge once all 11 required checks are green.\n")
@@ -368,6 +401,20 @@ def main() -> int:
                 merge_pr_claims_a_refusal_means_unmerged, "not about the pull request")
     expect_fail("merge-pr no longer naming the trusted executable is rejected",
                 merge_pr_drops_the_executable, "icn-merge-pr")
+    expect_fail("merge-prs regrowing an administrative merge is rejected",
+                merge_prs_regrows_admin, "no privileged merge path")
+    expect_fail("merge-prs regrowing a raw merge command is rejected",
+                merge_prs_regrows_a_raw_merge, "raw merge command")
+    expect_fail("integrate-pr-stack regrowing an administrative merge is rejected",
+                integrate_regrows_admin, "no privileged merge path")
+    expect_fail("integrate-pr-stack regrowing a bare force push is rejected",
+                integrate_regrows_a_bare_force_push, "without checking what it overwrites")
+    expect_fail("watch-ci-and-advance regrowing an administrative merge is rejected",
+                watch_ci_regrows_admin, "no privileged merge path")
+    expect_fail("watch-ci-and-advance rebasing a branch while it waits is rejected",
+                watch_ci_regrows_a_rebase, "invalidates the evidence being watched")
+    expect_fail("push regrowing a force option is rejected",
+                push_regrows_a_force_option, "history rewrites belongs to the stack-integration")
     expect_fail("a skill declaring STATE.md canonical is rejected",
                 canonical_declares_state_canonical, "state-phase-canonicality")
     expect_fail("provider-only skill without a rationale is rejected",
