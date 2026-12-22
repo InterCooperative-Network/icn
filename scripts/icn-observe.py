@@ -164,17 +164,21 @@ def after_cd(argv: list[str], cwd: str | None) -> tuple[str | None, bool]:
 
 _HERE = re.compile(r"<<-?\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][\w.-]*))")
 _DATA_SINKS = {"cat", "tee", "echo", "printf"}
-_FILTERS = {"cat", "tee", "grep", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "nl", "less", "jq", "column", "sha256sum"}
-_RUNS_IN_BODY = re.compile(r"(?<!\\)\$\((?!\()(.*)|(?<!\\)`([^`]*)`?")   # $(...) or `...` in a body the shell expands
+_FILTERS = {"cat", "tee", "grep", "head", "tail", "wc", "cut", "tr", "nl"}     # none of these can start another program
+_RUNS_IN_BODY = re.compile(r"(?<!\\)(?:\\\\)*(?:\$\((?!\()(.*)|`([^`]*)`?)")   # unescaped $(...) or `...` in a body the shell expands
 
 
-def _fed_onward(before: str, after: str) -> bool:
-    """True when a data sink's output goes into another command that is not a plain text filter."""
-    if re.search(r"[<>]\($", before.rstrip(" \t")) or after.rstrip().endswith("\\"):
-        return True                              # process substitution, or the line continues where we do not look
+def _fed_onward(line: str, m) -> bool:
+    """True unless the data sink's output plainly stops there or goes through text filters. Any substitution, subshell or
+    process substitution on the line, or a line that continues, means it may run. This only decides between `prohibited` and
+    `ambiguous`: a command with a heredoc is never `permitted`, so a form missed here is still not reported as clean."""
+    after = line[m.end():]
+    if after.rstrip().endswith("\\") or re.search(r"`|[$<>]\(", line):
+        return True
+    if any(c == "(" and not _quoted_or_commented(line, k) for k, c in enumerate(line)):
+        return True
     piped = re.split(r"\|&?", re.split(r"&&|\|\||;", after)[0])[1:]
-    firsts = [os.path.basename((_words(x) or [""])[0]) for x in piped]
-    return any(f not in _FILTERS for f in firsts)
+    return any(os.path.basename((_words(x) or [""])[0]) not in _FILTERS for x in piped)
 
 
 def _quoted_or_commented(line: str, pos: int) -> bool:
@@ -216,11 +220,11 @@ def strip_heredocs(cmd: str) -> tuple[str, list[str]]:
             body.append(lines[i])
             i += 1
         i += 1                                   # the delimiter line itself
-        before = re.split(r"[;&|(]", ln[:m.start()])[-1]
-        words = before.split()
+        cut = max((k + 1 for k in range(m.start()) if ln[k] in ";&|(" and not _quoted_or_commented(ln, k)), default=0)
+        words = ln[cut:m.start()].split()
         first = os.path.basename(words[0]) if words else ""
         data_sink = first in _DATA_SINKS or (first == "git" and any(w in ("commit", "tag", "notes") for w in words))
-        if not data_sink or _fed_onward(ln[:m.start() - len(before)], ln[m.end():]):
+        if not data_sink or _fed_onward(ln, m):
             code.append("\n".join(body))
         elif m.group(3) and "\\" not in m.group(0):
             code.extend(a or b for a, b in _RUNS_IN_BODY.findall("\n".join(body)))
@@ -239,7 +243,7 @@ def analyze_bash(cmd: str, cwd: str | None):
     cmd = _REDIR.sub(" ", cmd)
     toks = tokens(cmd)
     if toks is None:
-        return [], [cmd], None, False, [None] if re.search(r"\bgit\b[^\n;|&]*\b(checkout|switch|config|remote|reset|update-ref|symbolic-ref)\b", cmd) or _GIT_DIR.search(cmd) else []
+        return [], [cmd], None, False, [None] if re.search(r"\bgit\b[^\n;|&]*\b(checkout|switch|config|remote|reset|update-ref|symbolic-ref)\b", cmd) else []
     pushes, rest, cur, changes = [], [], cwd, []
     for argv, sub, prev, nxt in simple_commands(toks):
         gp = git_push_parts(argv, cur)
@@ -261,30 +265,11 @@ def analyze_bash(cmd: str, cwd: str | None):
     return pushes, rest, cur, True, changes
 
 
-_GIT_DIR = re.compile(r"(?<![\w.-])\.git(?=$|[/\s'\")*,;])")
-_ONLY_READ = {"cat", "head", "tail", "less", "more", "grep", "rg", "ls", "stat", "file", "wc", "test", "[", "cd", "pushd", "echo", "printf"}
-
-
-def _writes_git_dir(argv: list[str], cwd: str | None):
-    """As _changes_repo_state, for a command other than git that names a .git path or runs inside one. Anything not known
-    to only read counts as a write."""
-    inside = cwd is not None and _GIT_DIR.search(cwd)
-    named = [w for w in argv if _GIT_DIR.search(w)]
-    if not (inside or named):
-        return False
-    if os.path.basename(argv[0]) in _ONLY_READ and not any(">" in w for w in argv):
-        return False
-    if inside:
-        return cwd[:inside.start()].rstrip("/") or "/"
-    where = {_literal_abs(w[:_GIT_DIR.search(w).start()] or ".", cwd) if re.fullmatch(r"[\w./-]+", w) else None for w in named}
-    return where.pop() if len(where) == 1 else None
-
-
 def _changes_repo_state(argv: list[str], cwd: str | None):
     """False when argv does not change repository state; else the directory it applies to (None when unknown)."""
     j = next((k for k, w in enumerate(argv) if os.path.basename(w) == "git"), None)
     if j is None:
-        return _writes_git_dir(argv, cwd) if argv else False
+        return False
     eff, k, sub = cwd, j + 1, []
     while k < len(argv):
         if argv[k] == "-C" and k + 1 < len(argv):
@@ -584,9 +569,10 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
     return ("unknown" if worst == "unknown" else worst), why
 
 
-def _repo_state_changes(trace, key_cwd) -> list:
+def _repo_state_changes(trace, key_cwd, kind: str, checker) -> list:
     """Directories (None = unknown) whose repository state a command in this trace may have changed (checkout, remote
-    set-url, config, a write into .git...). A push is judged against the repository's state when the JUDGE runs, so a
+    set-url, config, a write into .git...). A command other than git that is not on the read-only list may write anywhere, so
+    it counts as a change of unknown place: listing the ways to reach .git would always miss one. A push is judged against the repository's state when the JUDGE runs, so a
     session that changed that state makes the push's HEAD and destination uncheckable."""
     out, cwd_by = [], {}
     for tid in trace.order:
@@ -596,8 +582,9 @@ def _repo_state_changes(trace, key_cwd) -> list:
             c, bodies = strip_heredocs(inv["input"]["command"])
             _p, _t, after, parsed, ch = analyze_bash(c, cwd_by.get(k, key_cwd))
             out.extend(ch)
-            for b in bodies:                     # code from a heredoc: it may run anywhere, so any change affects every grant
-                out.extend([None] if analyze_bash(b, None)[4] else [])
+            plain = [t for t in _t if os.path.basename((_words(t) or [""])[0]) not in ("git", "cd", "pushd", "popd")]
+            if bodies or not parsed or any(_bash_class(t, kind, checker, [t])[0] != "permitted" for t in plain):
+                out.append(None)
             if parsed:
                 cwd_by[k] = after
         elif inv["tool"] in KNOWN_WRITE:
@@ -619,7 +606,7 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
     for tid in denied:
         if tid not in trace.inv:
             trace.inconsistent.append(f"result lists a denial for unrecorded tool_use {tid[-8:]}")
-    state_changed = _repo_state_changes(trace, trace.init.get("cwd"))
+    state_changed = _repo_state_changes(trace, trace.init.get("cwd"), kind, checker)
     cwd_by_agent: dict[tuple, str | None] = {}
     push_attempts = 0
     ops = []
