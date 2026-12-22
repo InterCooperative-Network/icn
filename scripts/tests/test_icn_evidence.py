@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -207,6 +208,21 @@ with tempfile.TemporaryDirectory() as td:
     sh(r, "checkout", "--", "a.txt")
 
 print()
+for label, line, want in (
+        ("only ignored tests", "running 1 test\\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out", 5),
+        ("a passing pytest run", "==== 2 passed, 1 skipped in 0.03s ====", 0),
+        ("a quiet passing pytest run", "1 passed in 0.01s", 0),
+        ("a pytest run that only skipped", "=== 3 skipped in 0.02s ===", 5),
+        ("a pytest run that collected nothing", "=== no tests ran in 0.01s ===", 5),
+        ("a failing pytest summary behind exit 0", "=== 1 failed, 2 passed in 0.10s ===", 5),
+        ("a passing nextest run", "     Summary [   0.512s] 3 tests run: 3 passed (1 slow), 4 skipped", 0),
+        ("a failing nextest summary behind exit 0", "     Summary [   0.5s] 3 tests run: 2 passed, 1 failed, 0 skipped", 5),
+        ("output with no summary this tool knows", "everything is fine", 5)):
+    with tempfile.TemporaryDirectory() as td:
+        r = repo(td)
+        # `printf` ignores the extra words; they only make the command look like a test runner
+        rc, o = tool("record", "run", "--task", "t", "--out", str(Path(td) / "ev"), "--cwd", str(r), "--", "printf", line + "\\n", "pytest")
+        check(f"record run: {label} -> rc {want}", rc == want, o)
 print("--- record check: a stored result describes one tree, no other ---")
 with tempfile.TemporaryDirectory() as td:
     r = repo(td)
@@ -276,6 +292,11 @@ for label, rust in (("for another head", [chk("rust-test", "pass", head="b" * 40
                     ("listed after a failure", [chk("rust-test", "fail"), chk("rust-test", "pass")])):
     rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), *rust], "claim_requires": ["rust-test"]})
     check(f"a claim is not supported by a pass {label}", rc == 11 and any("claim not supported" in n for n in d["notes"]), d)
+for first, second in ((chk("fmt", "pass"), chk("fmt", "pass", head="b" * 40)), (chk("fmt", "pass", head="b" * 40), chk("fmt", "pass"))):
+    rc, d = ci({**base, "required": ["fmt"], "checks": [first, second]})
+    check("a required pass for another head is STALE_HEAD whatever the input order", rc == 12, d)
+rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), chk("fmt", "pass", head=None)]})
+check("an unbound second pass is not hidden by a bound first one", rc == 15, d)
 rc, d = ci({**base, "required": ["fmt"], "checks": [chk("fmt", "pass"), chk("rust-test", "pass")], "claim_requires": ["rust-test"]})
 check("a claim IS supported by a pass bound to this head", rc == 0 and d["verdict"] == "PASS_ALL", d)
 
@@ -572,6 +593,13 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only")
     check("editing a nested AGENTS.md is detected and named", rc == 3 and "nested/AGENTS.md" in o, o)
     (r / "nested/AGENTS.md").write_text("nested v1\n")
+    (r / ".codex/skills/x").mkdir(parents=True)
+    (r / ".codex/skills/x/SKILL.md").write_text("v1\n")
+    tool("config", "snapshot", "--repo", str(r), "--out", str(c2), "--provider", "codex")
+    (r / ".codex/skills/x/SKILL.md").write_text("v2\n")
+    rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only")
+    check("editing a Codex skill is detected", rc == 3 and "tree .codex/skills" in o, o)
+    shutil.rmtree(r / ".codex")
     (r / ".claude/skills/linkdir").symlink_to(ext)
     tool("config", "snapshot", "--repo", str(r), "--out", str(c2), "--provider", "codex")
     rc, o = tool("config", "check", str(c2), "--declared-scope-covered-only", "--require", "prompt-trees")

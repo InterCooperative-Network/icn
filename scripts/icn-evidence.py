@@ -253,15 +253,33 @@ RESULT = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d
 RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 
 
+# The final line of a pytest run ("== 2 passed, 1 skipped in 0.03s ==", "no tests ran in 0.01s") and of a nextest run
+# ("Summary [   0.5s] 3 tests run: 2 passed, 1 failed, 4 skipped").
+PYTEST = re.compile(r"^(?:=+ )?((?:\d+ [a-z]+(?:, )?)+|no tests ran) in \d[\d.]*s\b", re.M)
+NEXTEST = re.compile(r"^\s*Summary \[[^\]]*\]\s+[\d/]+ tests? run: (.*)$", re.M)
+WORDS = {"passed": "passed", "xfailed": "passed", "xpassed": "passed", "failed": "failed", "error": "failed",
+         "errors": "failed", "timed": "failed", "skipped": "ignored", "deselected": "filtered_out"}
+
+
 def parse_tests(log: str) -> dict:
+    """Counts from every libtest, nextest and pytest summary in the log. `ran` is what libtest DISCOVERED (ignored
+    tests included), so whether anything was executed is judged from passed + failed, never from `ran`."""
     res = [m.groups() for m in RESULT.finditer(log)]
-    return {
+    out = {
         "suites": len(res),
         "passed": sum(int(r[1]) for r in res), "failed": sum(int(r[2]) for r in res),
         "ignored": sum(int(r[3]) for r in res), "filtered_out": sum(int(r[5]) for r in res),
         "ran": sum(int(n) for n in RUNNING.findall(log)),
         "any_suite_failed": any(r[0] == "FAILED" for r in res),
     }
+    for m in [*PYTEST.finditer(log), *NEXTEST.finditer(log)]:
+        out["suites"] += 1
+        for n, word in re.findall(r"(\d+) ([a-z]+)", m.group(1)):
+            if word in WORDS:
+                out[WORDS[word]] += int(n)
+                out["ran"] += int(n) if WORDS[word] in ("passed", "failed") else 0
+                out["any_suite_failed"] |= WORDS[word] == "failed" and int(n) > 0
+    return out
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
@@ -272,8 +290,11 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
     """Every flag that follows from the command line, its log and the two tree fingerprints. `record run` uses it to
     decide; `record check` recomputes it, so a record whose flags disagree with its own evidence is detectable."""
     flags = []
-    if looks_like_tests(command) and tests["ran"] == 0 and tests["passed"] == 0:
-        flags.append("vacuous: a test command ran no tests")
+    if looks_like_tests(command) and tests["suites"] == 0:
+        flags.append("vacuous: no test summary was recognised (libtest, nextest and pytest are understood), so it is "
+                     "not shown that any test ran")
+    elif looks_like_tests(command) and tests["passed"] + tests["failed"] == 0:
+        flags.append("vacuous: a test command executed no tests (ignored and filtered tests do not count)")
     if looks_like_tests(command) and tests["passed"] == 0 and tests["filtered_out"] > 0:
         flags.append("filtered: every test was filtered out")
     if tests["any_suite_failed"] and exit_status == 0:
@@ -594,10 +615,11 @@ def classify_ci(doc: dict) -> dict:
             continue
         c = deciding(occ)
         bucket = c.get("bucket")
-        head = c.get("head_sha")
-        if bucket == "pass" and not (head and pr_head):
+        # every occurrence is checked, so the order of the input cannot hide a stale or unbound one
+        head = next((x["head_sha"] for x in occ if x.get("head_sha") and pr_head and x["head_sha"] != pr_head), None)
+        if bucket == "pass" and (not pr_head or any(not x.get("head_sha") for x in occ)):
             unbound.append(name)
-        if head and pr_head and head != pr_head:
+        if head:
             rows.append({"name": name, "result": "STALE_HEAD", "detail": f"reported for {head[:9]}, PR head is {pr_head[:9]}"})
             worsen("STALE_HEAD")
         elif bucket == "pass":
@@ -1242,7 +1264,8 @@ EXIT_PARTIAL = 11
 # never sees an edit to any of these; only a session STARTED after the edit does.
 CFG_FILES = ("CLAUDE.md", "AGENTS.md", "ops/state/truth/agents.json", "ops/state/truth/skills.json",
              "ops/state/truth/sources.json")
-CFG_TREES = (".claude/agents", ".claude/skills", ".claude/rules", ".claude/commands", ".claude/hooks", ".agents/skills")
+CFG_TREES = (".claude/agents", ".claude/skills", ".claude/rules", ".claude/commands", ".claude/hooks", ".agents/skills",
+             ".codex/skills", ".github/agents")
 # SURFACES a session's configuration can come from, and how this tool treats each:
 #   covered       content hashed (instruction files, prompt trees, hook scripts, registries, named user files,
 #                 @-imported plain files)
