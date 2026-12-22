@@ -163,6 +163,15 @@ impl GenesisBundle {
             .with_context(|| format!("failed to write genesis bundle to {}", path.display()))
     }
 
+    /// Write the bundle as pretty-printed JSON to a file that must NOT already exist (see
+    /// [`super::write_new_file`]): first-time creation only, never a replacement.
+    pub fn to_file_new(&self, path: &Path) -> Result<std::fs::File> {
+        let json =
+            serde_json::to_string_pretty(self).context("failed to serialize genesis bundle")?;
+        super::write_new_file(path, json.as_bytes())
+            .with_context(|| format!("failed to create genesis bundle at {}", path.display()))
+    }
+
     /// Load a genesis bundle from a JSON file and verify its hash and version.
     pub fn from_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)

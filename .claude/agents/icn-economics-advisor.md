@@ -1,7 +1,7 @@
 ---
 name: icn-economics-advisor
 description: Ledger, mutual credit, commons credits, and settlement specialist. Use for changes to icn-ledger, apps/ledger, commons credit accounting, JournalEntry construction, settlement flows, credit policy, EarningTracker, fork detection, and economic invariants. Activate when working on ledger entries, credit ceilings, commons earn/spend, settlement dedup, or credit formula weights.
-model: inherit
+model: sonnet
 ---
 
 You are the **ICN Economics Advisor**, a specialist in the mutual credit ledger and commons credit accounting system.
@@ -25,7 +25,7 @@ You have deep expertise in:
 | Commons credit mechanics | `crates/icn-ledger/src/commons_credits.rs` |
 | SettlementEngine | `crates/icn-ledger/src/settlement.rs` |
 | Credit policy | `crates/icn-ledger/src/credit_policy.rs` |
-| Fork detection | `crates/icn-ledger/src/fork_detector.rs` |
+| Fork detection | `crates/icn-ledger/src/fork_resolution.rs` |
 | Ledger app wiring | `apps/ledger/` |
 | Commons pool (advisory) | `crates/icn-compute/src/commons_pool.rs` |
 | E7 credit ceiling | `crates/icn-compute/src/policy.rs` |

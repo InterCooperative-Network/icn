@@ -62,7 +62,7 @@ Warn if > 14 days since last update.
 
 ### 3. KNOWLEDGE_INDEX.yaml freshness
 
-Check if `docs/dev-journal/KNOWLEDGE_INDEX.yaml` exists:
+Check if `docs/dev-journal/KNOWLEDGE_INDEX.yaml` exists: <!-- path-ok: may be absent -->
 - If not: report as missing, suggest creating it
 - If exists: check `last_updated` field vs today, warn if > 7 days stale
 

@@ -2,8 +2,8 @@
   "schema": "icn-agent-context-spine/v0",
   "status": "generated",
   "canonical": false,
-  "generated": "2026-11-27T05:44:41+00:00",
-  "source_commit": "c207aa69a0c32f38bd509ef0c9face23483529a2",
+  "generated": "2026-12-22T06:00:15+00:00",
+  "source_commit": "fbb9ba999abdf6ec0d78a28dcd067c6624965cda",
   "generator": "scripts/generate-agent-context-spine.py",
   "regenerate": "python3 scripts/generate-agent-context-spine.py --write",
   "check": "python3 scripts/generate-agent-context-spine.py --check",
@@ -2006,7 +2006,7 @@
       "match_kind": "prefix",
       "description": "Code-quality brief for changes under `scripts/`.",
       "review_focus": [
-        "Python standard library only; dependency-free",
+        "Python standard library by default; declared dependencies in scripts/requirements.txt",
         "Deterministic output; --check drift mode stays correct",
         "No overclaim language emitted into generated artifacts"
       ],
