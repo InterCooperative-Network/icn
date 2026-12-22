@@ -2328,7 +2328,7 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = rec("some", "echo", "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"); check("...and is silent about it when tests were seen", rc == 0 and "No test summary" not in o, o)
     missed = [c for c in ("cargo --locked test --no-run", "cargo --manifest-path x/Cargo.toml test", "just test", "npm run test > log", "cd x && cargo +nightly nextest run", "make -C x test")
               if not _m.looks_like_tests(["bash", "-c", c])]
-    wrong = [c for c in ("cargo build && test -f x", "cargo build; test -d y", "cargo build --test-threads", "make all | tee test.log", "cargo run --bin test-server", "cat test/x") if _m.looks_like_tests(["bash", "-c", c])]
+    wrong = [c for c in ("cargo clippy --features test", "cargo build --profile test", "make -C test all", "echo just a test", "cargo build\ntest -f Cargo.toml", "cargo build && test -f x", "cargo build; test -d y", "cargo build --test-threads", "make all | tee test.log", "cargo run --bin test-server", "cat test/x") if _m.looks_like_tests(["bash", "-c", c])]
     check("a test command inside `bash -c` is known as one, with options too, and `test -f` is not", not missed and not wrong, (missed, wrong))
     for desc, args, want in (
             ("a marker that is no regular expression", ("record", "run", "--task", "m", "--out", str(ev), "--cwd", str(r), "--expect-marker", "foo(bar", "--", "touch", str(Path(td) / "ran")), "not a regular expression"),
@@ -2351,16 +2351,24 @@ with tempfile.TemporaryDirectory() as td:
     check("a file name that is not UTF-8 is handled like any other", [x[0] for x in rcs] == [7, 0, 0], rcs)
     os.unlink(odd); d = Path(td) / "sealed"; d.mkdir(); (d / "a").write_text("x"); tool("seal", "create", str(d)); open(os.fsencode(d) + b"/caf\xe9", "wb").close()
     rc, o = tool("seal", "verify", str(d)); check("...and in a sealed directory it is reported as extra", rc == 10 and "extra" in o, (rc, o))
+    (r / ".gitignore").write_text("*.log\n"); sh(r, "add", "-A"); sh(r, "commit", "-qm", "logs"); rc, o = tool("record", "run", "--task", "t", "--out", str(r / "here"), "--cwd", str(r), "--", "true")
+    check("a place where git ignores the log but not the record is refused too", rc == 2 and not (r / "here").exists(), (rc, o))
     (r / "in/d.md").write_text("two\n"); got = {p: tool("scope", "--repo", str(r), "--allow", p)[0] for p in ("in/", "./in/**", "./in/d.md", "in", "./x", "x/")}
     check("scope: `dir/` and a leading `./` mean what they say", got == {"in/": 0, "./in/**": 0, "./in/d.md": 0, "in": 7, "./x": 7, "x/": 7}, got)
     (r / "new.txt").write_text("n\n"); sh(r, "add", "new.txt"); how = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "in/")[1])["out_of_scope"]][0]
     check("scope: the advice for a newly added file is not to take it from HEAD, which has none", "restore --staged" in how and "checkout HEAD" not in how, how)
+    (r / "new.txt").unlink(); how = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "in/")[1])["out_of_scope"]][0]
+    check("scope: added and gone again: the advice is to save what the index still has", "--cached" in how and "untracked" not in how, how)
     g = Path(td) / "gone"; sh(r, "worktree", "add", "-q", str(g), "-b", "g"); tool("record", "run", "--task", "g", "--out", str(ev), "--cwd", str(g), "--", "true")
     tool("review", "bind", "--repo", str(g), "--reviewer", "x", "--author", "y", "--out", str(Path(td) / "g.json")); sh(r, "worktree", "remove", str(g))
     got = [tool("record", "check", str(ev / "g.1.json")), tool("review", "check", str(Path(td) / "g.json"))]; check("a record or review of a worktree that is gone is STALE", all(x[0] == 3 and "no longer exists" in x[1] for x in got), got)
 P = lambda log: (lambda t: (t["suites"], t["passed"], t["failed"], t["any_suite_failed"]))(_m.parse_tests(log))
 check("pytest counts with a word before them are read, and another program's `12 files in 0.5s` is not a test run",
-      (P("2 passed, 3 subtests passed in 0.02s"), P("1 failed, 1 passed, 2 subtests failed in 0.1s"), P("12 files in 0.5s"), P("no tests ran in 0.01s")) == ((1, 5, 0, False), (1, 1, 3, True), (0, 0, 0, False), (1, 0, 0, False)))
+      (P("2 passed, 3 subtests passed in 0.02s"), P("1 failed, 1 passed, 2 subtests failed in 0.1s"), P("12 files in 0.5s"), P("no tests ran in 0.01s"), P("0 errors found in 0.5s"), P("3 errors fixed in 0.5s"), P("=== 1 warning in 0.01s ===")) == ((1, 5, 0, False), (1, 1, 3, True), (0, 0, 0, False), (1, 0, 0, False), (0, 0, 0, False), (0, 0, 0, False), (1, 0, 0, False)))
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td); ev = Path(td) / "ev"; tool("record", "run", "--task", "o", "--out", str(ev), "--cwd", str(r), "--", "bash", "-c", "true || npm test"); f = ev / "o.1.json"; d = json.loads(f.read_text())
+    d["flags"] = []; d["accepted"] = True; d["self_digest"] = _m.self_digest(d); f.write_text(json.dumps(d)); rc, o = tool("record", "check", str(f))
+    check("a record from before a rule was made stricter is told so, not called contradictory", rc == 5 and "NOT ACCEPTED by the present rules" in o and "earlier version" in o, (rc, o))
 check("nextest: `exec failed` and `timed out` are failures", (P("  Summary [ 0.5s] 3 tests run: 2 passed, 1 exec failed, 0 skipped")[2:], P("  Summary [ 0.5s] 3 tests run: 2 passed, 1 timed out, 0 skipped")[2:]) == ((1, True), (1, True)))
 check("ci-classify: a pass whose state says otherwise is not a pass",
       [_m.classify_ci({"required": ["T"], "pr_head_sha": "a", "checks": [{"name": "T", "bucket": "pass", "state": x, "head_sha": "a"}]})["verdict"] for x in ("SKIPPED", "SUCCESS", None)] == ["UNKNOWN", "PASS_ALL", "PASS_ALL"])
@@ -2375,6 +2383,8 @@ with tempfile.TemporaryDirectory() as td:
         x = by(S([{"id": "a", "host": "dev", "worktree": w}, {"id": "b", "host": "dev", "worktree": w, **how}]))
         check(f"a session that is {x['b']['state']} may still hold its worktree: a possible conflict that names its state", "conflict" not in x["a"] and any(x["b"]["state"] in p for p in x["a"].get("possible_conflict", [])), x)
     x = by(S([{"id": "a", "host": "dev", "worktree": w}, {"id": "b", "host": "dev", "worktree": w, "ended": "clean"}])); check("...one that ended cleanly does not", "possible_conflict" not in x["a"] and "conflict" not in x["a"], x)
+    x = by(S([{"id": "a", "host": "dev", "worktree": w, "ended": "abnormal"}, {"id": "b", "host": "dev", "worktree": w, "resumed_from": "a"}])); check("...nor does one that was interrupted and is resumed by the other", "possible_conflict" not in x["b"], x)
+    (Path(td) / "ln").symlink_to(r); full = S([{"id": "a", "host": "dev.example.org", "worktree": w}, {"id": "b", "host": "dev.example.org", "worktree": td + "/ln\n"}], here="dev.example.org", machine="dev"); check("the full name of this machine is this machine", all("conflict" in s for s in full), full)
     x = by(S([{"id": "a", "host": "dev"}])); check("a live session without a worktree is said to be uncheckable", "no worktree" in str(x["a"].get("uncertainty")), x)
     x = by(S([{"id": "a", "host": "dev", "worktree": w}], machine="laptop")); check("an observation made on another machine is not resolved on this one", x["a"]["worktree_identity"]["resolution"] == "remote-unresolved" and "other than" in str(x["a"]["uncertainty"]), x)
     x = by(S([{"id": "a", "host": "dev", "registration": "failed", "observed": True, "last_seen": 1}])); check("an old observation gives its age", "last seen 9999s ago" in x["a"]["why"], x)
@@ -2416,6 +2426,9 @@ with tempfile.TemporaryDirectory() as td:
     for desc, ready, change in (
             ("in a nested repository", clone("vendor"), put("vendor/CLAUDE.md")), ("GEMINI.md", put("GEMINI.md"), put("GEMINI.md", "two")), (".cursorrules", nothing, put(".cursorrules")),
             ("copilot-instructions.md", put(".github/copilot-instructions.md"), put(".github/copilot-instructions.md", "two")), (".github/instructions", nothing, put(".github/instructions/r.md")),
+            ("in a skill of a nested repository", both(clone("vendor"), put("vendor/.claude/skills/x/SKILL.md")), put("vendor/.claude/skills/x/SKILL.md", "two")),
+            ("in a linked skill tree further down", both(put("shared/s/SKILL.md"), put("pkg/.claude/x"), lambda r: (r / "pkg/.claude/skills").symlink_to("../../shared")), put("shared/s/SKILL.md", "two")),
+            ("in the second of two imports without a space between", both(put("CLAUDE.md", "|@docs/a.md|@docs/b.md|\n"), put("docs/a.md"), put("docs/b.md")), put("docs/b.md", "two")),
             ("a skill further down", put("pkg/.claude/skills/x/SKILL.md"), put("pkg/.claude/skills/x/SKILL.md", "two")), ("a rule added further down", nothing, put("pkg/.claude/rules/x.md")),
             ("an import with a space in its name", both(put("CLAUDE.md", "see @docs/my\\ rules.md now\n"), put("docs/my rules.md")), put("docs/my rules.md", "two")),
             ("an import named c++.md", both(put("CLAUDE.md", "see @docs/c++.md.\n"), put("docs/c++.md")), put("docs/c++.md", "two")),
@@ -2423,8 +2436,17 @@ with tempfile.TemporaryDirectory() as td:
             ("an import inside a rule", both(put(".claude/rules/r.md", "@../../docs/a.md\n"), put("docs/a.md")), put("docs/a.md", "two")),
             ("an import next to what a linked CLAUDE.md leads to", both(put("shared/c.md", "@extra.md\n"), put("shared/extra.md"), lambda r: ((r / "CLAUDE.md").unlink(), (r / "CLAUDE.md").symlink_to("shared/c.md"))), put("shared/extra.md", "two"))):
         rc, o = cfg(ready, change); check(f"config: a change is seen {desc}", rc == 3, (rc, o)); rc, o = cfg(ready, nothing); check(f"config: ...and none is reported without one ({desc})", rc == 0, (rc, o))
-    rc, o = cfg(clone("vendor"), nothing, require=("prompt-trees",)); check("config: with a nested repository the prompt trees are not all read", rc == 6, o)
+    broken = both(clone("vendor"), put("vendor/.git/index", "not an index"))
+    rc, o = cfg(broken, nothing); check("config: a nested repository that git cannot read makes sameness unknown", rc == 6, (rc, o))
+    big = lambda r: [(r / "vendor/target").mkdir()] + [(r / f"vendor/target/{i}").touch() for i in range(300)]
+    rc, o = cfg(both(clone("vendor"), put("vendor/z/CLAUDE.md"), lambda r: (r / "vendor/.gitignore").write_text("target/")), big); check("config: a build in a nested repository is not a change of configuration", rc == 0, (rc, o))
+    def linked(r):
+        out = r.parent / "outside"; (out / "deep").mkdir(parents=True); (out / "deep/CLAUDE.md").write_text("x"); (r / "ln").symlink_to(out)
+    top = Path(td) / "lim"; top.mkdir(); r = repo(str(top)); linked(r); c = top / "c.json"
+    tool("config", "snapshot", "--repo", str(r), "--out", str(c), "--provider", "claude"); d = json.loads(c.read_text()); d["instruction_files"] = {"(linked directories)": "count-limit"}; c.write_text(json.dumps(d))
+    rc, o = tool("config", "check", str(c)); check("config: a limit reached on one side is `unknown`, not a change", rc == 6 and "beyond the number" in o, (rc, o))
     rc, o = cfg(nothing, nothing, require=("instruction-files",), provider="somebot"); check("config: of an unknown provider it is not known what it reads", rc == 6, o)
+    rc, o = cfg(put("CLAUDE.md", 'paths: "@/*": ["./src/*"], @{x}, @$1, @~{user}\n'), nothing, require=("imports",)); check("config: an `@` that names no file does not make the imports partial", rc == 0, o)
     rc, o = cfg(nothing, nothing); check("config: the user's own agents and skills are named as not covered", "user-prompt-trees" in o, o)
     stat_ = ("--stat-surface", "settings=.claude/settings.x"); rc, o = cfg(put(".claude/settings.x", "{}"), nothing, snap=stat_, cwd=Path(td)); rc2, o2 = cfg(put(".claude/settings.x", "{}"), put(".claude/settings.x", "{ }"), snap=stat_, cwd=Path(td))
     check("config: a relative --stat-surface means the same file from any directory", (rc, rc2) == (0, 3), (o, o2))

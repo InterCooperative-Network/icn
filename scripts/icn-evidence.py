@@ -409,11 +409,12 @@ RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 
 # The final line of a pytest run ("== 2 passed, 1 skipped in 0.03s ==", "no tests ran in 0.01s") and of a nextest run
 # ("Summary [   0.5s] 3 tests run: 2 passed, 1 failed, 4 skipped").
-PYTEST = re.compile(r"^(?:=+ )?((?:\d+ [a-z]+(?: [a-z]+)?(?:, )?)+|no tests ran) in \d[\d.]*s\b", re.M)
+PYTEST = re.compile(r"^(?:=+ )?((?:\d+ (?:subtests )?[a-z]+(?:, )?)+|no tests ran) in \d[\d.]*s\b", re.M)
 NEXTEST = re.compile(r"^\s*Summary \[[^\]]*\]\s+[\d/]+ tests? run: (.*)$", re.M)
 # "xfailed" is not counted as passed: pytest prints the same word for `xfail(run=False)`, whose body never ran.
 WORDS = {"passed": "passed", "xfailed": "ignored", "xpassed": "passed", "failed": "failed", "error": "failed",
-         "errors": "failed", "timed": "failed", "skipped": "ignored", "deselected": "filtered_out"}
+         "errors": "failed", "timed": "failed", "exec failed": "failed", "subtests passed": "passed", "subtests failed": "failed",
+         "skipped": "ignored", "deselected": "filtered_out", "warning": None, "warnings": None}       # None: known, but no test
 
 
 # unittest: "Ran 3 tests in 0.001s", then "OK", "FAILED (failures=1, skipped=1)" or "NO TESTS RAN". "Ran" includes the skipped.
@@ -436,9 +437,9 @@ def parse_tests(log: str) -> dict:
         "any_suite_failed": any(r[0] == "FAILED" for r in res),
     }
     for m in [*PYTEST.finditer(log), *NEXTEST.finditer(log)]:
-        # "3 passed", "1 timed out", and with a word before it: "2 subtests failed", "1 exec failed"
-        said = [(int(n), WORDS.get(one) or WORDS.get(two)) for n, one, two in re.findall(r"(\d+) ([a-z]+)(?: ([a-z]+))?", m.group(1))]
-        if not any(k for _, k in said) and m.group(1) != "no tests ran":
+        words = re.findall(r"(\d+) ((?:subtests |exec )?[a-z]+)", m.group(1))
+        said = [(int(n), WORDS.get(w)) for n, w in words]
+        if not any(w in WORDS for _, w in words) and m.group(1) != "no tests ran":
             continue                # some other program's "12 files in 0.5s"
         out["suites"] += 1
         for n, k in said:
@@ -584,13 +585,17 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
     return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or SHELL_INSIDE.search(" ".join([script, *args])))
 
 
+# Inside a script, `test` is a test run only where the program takes its subcommand: not in `--features test`, `make -C test all` or `test -f x`.
+TEST_IN_SCRIPT = re.compile(r"""\b(?:cargo\S*(?:[ \t]+(?:\+\S+|--(?:locked|offline|frozen|quiet|verbose)|-[qv]+|(?:--(?:config|manifest-path|color)|-[ZC])[ =]\S+))*[ \t]+(?:llvm-cov[ \t]+)?(?:t|test|nextest)
+    |(?:just|npm|pnpm|yarn|make)(?:[ \t]+(?:run|-[Cfj][ \t]+\S+|-(?![Cfj][ \t])\S+))*[ \t]+test)(?![\w./-])|\bpytest\b|\bunittest\b""", re.X)
+
+
 def looks_like_tests(cmd: list[str]) -> bool:
     at = next((i for i, w in enumerate(cmd) if SHELL.fullmatch(Path(w).name)), len(cmd))
     c = next((k for k, o in enumerate(cmd[at + 1:], at + 2) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", o)), len(cmd))
     return (any(w in ("test", "nextest") or "pytest" in w or w == "unittest" for w in cmd)
             or any(b == "t" and "cargo" in Path(a).name for a, b in zip(cmd, cmd[1:]))
-            or bool(re.search(r"\b(?:cargo\S*(?:\s[^;&|\n]*)?\s(?:t|test|nextest)|(?:just|npm|pnpm|yarn|make)(?:\s[^;&|\n]*)?\s(?:test|nextest))(?![\w./-])|\bpytest\b|\bunittest\b",
-                              " ".join(cmd[c:]))))
+            or bool(TEST_IN_SCRIPT.search(" ".join(cmd[c:]))))
 
 
 def unseen(tests: dict) -> str:
@@ -653,8 +658,9 @@ def cmd_record_run(a: argparse.Namespace) -> int:
             raise SystemExit(f"record run: --expect-marker {m!r} is not a regular expression: {exc}")
     cwd = Path(a.cwd or ".").resolve()
     root = toplevel(cwd)
-    if why := inside_tree(root, os.path.join(a.out, f"{a.task}.1.log")):
-        raise SystemExit(f"record run: {why}")
+    for ext in ("log", "json"):         # many repositories ignore `*.log`, but not the record next to it
+        if why := inside_tree(root, os.path.join(a.out, f"{a.task}.1.{ext}")):
+            raise SystemExit(f"record run: {why}")
     out = Path(a.out).resolve()        # the record stores the log's path: it must not depend on the checker's cwd
     out.mkdir(parents=True, exist_ok=True)
     pre = fingerprint(root)
@@ -735,6 +741,11 @@ STRICTER = ("the command has a pipeline that may hide a failure, and the record 
             "tool, whose rule was looser, or edited since. Run the command again")
 
 
+STRICTER_TESTS = ("the command runs tests but its log has no test summary, and the record does not say so: it was written by an earlier version of "
+                  "this tool, whose rule was looser, or edited since. Run the command again")
+EARLIER = (STRICTER, STRICTER_TESTS)
+
+
 def record_consistency_problems(r: dict, log: str) -> list[str]:
     """Level 2: recompute everything that follows from the record's own bound evidence."""
     out = []
@@ -759,6 +770,9 @@ def record_consistency_problems(r: dict, log: str) -> list[str]:
     if PIPELINE_FLAG in missing:
         missing.remove(PIPELINE_FLAG)
         out.append(STRICTER)
+    if (unsaid := [f for f in missing if f.startswith("vacuous: no test summary")]) and not any(f.startswith("vacuous") for f in r["flags"]):
+        missing.remove(unsaid[0])
+        out.append(STRICTER_TESTS)
     if missing:
         out.append(f"flag(s) the evidence implies are absent from the record: {[m.split(':')[0] for m in missing]}")
     extra = [f for f in r["flags"] if f not in derived and not (f == PIPELINE_FLAG and any(map(has_pipe, r["command"]))) and not (not v2 and f.startswith("intended-gate-not-reached"))]
@@ -866,7 +880,7 @@ def cmd_record_check(a: argparse.Namespace) -> int:
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
-    if inconsistent and inconsistent != [STRICTER]:
+    if any(p not in EARLIER for p in inconsistent):
         print("INCONSISTENT: the record contradicts its own evidence: " + "; ".join(inconsistent))
         print("assurance: level 1 of 5 (structurally valid only); NOT internally consistent")
         return EXIT_REJECTED
@@ -910,7 +924,7 @@ def cmd_record_check(a: argparse.Namespace) -> int:
             print(ln)
         return EXIT_UNKNOWN
     if inconsistent:            # said only here, after the digest: a record known to be edited is reported as that
-        print("NOT ACCEPTED by the present rules: " + STRICTER)
+        print("NOT ACCEPTED by the present rules: " + "; ".join(inconsistent))
         print(f"assurance: level {3 if level == 3 else 1} of 5")
         return EXIT_REJECTED
     if not r["accepted"]:
@@ -1119,6 +1133,8 @@ def recovery(status: str, path: str) -> str:
     name = path.replace("%", "%25").replace("/", "%2F")      # one name per path, or a second file overwrites the first
     save = [f"git diff {c}--no-color --binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(name + ext)}"
             for c, ext in (("", ".patch"), ("--cached ", ".staged.patch"))]
+    if status == "AD":
+        return f"the file was added and is gone again from the working tree: only the index still has it. Preserve it, from the top of the worktree: {save[1]}"
     if status[0] == "A":            # HEAD has no such file to go back to
         return (f"1) preserve, from the top of the worktree: {save[0]} && {save[1]} ; "
                 f"2) only if the change is yours and unwanted: git restore --staged -- {q} leaves it as an untracked file. "
@@ -1547,9 +1563,12 @@ def resolve_worktree(s: dict, this_host, _cache: dict | None = None) -> dict:
     if not isinstance(wt, str) or not wt.strip():
         return {**out, "resolution": "empty", "lexical": None, "uncertainty": "no worktree path supplied"}
     rel = _host_rel(host, this_host)
-    elsewhere = bool(this_host) and not _host_eq(this_host, socket.gethostname())     # the observation was made on another machine
+    # Was the observation made on another machine? The short and the full name of this one are both this one.
+    me = socket.gethostname()
+    named = not any(_is_ip(h) or _is_loopback(h) for h in map(_canon_host, (this_host, me)))
+    elsewhere = bool(this_host) and not _host_eq(this_host, me) and not (named and _host_rel(this_host, me) == "possible")
     local = rel == "same" and not elsewhere
-    p = wt          # as given: a directory's name may end in a space
+    p = wt.removesuffix("\n")       # otherwise as given: a directory's name may end in a space
     if "\0" in p:
         return {**out, "resolution": "invalid", "lexical": None, "uncertainty": "the path contains a NUL byte and cannot name a directory"}
     if p.startswith("~"):
@@ -1727,6 +1746,8 @@ def classify_session(doc: dict) -> dict:
     for i in range(len(entries)):
         for j in range(i + 1, len(entries)):
             (si, oi, xi), (sj, oj, xj) = entries[i], entries[j]
+            if any(x.get("resumed_from") == y.get("id") and o["state"] == "interrupted" for x, y, o in ((si, sj, oj), (sj, si, oi))):
+                continue        # it took over from the one that was interrupted
             hi, hj = _norm_host(si.get("host")), _norm_host(sj.get("host"))
             hrel = _host_rel(hi, hj)
             if hrel in ("same", "possible"):
@@ -1929,7 +1950,7 @@ def cmd_identity_check(a: argparse.Namespace) -> int:
 
 # ----------------------------------------------------------------------------- config identity
 
-SCHEMA_CFG = "icn-config-identity/2"
+SCHEMA_CFG = "icn-config-identity/3"         # /2 looked in fewer places
 EXIT_PARTIAL = 11
 # What a fresh session loads from a checkout. Agents are cached at session start, so a running session
 # never sees an edit to any of these; only a session STARTED after the edit does.
@@ -1957,7 +1978,7 @@ SENSITIVE_NAME = re.compile(
     r"\.netrc|_netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|\.htpasswd|authorized_keys|known_hosts|identity\.json|hosts\.yml)$"
     r"|(^|/)(\.ssh|\.aws|\.gnupg|\.icn|\.kube|\.docker|\.azure|\.config/gh|\.config/gcloud)(/|$)|/var/lib/icn", re.I)
 SKIPPED = "skipped-sensitive"
-IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:\\ |[^\s\\])+)")
+IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:\\ |[^\s\\@])+)")
 IMPORT_PLAIN = re.compile(r"[\w.~/-]*[\w-]")      # the part before any punctuation of the sentence around it
 
 
@@ -1985,6 +2006,7 @@ def _hash_file(f: Path) -> str:
 
 
 UNREADABLE = "UNREADABLE"
+LIMITS = ("count-limit", "depth-limit")     # what lies beyond was not looked at, so its absence shows nothing
 
 
 def _tree_digest(root: Path, rel: str, skipped: list | None = None, linked: list | None = None) -> str | None:
@@ -2042,20 +2064,19 @@ INSTR_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"
 
 
 UNLISTED_KEY = "(a directory that cannot be listed)"
-LINKED_LIMIT = 20000        # entries looked at in linked directories and nested repositories; beyond it the surface is partial
+LINKED_LIMIT = 20000        # entries looked at in linked directories outside the checkout; beyond it the surface is partial
 
 
-def _linked_instruction_files(root: Path, links: list[str], direct: dict, nested: tuple = ()) -> dict:
-    """Instruction files below linked directories, each under the path that goes through the link, and in `nested` repositories
-    (submodules, clones, worktrees kept inside the checkout): of both, git lists the name only."""
+def _linked_instruction_files(root: Path, links: list[str], direct: dict) -> dict:
+    """Instruction files below linked directories, each under the path that goes through the link: git lists the link only."""
     found, left, rroot = {}, LINKED_LIMIT, Path(os.path.realpath(root))
-    queue = [(rel, ()) for rel in (*links, *nested)]
+    queue = [(rel, ()) for rel in links]
     for rel, chain in queue:
         real = Path(os.path.realpath(root / rel))
         try:
             if real == rroot or real in chain or not is_kind(real, stat.S_ISDIR):
                 continue
-            if real.is_relative_to(rroot) and rel not in nested:      # known already under its own name
+            if real.is_relative_to(rroot):      # known already under its own name
                 at = real.relative_to(rroot).as_posix() + "/"
                 found.update({f"{rel}/{k[len(at):]}": d for k, d in direct.items() if k.startswith(at)})
                 continue
@@ -2076,7 +2097,30 @@ def _linked_instruction_files(root: Path, links: list[str], direct: dict, nested
     return found
 
 
-def _instruction_files(root: Path, listed: list[str], nested: list[str]) -> dict:
+def _every_name(root: Path, unlisted: list) -> tuple[list[str], list[str]]:
+    """(every file git sees, nested repositories): tracked, untracked and ignored, since a session loads an ignored file like any other.
+    Of a repository inside this one (a submodule, a clone, a worktree) git lists the directory only, so it is asked again there."""
+    names, nested, queue = set(), [], [""]
+    for at in queue:
+        try:
+            said = git(root / at, "ls-files", "-z", "--cached", "--others", unlisted=unlisted)
+        except (SystemExit, OSError) as exc:
+            if not at:
+                raise
+            unlisted.append(str(exc))       # a nested repository that is broken: what it holds is unknown
+            continue
+        for r in said.split("\0"):
+            if not r:
+                continue
+            r = at + r
+            if os.path.lexists(root / r / ".git") and not os.path.islink(root / r.rstrip("/")):
+                nested.append(r.rstrip("/")); queue.append(r.rstrip("/") + "/")
+            else:
+                names.add(r.rstrip("/"))
+    return sorted(names), sorted(nested)
+
+
+def _instruction_files(root: Path, listed: list[str]) -> dict:
     """Every instruction file (INSTR_NAMES) a session started here could load: nested ones in the checkout (tracked, untracked or
     git-ignored), those below linked directories and in nested repositories, and those in each ancestor directory. `listed` is every name git has."""
     found = {}
@@ -2084,7 +2128,7 @@ def _instruction_files(root: Path, listed: list[str], nested: list[str]) -> dict
         if Path(rel).name in INSTR_NAMES and (d := _hash_if_file(root / rel)):
             found[rel] = d
     links = [r for r in listed if os.path.islink(root / r)]
-    found.update(_linked_instruction_files(root, links, dict(found), tuple(nested)))
+    found.update(_linked_instruction_files(root, links, dict(found)))
     for anc in root.parents:
         for n in (*INSTR_NAMES, ".claude/CLAUDE.md"):
             f = anc / n
@@ -2127,13 +2171,15 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
                 break
             whole = m.group(1).replace("\\ ", " ")
             plain = p.group(0) if (p := IMPORT_PLAIN.match(whole)) else ""
-            if not plain and not whole.startswith((".", "/", "~")):
-                continue                # `@{x}`, `@$1`: no file name
-            name = plain or whole
+            at = lambda n: Path(n if n.startswith("/") else os.path.expanduser(n) if n.startswith("~") else f.parent / n)
+            # the longest reading that is a file: `my rules.md` and `c++.md` whole, `x.md),` without what follows it
             try:
-                at = lambda n: Path(n).expanduser() if n.startswith("~") else (Path(n) if n.startswith("/") else f.parent / n)
-                # the longest reading that is a file: `my rules.md` and `c++.md` whole, `x.md),` without what follows it
-                name = next((n for n in (whole, whole.rstrip(".,;:!?)]}'\"*_>")) if n and is_kind(at(n), stat.S_ISREG)), name)
+                name = next((n for n in (whole, whole.rstrip(".,;:!?)]}'\"*_>")) if n and is_kind(at(n), stat.S_ISREG)), plain)
+            except PermissionError:
+                name = whole
+            if not name:
+                continue                # `@{x}`, `@$1`, `"@/*"`: no file name
+            try:
                 tgt = at(name)
                 key = str(Path(os.path.normpath(tgt)))
                 if os.path.realpath(key) != os.path.realpath(tgt):      # `link/../x.md` is another file than `x.md`
@@ -2174,17 +2220,15 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     for u in user_files:   # user-level instruction files only; a sensitive-looking one is recorded as skipped, never opened
         f = Path(u).expanduser().absolute()      # the path as given: a link is followed anew on every check
         ufiles[str(f)] = _hash_if_file(f)
-    # no --exclude-standard: a session loads an ignored file like any other
     unlisted: list = []
-    listed = sorted(set(git(root, "ls-files", "-z", "--cached", "--others", unlisted=unlisted).split("\0")) - {""})
-    nested = [r.rstrip("/") for r in listed if not os.path.islink(root / r.rstrip("/")) and os.path.isdir(root / r)]     # git lists a directory only if it is a repository
-    instr = _instruction_files(root, listed, nested)
+    listed, nested = _every_name(root, unlisted)
+    instr = _instruction_files(root, listed)
     if unlisted:
         instr[UNLISTED_KEY] = UNREADABLE
     known = any(p in provider.lower() for p in PROVIDERS)
     skipped: list = []
     linked: list = []                 # linked directories whose content was not read
-    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in map(NESTED_TREE.match, listed) if m}))}
+    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in (NESTED_TREE.match(r + "/") for r in listed) if m}))}
     readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
     # A relative import is looked for next to the file as named and, if that is a link, next to what it leads to.
     rules = [r for r in listed if re.search(r"(^|/)\.claude/(rules|commands)/.*\.md$", r) and is_kind(root / r, stat.S_ISREG) and not _sensitive(root / r)]
@@ -2196,9 +2240,8 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     memory = [v for k, v in ufiles.items() if Path(k).name == "MEMORY.md"]
     hooks = lambda p: bool(re.search(r"(^|/)\.claude/hooks(/|$)", p))
     surfaces = {"instruction-files": "partial" if unobs(instr.values()) or not known else "covered",
-                # of a nested repository only the instruction files are read
-                "prompt-trees": "partial" if nested or not known or any(not hooks(s) for s in skipped + linked) else "covered",
-                "hook-scripts": "partial" if nested or any(hooks(s) for s in skipped + linked) else "covered",
+                "prompt-trees": "partial" if not known or any(not hooks(s) for s in skipped + linked) else "covered",
+                "hook-scripts": "partial" if any(hooks(s) for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
                 "user-files": ("partial" if unobs(ufiles.values()) or None in ufiles.values() else "covered") if ufiles else "not-observed",
                 "imports": "partial" if unobs(imports.values()) else "covered",
@@ -2275,10 +2318,12 @@ def cmd_config_check(a: argparse.Namespace) -> int:
     unreadable = []
     changed = []
     def cmp(label, now_d, was_d):
+        cut_n, cut_w = (any(v in LIMITS for v in d.values()) for d in (now_d, was_d))
         for k in sorted(set(now_d) | set(was_d)):
             n, w = now_d.get(k), was_d.get(k)
             # with a directory unlisted on one side, a file missing there may only be out of sight
-            if UNREADABLE in (n, w) or (n is None and UNLISTED_KEY in now_d) or (w is None and UNLISTED_KEY in was_d):
+            if UNREADABLE in (n, w) or (n is None and UNLISTED_KEY in now_d) or (w is None and UNLISTED_KEY in was_d) \
+                    or (n != w and (n in LIMITS or w in LIMITS or (n is None and cut_n) or (w is None and cut_w))):
                 unreadable.append(f"{label} {k}")
             elif n != w:
                 changed.append(f"{label} {k}")
@@ -2292,7 +2337,7 @@ def cmd_config_check(a: argparse.Namespace) -> int:
               "the recorded one; a session already running keeps what it loaded (restart to adopt)")
         return EXIT_STALE
     if unreadable:
-        print("UNKNOWN: unreadable now or when recorded, so sameness cannot be shown: " + "; ".join(unreadable))
+        print("UNKNOWN: unreadable, or beyond the number of entries looked at, now or when recorded, so sameness cannot be shown: " + "; ".join(unreadable))
         return EXIT_UNKNOWN
     if cur["generation"] != rec["generation"]:
         print("VERIFIED-CHANGED: the recorded generation differs from the current one although no single item was "
