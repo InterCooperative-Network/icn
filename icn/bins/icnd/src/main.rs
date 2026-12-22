@@ -504,8 +504,8 @@ impl StagingDir {
 
 /// One thing this run is responsible for taking back.
 enum Created {
-    /// A file (or empty directory) created exclusively by this run, removed by name.
-    Path(PathBuf),
+    /// A file created exclusively by this run, removed ONLY while the name still refers to that file.
+    File { path: PathBuf, dev: u64, ino: u64 },
     /// The keystore staging directory: its file and then the directory are removed ONLY while the name still refers
     /// to the directory this run created.
     Staging(StagingDir),
@@ -516,8 +516,9 @@ enum Created {
 /// A path is registered only when this run is KNOWN to have created it: after a create-exclusive writer succeeded, or
 /// (for the staging directory) after the exclusive `mkdir` succeeded, or (for `identity.age`) after the no-replace link
 /// succeeded AND was confirmed to be the file this run wrote. A refused or failed creation registers nothing, so the
-/// guard never removes anything that was there before. A directory is removed with `remove_dir` (never recursively),
-/// and the staging directory only while its inode is still the one this run created. `commit` keeps everything.
+/// guard never removes anything that was there before. Every entry is removed only while its device and inode are still
+/// the ones registered, so a file that replaced ours is kept. The staging directory is removed with `remove_dir`, never
+/// recursively. `commit` keeps everything.
 ///
 /// Limits: removal is by name, so a process that can write the data directory can still swap an entry in the instant
 /// between a check and the following system call. `std` offers no descriptor-relative `unlinkat`; closing that window
@@ -529,8 +530,25 @@ struct InitCreated {
 }
 
 impl InitCreated {
+    /// Register a file this run just created. One that cannot be inspected is not registered, so it is never removed.
     fn record(&mut self, path: &std::path::Path) {
-        self.entries.push(Created::Path(path.to_path_buf()));
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => self.record_identified(path, &meta),
+            Err(e) => eprintln!(
+                "WARNING: cannot inspect {} ({}); it will be left in place if initialization fails.",
+                path.display(),
+                e.kind()
+            ),
+        }
+    }
+
+    fn record_identified(&mut self, path: &std::path::Path, meta: &std::fs::Metadata) {
+        use std::os::unix::fs::MetadataExt as _;
+        self.entries.push(Created::File {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        });
     }
 
     fn record_staging(&mut self, dir: &StagingDir) {
@@ -544,22 +562,23 @@ impl InitCreated {
 
 impl Drop for InitCreated {
     fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
         if self.keep {
             return;
         }
         for entry in self.entries.iter().rev() {
             // Best effort: a failure to clean up must not mask the error that got us here.
             match entry {
-                Created::Path(path) => {
-                    let is_dir = std::fs::symlink_metadata(path)
-                        .map(|m| m.file_type().is_dir())
-                        .unwrap_or(false);
-                    let _ = if is_dir {
-                        std::fs::remove_dir(path)
-                    } else {
-                        std::fs::remove_file(path)
-                    };
-                }
+                Created::File { path, dev, ino } => match std::fs::symlink_metadata(path) {
+                    Ok(m) if m.dev() == *dev && m.ino() == *ino => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => eprintln!(
+                        "WARNING: {} is no longer the file this run created; it was left untouched.",
+                        path.display()
+                    ),
+                },
                 Created::Staging(dir) => {
                     if dir.is_still_ours() {
                         let _ = std::fs::remove_file(dir.file());
@@ -594,10 +613,9 @@ fn begin_keystore_staging(dir: &std::path::Path, created: &mut InitCreated) -> R
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_dir() => meta,
         other => {
-            // Created a moment ago but cannot be identified: take back only an empty directory of that name.
-            created.record(dir);
+            // Created a moment ago but cannot be identified: whatever is at that name now is not registered.
             anyhow::bail!(
-                "Cannot identify the private keystore directory {} that was just created ({})",
+                "Cannot identify the private keystore directory {} that was just created ({}); it is left in place",
                 dir.display(),
                 match other {
                     Ok(_) => "it is not a directory".to_string(),
@@ -644,7 +662,7 @@ fn adopt_published(
             canonical.display()
         );
     }
-    created.record(canonical);
+    created.record_identified(canonical, &dst);
     Ok(())
 }
 
@@ -1585,6 +1603,34 @@ mod init_protection_unit_tests {
         }
         assert!(!ours.exists(), "a recorded, uncommitted file is removed");
         assert!(theirs.exists(), "an unrecorded file is never touched");
+    }
+
+    #[test]
+    fn the_guard_leaves_a_file_that_replaced_the_one_it_recorded() {
+        let d = tempfile::TempDir::new().unwrap();
+        let ours = d.path().join("identity.age");
+        let theirs = d.path().join("restored");
+        std::fs::write(&ours, b"ours").unwrap();
+        // Written while ours still exists, so the two cannot share an inode.
+        std::fs::write(&theirs, b"theirs").unwrap();
+        {
+            let mut g = InitCreated::default();
+            g.record(&ours);
+            std::fs::rename(&theirs, &ours).unwrap();
+        }
+        assert_eq!(std::fs::read(&ours).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn the_guard_registers_nothing_it_cannot_identify() {
+        let d = tempfile::TempDir::new().unwrap();
+        let path = d.path().join("icn.toml");
+        {
+            let mut g = InitCreated::default();
+            g.record(&path);
+            std::fs::write(&path, b"appeared later").unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"appeared later");
     }
 
     #[test]
