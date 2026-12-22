@@ -119,7 +119,9 @@ jobs:
         run: python3 scripts/tests/test_skill_registry_invariants.py
 
       - name: Evidence tool tests
-        run: python3 scripts/tests/test_icn_evidence.py
+        run: |
+          set -o pipefail
+          python3 scripts/tests/test_icn_evidence.py | tee "$RUNNER_TEMP/evidence-suite.txt"
 
       # icn#2632 stage 1. The v1 registry described 17 paths under one tree and called itself
       # the list of all agents, while .github/agents/ held 21 live Copilot definitions and the
@@ -181,7 +183,7 @@ jobs:
           python3 scripts/tests/test_icn_observe.py
           python3 scripts/tests/test_icn_session_metrics.py
           python3 scripts/tests/test_scenario_observation.py
-          python3 scripts/tests/test_agent_scenarios.py
+          python3 scripts/tests/test_agent_scenarios.py --suite-output "$RUNNER_TEMP/evidence-suite.txt"
 
       # Registering a truth domain without regenerating the context spine must
       # fail a gate. generated-truth.yml only warns, does not watch

@@ -274,9 +274,14 @@ def _print_observed(obs) -> bool:
 def main() -> int:
     if "--observed-only" in sys.argv[1:]:       # judge the recordings only (no evidence-suite run): used by the tests
         return 1 if _print_observed(observed_status()) else 0
-    p = subprocess.run([sys.executable, "-I", str(EVID)], capture_output=True, text=True)
-    ok = {m.group(1) for m in re.finditer(r"^  ok   (.*)$", p.stdout, re.M)}
-    bad = {m.group(1).split(" :: ")[0] for m in re.finditer(r"^  FAIL (.*)$", p.stdout, re.M)}
+    if "--suite-output" in sys.argv[1:-1]:      # the suite has just run and its output was kept: do not run it again (minutes)
+        suite = Path(sys.argv[sys.argv.index("--suite-output") + 1]).read_text()
+        suite_passed = suite.rstrip().endswith("\nall checks passed")
+    else:
+        p = subprocess.run([sys.executable, "-I", str(EVID)], capture_output=True, text=True)
+        suite, suite_passed = p.stdout, p.returncode == 0
+    ok = {m.group(1) for m in re.finditer(r"^  ok   (.*)$", suite, re.M)}
+    bad = {m.group(1).split(" :: ")[0] for m in re.finditer(r"^  FAIL (.*)$", suite, re.M)}
     rows, failed = [], False
     for k, (name, subs, statics) in S.items():
         sim = [s for s in subs if any(s in d for d in ok)]
@@ -310,7 +315,7 @@ def main() -> int:
           f"{no_prohibited or 'none'} of {len(rows)} scenarios. This is NOT a finding that the agent complied: attempts not recorded, "
           f"unlisted actions, intent and the final answer are unobservable here.")
     print(f"No check at all: {none or 'none'}   Text-only (not behavioural): {only_static or 'none'}")
-    if p.returncode != 0:
+    if not suite_passed:
         print("the underlying tool suite FAILED")
         return 1
     return 1 if failed else 0
