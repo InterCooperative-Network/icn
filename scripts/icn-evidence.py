@@ -585,175 +585,46 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
     return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or SHELL_INSIDE.search(" ".join([script, *args])))
 
 
-# Which commands of a script may run tests. The script is read once per level of quoting, word by word; only a word where the program takes its
-# subcommand or target counts: not in `--features test`, `npm install test`, `make -C test all` or `test -f x`. An unknown program in front
-# (`nohup`, `ssh host`, `docker compose run web`) may run what follows it. After one that runs nothing, `make` and `just` are English words.
-_PIECE = re.compile(r"\d*(?:&>>?|[<>]+&?)[ \t]*|[^\s\\'\"`$();&|<>#]+|\\.|\$\(|[ \t]+|.", re.S)
-_IS_TEST = re.compile(r"test(?![\w./=-])")
-RUNS_NOTHING = {"echo", "printf", "cat", "ls", "cp", "mv", "rm", "mkdir", "touch", "tee", "head", "tail", "wc", "grep", "rg", "test", "[", "cd",
-                "export", "apt", "apt-get", "brew", "dnf", "yum", "apk", "pip", "pip3"}
-GIT_RUNS_NOTHING = {"commit", "add", "log", "grep", "tag", "checkout", "switch", "branch", "show", "diff", "status", "push", "pull", "fetch", "merge"}
-KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "time", "exec"}
-_OPTS = {   # program: options that take the next word, options that do not. After any other option both readings are tried.
-    "cargo": ("--config --manifest-path --color -Z -C --target-dir --features -F --package -p --profile --test --bin --example --bench -j --jobs "
-              "--target --exclude --message-format", "--locked --offline --frozen --quiet --verbose -q -v --workspace --all --all-features --release"),
-    "make": ("-C -d -f -F -I -o -W --directory --file --makefile --justfile --working-directory", ""),
-    "npm": ("-C -F -w --prefix --filter --dir --cwd --workspace", "-s --silent --if-present --workspaces -ws -r --recursive -A --all --parallel --stream"),
-}
-_OPTS["pnpm"] = (_OPTS["npm"][0].replace(" -w", ""), _OPTS["npm"][1] + " -w")       # there it means "in the workspace root"
-_OPTS = {k: tuple(set(v.split()) for v in pair) for k, pair in _OPTS.items()}
+# Whether a command runs tests cannot be told from its text: programs wrap programs, and shells expand words. So the rule asks less and misses
+# less: a command that MENTIONS a test, wherever, needs a test summary in its log, or the caller's word that it runs none (`--runs-no-tests`).
+# Names such as `test-utils`, `tests/x`, `--test-threads` or `unit-test` are other words.
+MENTIONS_TESTS = re.compile(r"pytest|\bunittest\b(?!-)|(?::-|(?<![\w./-]))(?:test|nextest)(?![\w./-])")
+ALIASES = re.compile(r"(?<![\w./-])(?:t|tst|it|cit|install-test|install-ci-test)(?![\w./-])")      # of cargo and of npm
 
 
-def _commands(script: str) -> list[list[tuple[str, bool]]]:
-    """The simple commands of a script, also those in `$(..)`, backticks and `(..)`: lists of (word, was any of it quoted)."""
-    done: list = []
-    stack: list = []                    # what surrounds the command being read: (words, word, quoted, quote, what closes this one, ..)
-    words, word, quoted, quote, closer, skip, cases = [], None, False, "", "", False, 0        # cases: `case`s not yet ended by `esac`
-    def end_word():
-        nonlocal word, quoted, skip
-        if word is not None and not skip:
-            words.append(("".join(word), quoted))
-        skip = skip and word is None
-        word, quoted = None, False
-    def add(piece):
-        nonlocal word
-        word = [] if word is None else word
-        word.append(piece)
-    def end_command():
-        nonlocal words, cases
-        end_word()
-        names = [w for w, _ in words]
-        cases += ("case" in names and "in" in names) - (names[:1] == ["esac"])
-        done.append(words)
-        words = []
-    comment = False
-    for m in _PIECE.finditer(script):
-        t = m.group(0)
-        if comment:
-            if "\n" not in t:
-                continue
-            comment = False
-        if quote == "'":
-            quote = "" if t in ("'", "\\'") else quote        # a backslash is an ordinary character here
-            add(t.removesuffix("'"))
-        elif t == "\\\n":
-            if not quote:
-                end_word()
-        elif t[0] == "\\" and len(t) == 2:
-            add(t[1:])
-        elif t == "$(" or (t == "`" and closer != "`"):
-            stack.append((words, word or [], quoted, quote, closer, skip, cases))
-            words, word, quoted, quote, closer, skip, cases = [], None, False, "", ")" if t == "$(" else "`", False, 0
-        elif not quote and t == "(":
-            stack.append((words, word, quoted, quote, closer, skip, cases))
-            words, word, quoted, closer, skip, cases = [], None, False, ")", False, 0
-        elif not quote and closer and t == closer:
-            end_command()
-            if t == "`" or cases <= 0:      # else it ends a pattern of a `case`
-                words, word, quoted, quote, closer, skip, cases = stack.pop()
-        elif t == '"':
-            quote, quoted = "" if quote else '"', True
-            add("")
-        elif quote:
-            add(t)
-        elif t == "'":
-            quote, quoted = "'", True
-            add("")
-        elif t[0] in " \t":
-            end_word()
-        elif t.strip(" \t0123456789")[:1] in ("<", ">") or t[:2] == "&>":
-            end_word()
-            skip = True                 # the next word is a file, not an argument
-        elif t[0] in ";&|)\n\r":
-            end_command()
-            skip = False
-        elif t == "#" and word is None:
-            comment = True
-        else:
-            add(t)
-    end_word()
-    return [c for c in [*done, words, *(s[0] + ([("".join(s[1]), s[2])] if s[1] else []) for s in stack)] if c]
-
-
-def _target_is_test(program: str, args: list[str], i: int) -> int:
-    """-1 when the program's subcommand, script or one of its targets, in args[i:], is `test`; else the index up to which was read."""
-    takes_value, takes_none = _OPTS[program]
-    unsure = False                      # unsure: this word may be the value of the option before it
-    while i < len(args):
-        w = args[i]
-        i += 1
-        if w[:1] == "-" and w != "--":
-            if program == "make" and w == "-j":
-                i += i < len(args) and args[i].isdigit()
-            elif w in takes_value:
-                i += 1
-            unsure = "=" not in w and w not in takes_value and w not in takes_none
-        elif _IS_TEST.match(w) or (program == "cargo" and w in ("t", "nextest")) or (program in ("npm", "pnpm") and w in ("t", "tst")):
-            return -1
-        elif program == "make" or unsure or w == "--" or (program == "cargo" and (w[:1] == "+" or w in ("llvm-cov", "miri", "hack", "careful"))) \
-                or (program in ("npm", "pnpm") and w in ("run", "run-script", "exec", "workspaces", "foreach", "recursive")):
-            unsure = False              # not the answer yet: more targets, or the subcommand is still to come
-        elif w == "workspace":
-            i += 1
-        else:
-            return i
-    return i
-
-
-def may_run_tests(script: str, level: int = 0, only_text: bool = False) -> bool:
-    if re.search(r"\bpytest\b|\bunittest\b", script):
-        return True
-    if "test" not in script and not re.search(r"\bt(?:st)?\b", script):
-        return False
-    if level > 8:                       # quoted that deep: not read, so not cleared
-        return True
-    commands = _commands(script)
-    a_shell_reads = any(SHELL.fullmatch(n := Path(w).name) or n in TAKES_SCRIPT or n in ("xargs", "eval") for c in commands for w, _ in c)
-    for c in commands:
-        names = [w for w, _ in c]
-        first = next((k for k, w in enumerate(names) if w not in KEYWORDS and not re.match(r"[A-Za-z_]\w*\+?=", w)), len(names))
-        text = only_text or not a_shell_reads and first < len(names) and (names[first] in RUNS_NOTHING or (
-            names[first] == "git" and bool(GIT_RUNS_NOTHING & {*names}) and not {"bisect", "foreach", "rebase"} & {*names}))
-        joins = next((k for k, w in enumerate(names) if w == "eval" or w.rsplit("/", 1)[-1] in JOINS_WORDS), len(names))
-        if any(q for _, q in c[joins + 1:]) and may_run_tests(" ".join(names[joins + 1:]), level + 1, text):      # it reads them as one text
-            return True
-        read_to = dict.fromkeys(_OPTS, 0)       # a second `make` within the first one's arguments has been read already
-        for k, w in enumerate(names):
-            n = w.rsplit("/", 1)[-1]
-            program = "cargo" if "cargo" in n else "make" if n in ("just", "make") else "npm" if n in ("npm", "yarn") else "pnpm" if n == "pnpm" else None
-            if program and k >= read_to[program] and not (text and program == "make"):
-                read_to[program] = _target_is_test(program, names, k + 1)
-                if read_to[program] < 0:
-                    return True
-            if k < joins and c[k][1] and re.search(r"\s", w) and may_run_tests(w, level + 1, text):
-                return True
-    return False
+# The shell's own `test -f x`: only where a command starts, only with an operator, and only inside one argument (`make test -n` is make's).
+SHELL_TEST = re.compile(r"(?:\A|(?<!\\)\n|[;&|(]|\b(?:if|then|else|elif|do|while|until)[ \t])[ \t]*test[ \t]+-[defhnrswxzL][ \t]")
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
-    at = next((i for i, w in enumerate(cmd) if SHELL.fullmatch(Path(w).name)), len(cmd))
-    c = next((k for k, o in enumerate(cmd[at + 1:], at + 2) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", o)), len(cmd))
-    return (any(w in ("test", "nextest") or "pytest" in w or w == "unittest" for w in cmd)
-            or any(b == "t" and "cargo" in Path(a).name for a, b in zip(cmd, cmd[1:]))
-            or may_run_tests(" ".join(cmd[c:])))
+    if cmd[:1] == ["test"]:
+        cmd = cmd[1:]
+    text = " ".join(SHELL_TEST.sub(" ; ", c) for c in cmd)
+    # as written; without quotes and line continuations (`te"st"`); and with `\n` in a quoted text as the space it becomes
+    for t in (text, re.sub(r"\\\n|[\\'\"]", "", text), re.sub(r"\\[nrt]", " ", text)):
+        if MENTIONS_TESTS.search(t) or (ALIASES.search(t) and re.search("cargo|npm|yarn", t)):
+            return True
+    return False
 
 
-def unseen(tests: dict) -> str:
+def unseen(tests: dict, runs_no_tests: bool = False) -> str:
     """Said with every acceptance that rests on the exit status alone."""
-    return "" if tests["suites"] else " No test summary was seen: this shows that the command exited 0, not that any test ran."
+    return "" if tests["suites"] else (" The caller declared that the command runs no tests." if runs_no_tests else "") \
+        + " No test summary was seen: this shows that the command exited 0, not that any test ran."
 
 
 PIPELINE_FLAG = ("pipeline-without-pipefail: the exit status may be the last stage's, masking an "
                  "earlier failure (run the command directly, or set pipefail)")      # records quote this text: do not reword it
 
 
-def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, markers: list[str], pre: dict, post: dict) -> list[str]:
+def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, markers: list[str], pre: dict, post: dict,
+                 runs_no_tests: bool = False) -> list[str]:
     """Every flag that follows from the command line, its log and the two tree fingerprints. `record run` uses it to
     decide; `record check` recomputes it, so a record whose flags disagree with its own evidence is detectable."""
     flags = []
     # A summary in the log proves this was a test run, whatever the command is called: a wrapper script or a test binary
     # run directly has no "test" in it. The command's words matter only when there is no summary to read.
-    if looks_like_tests(command) and tests["suites"] == 0:
+    if tests["suites"] == 0 and not runs_no_tests and looks_like_tests(command):
         flags.append("vacuous: no test summary was recognised (libtest, nextest, pytest and unittest are understood), so it is "
                      "not shown that any test ran")
     elif tests["suites"] > 0 and tests["passed"] + tests["failed"] == 0:
@@ -835,7 +706,7 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     log = log_path.read_text(errors="replace")
     tests = parse_tests(log)
     markers = list(a.expect_marker or [])
-    flags = derive_flags(a.command, log, tests, p.returncode, markers, pre, post)
+    flags = derive_flags(a.command, log, tests, p.returncode, markers, pre, post, a.runs_no_tests)
     toolchain = {}
     for name, cmd in (("rustc", ["rustc", "--version"]), ("python", [sys.executable, "--version"])):
         try:
@@ -845,7 +716,7 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     rec = {
         "schema": SCHEMA_RECORD, "task": a.task, "host": socket.gethostname(),
         "worktree": str(root), "commit": pre["head"], "tree_before": pre, "tree_after": post,
-        "command": a.command, "cwd": str(cwd), "toolchain": toolchain, "expect_markers": markers,
+        "command": a.command, "cwd": str(cwd), "toolchain": toolchain, "expect_markers": markers, "runs_no_tests": a.runs_no_tests,
         "started": started, "finished": finished, "exit_status": p.returncode,
         "tests": tests, "flags": flags,
         "log": {"path": str(log_path), "sha256": hashlib.sha256(log_path.read_bytes()).hexdigest()},
@@ -857,7 +728,9 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     emit(rec, str(rec_path))
     print(f"{'ACCEPTED' if rec['accepted'] else 'NOT ACCEPTED'}: exit={p.returncode} "
           f"tests(passed={tests['passed']} failed={tests['failed']} ignored={tests['ignored']} "
-          f"filtered={tests['filtered_out']}) flags={flags or 'none'}" + (unseen(tests) if rec["accepted"] else ""))
+          f"filtered={tests['filtered_out']}) flags={flags or 'none'}" + (unseen(tests, a.runs_no_tests) if rec["accepted"] else ""))
+    if any(f.startswith("vacuous: no test summary") for f in flags):
+        print("hint: the command mentions a test. If it is not meant to run any, say so with --runs-no-tests; the record then says it too")
     if any(f.startswith("intended-gate-not-reached: output") for f in flags) and any(re.search(m, log, re.M) for m in markers if not re.search(m, log)):
         print("hint: in --expect-marker, ^ and $ are the start and end of the whole output; begin the pattern with (?m) to make them those of a line")
     print(f"record: {rec_path}")
@@ -901,8 +774,8 @@ def record_consistency_problems(r: dict, log: str) -> list[str]:
         out.append("the recorded test counts differ from what the hash-bound log says")
     after = r.get("tree_after") if isinstance(r.get("tree_after"), dict) else r["tree_before"]
     v2 = r.get("schema") == SCHEMA_RECORD
-    if not v2 and ("self_digest" in r or "expect_markers" in r):
-        out.append("a /1 record carrying /2-only fields (self_digest or expect_markers): a relabelled /2 record")
+    if not v2 and any(k in r for k in ("self_digest", "expect_markers", "runs_no_tests")):
+        out.append("a /1 record carrying /2-only fields (self_digest, expect_markers or runs_no_tests): a relabelled /2 record")
     if r.get("describes_this_tree_only_while") not in (None, r["tree_before"].get("tree_sha256")):
         out.append("describes_this_tree_only_while differs from tree_before.tree_sha256")
     if isinstance(r["tree_before"].get("head"), str) and r["commit"] != r["tree_before"]["head"]:
@@ -910,7 +783,9 @@ def record_consistency_problems(r: dict, log: str) -> list[str]:
     markers = r.get("expect_markers") or []
     if not isinstance(markers, list) or not all(isinstance(m, str) and len(m) <= MARKER_MAX for m in markers):
         raise ValueError("expect_markers must be a list of short strings")
-    derived = derive_flags(r["command"], log, tests, r["exit_status"], markers, r["tree_before"], after)
+    if not isinstance(declared := r.get("runs_no_tests", False), bool):
+        raise ValueError("runs_no_tests must be true or false")
+    derived = derive_flags(r["command"], log, tests, r["exit_status"], markers, r["tree_before"], after, declared)
     missing = [f for f in derived if f not in r["flags"]]
     if PIPELINE_FLAG in missing:
         missing.remove(PIPELINE_FLAG)
@@ -920,7 +795,8 @@ def record_consistency_problems(r: dict, log: str) -> list[str]:
         out.append(STRICTER_TESTS)
     if missing:
         out.append(f"flag(s) the evidence implies are absent from the record: {[m.split(':')[0] for m in missing]}")
-    extra = [f for f in r["flags"] if f not in derived and not (f == PIPELINE_FLAG and any(map(has_pipe, r["command"]))) and not (not v2 and f.startswith("intended-gate-not-reached"))]
+    # an earlier version could be stricter in what it took for a test run; such a record is refused all the same
+    extra = [f for f in r["flags"] if f not in derived and not (f.startswith("vacuous: no test summary") and tests["suites"] == 0 and not declared) and not (f == PIPELINE_FLAG and any(map(has_pipe, r["command"]))) and not (not v2 and f.startswith("intended-gate-not-reached"))]
     if extra:
         out.append(f"flag(s) the evidence does not support: {[e.split(':')[0] for e in extra]}")
     if v2:
@@ -1076,7 +952,7 @@ def cmd_record_check(a: argparse.Namespace) -> int:
         print(f"NOT ACCEPTED when recorded: exit={r['exit_status']} flags={r['flags']}")
         print(f"assurance: level {level} of 5")
         return EXIT_REJECTED
-    print("VALID: the record describes the current tree and was accepted." + unseen(r["tests"]))
+    print("VALID: the record describes the current tree and was accepted." + unseen(r["tests"], r.get("runs_no_tests", False)))
     legacy = "" if r.get("schema") == SCHEMA_RECORD else " (legacy /1 record: no self_digest, markers not recomputable)"
     print(f"assurance: level {level} of 5 - " + ("integrity matches the digest or seal you supplied (its independence is not checked)" if level == 3 else
           "internally consistent (recomputed from its hash-bound log and its own fields)") + legacy)
@@ -2654,6 +2530,8 @@ def main(argv: list[str]) -> int:
     r.add_argument("--cwd")
     r.add_argument("--expect-marker", action="append",
                    help="regex the output must contain, proving the intended code path ran (repeatable)")
+    r.add_argument("--runs-no-tests", action="store_true",
+                   help="declare that the command runs no tests although it mentions one (`cargo clippy --features test`); the record says so")
     r.add_argument("command", nargs=argparse.REMAINDER)
     r.set_defaults(fn=cmd_record_run)
     k = rc.add_parser("check")
