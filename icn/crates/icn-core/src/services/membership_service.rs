@@ -71,6 +71,24 @@ impl MembershipServiceImpl {
         format!("{}:{}", entity_id, member_did)
     }
 
+    /// True when THIS freeze decision has already been applied to `member`:
+    /// the durable provenance written by `freeze_member` names the same
+    /// operation, decision hash and decision receipt. The witness is that
+    /// provenance, not the member's current status: a later status change does
+    /// not undo the fact that this decision executed, and recovery must not
+    /// repeat it. An empty hash or receipt is never an identity. A suspension
+    /// by another decision, or one without recorded provenance, is not
+    /// evidence that this decision executed.
+    fn freeze_applied_by(member: &Member, request: &FreezeMemberRequest) -> bool {
+        if request.decision_hash.is_empty() || request.decision_receipt_id.is_empty() {
+            return false;
+        }
+        let meta = |k: &str| member.metadata.get(k).map(String::as_str);
+        meta("gov_operation") == Some("freeze")
+            && meta("gov_decision_hash") == Some(request.decision_hash.as_str())
+            && meta("gov_decision_receipt_id") == Some(request.decision_receipt_id.as_str())
+    }
+
     /// Compute a decision-identity hash for a membership operation.
     ///
     /// **What this fingerprints:** the decision-derived identity of the
@@ -504,6 +522,36 @@ impl MembershipService for MembershipServiceImpl {
         // Get existing member
         match self.store.get_member(&request.entity_id, &did) {
             Ok(mut member) => {
+                // Recovery re-dispatch: this decision's freeze is already on
+                // disk (crash after the member save, before the terminal
+                // execution record). Report the original outcome without a
+                // second write. Only an exact match on THIS decision's durable
+                // provenance counts; a suspension by another decision, or one
+                // without provenance, falls through to the refusal below.
+                if Self::freeze_applied_by(&member, &request) {
+                    let expires_at = member
+                        .metadata
+                        .get("freeze_expires_at")
+                        .and_then(|v| v.parse::<u64>().ok());
+                    info!(
+                        entity_id = %request.entity_id,
+                        member_did = %request.member_did,
+                        decision_receipt_id = %request.decision_receipt_id,
+                        "Freeze already applied by this decision; not re-applied"
+                    );
+                    return Ok(FreezeMemberResult {
+                        success: true,
+                        state_change_hash: Self::compute_state_change_hash(
+                            "freeze",
+                            &request.entity_id,
+                            &request.member_did,
+                            &request.decision_receipt_id,
+                        ),
+                        expires_at,
+                        error: None,
+                    });
+                }
+
                 // Check if member can be frozen (must be Active)
                 if member.status != MemberStatus::Active {
                     return Ok(FreezeMemberResult {

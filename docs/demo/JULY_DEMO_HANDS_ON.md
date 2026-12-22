@@ -1,5 +1,14 @@
 # ICN July Demo — Hands-On Guide
 
+> **Historical note (2026-12-03):** this records the July 2026 Demo Candidate
+> 0.1 flow. Its one-click launcher, demo-session endpoint (ports 18090/18091)
+> and `0.0.0.0` gateway bind have since been replaced: the gateway binds
+> loopback, the browser reaches only an in-VM restricted proxy on
+> `localhost:18080`, and sessions come only from `sudo icn-demo-session-link`
+> run inside the VM. For the current procedure see
+> [`deploy/appliance/DEMO_QUICKSTART.md`](../../deploy/appliance/DEMO_QUICKSTART.md).
+> The body below is left as written.
+
 > A complete, click-by-click way through the ICN July Demo Candidate. Written so
 > you can run it yourself, understand what you are looking at, and show it to
 > another person without improvising.

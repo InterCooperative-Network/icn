@@ -100,6 +100,13 @@ impl GovernanceReceiptBackend for MemoryReceiptBackend {
     ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
         Ok(None)
     }
+    // Stores no governance receipts, so it holds none for any proposal.
+    fn list_governance_by_proposal(
+        &self,
+        _: &str,
+    ) -> Result<Vec<icn_governance::GovernanceDecisionReceipt>, String> {
+        Ok(vec![])
+    }
     fn put_allocation(
         &self,
         _: &icn_kernel_api::AllocationReceipt,
@@ -223,6 +230,7 @@ async fn actor_close_proposal_accept_emits_appoint_steward_effect() {
     // receipt store only after supervisor hands off.
     let backend = Arc::new(MemoryReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // Directly submit the exact command the scheduler submits when
     // `ScheduledEvent::CloseVoting` fires (see actor.rs:1335). This pins
@@ -276,6 +284,7 @@ async fn actor_close_proposal_accept_without_receipt_store_is_rejected() {
         GovernanceActor::spawn(did.clone(), store.clone(), gossip, resolver, None, None)
             .await
             .expect("GovernanceActor::spawn");
+    actor_handle.declare_evidence_not_provisioned();
 
     let domain_id = GovernanceDomainId("deadline-parity-noop-domain".to_string());
     let manager = GovernanceManager::with_handle(

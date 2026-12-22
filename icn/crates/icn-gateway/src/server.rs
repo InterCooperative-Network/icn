@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use tracing_actix_web::TracingLogger;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
@@ -114,10 +114,9 @@ pub struct GatewayServer {
     /// Optional handle to daemon's GovernanceActor (for actor-backed mode)
     governance_handle: Option<GovernanceHandle>,
     /// Optional concrete actor handle, parallel to `governance_handle`.
-    /// Used solely to install `receipt_store` onto the actor at startup so
-    /// actor-path `CloseProposal::Accept` and `ForceCloseProposal::Accept`
-    /// emit `InstitutionalEffectRecord` durably (closes parity gap with
-    /// the gateway-path close).
+    /// Used for the governance manager's decision-commitment source. Its
+    /// presence also requires an injected [`Self::shared_store`]: the
+    /// supervisor, not the gateway, installs the receipt store on the actor.
     governance_actor_handle: Option<icn_governance_actor::GovernanceHandle>,
     /// Optional handle to daemon's ContractRegistryActor (for contract management)
     contract_registry_handle: Option<icn_ccl::ContractRegistryHandle>,
@@ -158,25 +157,16 @@ pub struct GatewayServer {
     commons_handle: Option<icn_commons::CommonsHandle>,
     /// Settlement engine for compute audit queries (task_id → settled status).
     settlement_engine: Option<Arc<dyn icn_kernel_api::services::SettlementQueryService>>,
-    /// Deferred dispatch-evidence sink: the daemon constructs this before
-    /// the gateway opens the receipt store and passes it through here so
-    /// the gateway can install the backend as soon as `ReceiptStore` is
-    /// ready. With this installer wired, actor/internal proposal
-    /// acceptances produce the same durable per-effect
-    /// `EffectDispatchEvidence` as the gateway-close HTTP path.
-    dispatch_evidence_sink_installer:
-        Option<Arc<icn_governance_actor::DeferredDispatchEvidenceSink>>,
+    /// The daemon's single open of `<data_dir>/gateway_store` (database and
+    /// receipt store). Required whenever a governance actor handle is set:
+    /// the supervisor owns governance evidence initialization over this same
+    /// store, so the gateway must not open a second one.
+    shared_store: Option<crate::shared_store::SharedGatewayStore>,
     /// Runtime-owned execution-record store shared from the daemon supervisor.
     /// When present, the receipt-chain audit read endpoints use it instead of
     /// re-opening the (exclusively `sled`-locked) execution path — which would
     /// otherwise fall back to an empty temporary store (Gap C).
     execution_query_store: Option<Arc<dyn icn_store::Store>>,
-    /// Best-effort execution-record retention cleanup, supplied by the daemon
-    /// supervisor and invoked once, right AFTER the startup dispatch-evidence
-    /// backfill (Issue #1987 follow-up). Deferring cleanup until after the
-    /// backfill ensures pruning cannot delete a terminal execution record whose
-    /// evidence was lost in the crash window before the backfill heals it.
-    post_backfill_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Dev/demo posture: force-enable self-asserted `/auth/verify` coop issuance
     /// without relying on the `ICN_DEV_MODE` env var (issue #2075). This is the
     /// race-free channel for `icnd --insecure-gateway-no-jwt` (a loopback-only
@@ -330,6 +320,38 @@ pub fn sdis_scope(flags: SdisMountFlags) -> actix_web::Scope {
         )
 }
 
+/// The `/invites` scope, exactly as [`GatewayServer::run`] mounts it.
+///
+/// Shared for the same reason as [`sdis_scope`]: `tests/invite_join_containment.rs`
+/// drives this constructor, so it observes production's route set, middleware
+/// and nesting rather than a test-local rebuild.
+///
+/// `POST /invites/join` is deliberately **not mounted** (#2589). It issued a
+/// session token whose subject was whatever DID the request body named --
+/// with `coop:write` and `ledger:transact` -- and never asked the caller to
+/// prove control of that DID. Every authority gate downstream (office,
+/// steward, `sub == path`, ownership) trusts `claims.sub`, so a caller-chosen
+/// subject defeats all of them: any bearer holding an invite code could mint
+/// a session as anyone. The three known call sites -- two in
+/// `web/pilot-ui/app.js` and one in the gateway's static `app.js` -- never
+/// sent the bearer this scope requires, so no working flow depended on it.
+/// Mounting it again needs a redemption that proves possession of the named
+/// DID, not a flag.
+pub fn invites_scope() -> actix_web::Scope {
+    // As in `sdis_scope`, the middleware sits on an inner scope so the returned
+    // type stays a plain `Scope`; request order is unchanged (auth, then rate
+    // limiting, then the handler).
+    web::scope("/invites").service(
+        web::scope("")
+            .service(api::invites::create_invite)
+            .service(api::invites::list_invites)
+            .wrap(middleware::from_fn(
+                crate::rate_limit::trust_rate_limit_middleware,
+            ))
+            .wrap(HttpAuthentication::bearer(crate::middleware::jwt_auth)),
+    )
+}
+
 impl GatewayServer {
     /// Create a new gateway server (uses temporary storage for testing)
     pub fn new(bind_addr: SocketAddr, jwt_secret: Vec<u8>) -> Self {
@@ -371,9 +393,8 @@ impl GatewayServer {
             charter_accepted_hook: None,
             commons_handle: None,
             settlement_engine: None,
-            dispatch_evidence_sink_installer: None,
+            shared_store: None,
             execution_query_store: None,
-            post_backfill_cleanup: None,
             dev_self_serve_auth: false,
         }
     }
@@ -426,9 +447,8 @@ impl GatewayServer {
             charter_accepted_hook: None,
             commons_handle: None,
             settlement_engine: None,
-            dispatch_evidence_sink_installer: None,
+            shared_store: None,
             execution_query_store: None,
-            post_backfill_cleanup: None,
             dev_self_serve_auth: false,
         }
     }
@@ -482,9 +502,8 @@ impl GatewayServer {
             charter_accepted_hook: None,
             commons_handle: None,
             settlement_engine: None,
-            dispatch_evidence_sink_installer: None,
+            shared_store: None,
             execution_query_store: None,
-            post_backfill_cleanup: None,
             dev_self_serve_auth: false,
         }
     }
@@ -642,10 +661,10 @@ impl GatewayServer {
     /// Set the concrete actor-backed governance handle.
     ///
     /// This is parallel to `with_governance_handle`, which accepts the
-    /// trait-object alias (`Arc<dyn GovernanceOps>`). The concrete handle is
-    /// required so the gateway can install its `receipt_store` on the actor
-    /// via `install_receipt_store` — without it, actor-path force-close
-    /// accept and deadline auto-close do not emit `InstitutionalEffectRecord`.
+    /// trait-object alias (`Arc<dyn GovernanceOps>`). The gateway reads the
+    /// actor's decision commitments through it. A gateway given this handle
+    /// must also be given [`Self::with_shared_store`]; otherwise it refuses to
+    /// start rather than open a second, divergent store.
     pub fn with_governance_actor_handle(
         mut self,
         handle: icn_governance_actor::GovernanceHandle,
@@ -773,20 +792,15 @@ impl GatewayServer {
         self
     }
 
-    /// Install the deferred dispatch-evidence sink installer.
+    /// Use the daemon's single open of `<data_dir>/gateway_store`.
     ///
-    /// The daemon constructs `DeferredDispatchEvidenceSink` at bootstrap,
-    /// passes a clone into the kernel as `BootstrapHandles.dispatch_evidence_sink`,
-    /// and passes this clone here so the gateway — once it opens its
-    /// `ReceiptStore` — can install the backend into the deferred sink.
-    /// Without this wiring, actor-path acceptances that complete while
-    /// the daemon is running log per-effect results but never persist
-    /// `EffectDispatchEvidence` (the parity gap this closes).
-    pub fn with_dispatch_evidence_sink_installer(
-        mut self,
-        installer: Arc<icn_governance_actor::DeferredDispatchEvidenceSink>,
-    ) -> Self {
-        self.dispatch_evidence_sink_installer = Some(installer);
+    /// The gateway builds its sled-backed stores over this database and uses
+    /// this receipt store, instead of opening the path itself. Governance
+    /// evidence initialization (receipt-store install, dispatch backend,
+    /// close recovery, backfills) is the supervisor's and has already run
+    /// over the same store; the gateway does none of it.
+    pub fn with_shared_store(mut self, store: crate::shared_store::SharedGatewayStore) -> Self {
+        self.shared_store = Some(store);
         self
     }
 
@@ -829,16 +843,6 @@ impl GatewayServer {
 
     pub fn with_execution_query_store(mut self, store: Arc<dyn icn_store::Store>) -> Self {
         self.execution_query_store = Some(store);
-        self
-    }
-
-    /// Install a best-effort execution-record retention cleanup to run once,
-    /// right after the startup dispatch-evidence backfill (Issue #1987
-    /// follow-up). The daemon supervisor defers cleanup to here so pruning
-    /// cannot delete a terminal execution record whose evidence the backfill
-    /// still needs to heal.
-    pub fn with_post_backfill_cleanup(mut self, cleanup: Arc<dyn Fn() + Send + Sync>) -> Self {
-        self.post_backfill_cleanup = Some(cleanup);
         self
     }
 
@@ -925,6 +929,26 @@ impl GatewayServer {
             .map(|v| v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let mount_admin_recovery = admin_endpoints_allowed(admin_opt_in, &self.bind_addr);
+
+        // Dev standing bootstrap (`POST /v1/commons/dev/bootstrap-standing`):
+        // mounted only with the opt-in AND an explicit test/rehearsal posture
+        // AND a loopback bind. Off loopback the route is not registered.
+        let mount_dev_bootstrap_standing =
+            api::commons::dev_bootstrap_standing_mountable_from_env(&self.bind_addr);
+        // The same env gates evaluated as if on loopback: whether the operator
+        // asked for the route at all (used only to warn that it stays unmounted).
+        let dev_bootstrap_requested = api::commons::dev_bootstrap_standing_mountable_from_env(
+            &SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        if dev_bootstrap_requested && !mount_dev_bootstrap_standing {
+            warn!(
+                "ICN_ENABLE_ADMIN_ENDPOINTS and a dev governance posture are set but the \
+                 gateway is bound to non-loopback {} — the dev standing bootstrap \
+                 (/v1/commons/dev/bootstrap-standing) stays UNMOUNTED (fail-closed). Bind to \
+                 loopback for local dev.",
+                self.bind_addr
+            );
+        }
 
         // Self-serve SDIS enrollment: absent unless the operator explicitly
         // declares an isolated rehearsal deployment. See
@@ -1043,158 +1067,81 @@ impl GatewayServer {
                 None
             };
 
-        // Initialize Sled DB early for managers that need persistent storage
-        // (governance action items, listings, budgets, etc.)
-        // Note: sled::Db is internally Arc-wrapped, so db.clone() is cheap
-        let db = if let Some(ref data_dir) = self.data_dir {
-            let db_path = data_dir.join("gateway_store");
-            match sled::open(&db_path) {
-                Ok(db) => {
-                    info!("Opened gateway storage at {:?}", db_path);
-                    db
-                }
-                Err(e) => {
-                    return Err(crate::error::GatewayError::InternalError(format!(
-                        "Failed to open gateway storage: {e}"
-                    )));
-                }
+        // Sled DB for managers that need persistent storage (governance action
+        // items, listings, budgets, etc.) and the receipt store over it.
+        // Note: sled::Db is internally Arc-wrapped, so db.clone() is cheap.
+        //
+        // With a governance actor (a node with an identity) the daemon opened
+        // `<data_dir>/gateway_store` once and injected it; the supervisor has
+        // already run governance evidence initialization over it (receipt
+        // store on the actor, dispatch-evidence backend, close recovery,
+        // backfills). The gateway does none of that and must not open a second
+        // store: an actor without an injected store is a wiring error, and
+        // the gateway refuses to start rather than serve governance over an
+        // implicit temporary database.
+        let (db, receipt_store) = match (self.shared_store, &self.governance_actor_handle) {
+            (Some(shared), _) => {
+                info!("Using the daemon's shared gateway storage");
+                (shared.db().clone(), shared.receipt_store().clone())
             }
-        } else {
-            info!("Using temporary in-memory storage for gateway");
-            match sled::Config::new().temporary(true).open() {
-                Ok(db) => db,
-                Err(e) => {
-                    return Err(crate::error::GatewayError::InternalError(format!(
-                        "Failed to open temporary storage: {e}"
-                    )));
+            (None, Some(_)) => {
+                return Err(crate::error::GatewayError::InternalError(
+                    "a governance actor was provided without the daemon's shared gateway store; \
+                     refusing to start (the gateway does not open governance evidence storage itself)"
+                        .to_string(),
+                ));
+            }
+            (None, None) => {
+                let db = if let Some(ref data_dir) = self.data_dir {
+                    let db_path = data_dir.join(crate::shared_store::GATEWAY_STORE_DIR);
+                    match sled::open(&db_path) {
+                        Ok(db) => {
+                            info!("Opened gateway storage at {:?}", db_path);
+                            db
+                        }
+                        Err(e) => {
+                            return Err(crate::error::GatewayError::InternalError(format!(
+                                "Failed to open gateway storage: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    info!("Using temporary in-memory storage for gateway");
+                    match sled::Config::new().temporary(true).open() {
+                        Ok(db) => db,
+                        Err(e) => {
+                            return Err(crate::error::GatewayError::InternalError(format!(
+                                "Failed to open temporary storage: {e}"
+                            )));
+                        }
+                    }
+                };
+                let receipt_store = Arc::new(crate::receipt_store::ReceiptStore::new(db.clone()));
+                info!("Receipt store initialized");
+                // One-shot startup backfill for the ADR-0014 by-grantee index
+                // (idempotent, non-destructive). With no governance actor no
+                // acceptance lifecycle reads it here, but listing readers do.
+                match receipt_store.backfill_grant_by_grantee_index() {
+                    Ok(0) => {
+                        info!("ADR-0014 by-grantee index backfill: no legacy grants found");
+                    }
+                    Ok(written) => {
+                        info!(
+                            written,
+                            "ADR-0014 by-grantee index backfill: recovered legacy grants"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            "ADR-0014 by-grantee index backfill failed at startup; \
+                             legacy grants may be invisible to by-grantee readers until next successful run"
+                        );
+                    }
                 }
+                (db, receipt_store)
             }
         };
-
-        // Create receipt store early so governance manager can reference it
-        let receipt_store = Arc::new(crate::receipt_store::ReceiptStore::new(db.clone()));
-        info!("Receipt store initialized");
-
-        // One-shot startup backfill for the ADR-0014 by-grantee index.
-        // Databases written between PR #1575 (grant primary + by-decision
-        // index) and PR #1579 (by-grantee index + acceptance-seam
-        // revocations) hold primary grant records without a by-grantee
-        // entry. Without this, `list_*_by_grantee` readers miss those
-        // legacy grants and an accepted RemoveSteward/SuspendSteward/
-        // RevokeAuthority lifecycle silently leaves them active after
-        // acceptance. The backfill is idempotent (deterministic keys,
-        // no-op when the index is already complete) and non-destructive
-        // (never mutates primary records), so running on every startup
-        // is safe; steady-state cost is a single prefix scan with no
-        // writes.
-        match receipt_store.backfill_grant_by_grantee_index() {
-            Ok(0) => {
-                info!("ADR-0014 by-grantee index backfill: no legacy grants found");
-            }
-            Ok(written) => {
-                info!(
-                    written,
-                    "ADR-0014 by-grantee index backfill: recovered legacy grants"
-                );
-            }
-            Err(e) => {
-                // Non-fatal: startup continues. Revocation lookups for
-                // legacy grants may miss until the next successful
-                // backfill run, but the gateway itself is operational.
-                // Surfacing the error loudly so operators can investigate
-                // (and optionally re-run a manual backfill).
-                tracing::error!(
-                    error = %e,
-                    "ADR-0014 by-grantee index backfill failed at startup; \
-                     legacy grants may be invisible to by-grantee readers until next successful run"
-                );
-            }
-        }
-
-        // Install receipt_store on the actor so actor-path `CloseProposal::Accept`
-        // and `ForceCloseProposal::Accept` emit `InstitutionalEffectRecord`
-        // durably. Without this, the HTTP-close path was the sole writer and
-        // force-close / deadline auto-close produced no institutional artifact.
-        if let Some(ref actor_handle) = self.governance_actor_handle {
-            actor_handle
-                .install_receipt_store(receipt_store.clone())
-                .await;
-            info!("Receipt store installed on governance actor (actor-path parity)");
-        }
-
-        // Install the same receipt store into the deferred dispatch-evidence
-        // sink handed to us by the daemon. From this point onward, actor/
-        // internal acceptance paths flowing through the decision-executor
-        // callback produce durable per-effect `EffectDispatchEvidence` —
-        // the same artifact the gateway-close HTTP hook writes, just via
-        // the kernel seam. Without this call the deferred sink stays a
-        // no-op forwarder and the actor-path evidence gap remains open.
-        if let Some(ref installer) = self.dispatch_evidence_sink_installer {
-            installer.install_backend(receipt_store.clone());
-            info!("Dispatch-evidence sink backend installed (actor-path evidence parity active)");
-        }
-
-        // Replay any incomplete write-ahead governance close-journal entries NOW
-        // that every durable downstream sink a recovered close can feed — the
-        // receipt store (installed above) AND the deferred dispatch-evidence sink
-        // (installed just above) — is ready. This MUST run after the dispatch-sink
-        // install: a recovered `ProposalAccepted` can drive executable effects,
-        // and the deferred sink drops `EffectDispatchEvidence` batches until its
-        // backend is installed, so replaying earlier could permanently lose that
-        // evidence. Recovery is decoupled from `install_receipt_store` for exactly
-        // this reason.
-        if let Some(ref actor_handle) = self.governance_actor_handle {
-            actor_handle.recover_incomplete_closes().await;
-            info!("Replayed incomplete governance close-journal entries (post-sink recovery)");
-        }
-
-        // Issue #1987: backfill any EffectDispatchEvidence dropped in the async
-        // execution window. Runs AFTER the dispatch-evidence sink backend is
-        // installed (above) and the close-journal replay, using the same
-        // execution-record store the decision executor writes to. The sink's
-        // backfill path is idempotent (read-back dedup), so a clean restart
-        // re-scans and writes nothing, and replay never duplicates evidence.
-        if let (Some(execution_store), Some(sink)) = (
-            self.execution_query_store.as_ref(),
-            self.dispatch_evidence_sink_installer.as_ref(),
-        ) {
-            match crate::dispatch_evidence_backfill::backfill_pending_dispatch_evidence(
-                execution_store,
-                sink,
-            ) {
-                Ok(report) if report.redriven > 0 => {
-                    info!(
-                        scanned = report.scanned,
-                        redriven = report.redriven,
-                        skipped = report.skipped,
-                        unparsable = report.unparsable,
-                        "Backfilled dispatch evidence for recovered execution records (post-sink recovery)"
-                    );
-                }
-                Ok(report) => {
-                    debug!(
-                        scanned = report.scanned,
-                        "Dispatch-evidence backfill: no terminal records required healing"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "Dispatch-evidence backfill scan failed (non-fatal; evidence may remain incomplete until next startup)"
-                    );
-                }
-            }
-        }
-
-        // Issue #1987 follow-up: run the deferred execution-record retention
-        // cleanup ONLY now — after the dispatch-evidence backfill above — so
-        // pruning cannot delete a terminal record whose evidence was lost in the
-        // crash window before the backfill had a chance to heal it. The daemon
-        // supervisor hands us this cleanup instead of running it at its own
-        // (pre-gateway) startup precisely for this ordering.
-        if let Some(cleanup) = self.post_backfill_cleanup.as_ref() {
-            cleanup();
-        }
 
         // Execution record query store (read-only API surface).
         // Gap C: prefer the runtime-owned execution store shared from the daemon
@@ -1287,8 +1234,16 @@ impl GatewayServer {
         let governance_manager: Arc<GovernanceManager> =
             if let Some(handle) = self.governance_handle {
                 info!("Governance manager connected to daemon with persistent action items");
+                let manager = GovernanceManager::with_sled_action_items(handle, sled_db_arc);
+                // Authority checks read the governance actor's own durable
+                // decisions (the shared receipt store the supervisor installed
+                // on it).
+                let manager = match self.governance_actor_handle.as_ref() {
+                    Some(actor) => manager.with_decision_commitments(actor.decision_commitments()),
+                    None => manager,
+                };
                 Arc::new(
-                    GovernanceManager::with_sled_action_items(handle, sled_db_arc)
+                    manager
                         .with_receipt_store(receipt_store.clone())
                         .with_structure_store(structure_store)
                         .with_activity_store(activity_store)
@@ -1610,8 +1565,8 @@ impl GatewayServer {
         //   FreezeMember    → ledger.freeze_member_with_metadata() + commons Suspended
         //   UnfreezeMember  → ledger.unfreeze_member_with_metadata() + commons Member
         //   DeployCharter   → commons.store_charter() (minimal stub, enables jurisdiction binding)
-        //   AppointSteward  → commons.register_steward(jurisdiction = domain_id)
-        //   RevokeSteward   → commons.revoke_steward()
+        //   AppointSteward / RevokeSteward → no-op here: owned by the kernel
+        //                     executor path (SdisServiceImpl → commons)
         //   (other types)   → no-op until wired
         let ledger_mgr_for_gov = ledger_manager.clone();
         let commons_mgr_for_gov = commons_manager.clone();
@@ -1889,22 +1844,35 @@ impl GatewayServer {
         // Steward standing gate: SDIS proposal types (AppointSteward, RemoveSteward)
         // may only be submitted by active stewards. Wired here so commons remains
         // the sole source of truth for institutional authority.
-        let commons_mgr_for_steward = commons_manager.clone();
-        let steward_checker: icn_governance_actor::http::configure::StewardStandingChecker =
-            std::sync::Arc::new(move |did| {
-                let commons = commons_mgr_for_steward.clone();
-                Box::pin(async move { commons.is_active_steward(&did).await.unwrap_or(false) })
-            });
+        let steward_checker = steward_standing_checker(commons_manager.clone());
 
-        // Suspension gate: voters with MemberStatus::Suspended (set by an accepted
-        // FreezeMember proposal) are blocked from casting votes. Wired here so the
-        // governance app never imports icn-coop types — the closure is the only
-        // crossing point, same pattern as member_checker and steward_checker.
+        // Suspension gate: members with MemberStatus::Suspended (set by an accepted
+        // FreezeMember proposal) are blocked from submitting, opening, voting and
+        // delegating, and excluded from delegation expansion at close. A read that
+        // cannot establish standing maps to `Unavailable`, which the handlers
+        // refuse (503) — never to "not suspended". Wired here so the governance
+        // app never imports icn-coop types — the closure is the only crossing
+        // point, same pattern as member_checker and steward_checker.
         let coop_manager_for_suspension = coop_manager.clone();
         let suspension_checker: icn_governance_actor::http::configure::SuspensionChecker =
             std::sync::Arc::new(move |did, domain_id| {
                 let mgr = coop_manager_for_suspension.clone();
-                Box::pin(async move { mgr.is_member_suspended(&domain_id, &did).await })
+                Box::pin(async move {
+                    use icn_governance_actor::http::configure::SuspensionStanding;
+                    match mgr.is_member_suspended(&domain_id, &did).await {
+                        Ok(true) => SuspensionStanding::Suspended,
+                        Ok(false) => SuspensionStanding::NotSuspended,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                %did,
+                                domain_id = %domain_id,
+                                "suspension standing could not be established"
+                            );
+                            SuspensionStanding::Unavailable
+                        }
+                    }
+                })
             });
 
         // SDIS dispatch ownership.
@@ -1950,7 +1918,8 @@ impl GatewayServer {
             // outside the gateway's meaning-firewall domain-ref budget.
             // In TrustService mode (daemon-backed): calls get_dids_above_threshold
             // through the kernel/app boundary. In standalone mode: resolver is None,
-            // so TrustThreshold domains fail-open (excluded_delegators = None).
+            // so a TrustThreshold close is refused (503): its members, and so
+            // its suspension exclusions, cannot be established.
             membership_resolver: {
                 use icn_governance::{MembershipResolver, TrustServiceMembershipResolver};
                 trust_service_for_gov.map(|svc| -> std::sync::Arc<dyn MembershipResolver> {
@@ -1969,9 +1938,20 @@ impl GatewayServer {
             // populating this field now is necessary so the Production startup
             // guard does not fail closed on the gateway path. Bootstrap/Test
             // contexts may still leave this `None` and receive a warning.
-            mandate_gate: Some(Arc::new(icn_governance_actor::DefaultMandateGate::new(
-                receipt_store.clone(),
-            ))),
+            //
+            // The gate verifies decision commitments: a mandate authorizes only
+            // when its proposal committed to exactly that decision and payload
+            // (`icn_governance_actor::decision_commitment`).
+            mandate_gate: Some(Arc::new(
+                icn_governance_actor::DefaultMandateGate::with_shared_commitments(
+                    receipt_store.clone(),
+                    Arc::new(
+                        icn_governance_actor::decision_commitment::SharedManagerCommitments::new(
+                            governance_manager.clone(),
+                        ),
+                    ),
+                ),
+            )),
             // Deployment posture for the governance HTTP context.
             //
             // Resolved from the `ICN_GOVERNANCE_BUILD_MODE` environment variable
@@ -2430,17 +2410,9 @@ impl GatewayServer {
                                 ))
                                 .wrap(auth.clone()),
                         )
-                        // Protected invite endpoints (auth + rate limiting)
-                        .service(
-                            web::scope("/invites")
-                                .service(api::invites::create_invite)
-                                .service(api::invites::list_invites)
-                                .service(api::invites::join_via_invite)
-                                .wrap(middleware::from_fn(
-                                    crate::rate_limit::trust_rate_limit_middleware,
-                                ))
-                                .wrap(auth.clone()),
-                        )
+                        // Protected invite endpoints (auth + rate limiting). Shared
+                        // constructor so tests drive this exact scope (#2589).
+                        .service(invites_scope())
                         // Protected compute endpoints (auth + rate limiting)
                         .service(
                             web::scope("/compute")
@@ -2577,6 +2549,9 @@ impl GatewayServer {
                         .service(
                             web::scope("/commons")
                                 .configure(api::commons::configure)
+                                .configure(api::commons::configure_dev_routes(
+                                    mount_dev_bootstrap_standing,
+                                ))
                                 .wrap(middleware::from_fn(
                                     crate::rate_limit::trust_rate_limit_middleware,
                                 ))
@@ -2778,6 +2753,32 @@ fn get_static_dir() -> PathBuf {
 
     // Fallback to current directory
     PathBuf::from("static")
+}
+
+/// The production steward standing gate for SDIS proposals (AppointSteward,
+/// RemoveSteward), backed by commons as the sole source of institutional
+/// authority. Public so integration tests exercise this exact wiring.
+///
+/// Standing is domain-scoped: the proposer's steward record must be active
+/// (the same predicate as `is_active_steward`) AND its jurisdiction must be the
+/// deciding domain. A record with no jurisdiction grants nothing; any lookup
+/// failure fails closed.
+pub fn steward_standing_checker(
+    commons: Arc<CommonsManager>,
+) -> icn_governance_actor::http::configure::StewardStandingChecker {
+    Arc::new(move |did, domain_id: String| {
+        let commons = commons.clone();
+        Box::pin(async move {
+            match commons.get_steward_by_did(&did).await {
+                Ok(Some(steward)) => {
+                    steward.is_active()
+                        && steward.can_attest()
+                        && steward.jurisdiction.as_deref() == Some(domain_id.as_str())
+                }
+                Ok(None) | Err(_) => false,
+            }
+        })
+    })
 }
 
 #[cfg(test)]

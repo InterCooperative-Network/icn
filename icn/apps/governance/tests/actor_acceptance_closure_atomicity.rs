@@ -38,6 +38,15 @@ use std::sync::{
     Arc, Mutex,
 };
 
+fn same_grant_definition(
+    stored: &icn_governance::AuthorityGrant,
+    proposed: &icn_governance::AuthorityGrant,
+) -> bool {
+    let mut definition = stored.clone();
+    definition.revoked_at = proposed.revoked_at;
+    definition == *proposed
+}
+
 /// Counting receipt backend. Records every call to `put_institutional_effect`,
 /// `put_mandate_with_grants`, and `put_mandate`, and supports forcing those
 /// writes to fail via a `fail_put_institutional_effect` flag.
@@ -84,6 +93,13 @@ impl GovernanceReceiptBackend for CountingReceiptBackend {
         _: &str,
     ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
         Ok(None)
+    }
+    // Stores no governance receipts, so it holds none for any proposal.
+    fn list_governance_by_proposal(
+        &self,
+        _: &str,
+    ) -> Result<Vec<icn_governance::GovernanceDecisionReceipt>, String> {
+        Ok(vec![])
     }
     fn put_allocation(
         &self,
@@ -156,22 +172,37 @@ impl GovernanceReceiptBackend for CountingReceiptBackend {
     ) -> Result<(), String> {
         self.put_mandate_with_grants_calls
             .fetch_add(1, Ordering::SeqCst);
-        // Durably record the mandate and every grant so the seam's
-        // read-after-write contract holds.
-        self.mandates_by_proposal
-            .lock()
-            .unwrap()
-            .push(mandate.clone());
-        for g in grants {
-            self.put_authority_grant(g)?;
+        let mut held_grants = self.grants.lock().unwrap();
+        let mut held_mandates = self.mandates_by_proposal.lock().unwrap();
+        for (index, grant) in grants.iter().enumerate() {
+            if let Some(stored) = held_grants.get(&grant.id) {
+                if !same_grant_definition(stored, grant) {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
+            if let Some(prior) = grants[..index].iter().find(|g| g.id == grant.id) {
+                if prior != grant {
+                    return Err(format!("grant_definition_conflict: {}", grant.id));
+                }
+            }
         }
+        for grant in grants {
+            held_grants
+                .entry(grant.id.clone())
+                .or_insert_with(|| grant.clone());
+        }
+        held_mandates.push(mandate.clone());
         Ok(())
     }
     fn put_authority_grant(&self, grant: &icn_governance::AuthorityGrant) -> Result<(), String> {
-        self.grants
-            .lock()
-            .unwrap()
-            .insert(grant.id.clone(), grant.clone());
+        let mut held_grants = self.grants.lock().unwrap();
+        if let Some(stored) = held_grants.get(&grant.id) {
+            if !same_grant_definition(stored, grant) {
+                return Err(format!("grant_definition_conflict: {}", grant.id));
+            }
+        } else {
+            held_grants.insert(grant.id.clone(), grant.clone());
+        }
         Ok(())
     }
     fn get_authority_grant(
@@ -276,6 +307,7 @@ async fn normal_close_execution_required_emits_exactly_once() {
 
     let backend = Arc::new(CountingReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -370,6 +402,7 @@ async fn force_close_execution_required_emits_exactly_once() {
 
     let backend = Arc::new(CountingReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     actor_handle
         .submit(GovernanceCommand::ForceCloseProposal {
@@ -466,6 +499,7 @@ async fn normal_close_preflight_failure_leaves_proposal_open() {
     // Install a backend that fails put_institutional_effect during preflight.
     let backend = Arc::new(CountingReceiptBackend::new_failing_put_institutional_effect());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     let result = actor_handle
         .submit(GovernanceCommand::CloseProposal {
@@ -550,6 +584,7 @@ async fn force_close_preflight_failure_leaves_proposal_open() {
 
     let backend = Arc::new(CountingReceiptBackend::new_failing_put_institutional_effect());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     let result = actor_handle
         .submit(GovernanceCommand::ForceCloseProposal {
@@ -613,6 +648,7 @@ async fn veto_redispatch_is_idempotent() {
         GovernanceActor::spawn(did.clone(), store.clone(), gossip, resolver, None, None)
             .await
             .expect("GovernanceActor::spawn");
+    actor_handle.declare_evidence_not_provisioned();
 
     let domain_id = GovernanceDomainId("veto-redispatch-domain".to_string());
     let manager = GovernanceManager::with_handle(
@@ -693,9 +729,10 @@ async fn veto_redispatch_is_idempotent() {
 /// Re-dispatching a `ForceCloseProposal` (force-accept of an execution-required
 /// proposal) for an already-force-closed proposal must surface as `Err`,
 /// preserve the terminal `ForceClosed` state, and NOT re-write the durable
-/// outcome side effects. The force-accept preflight re-runs on replay, but its
-/// institutional-effect and mandate writes are idempotent, so the durable write
-/// counts stay exactly where the first dispatch left them.
+/// outcome side effects. The terminal-state refusal now happens before any
+/// write (the force-accept's execution closure runs only behind its durable
+/// close intent), so the durable write counts stay exactly where the first
+/// dispatch left them.
 #[tokio::test(flavor = "current_thread")]
 async fn force_close_redispatch_does_not_repeat_effects() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -750,6 +787,7 @@ async fn force_close_redispatch_does_not_repeat_effects() {
 
     let backend = Arc::new(CountingReceiptBackend::new());
     actor_handle.install_receipt_store(backend.clone()).await;
+    actor_handle.recover_incomplete_closes().await;
 
     // First force-close (force-accept) succeeds and emits the outcome effect once.
     actor_handle

@@ -406,6 +406,7 @@ async fn seeded_actor(
         .expect("cast_vote");
 
     actor_handle.install_receipt_store(backend).await;
+    actor_handle.recover_incomplete_closes().await;
     (manager, actor_handle, proposal_id)
 }
 

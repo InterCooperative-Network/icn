@@ -203,52 +203,22 @@
   // there. See docs/design/ORGANIZER_REHEARSAL_WORKFLOW_WIREFRAME.md.
   var SURFACE = MODE === "live" && params.get("surface") === "organizer" ? "organizer" : null;
 
-  // DEV/DEMO one-click launcher context. The local launcher
-  // (deploy/appliance/scripts/open-proxmox-demo.sh) opens this page with
-  // ?demo=launcher and forwards two loopback ports: the gateway to :18080 and
-  // a DEV/DEMO session endpoint to :18091. When present, the shell shows a
-  // "Start local demo" button that obtains a fresh session in one click — no
-  // gateway typing, no credential paste, no credential in any URL. The
-  // credential is held in page memory exactly like the manual flow (never
-  // persisted). The flag is a UI hint only and carries no secret.
+  // DEV/DEMO operator-link context. On the assembled appliance an operator
+  // runs `sudo icn-demo-session-link [--role organizer]` INSIDE the VM; it
+  // prints a link to this page with ?demo=launcher plus a short-lived session
+  // credential to paste. The page never asks anything to mint a session: there
+  // is no browser-reachable mint path (a remotely triggerable mint would be
+  // remote bootstrap). The flag is a UI hint only and carries no secret; the
+  // credential never travels in a URL.
+  //
+  // On the appliance the shell and the restricted API share ONE origin (the
+  // in-VM proxy, reached at http://localhost:18080 through hostfwd or an SSH
+  // tunnel, or the LAN origin), so the gateway is always this page's origin.
   var DEMO_LAUNCHER = MODE === "live" && params.get("demo") === "launcher";
-  // The shell is served from one of two very different origins, and the
-  // launcher targets must follow the origin — a loopback literal is only
-  // correct when the PAGE itself is on loopback:
-  //   * loopback (assembled-appliance tunnels / smoke-local.sh): the gateway
-  //     and session endpoint are SSH/hostfwd-forwarded to host ports
-  //     (defaults 18080/18091, overridable via ?gw / ?session), and
-  //   * a LAN single-origin deployment (appliance LAN profile): one reverse
-  //     proxy serves this page AND forwards /v1/* to the gateway and
-  //     /v1/dev/demo/session to the VM-loopback session endpoint. There the
-  //     only correct target is the page's own origin — "localhost" would
-  //     point the browser at the VIEWER'S machine, not the appliance.
+  // Manual connect on a non-loopback origin: the HTML default
+  // (http://localhost:8080) would point at the viewer's machine.
   var PAGE_ON_LOOPBACK = window.location.hostname === "127.0.0.1" ||
     window.location.hostname === "localhost";
-  var DEMO_LOOPBACK = window.location.hostname === "127.0.0.1" ? "127.0.0.1" : "localhost";
-  // The launcher forwards the gateway and session endpoint to host ports and
-  // passes them as ?gw / ?session so operator port overrides
-  // (ICN_DEMO_GW_PORT / ICN_DEMO_SESSION_PORT) are honored. Digits only — a
-  // non-numeric value falls back to the default and can never inject into the
-  // URL we build. Port overrides are loopback-tunnel concepts; on a LAN
-  // origin both targets are same-origin paths behind the reverse proxy.
-  function demoPort(name, fallback) {
-    var v = params.get(name);
-    return v && /^[0-9]{1,5}$/.test(v) ? v : fallback;
-  }
-  var DEMO_GATEWAY = PAGE_ON_LOOPBACK
-    ? "http://" + DEMO_LOOPBACK + ":" + demoPort("gw", "18080")
-    : window.location.origin;
-  var DEMO_SESSION_URL = (PAGE_ON_LOOPBACK
-    ? "http://" + DEMO_LOOPBACK + ":" + demoPort("session", "18091")
-    : window.location.origin) + "/v1/dev/demo/session";
-  // ?fresh=1 (organizer launcher only): ask the session endpoint to start a
-  // NEW rehearsal generation before minting the organizer session. Reset is
-  // an organizer act with retire-not-erase semantics (prior fictional items
-  // are cancelled unless already completed; recorded receipts remain
-  // permanent process facts). The flag is a UI intent only — the endpoint
-  // maps it to a fixed command; nothing here carries a secret.
-  var DEMO_FRESH = DEMO_LAUNCHER && SURFACE === "organizer" && params.get("fresh") === "1";
 
   var state = {
     gateway: null,     // live mode only; validated http(s) origin string
@@ -2444,32 +2414,28 @@
       byId("nav-demo").setAttribute("aria-current", "true");
       loadDemo();
     } else if (SURFACE === "organizer") {
-      // #2386 organizer rehearsal surface. Manual organizer credential, OR — on
-      // the assembled appliance (?demo=launcher) — a no-paste organizer session
-      // minted by the loopback demo-session endpoint.
+      // #2386 organizer rehearsal surface. Manual organizer credential; on the
+      // assembled appliance (?demo=launcher) the operator mints it inside the VM
+      // with `sudo icn-demo-session-link --role organizer` and pastes it here.
       banner.textContent = t("banner.organizer");
       banner.className = "banner live";
       byId("nav-live").setAttribute("aria-current", "true");
       applyOrganizerConnectCopy();
       wireConnectForm(loadOrganizer);
       if (DEMO_LAUNCHER) {
-        // Point the member-transition link at the MEMBER launcher URL so the
-        // organizer continues as the member via a FRESH least-privilege session
-        // (never a token upgrade), and offer the one-click organizer start.
+        // The member continues with a FRESH least-privilege session minted by
+        // the operator (`sudo icn-demo-session-link`), never a token upgrade.
         var ml = byId("organizer-member-link");
         if (ml) {
           var mp = new URLSearchParams();
           mp.set("mode", "live"); mp.set("demo", "launcher");
-          if (params.get("gw")) { mp.set("gw", params.get("gw")); }
-          if (params.get("session")) { mp.set("session", params.get("session")); }
           if (langParam) { mp.set("lang", langParam); }
           ml.setAttribute("href", "?" + mp.toString());
         }
-        byId("gateway-url").value = DEMO_GATEWAY;
-        setOrganizerLaunchCopy();
-        show("demo-launch-section");
-        setSyncChip(t(SYNC.DELAYED), "neutral", t("launcher.ready"));
-        wireDemoLaunch("organizer", loadOrganizer, DEMO_FRESH);
+        byId("gateway-url").value = window.location.origin;
+        show("connect-section");
+        byId("connect-status").textContent = t("organizer.launch.pasteHint");
+        setSyncChip(t(SYNC.DELAYED), "neutral", t("launcher.notConnected"));
       } else {
         // Manual connect on a non-loopback origin: the HTML default
         // (http://localhost:8080) would point at the viewer's machine, so
@@ -2484,13 +2450,12 @@
       byId("nav-live").setAttribute("aria-current", "true");
       wireConnectForm();
       if (DEMO_LAUNCHER) {
-        // One-click DEV/DEMO start. Prefill the gateway for the launcher's
-        // tunnel so even the "connect manually instead" fallback needs no
-        // typing, then show the Start button.
-        byId("gateway-url").value = DEMO_GATEWAY;
-        show("demo-launch-section");
-        setSyncChip(t(SYNC.DELAYED), "neutral", t("launcher.ready"));
-        wireDemoLaunch("member", loadLive);
+        // Opened from an operator session link: same-origin gateway, paste the
+        // credential the operator's `icn-demo-session-link` printed.
+        byId("gateway-url").value = window.location.origin;
+        show("connect-section");
+        byId("connect-status").textContent = t("launcher.pasteHint");
+        setSyncChip(t(SYNC.DELAYED), "neutral", t("launcher.notConnected"));
       } else {
         // Same non-loopback prefill as the organizer manual path above.
         if (!PAGE_ON_LOOPBACK) { byId("gateway-url").value = window.location.origin; }
@@ -2498,16 +2463,6 @@
         setSyncChip(t(SYNC.DELAYED), "neutral", t("launcher.notConnected"));
       }
     }
-  }
-
-  // On the assembled appliance the organizer launch panel re-uses the demo-launch
-  // section; give it organizer-rehearsal copy (the manual-connect fallback is the
-  // organizer connect form, already wired above).
-  function setOrganizerLaunchCopy() {
-    byId("demo-launch-h").textContent = t("organizer.launch.heading");
-    var body = document.querySelector("#demo-launch-section p[data-i18n=\"demoLaunch.body\"]");
-    if (body) { body.textContent = t("organizer.launch.body"); }
-    byId("demo-launch-button").textContent = t("organizer.launch.start");
   }
 
   // Apply the catalog to every static node carrying data-i18n (textContent)
@@ -2548,68 +2503,6 @@
       params.set("lang", select.value);
       window.location.search = params.toString();
     });
-  }
-
-  // DEV/DEMO one-click start: ask the launcher's loopback session endpoint for
-  // a fresh demo session, hold it in page memory (never persisted, never in a
-  // URL), then load standing + cards — the same render path as the manual
-  // flow. Falls back to the manual connect form on any failure.
-  // role is the CLOSED session intent ("member" | "organizer"); loader is the
-  // surface loader to run once the session is minted. The manual-connect fallback
-  // uses the connect form already wired for this surface in init().
-  function wireDemoLaunch(role, loader, fresh) {
-    loader = loader || loadLive;
-    var btn = byId("demo-launch-button");
-    var adv = byId("demo-advanced-button");
-    var st = byId("demo-launch-status");
-    function toManual(msg) {
-      hide("demo-launch-section");
-      show("connect-section");
-      setSyncChip(t(SYNC.DELAYED), "neutral", t("launcher.notConnected"));
-      if (msg) { byId("connect-status").textContent = msg; }
-    }
-    btn.addEventListener("click", function () {
-      btn.disabled = true;
-      st.textContent = t("launcher.starting");
-      // JSON body carries the CLOSED role intent (plus the organizer-only
-      // fresh flag); the loopback session endpoint maps it to a fixed command
-      // and mints a least-privilege per-role session. On a cross-origin
-      // (tunnel) posture this triggers a CORS preflight, which the endpoint
-      // answers for the demo-shell origin; on the LAN single-origin posture
-      // the request is same-origin. The credential lives only in page memory.
-      fetch(DEMO_SESSION_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(fresh ? { role: role, fresh: true } : { role: role })
-      }).then(function (resp) {
-        if (!resp.ok) { throw new Error("HTTP " + resp.status); }
-        return resp.json();
-      }).then(function (session) {
-        var cred = session && session.jwt ? String(session.jwt) : "";
-        if (!cred) { throw new Error("no session credential returned"); }
-        // Use the launcher's tunnelled gateway, not the node-internal address
-        // the endpoint reports. Credential lives only in page memory.
-        state.gateway = DEMO_GATEWAY;
-        state.credential = cred;
-        // Drop ?fresh from the address bar once the new generation exists, so
-        // a reload continues the rehearsal instead of silently resetting it
-        // again (reset retires un-completed items).
-        if (fresh) {
-          var cleaned = new URLSearchParams(window.location.search);
-          cleaned.delete("fresh");
-          var qs = cleaned.toString();
-          window.history.replaceState(null, "",
-            window.location.pathname + (qs ? "?" + qs : ""));
-        }
-        hide("demo-launch-section");
-        show("connect-section");
-        loader();
-      }).catch(function (err) {
-        btn.disabled = false;
-        st.textContent = t("launcher.startFailed", { error: err.message });
-      });
-    });
-    adv.addEventListener("click", function () { toManual(""); });
   }
 
   init();

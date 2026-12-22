@@ -140,7 +140,7 @@
     },
     {
       "name": "repo_status",
-      "summary": "Get current branch, dirty files, and sync status for all ICN repos."
+      "summary": "Get current branch, dirty files, and sync status for the ICN monorepo."
     },
     {
       "name": "search_decisions",
@@ -332,6 +332,12 @@
       "name": "sync-docs",
       "group": "icn_level",
       "canonical_path": ".agents/skills/sync-docs/SKILL.md",
+      "summary": ""
+    },
+    {
+      "name": "systemic-leverage",
+      "group": "icn_level",
+      "canonical_path": ".agents/skills/systemic-leverage/SKILL.md",
       "summary": ""
     },
     {
@@ -536,6 +542,10 @@
     {
       "domain": "ecosystem_index",
       "owner": "docs/ATLAS.md"
+    },
+    {
+      "domain": "engineering_leverage",
+      "owner": "ops/state/truth/engineering-leverage.json"
     },
     {
       "domain": "identity_semantics",

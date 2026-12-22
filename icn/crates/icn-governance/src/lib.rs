@@ -28,6 +28,7 @@
 //! );
 //! ```
 
+pub mod actor_model;
 #[allow(missing_docs)]
 pub mod amendment;
 #[allow(missing_docs)]
@@ -78,6 +79,8 @@ pub mod steward;
 #[allow(missing_docs)]
 pub mod steward_store;
 pub mod store;
+pub mod subject_recognition;
+pub mod suspension;
 pub mod tally;
 pub mod verify;
 pub mod vote;
@@ -106,6 +109,7 @@ pub mod proposal_cleanup;
 pub mod authority;
 pub mod mandate;
 
+pub use actor_model::{ActorModelError, HumanActorModel, LegacyRailOp};
 pub use amendment::{
     Amendment, AmendmentChange, AmendmentId, AmendmentScope, AmendmentStatus, AmendmentType,
     ChangeTarget, ChangeType, Ratification, RatificationRequirements, RatificationResult,
@@ -160,7 +164,7 @@ pub use proposal::{
     AllocationOption, DataSharingLevel, DisputeResolutionMethod, DisputeResolutionOutcome,
     ExecutionClosureClass, FederationProposal, FederationTerms, ForcedOutcome, MembershipAction,
     Proposal, ProposalId, ProposalPayload, ProposalScope, ProposalState, ResourceAccessAction,
-    TreasuryApprovalType, TreasuryProposalOperation, Version,
+    TreasuryApprovalType, TreasuryProposalOperation, Version, MAX_REPRESENTABLE_DEADLINE_SECS,
 };
 pub use resolver::{MembershipResolver, StaticMembershipResolver, TrustServiceMembershipResolver};
 pub use sdis::{
@@ -173,6 +177,7 @@ pub use steward::{
 };
 pub use steward_store::{InMemoryStewardStore, StewardStore, StewardStoreBackend};
 pub use store::{GovernanceStore, InMemoryGovernanceStore, PaginatedResult};
+pub use suspension::{StandingRefusal, SuspensionStanding};
 pub use tally::{
     compute_detailed_tally_with_delegations, compute_tally_with_delegations, DelegatedTallyResult,
     VoteTally,

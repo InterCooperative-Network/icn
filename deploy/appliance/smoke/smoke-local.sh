@@ -12,16 +12,24 @@
 # Demo-profile add-on (requires an image built with
 # ICN_APPLIANCE_DEMO_PROFILE=1):
 #   --demo     After the base checks pass, additionally:
-#                - forward the gateway and member-shell ports to the host
-#                  (hostfwd 127.0.0.1:GW_FWD->8080, 127.0.0.1:SHELL_FWD->8090)
-#                - verify the member-shell static server answers (host-side,
-#                  the stranger path)
+#                - forward ONLY the in-VM restricted proxy to the host
+#                  (hostfwd 127.0.0.1:PROXY_FWD->8088). The gateway binds
+#                  127.0.0.1:8080 inside the VM and is never forwarded.
+#                - verify the proxy serves the member shell (host-side, the
+#                  stranger path) and that the restricted surface holds:
+#                  bootstrap/dev/admin/metrics/entities 404, raw-URI tricks
+#                  400, non-GET/POST on /v1/gov 403; in the VM, the gateway
+#                  and nothing else listens on loopback 8080 and no session
+#                  endpoint listens at all
 #                - run `sudo icn-demo-seed --json` in the VM
-#                - drive the member loop from the HOST through the forwarded
-#                  gateway: standing -> action card -> complete -> receipt,
-#                  with the receipt binding check (32-byte record_hash)
+#                - drive the member loop from the HOST through the proxy:
+#                  standing -> action card -> complete -> receipt, with the
+#                  receipt binding check (32-byte record_hash). The proxy
+#                  allows GET|POST on /v1/gov/* plus PUT on exactly the
+#                  action-item status route and the rehearsal pending-publish
+#                  edit route; the completion PUT goes through the proxy
 #                - drive the rehearsal organizer->member loop (#2406/#2407/
-#                  #2408) from the HOST through the same forwarded gateway:
+#                  #2408) from the HOST through the same proxy:
 #                  organizer + member sessions via `icn-demo-seed --session`,
 #                  review approve -> preview digest -> WRONG-digest 409 ->
 #                  digest-bound confirm 201 -> member-only completion ->
@@ -30,6 +38,9 @@
 #                  complete); then run the in-VM steward verifier
 #                  (`sudo icn-demo-verify --rehearsal`) so the receipt ladder
 #                  and value-withheld evidence export are validated on the VM
+#                - mint sessions the only supported way, by a local operator
+#                  action in the VM (`sudo icn-demo-session-link --json`), and
+#                  use them through the proxy
 #                - block guest-initiated outbound networking by DEFAULT
 #                  (QEMU user-net restrict=on; explicitly set forwarding
 #                  rules are unaffected per the QEMU manual) and prove it
@@ -66,10 +77,11 @@
 #   ICN_APPLIANCE_VM_MEMORY      Default: 1024 (MiB; consider 2048 with --demo).
 #   ICN_APPLIANCE_VM_CPUS        Default: 2.
 #   ICN_APPLIANCE_VM_TIMEOUT     Default: 300 (seconds; total smoke budget).
-#   ICN_APPLIANCE_GW_FWD_PORT    Default: 18080 (host port forwarded to the
-#                                VM gateway :8080; --demo only).
-#   ICN_APPLIANCE_SHELL_FWD_PORT Default: 18090 (host port forwarded to the
-#                                VM member-shell :8090; --demo only).
+#   ICN_APPLIANCE_PROXY_FWD_PORT Default: 18080 (host port forwarded to the
+#                                VM restricted proxy :8088; --demo only).
+#                                The image's CORS allowlist names
+#                                localhost/127.0.0.1:18080, so keep the default
+#                                unless the image says otherwise.
 #   ICN_APPLIANCE_ALLOW_OUTBOUND Set to 1 to SKIP the --demo default of
 #                                isolating the guest network (restrict=on).
 #                                The run then permits guest-initiated
@@ -136,8 +148,9 @@ HEALTH_PORT="${ICN_APPLIANCE_HEALTH_PORT:-8080}"
 VM_MEMORY="${ICN_APPLIANCE_VM_MEMORY:-1024}"
 VM_CPUS="${ICN_APPLIANCE_VM_CPUS:-2}"
 VM_TIMEOUT="${ICN_APPLIANCE_VM_TIMEOUT:-300}"
-GW_FWD_PORT="${ICN_APPLIANCE_GW_FWD_PORT:-18080}"
-SHELL_FWD_PORT="${ICN_APPLIANCE_SHELL_FWD_PORT:-18090}"
+PROXY_FWD_PORT="${ICN_APPLIANCE_PROXY_FWD_PORT:-18080}"
+# Guest port of the in-VM restricted proxy (deploy/appliance/nginx/icn-demo-site.conf).
+PROXY_GUEST_PORT=8088
 ALLOW_OUTBOUND="${ICN_APPLIANCE_ALLOW_OUTBOUND:-0}"
 CANARY_PORT="${ICN_APPLIANCE_CANARY_PORT:-18099}"
 
@@ -148,7 +161,7 @@ CANARY_PORT="${ICN_APPLIANCE_CANARY_PORT:-18099}"
 build_netdev() {
     local nd="user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
     if [ "$DEMO" = 1 ]; then
-        nd="${nd},hostfwd=tcp:127.0.0.1:${GW_FWD_PORT}-:8080,hostfwd=tcp:127.0.0.1:${SHELL_FWD_PORT}-:8090"
+        nd="${nd},hostfwd=tcp:127.0.0.1:${PROXY_FWD_PORT}-:${PROXY_GUEST_PORT}"
         if [ "$ALLOW_OUTBOUND" != "1" ]; then
             nd="${nd},restrict=on"
         fi
@@ -365,12 +378,12 @@ log "Creating disposable overlay $OVERLAY (backing format: $BACKING_FORMAT) ..."
 qemu-img create -f qcow2 -b "$ICN_APPLIANCE_IMAGE" -F "$BACKING_FORMAT" "$OVERLAY" >/dev/null
 
 # Launch QEMU under user-mode networking. We do NOT touch host networking.
-# Demo add-on forwards the gateway and member-shell so the loop can be driven
+# Demo add-on forwards only the in-VM restricted proxy so the loop can be driven
 # from the host — the same path a stranger's browser takes — and isolates the
 # guest by default (see build_netdev).
 NETDEV="$(build_netdev)"
 if [ "$DEMO" = 1 ]; then
-    log "Launching QEMU (user-mode net, hostfwd ${SSH_PORT}->22, ${GW_FWD_PORT}->8080, ${SHELL_FWD_PORT}->8090)..."
+    log "Launching QEMU (user-mode net, hostfwd ${SSH_PORT}->22, ${PROXY_FWD_PORT}->${PROXY_GUEST_PORT} restricted proxy)..."
     if [ "$ALLOW_OUTBOUND" != "1" ]; then
         log "Guest outbound: BLOCKED by default (user-net restrict=on; hostfwd unaffected)."
         log "                Set ICN_APPLIANCE_ALLOW_OUTBOUND=1 to permit guest outbound."
@@ -499,49 +512,56 @@ log "/v1/health returned 200."
 if [ "$DEMO" = 1 ]; then
     command -v jq >/dev/null 2>&1 || { err "--demo requires jq on the host"; exit 10; }
 
-    log "[demo] Verifying member-shell static server from the HOST (stranger path)..."
+    PXH="http://127.0.0.1:${PROXY_FWD_PORT}"
+    log "[demo] Verifying the restricted proxy serves the member shell from the HOST (stranger path)..."
     SHELL_DEADLINE=$(( $(date +%s) + 60 ))
     SHELL_OK=0
     while [ "$(date +%s)" -lt "$SHELL_DEADLINE" ]; do
-        if curl -sf -m 5 "http://127.0.0.1:${SHELL_FWD_PORT}/member-shell/index.html" >/dev/null 2>&1; then
+        if curl -sf -m 5 "$PXH/member-shell/index.html" >/dev/null 2>&1; then
             SHELL_OK=1
             break
         fi
         sleep 3
     done
     if [ "$SHELL_OK" -ne 1 ]; then
-        err "[demo] member-shell never answered on host port ${SHELL_FWD_PORT} (is the image built with ICN_APPLIANCE_DEMO_PROFILE=1?)"
-        run_in_vm "sudo systemctl status icn-member-shell.service --no-pager" || true
-        run_in_vm "sudo journalctl -u icn-member-shell.service --no-pager -n 50" || true
+        err "[demo] the in-VM proxy never served the member shell on host port ${PROXY_FWD_PORT} (is the image built with ICN_APPLIANCE_DEMO_PROFILE=1 and nginx running?)"
+        run_in_vm "sudo systemctl status nginx.service --no-pager" || true
+        run_in_vm "sudo journalctl -u nginx.service --no-pager -n 50" || true
         exit 11
     fi
-    curl -sf -m 5 "http://127.0.0.1:${SHELL_FWD_PORT}/pilot-ui/fixtures/icn-organizer-demo/standing.json" >/dev/null 2>&1 \
+    curl -sf -m 5 "$PXH/pilot-ui/fixtures/icn-organizer-demo/standing.json" >/dev/null 2>&1 \
         || { err "[demo] fixture pack missing from the served payload"; exit 11; }
-    log "[demo] member-shell + fixture pack served."
-
-    # curl does not enforce CORS, but the browser this smoke stands in for
-    # does (the shell's Authorization header forces a preflight). Assert the
-    # gateway actually allows the shell origin for the configured forward
-    # port, so a custom SHELL_FWD_PORT outside the image's CORS allowlist
-    # cannot produce a DEMO PASS that a real browser would contradict.
-    # Assert BOTH loopback spellings for the configured port: the smoke
-    # prints 127.0.0.1 URLs while docs use localhost, and the browser sends
-    # whichever the operator typed. The demo drop-in allowlists both for
-    # the supported ports; a custom port must too.
-    for ORIGIN in "http://localhost:${SHELL_FWD_PORT}" "http://127.0.0.1:${SHELL_FWD_PORT}"; do
-        log "[demo] CORS preflight for browser origin ${ORIGIN}..."
-        CORS_HEADERS="$(curl -s -m 10 -X OPTIONS -D - -o /dev/null \
-            -H "Origin: ${ORIGIN}" \
-            -H "Access-Control-Request-Method: GET" \
-            -H "Access-Control-Request-Headers: authorization" \
-            "http://127.0.0.1:${GW_FWD_PORT}/v1/gov/me/standing" 2>/dev/null)"
-        if ! grep -qiE "access-control-allow-origin: *(${ORIGIN}|\*)" <<<"$CORS_HEADERS"; then
-            err "[demo] gateway CORS does not allow ${ORIGIN} — a real browser at that URL would fail even though curl checks pass."
-            err "[demo] the demo image allowlists both loopback spellings for shell ports 8090/18090; use those, or extend ICN_CORS_ORIGINS in the image's icnd drop-in."
-            exit 11
-        fi
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$PXH/v1/health")" = "200" ] \
+        || { err "[demo] /v1/health not reachable through the proxy"; exit 11; }
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$PXH/rehearsal-landing/")" = "200" ] \
+        || { err "[demo] landing page not served through the proxy"; exit 11; }
+    # The front door redirects must keep the browser on the forwarded origin
+    # (host 127.0.0.1:PROXY_FWD_PORT): nginx's default absolute redirects would
+    # name the guest port (:8088), which is not forwarded.
+    for spec in "/ /rehearsal-landing/" "/rehearsal-landing /rehearsal-landing/"; do
+        set -- $spec
+        LOC="$(curl -s -o /dev/null -D - -m 5 "$PXH$1" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')"
+        case "$LOC" in
+            "$2"|"$PXH$2") : ;;
+            *) err "[demo] redirect from $1 has Location '$LOC' (expected '$2' on the forwarded origin)"; exit 11 ;;
+        esac
     done
-    log "[demo] CORS preflight ok for both loopback origins on port ${SHELL_FWD_PORT}."
+    log "[demo] proxy serves the member shell, landing page, fixture pack and /v1/health; front-door redirects keep the forwarded origin."
+
+    # The gateway must be loopback-only in the VM, and no session endpoint may
+    # listen at all (sessions come only from `sudo icn-demo-session-link`).
+    VM_LISTEN="$(run_in_vm "ss -ltnH" 2>/dev/null | awk '{print $4}')"
+    grep -qx '127.0.0.1:8080' <<<"$VM_LISTEN" \
+        || { err "[demo] gateway is not listening on 127.0.0.1:8080 in the VM"; exit 11; }
+    if grep -E ':8080$' <<<"$VM_LISTEN" | grep -qvx '127.0.0.1:8080'; then
+        err "[demo] SECURITY: something listens on :8080 beyond 127.0.0.1 in the VM: $(grep -E ':8080$' <<<"$VM_LISTEN" | tr '\n' ' ')"
+        exit 11
+    fi
+    if grep -qE ':8091$' <<<"$VM_LISTEN"; then
+        err "[demo] SECURITY: a listener on :8091 exists in the VM (the removed demo-session endpoint?)"
+        exit 11
+    fi
+    log "[demo] VM listeners ok: gateway only on 127.0.0.1:8080; no session endpoint."
 
     log "[demo] Seeding the demo loop in the VM (sudo icn-demo-seed --json)..."
     SEED_JSON="$(run_in_vm "sudo icn-demo-seed --json" 2>/dev/null)" || {
@@ -575,8 +595,101 @@ if [ "$DEMO" = 1 ]; then
     fi
     log "[demo] seeded: item $DEMO_ITEM in $DEMO_DOMAIN for $DEMO_DID (standing bootstrap ok)"
 
-    GWH="http://127.0.0.1:${GW_FWD_PORT}"
+    GWH="$PXH"
     AUTH="Authorization: Bearer $DEMO_JWT"
+
+    # In-VM loopback call to the gateway (127.0.0.1:8080), for checks whose
+    # meaning is the gateway's own answer, or for PUT, which the restricted
+    # proxy does not forward. Prints the HTTP code only; never echoes the JWT.
+    vm_http() { # method path jwt [json-body]
+        local m="$1" p="$2" j="$3" b="${4:-}" bodyarg=""
+        [ -n "$b" ] && bodyarg="-d '$b'"
+        run_in_vm "curl -s -o /dev/null -w '%{http_code}' -m 10 -X $m -H 'Authorization: Bearer $j' -H 'Content-Type: application/json' $bodyarg 'http://127.0.0.1:8080$p'" 2>/dev/null
+    }
+    px_code() { curl -s -o /dev/null -w '%{http_code}' -m 10 "$@"; }
+    # "<code> nginx" when nginx itself produced the response (its error page body
+    # carries <center>nginx</center>), "<code> upstream" otherwise. A 400 from the
+    # gateway must not satisfy a raw-URI guard assertion. (The Server header cannot
+    # tell them apart: nginx replaces the upstream's Server header with its own.)
+    px_nginx400() {
+        local f="$WORK_DIR/px-body" c
+        c="$(curl -s -o "$f" -w '%{http_code}' -m 10 "$@")"
+        if grep -q '<center>nginx' "$f" 2>/dev/null; then echo "$c nginx"; else echo "$c upstream"; fi
+    }
+    # Hand-written HTTP/1.1 request to the proxy (lets a raw '#' through); same
+    # "<code> nginx|upstream" output. Sends only an Authorization-free request.
+    raw_req() { # method target
+        python3 -I -c '
+import socket, sys
+port, m, t = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+b = b"{}" if m in ("POST", "PUT") else b""
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+s.sendall(("%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (m, t, len(b))).encode() + b)
+d = b""
+while True:
+    x = s.recv(65536)
+    if not x: break
+    d += x
+code = d.split(b"\r\n", 1)[0].split(b" ")[1].decode() if d else "000"
+print(code, "nginx" if b"<center>nginx" in d else "upstream")' "$PROXY_FWD_PORT" "$1" "$2" 2>/dev/null || echo "000 error"
+    }
+
+    # Same-origin: the browser loads the shell from the proxy origin and calls
+    # the API on that origin; it still sends Origin on POST. The gateway's dev
+    # CORS config must accept both loopback spellings of the forwarded port.
+    for ORIGIN in "http://localhost:${PROXY_FWD_PORT}" "http://127.0.0.1:${PROXY_FWD_PORT}"; do
+        OC="$(px_code -X POST -H "Origin: ${ORIGIN}" -H 'Content-Type: application/json' \
+            -d "{\"did\":\"$DEMO_DID\"}" "$PXH/v1/auth/challenge")"
+        [ "$OC" = "200" ] || {
+            err "[demo] POST /v1/auth/challenge with Origin ${ORIGIN} got HTTP $OC through the proxy (expected 200)."
+            err "[demo] the demo image allowlists localhost/127.0.0.1:18080; use that port or extend ICN_CORS_ORIGINS in the image's icnd drop-in."
+            exit 11
+        }
+    done
+    log "[demo] same-origin POST with both loopback Origin spellings accepted (key-based sign-in reachable)."
+
+    # Restricted-surface negatives, with a VALID session, through the proxy.
+    log "[demo] restricted surface: dev/admin/bootstrap/entities refused at the proxy..."
+    for spec in "POST /v1/commons/dev/bootstrap-standing 404" "POST /v1/dev/demo/session 404" \
+                "GET /v1/dev/demo/status 404" "GET /v1/metrics 404" "GET /v1/sdis/health 404" \
+                "GET /v1/entities/probe-nonexistent-entity 404" "GET /v1/healthz 404"; do
+        set -- $spec
+        C="$(px_code -X "$1" -H "$AUTH" -H 'Content-Type: application/json' -d "{\"jurisdiction_id\":\"$DEMO_DOMAIN\"}" "$PXH$2")"
+        [ "$C" = "$3" ] || { err "[demo] SECURITY: proxy $1 $2 got HTTP $C (expected $3)"; exit 16; }
+    done
+    # Raw-URI guard (400 before any location): encoded and doubled-slash forms,
+    # interior dot-segments, and TRAILING dot-segments both at the end of the
+    # request URI and directly before a query string (`/..?`, `/.?`).
+    for trick in "/v1/gov/../commons/dev/bootstrap-standing" "/v1/gov/%2e%2e/commons/dev/bootstrap-standing" \
+                 "//v1/commons/dev/bootstrap-standing" "/v1/gov/./domains" "/v1/gov%2fdomains" \
+                 "/v1/gov/domains/$DEMO_DOMAIN/.." "/v1/gov/domains/$DEMO_DOMAIN/." \
+                 "/v1/gov/domains/$DEMO_DOMAIN/..?q=1" "/v1/gov/domains/$DEMO_DOMAIN/.?q=1" \
+                 "/v1/gov/domains/$DEMO_DOMAIN/action-items/x/status/..?" "/v1/gov/..?"; do
+        C="$(px_nginx400 --path-as-is -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH$trick")"
+        [ "$C" = "400 nginx" ] || { err "[demo] SECURITY: proxy raw-URI $trick got '$C' (expected nginx's own 400)"; exit 16; }
+    done
+    # A raw '#' in the request-target (curl and browsers never send one): hand-written
+    # request lines, so a dot-segment ending at '#' is exercised too.
+    for raw in "PUT /v1/gov/domains/$DEMO_DOMAIN/..#" "GET /v1/gov/domains/$DEMO_DOMAIN/.#x" \
+               "POST /v1/gov/domains/$DEMO_DOMAIN/..#frag" "GET /v1/gov/domains/$DEMO_DOMAIN#x"; do
+        set -- $raw
+        C="$(raw_req "$1" "$2")"
+        [ "$C" = "400 nginx" ] || { err "[demo] SECURITY: raw request '$raw' got '$C' (expected nginx's own 400)"; exit 16; }
+    done
+    # /v1/health is GET (and HEAD) only.
+    C="$(px_code -X POST -H 'Content-Type: application/json' -d '{}' "$PXH/v1/health")"
+    [ "$C" = "403" ] || { err "[demo] proxy POST /v1/health got HTTP $C (expected 403: GET only)"; exit 16; }
+    C="$(px_code -X DELETE -H "$AUTH" "$PXH/v1/gov/domains/$DEMO_DOMAIN")"
+    [ "$C" = "403" ] || { err "[demo] proxy DELETE on /v1/gov got HTTP $C (expected 403)"; exit 16; }
+    C="$(px_code -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH/v1/gov/domains/$DEMO_DOMAIN")"
+    [ "$C" = "403" ] || { err "[demo] proxy PUT on a non-allowlisted /v1/gov path got HTTP $C (expected 403)"; exit 16; }
+    C="$(px_code -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$PXH/v1/commons/dev/bootstrap-standing")"
+    [ "$C" = "404" ] || { err "[demo] proxy PUT on /v1/commons/dev got HTTP $C (expected 404)"; exit 16; }
+    # Inside the VM, on loopback, the dev bootstrap IS mounted (that is how the
+    # seed got standing): the same request the proxy refused succeeds locally.
+    C="$(vm_http POST /v1/commons/dev/bootstrap-standing "$DEMO_JWT" "{\"jurisdiction_id\":\"$DEMO_DOMAIN\"}")"
+    [ "$C" = "200" ] || { err "[demo] in-VM loopback bootstrap got HTTP $C (expected 200: mounted on loopback with the dev gates)"; exit 16; }
+    log "[demo] restricted surface holds (404/400/403 at the proxy; loopback bootstrap 200 in the VM)."
 
     log "[demo] 1/4 standing (host-side GET /v1/gov/me/standing)..."
     curl -sf -m 10 -H "$AUTH" "$GWH/v1/gov/me/standing" | jq -e '.did' >/dev/null \
@@ -589,10 +702,11 @@ if [ "$DEMO" = 1 ]; then
     [ "$N_BEFORE" = "1" ] || { err "[demo] expected 1 open card for $DEMO_ITEM, found $N_BEFORE"; exit 13; }
 
     log "[demo] 3/4 discharge (PUT .../status {\"status\":\"completed\"} — the member-shell's documented call)..."
-    curl -sf -m 10 -X PUT -H "$AUTH" -H 'Content-Type: application/json' \
-        -d '{"status":"completed"}' \
-        "$GWH/v1/gov/domains/$DEMO_DOMAIN/action-items/$DEMO_ITEM/status" >/dev/null \
-        || { err "[demo] completion PUT failed"; exit 13; }
+    # Through the proxy: PUT is allowed on exactly this status route (and the
+    # rehearsal pending-publish edit route); no loopback fallback.
+    C="$(px_code -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
+        "$GWH/v1/gov/domains/$DEMO_DOMAIN/action-items/$DEMO_ITEM/status")"
+    case "$C" in 2??) : ;; *) err "[demo] completion PUT through the proxy got HTTP $C (expected 2xx)"; exit 13 ;; esac
 
     log "[demo] 4/4 receipt (GET completion-receipt + binding check)..."
     RECEIPT="$(curl -sf -m 10 -H "$AUTH" \
@@ -617,8 +731,9 @@ if [ "$DEMO" = 1 ]; then
     # not 200/404. This is the runtime counterpart to the deterministic scope-
     # boundary unit test in icn-http-kit (auth.rs).
     log "[demo] least-privilege: browser JWT must be denied entity routes (entity:read)..."
-    LP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "$AUTH" \
-        "$GWH/v1/entities/probe-nonexistent-entity")"
+    # In the VM over loopback: the proxy already 404s /v1/entities/*, so the
+    # gateway's own 403 is only observable on the loopback listener.
+    LP_CODE="$(vm_http GET /v1/entities/probe-nonexistent-entity "$DEMO_JWT")"
     if [ "$LP_CODE" != "403" ]; then
         err "[demo] SECURITY: browser JWT got HTTP $LP_CODE (expected 403) on GET /v1/entities/{id} — the browser credential must not reach entity/admin routes"
         exit 14
@@ -630,8 +745,8 @@ if [ "$DEMO" = 1 ]; then
     # the organizer review->confirm->action-item->member-completion loop over
     # the SAME forwarded gateway port a browser would use, with the digest and
     # capability negatives that make it evidence rather than a happy path.
-    # Role JWTs come from `icn-demo-seed --session` over SSH (the demo-session
-    # endpoint on 8091 is deliberately NOT host-forwarded by this smoke).
+    # Role JWTs come from `icn-demo-seed --session` over SSH (there is no
+    # browser-reachable session endpoint at all).
     # Failures in this section exit 15. JWT-bearing seed JSON is NEVER echoed
     # (same seed_incomplete_diag discipline as the member loop above).
     log "[demo] rehearsal 1/8: organizer session (sudo icn-demo-seed --session organizer --json)..."
@@ -694,6 +809,16 @@ if [ "$DEMO" = 1 ]; then
     N_EXEC_ROWS="$(jq '[.rows[]? | select(.kind=="action_item")] | length' <<<"$REH_ROWS")"
     [ "$N_EXEC_ROWS" = "1" ] || { err "[demo] expected exactly 1 action_item row, found $N_EXEC_ROWS"; exit 15; }
 
+    # The second narrow PUT route: the organizer's pending-publish edit
+    # (shell.js orgRowPath(rowId), GET row detail + PUT edit) through the proxy.
+    # Done before review: an edit always demands fresh review.
+    log "[demo] rehearsal 3b/8: organizer row detail (GET) + edit (PUT) through the proxy..."
+    C="$(px_code -H "$ORG_AUTH" "$REH/pending-publish/$REH_ROW")"
+    [ "$C" = "200" ] || { err "[demo] organizer row detail GET through the proxy got HTTP $C (expected 200)"; exit 15; }
+    C="$(px_code -X PUT -H "$ORG_AUTH" -H 'Content-Type: application/json' \
+        -d '{"plain_summary":"Smoke: organizer edit through the restricted proxy"}' "$REH/pending-publish/$REH_ROW")"
+    case "$C" in 2??) : ;; *) err "[demo] organizer edit PUT through the proxy got HTTP $C (expected 2xx)"; exit 15 ;; esac
+
     # Capability negatives BEFORE the positive path: the loop is evidence of
     # separation only if the wrong role is denied on the same live surface.
     log "[demo] rehearsal 4/8: capability negatives (member!=review, organizer!=bind)..."
@@ -748,8 +873,7 @@ if [ "$DEMO" = 1 ]; then
         || { err "[demo] confirm response missing ladder record hashes"; exit 15; }
 
     log "[demo] rehearsal 7/8: organizer cannot complete; assigned member completes + receipt binds..."
-    NEG_CODE="$(curl -s -o /dev/null -w '%{http_code}' -m 10 -X PUT -H "$ORG_AUTH" \
-        -H 'Content-Type: application/json' -d '{"status":"completed"}' \
+    NEG_CODE="$(px_code -X PUT -H "$ORG_AUTH" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
         "$GWH/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/status")"
     [ "$NEG_CODE" = "403" ] \
         || { err "[demo] SECURITY: organizer JWT got HTTP $NEG_CODE (expected 403) on member completion"; exit 15; }
@@ -757,10 +881,9 @@ if [ "$DEMO" = 1 ]; then
         | jq --arg id "$REH_ITEM" '[.cards[]? | select(.source_id==$id)] | length')"
     [ "$N_CARDS" = "1" ] \
         || { err "[demo] confirmed rehearsal item not visible as the member's action card (found $N_CARDS)"; exit 15; }
-    curl -sf -m 10 -X PUT -H "$MEM_AUTH" -H 'Content-Type: application/json' \
-        -d '{"status":"completed"}' \
-        "$GWH/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/status" >/dev/null \
-        || { err "[demo] member completion PUT failed"; exit 15; }
+    C="$(px_code -X PUT -H "$MEM_AUTH" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
+        "$GWH/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/status")"
+    case "$C" in 2??) : ;; *) err "[demo] member completion PUT through the proxy got HTTP $C (expected 2xx)"; exit 15 ;; esac
     REH_RECEIPT="$(curl -sf -m 10 -H "$MEM_AUTH" \
         "$GWH/v1/gov/domains/$ORG_DOMAIN/action-items/$REH_ITEM/completion-receipt")" \
         || { err "[demo] rehearsal completion-receipt fetch failed"; exit 15; }
@@ -777,6 +900,45 @@ if [ "$DEMO" = 1 ]; then
         exit 15
     fi
     log "[demo] rehearsal loop complete: review -> digest confirm -> action item -> member receipt (+ negatives, + steward verify)."
+
+    # ---------- operator session link (the only session path) ----------
+    log "[demo] operator session link: sudo icn-demo-session-link --json (member, organizer)..."
+    for ROLE_ARG in "" "--role organizer"; do
+        LINK_JSON="$(run_in_vm "sudo icn-demo-session-link $ROLE_ARG --json --port ${PROXY_FWD_PORT}" 2>/dev/null)" \
+            || { err "[demo] icn-demo-session-link $ROLE_ARG failed in the VM"; exit 17; }
+        LINK_URL="$(jq -r '.url // empty' <<<"$LINK_JSON")"
+        LINK_JWT="$(jq -r '.jwt // empty' <<<"$LINK_JSON")"
+        case "$ROLE_ARG" in
+            "") WANT_URL="http://localhost:${PROXY_FWD_PORT}/member-shell/?mode=live&demo=launcher" ;;
+            *)  WANT_URL="http://localhost:${PROXY_FWD_PORT}/member-shell/?mode=live&demo=launcher&surface=organizer" ;;
+        esac
+        [ "$LINK_URL" = "$WANT_URL" ] || { err "[demo] session link URL '$LINK_URL' != '$WANT_URL'"; exit 17; }
+        case "$LINK_URL" in *eyJ*|*"$LINK_JWT"*) err "[demo] SECURITY: credential found in the session link URL"; exit 17 ;; esac
+        [ -n "$LINK_JWT" ] || { err "[demo] session link printed no credential"; exit 17; }
+        C="$(px_code -H "Authorization: Bearer $LINK_JWT" "$PXH/v1/gov/me/standing")"
+        [ "$C" = "200" ] || { err "[demo] session-link credential got HTTP $C on GET /v1/gov/me/standing via the proxy"; exit 17; }
+        [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "${LINK_URL/localhost/127.0.0.1}")" = "200" ] \
+            || { err "[demo] session link page not served through the proxy"; exit 17; }
+    done
+    log "[demo] operator session links ok (credential not in URL; works through the proxy)."
+
+    # Member-only walkthrough (DEMO_QUICKSTART): `icn-demo-session-link --example`
+    # must leave the member an open card to complete, with no organizer step.
+    log "[demo] member-only walkthrough: sudo icn-demo-session-link --example --json..."
+    EX_JSON="$(run_in_vm "sudo icn-demo-session-link --example --json --port ${PROXY_FWD_PORT}" 2>/dev/null)" \
+        || { err "[demo] icn-demo-session-link --example failed in the VM"; exit 17; }
+    EX_JWT="$(jq -r '.jwt // empty' <<<"$EX_JSON")"
+    EX_ITEM="$(jq -r '.item_id // empty' <<<"$EX_JSON")"
+    EX_DOMAIN="$(jq -r '.domain // empty' <<<"$EX_JSON")"
+    [ -n "$EX_JWT" ] && [ -n "$EX_ITEM" ] && [ -n "$EX_DOMAIN" ] \
+        || { err "[demo] --example returned no credential/item_id/domain"; exit 17; }
+    N_EX="$(curl -sf -m 10 -H "Authorization: Bearer $EX_JWT" "$PXH/v1/gov/me/action-cards" \
+        | jq --arg id "$EX_ITEM" '[.cards[]? | select(.source_id==$id)] | length')"
+    [ "$N_EX" = "1" ] || { err "[demo] member-only walkthrough: expected 1 open card for $EX_ITEM, found $N_EX"; exit 17; }
+    C="$(px_code -X PUT -H "Authorization: Bearer $EX_JWT" -H 'Content-Type: application/json' -d '{"status":"completed"}' \
+        "$PXH/v1/gov/domains/$EX_DOMAIN/action-items/$EX_ITEM/status")"
+    case "$C" in 2??) : ;; *) err "[demo] member-only walkthrough completion through the proxy got HTTP $C"; exit 17 ;; esac
+    log "[demo] member-only walkthrough ok: --example card visible and completed through the proxy."
 
     # ---------- outbound-isolation canary (restricted runs only) ----------
     if [ "$ALLOW_OUTBOUND" != "1" ]; then
@@ -860,9 +1022,10 @@ EOF_PASS
 if [ "$DEMO" = 1 ]; then
     cat <<EOF_DEMO
 [appliance-smoke] DEMO PASS
-  shell:    http://127.0.0.1:${SHELL_FWD_PORT}/member-shell/ (host-forwarded)
-  gateway:  http://127.0.0.1:${GW_FWD_PORT} (host-forwarded, JWT-auth)
-  loop:     standing -> action card -> discharge -> receipt (verified host-side)
+  proxy:    http://127.0.0.1:${PROXY_FWD_PORT}/ (host-forwarded to the VM's restricted proxy :${PROXY_GUEST_PORT})
+  gateway:  127.0.0.1:8080 inside the VM only (not forwarded)
+  surface:  dev/bootstrap/admin/entities 404, raw-URI 400, other PUT/DELETE 403 at the proxy
+  loop:     standing -> action card -> discharge (PUT via proxy) -> receipt
   rehearsal: review -> digest confirm -> action item -> member receipt
             (+ wrong-digest 409, role negatives, in-VM steward verify)
   outbound: $( [ "$ALLOW_OUTBOUND" != "1" ] \
@@ -870,8 +1033,8 @@ if [ "$DEMO" = 1 ]; then
       || echo "ALLOWED (ICN_APPLIANCE_ALLOW_OUTBOUND=1; canary skipped)" )
 
 NOTE: DEMO PASS means the member loop AND the rehearsal organizer->member
-loop work end-to-end on this image from a clean boot, over the same
-forwarded ports a stranger's browser would use. HTTP-contract coverage:
+loop work end-to-end on this image from a clean boot, through the same
+restricted proxy a stranger's browser would use. HTTP-contract coverage:
 the browser surface itself is rendered by a human or a Playwright witness,
 not by this smoke. Fictional fixture institution, dev gates, test posture —
 NOT production, NOT a pilot, NOT federation.

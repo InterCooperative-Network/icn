@@ -8,11 +8,12 @@ use anyhow::Result;
 use std::sync::Arc;
 
 use icn_governance::{
-    Delegation, DelegationId, DomainPolicyId, GovernanceDomain, GovernanceDomainId,
-    InstitutionalDomain, Proposal, ProposalId, Timestamp, Vote,
+    ActorModelError, Delegation, DelegationId, DomainPolicyId, GovernanceDomain,
+    GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId, Timestamp,
+    Vote,
 };
 use icn_identity::Did;
-use icn_store::Store;
+use icn_store::{CompareAndPut, Store};
 
 use crate::close_journal::CloseJournalEntry;
 
@@ -28,7 +29,13 @@ pub trait GovernanceStateStore: Send + Sync {
     /// Load a domain by ID.
     fn get_domain(&self, id: &GovernanceDomainId) -> Result<Option<GovernanceDomain>>;
 
-    /// Persist a domain (insert or overwrite).
+    /// Persist a domain (insert or overwrite), monotonic in the actor model:
+    /// a stored `ContextSubjectV1` domain is never replaced by one that is not
+    /// (`ActorModelError::ModeChangeRefused`). Implementations must make that
+    /// check atomic with the write; an unreadable stored record is refused, and
+    /// a backend that cannot do an atomic conditional write must fail rather
+    /// than fall back to an unconditional overwrite. This binds callers of this
+    /// trait only: it does not stop a raw `Store` write.
     fn save_domain(&self, domain: &GovernanceDomain) -> Result<()>;
 
     /// Return all domains in the store.
@@ -39,8 +46,40 @@ pub trait GovernanceStateStore: Send + Sync {
     /// Load a proposal by ID.
     fn get_proposal(&self, id: &ProposalId) -> Result<Option<Proposal>>;
 
-    /// Persist a proposal (insert or overwrite).
+    /// Persist a proposal's next state.
+    ///
+    /// This is the update path. It refuses, against the exact bytes it would
+    /// replace, two rewrites that no ordinary governance transition makes:
+    ///
+    /// - changing the stored proposal's `domain_id` (a proposal never moves
+    ///   between governance domains), and
+    /// - changing a proposal that is already closed (a closed proposal's
+    ///   state is final; rewriting it with an equal value, as a close-journal
+    ///   replay does, is accepted as idempotent).
+    ///
+    /// An absent row is written as given. New proposals are created through
+    /// [`GovernanceStateStore::create_proposal`], which refuses an id that is
+    /// already in use.
     fn save_proposal(&self, proposal: &Proposal) -> Result<()>;
+
+    /// Persist a NEW proposal: an atomic create-if-absent.
+    ///
+    /// Refuses with [`ProposalWriteRefused::AlreadyExists`] when any row is
+    /// already stored under the proposal's id, and leaves that row unchanged.
+    /// The absence check and the write are one atomic step, so two concurrent
+    /// creates of one id have exactly one winner.
+    ///
+    /// **Default impl FAILS CLOSED** (returns `Err`): a store that cannot make
+    /// the check and the write atomic must not fall back to a read followed by
+    /// an unconditional write, because that window is the overwrite this
+    /// method exists to prevent.
+    fn create_proposal(&self, proposal: &Proposal) -> Result<()> {
+        anyhow::bail!(
+            "Proposal '{}': this governance state store cannot create a proposal \
+             atomically; refusing (fail closed)",
+            proposal.id.0
+        )
+    }
 
     /// Return all proposals in the store.
     fn list_proposals(&self) -> Result<Vec<Proposal>>;
@@ -264,6 +303,36 @@ pub(crate) fn load_json<T: for<'a> serde::Deserialize<'a>>(
 /// `icn_store::Store`-backed implementation of [`GovernanceStateStore`].
 ///
 /// All key encoding is centralised here; the actor never constructs raw keys.
+///
+/// # No raw-handle accessor (#2864 A2)
+///
+/// A dependent crate holding this type cannot obtain the underlying
+/// `dyn Store` from it: a raw handle would let it `put`/`delete` any key,
+/// including a `gov:domain:*` record, without the monotonic check in
+/// [`GovernanceStateStore::save_domain`]. The pair below guards that. The
+/// control compiles; the `compile_fail` block differs from it only by the call
+/// to the removed accessor, so it cannot pass for an unrelated reason.
+///
+/// ```
+/// use icn_governance::GovernanceDomainId;
+/// use icn_governance_actor::{GovernanceStateStore, SledGovernanceStateStore};
+/// use icn_store::SledStore;
+/// use std::sync::Arc;
+///
+/// let typed = SledGovernanceStateStore::new(Arc::new(SledStore::temporary().unwrap()));
+/// let _ = typed.get_domain(&GovernanceDomainId::new("d")).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// use icn_governance::GovernanceDomainId;
+/// use icn_governance_actor::{GovernanceStateStore, SledGovernanceStateStore};
+/// use icn_store::SledStore;
+/// use std::sync::Arc;
+///
+/// let typed = SledGovernanceStateStore::new(Arc::new(SledStore::temporary().unwrap()));
+/// let _ = typed.get_domain(&GovernanceDomainId::new("d")).unwrap();
+/// let _raw = typed.as_store();
+/// ```
 pub struct SledGovernanceStateStore {
     store: Arc<dyn Store>,
 }
@@ -274,14 +343,239 @@ impl SledGovernanceStateStore {
         Self { store }
     }
 
-    /// Expose the inner store for callers that still need raw KV access.
+    /// Raw KV access to the inner store, for this module's own tests that
+    /// corrupt a stored row on purpose.
     ///
-    /// This used to name the gossip ingress (`handle_incoming`) as the motivating
-    /// caller. That ingress no longer applies replicated state and holds no store
-    /// handle at all — see `actor::observe_replicated_governance_message`.
-    pub fn as_store(&self) -> &dyn Store {
+    /// Test-only by design (#2864 A2). It used to be `pub` and name the gossip
+    /// ingress as its motivating caller; that ingress no longer applies
+    /// replicated state and holds no store handle at all (see
+    /// `actor::observe_replicated_governance_message`), so the only remaining
+    /// caller is a test. A public raw accessor would let any holder of this type
+    /// bypass the monotonic check in `save_domain`.
+    #[cfg(test)]
+    pub(crate) fn as_store(&self) -> &dyn Store {
         self.store.as_ref()
     }
+}
+
+/// Upper bound on read→validate→compare-and-put rounds in `save_domain`.
+///
+/// Every lost round means another writer's write landed, so the system as a
+/// whole makes progress; the bound only stops one caller from spinning forever
+/// against a pathological writer. Exhaustion fails closed.
+pub(crate) const SAVE_DOMAIN_MAX_ATTEMPTS: usize = 16;
+
+/// Bound on `save_proposal` retries under concurrent writers; matches
+/// [`SAVE_DOMAIN_MAX_ATTEMPTS`].
+pub(crate) const SAVE_PROPOSAL_MAX_ATTEMPTS: usize = SAVE_DOMAIN_MAX_ATTEMPTS;
+
+/// Why a proposal write was refused. Nothing is written when one is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalWriteRefused {
+    /// `create_proposal` found a row already stored under this id.
+    AlreadyExists { proposal: String },
+    /// The write would move the proposal to another governance domain.
+    DomainChange {
+        proposal: String,
+        stored: String,
+        requested: String,
+    },
+    /// The stored proposal is closed and the write would change it.
+    ClosedIsFinal { proposal: String },
+    /// The stored row cannot be decoded, so it cannot be shown to permit the
+    /// write; it is refused, never overwritten.
+    Unreadable { proposal: String, reason: String },
+    /// Concurrent writers kept changing the row; the caller may retry.
+    Contended { proposal: String },
+    /// The write would change a field that is fixed when the proposal is created
+    /// (see [`PROPOSAL_FIELDS_FIXED_AT_CREATION`]).
+    ImmutableField {
+        proposal: String,
+        field: &'static str,
+    },
+    /// The write changes the state in a way no typed lifecycle command does (see
+    /// [`permitted_state_change`]): a backward move, a skipped step that no command
+    /// performs, or an in-place edit of the current state's fields.
+    IllegalTransition {
+        proposal: String,
+        stored: &'static str,
+        requested: &'static str,
+    },
+}
+
+impl std::fmt::Display for ProposalWriteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyExists { proposal } => write!(
+                f,
+                "Proposal '{proposal}' already exists; a proposal id cannot be reused"
+            ),
+            Self::DomainChange {
+                proposal,
+                stored,
+                requested,
+            } => write!(
+                f,
+                "Proposal '{proposal}' belongs to domain '{stored}'; refusing to move it to \
+                 '{requested}'"
+            ),
+            Self::ClosedIsFinal { proposal } => write!(
+                f,
+                "Proposal '{proposal}' is closed and its state is final; refusing to rewrite it"
+            ),
+            Self::Unreadable { proposal, reason } => write!(
+                f,
+                "Proposal '{proposal}': stored record cannot be read ({reason}); refusing to \
+                 overwrite it"
+            ),
+            Self::ImmutableField { proposal, field } => write!(
+                f,
+                "Proposal '{proposal}': `{field}` is fixed at creation; refusing to change it"
+            ),
+            Self::IllegalTransition {
+                proposal,
+                stored,
+                requested,
+            } => write!(
+                f,
+                "Proposal '{proposal}' is {stored}; no lifecycle command moves it to {requested}"
+            ),
+            Self::Contended { proposal } => write!(
+                f,
+                "Proposal '{proposal}': gave up saving after {SAVE_PROPOSAL_MAX_ATTEMPTS} \
+                 attempts because concurrent writers kept changing the record"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProposalWriteRefused {}
+
+/// Proposal field-transition matrix for the update path (`save_proposal`).
+///
+/// Derived from every production writer (S27 inventory): proposals are created by
+/// `CreateProposal`, and every later write goes through one of the lifecycle methods on
+/// `Proposal` (`start_deliberation`, `end_deliberation_and_open`, `force_end_deliberation`,
+/// `open`, `close`, `cancel`, `veto`, `force_close`) or a close-journal replay. Those
+/// change only `state` and `updated_at`. No writer edits a Draft's content: Draft editing
+/// is not a supported operation, so there is nothing legitimate to preserve here. If it is
+/// ever added, it must be its own typed transition, not a relaxation of this list.
+///
+/// | field | update path |
+/// |---|---|
+/// | `id`, `domain_id` | fixed (domain checked separately: `DomainChange`) |
+/// | `proposer` | fixed (authorship) |
+/// | `title`, `description`, `payload`, `scope`, `action_items_on_accept` | fixed (decision content) |
+/// | `created_at` | fixed |
+/// | `state` | forward only: Draft → Deliberation → Open → closed (closed is final) |
+/// | `updated_at` | free |
+pub const PROPOSAL_FIELDS_FIXED_AT_CREATION: [&str; 8] = [
+    "id",
+    "proposer",
+    "title",
+    "description",
+    "payload",
+    "scope",
+    "action_items_on_accept",
+    "created_at",
+];
+
+fn state_name(state: &icn_governance::ProposalState) -> &'static str {
+    use icn_governance::ProposalState as S;
+    match state {
+        S::Draft => "Draft",
+        S::Deliberation { .. } => "Deliberation",
+        S::Open { .. } => "Open",
+        S::Accepted { .. } => "Accepted",
+        S::Rejected { .. } => "Rejected",
+        S::NoQuorum { .. } => "NoQuorum",
+        S::Cancelled { .. } => "Cancelled",
+        S::Vetoed { .. } => "Vetoed",
+        S::ForceClosed { .. } => "ForceClosed",
+    }
+}
+
+/// The proposal state machine as the typed lifecycle commands implement it (each row is a
+/// precondition in `icn_governance::Proposal`), not a phase ordering:
+///
+/// | from | to | command |
+/// |---|---|---|
+/// | Draft | Deliberation | `start_deliberation` |
+/// | Draft | Open | `open` (skipping deliberation is a typed command) |
+/// | Deliberation | Open | `end_deliberation_and_open`, `force_end_deliberation` |
+/// | Open | any closed state | `close` |
+/// | Draft, Deliberation, Open | Cancelled / Vetoed | `cancel` / `veto` |
+/// | Deliberation, Open | ForceClosed | `force_close` |
+///
+/// An unchanged state (an `updated_at`-only rewrite or an idempotent replay) is permitted. No
+/// writer edits the fields of the current state in place (S27 audit), so that is refused,
+/// as is everything not in the table (for example Draft → Accepted, Open → Deliberation).
+/// Closed states are final and handled before this (`ClosedIsFinal`).
+pub fn permitted_state_change(
+    from: &icn_governance::ProposalState,
+    to: &icn_governance::ProposalState,
+) -> bool {
+    use icn_governance::ProposalState as S;
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (S::Draft, S::Deliberation { .. } | S::Open { .. }) => true,
+        (S::Deliberation { .. }, S::Open { .. }) => true,
+        (S::Open { .. }, t) if t.is_closed() => true,
+        (
+            S::Draft | S::Deliberation { .. } | S::Open { .. },
+            S::Cancelled { .. } | S::Vetoed { .. },
+        ) => true,
+        (S::Deliberation { .. }, S::ForceClosed { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Decide whether `next` may replace the stored proposal bytes `stored`.
+fn check_proposal_overwrite(stored: &[u8], next: &Proposal) -> Result<()> {
+    let existing: Proposal =
+        serde_json::from_slice(stored).map_err(|e| ProposalWriteRefused::Unreadable {
+            proposal: next.id.0.clone(),
+            reason: e.to_string(),
+        })?;
+    if existing.domain_id != next.domain_id {
+        return Err(ProposalWriteRefused::DomainChange {
+            proposal: next.id.0.clone(),
+            stored: existing.domain_id.0,
+            requested: next.domain_id.0.clone(),
+        }
+        .into());
+    }
+    if existing.state.is_closed() && serde_json::to_value(&existing)? != serde_json::to_value(next)?
+    {
+        return Err(ProposalWriteRefused::ClosedIsFinal {
+            proposal: next.id.0.clone(),
+        }
+        .into());
+    }
+    let (old, new) = (
+        serde_json::to_value(&existing)?,
+        serde_json::to_value(next)?,
+    );
+    for field in PROPOSAL_FIELDS_FIXED_AT_CREATION {
+        if old.get(field) != new.get(field) {
+            return Err(ProposalWriteRefused::ImmutableField {
+                proposal: next.id.0.clone(),
+                field,
+            }
+            .into());
+        }
+    }
+    if !permitted_state_change(&existing.state, &next.state) {
+        return Err(ProposalWriteRefused::IllegalTransition {
+            proposal: next.id.0.clone(),
+            stored: state_name(&existing.state),
+            requested: state_name(&next.state),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 impl GovernanceStateStore for SledGovernanceStateStore {
@@ -292,9 +586,52 @@ impl GovernanceStateStore for SledGovernanceStateStore {
     }
 
     fn save_domain(&self, domain: &GovernanceDomain) -> Result<()> {
+        // Refuse a mixed-actor-model domain at write time; it could not be
+        // loaded back, so persisting it would poison `list_domains`.
+        domain.check_actor_model_invariant()?;
         let id = GovernanceDomainId(domain.id.0.clone());
-        self.store
-            .put(&domain_key(&id), &serde_json::to_vec(domain)?)
+        let key = domain_key(&id);
+        let new_bytes = serde_json::to_vec(domain)?;
+
+        // Monotonic actor model: a stored `ContextSubjectV1` domain is never
+        // replaced by a record that is not. The check is made against the exact
+        // bytes that the write then replaces, by compare-and-put, so a second
+        // writer landing between the read and the write turns into a conflict
+        // that is re-read and re-validated, not into a lost update.
+        for _ in 0..SAVE_DOMAIN_MAX_ATTEMPTS {
+            let current = self.store.get(&key)?;
+            if let Some(bytes) = current.as_deref() {
+                // An unreadable record cannot be proven not to be a Subject
+                // domain, so it is refused, never overwritten.
+                let existing: GovernanceDomain = serde_json::from_slice(bytes).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Domain '{}': stored record cannot be read ({e}); refusing to overwrite it",
+                        id.0
+                    )
+                })?;
+                if existing.human_actor_model() == HumanActorModel::ContextSubjectV1
+                    && domain.human_actor_model() != HumanActorModel::ContextSubjectV1
+                {
+                    return Err(ActorModelError::ModeChangeRefused {
+                        domain: id.0.clone(),
+                    }
+                    .into());
+                }
+            }
+            match self
+                .store
+                .compare_and_put(&key, current.as_deref(), &new_bytes)?
+            {
+                CompareAndPut::Applied => return Ok(()),
+                // Someone else wrote first. Re-read and re-validate.
+                CompareAndPut::Conflict { .. } => continue,
+            }
+        }
+        anyhow::bail!(
+            "Domain '{}': gave up saving after {SAVE_DOMAIN_MAX_ATTEMPTS} attempts \
+             because concurrent writers kept changing the record",
+            id.0
+        )
     }
 
     fn list_domains(&self) -> Result<Vec<GovernanceDomain>> {
@@ -359,8 +696,40 @@ impl GovernanceStateStore for SledGovernanceStateStore {
     }
 
     fn save_proposal(&self, proposal: &Proposal) -> Result<()> {
-        self.store
-            .put(&proposal_key(&proposal.id), &serde_json::to_vec(proposal)?)
+        let key = proposal_key(&proposal.id);
+        let new_bytes = serde_json::to_vec(proposal)?;
+        // The checks are made against the exact bytes the write replaces, by
+        // compare-and-put: a writer landing between the read and the write
+        // turns into a conflict that is re-read and re-checked.
+        for _ in 0..SAVE_PROPOSAL_MAX_ATTEMPTS {
+            let current = self.store.get(&key)?;
+            if let Some(stored) = current.as_deref() {
+                check_proposal_overwrite(stored, proposal)?;
+            }
+            match self
+                .store
+                .compare_and_put(&key, current.as_deref(), &new_bytes)?
+            {
+                CompareAndPut::Applied => return Ok(()),
+                CompareAndPut::Conflict { .. } => continue,
+            }
+        }
+        Err(ProposalWriteRefused::Contended {
+            proposal: proposal.id.0.clone(),
+        }
+        .into())
+    }
+
+    fn create_proposal(&self, proposal: &Proposal) -> Result<()> {
+        let key = proposal_key(&proposal.id);
+        let bytes = serde_json::to_vec(proposal)?;
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { .. } => Err(ProposalWriteRefused::AlreadyExists {
+                proposal: proposal.id.0.clone(),
+            }
+            .into()),
+        }
     }
 
     fn list_proposals(&self) -> Result<Vec<Proposal>> {
@@ -434,7 +803,7 @@ impl GovernanceStateStore for SledGovernanceStateStore {
     fn save_close_intent(&self, entry: &CloseJournalEntry) -> Result<()> {
         self.store.put(
             &close_intent_key(&entry.proposal.id),
-            &serde_json::to_vec(entry)?,
+            &entry.to_stored_bytes()?,
         )?;
         // Force the write-ahead record durable BEFORE the caller writes any
         // cross-store provenance artifact. `Store::put` only buffers the sled
@@ -455,13 +824,13 @@ impl GovernanceStateStore for SledGovernanceStateStore {
     fn list_close_intents(&self) -> Result<Vec<CloseJournalEntry>> {
         let rows = self.store.scan(close_intent_key_prefix())?;
         rows.into_iter()
-            .map(|(_k, v)| Ok(serde_json::from_slice::<CloseJournalEntry>(&v)?))
+            .map(|(_k, v)| CloseJournalEntry::from_stored_bytes(&v))
             .collect()
     }
 
     fn get_close_intent(&self, proposal_id: &ProposalId) -> Result<Option<CloseJournalEntry>> {
         match self.store.get(&close_intent_key(proposal_id))? {
-            Some(bytes) => Ok(Some(serde_json::from_slice::<CloseJournalEntry>(&bytes)?)),
+            Some(bytes) => Ok(Some(CloseJournalEntry::from_stored_bytes(&bytes)?)),
             None => Ok(None),
         }
     }
@@ -656,5 +1025,942 @@ mod tests {
             store.save_domain_policy_body(&id, b"anything").is_err(),
             "default save must fail closed, not silently succeed"
         );
+    }
+
+    #[test]
+    fn create_proposal_default_impl_fails_closed() {
+        // Every other method of this store panics if reached, so a default that
+        // fell back to `get_proposal` + `save_proposal` would fail this test.
+        let store = NoInstitutionalDomainStore;
+        let p = Proposal::new(
+            GovernanceDomainId::new("d"),
+            icn_identity::IdentityBundle::generate()
+                .unwrap()
+                .did()
+                .clone(),
+            "t".into(),
+            "d".into(),
+            icn_governance::ProposalPayload::Text { body: "b".into() },
+        );
+        assert!(store.create_proposal(&p).is_err());
+    }
+}
+
+/// Test-only decorator for deterministic interleavings against a real sled.
+#[cfg(test)]
+pub(crate) mod test_support {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use icn_store::{
+        CompareAndPut, CompareAndPutUnsupported, ContentHash, ReplicaMetadata, SledStore, Store,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    /// Called after every `get` of the armed key, with the underlying store and
+    /// the 1-based count of such reads. The hook plays "another writer".
+    pub type GetHook = Box<dyn Fn(&SledStore, usize) + Send + Sync>;
+
+    pub struct HookStore {
+        pub inner: SledStore,
+        hook: Mutex<Option<(Vec<u8>, GetHook)>>,
+        gets: AtomicUsize,
+        /// `false` models a backend that does not override `compare_and_put`.
+        forward_cas: bool,
+    }
+
+    impl HookStore {
+        pub fn new(forward_cas: bool) -> Self {
+            Self {
+                inner: SledStore::temporary().expect("temp sled"),
+                hook: Mutex::new(None),
+                gets: AtomicUsize::new(0),
+                forward_cas,
+            }
+        }
+        pub fn arm(&self, key: Vec<u8>, hook: GetHook) {
+            *self.hook.lock().unwrap() = Some((key, hook));
+        }
+        pub fn reads_of_armed_key(&self) -> usize {
+            self.gets.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Store for HookStore {
+        fn get(&self, key: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+            // The value is read BEFORE the hook runs, so the caller holds a
+            // view that the hook then makes stale: a deterministic race.
+            let seen = self.inner.get(key)?;
+            if let Some((armed, hook)) = self.hook.lock().unwrap().as_ref() {
+                if armed.as_slice() == key {
+                    let n = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+                    hook(&self.inner, n);
+                }
+            }
+            Ok(seen)
+        }
+        fn put(&self, key: &[u8], value: &[u8]) -> anyhow::Result<()> {
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &[u8]) -> anyhow::Result<()> {
+            self.inner.delete(key)
+        }
+        fn delete_atomic(&self, keys: &[Vec<u8>]) -> anyhow::Result<()> {
+            self.inner.delete_atomic(keys)
+        }
+        fn scan(&self, prefix: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.scan(prefix)
+        }
+        fn get_replica_metadata(&self, h: &ContentHash) -> anyhow::Result<Option<ReplicaMetadata>> {
+            self.inner.get_replica_metadata(h)
+        }
+        fn put_replica_metadata(&self, m: &ReplicaMetadata) -> anyhow::Result<()> {
+            self.inner.put_replica_metadata(m)
+        }
+        fn list_replica_hashes(&self) -> anyhow::Result<Vec<ContentHash>> {
+            self.inner.list_replica_hashes()
+        }
+        fn compare_and_put(
+            &self,
+            key: &[u8],
+            expected: Option<&[u8]>,
+            new: &[u8],
+        ) -> anyhow::Result<CompareAndPut> {
+            if self.forward_cas {
+                self.inner.compare_and_put(key, expected, new)
+            } else {
+                Err(CompareAndPutUnsupported.into())
+            }
+        }
+    }
+}
+
+/// `save_domain` must never turn a persisted `ContextSubjectV1` domain back
+/// into a legacy one, for any cooperating writer going through this API.
+#[cfg(test)]
+mod monotonic_domain_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::test_support::HookStore;
+    use super::*;
+    use icn_governance::{ActorModelError, GovernanceConfig, HumanActorModel, MembershipConfig};
+    use icn_identity::IdentityBundle;
+    use icn_store::{CompareAndPutUnsupported, Store};
+
+    fn legacy(id: &str, name: &str) -> GovernanceDomain {
+        let mut config = GovernanceConfig::cooperative_default();
+        config.membership =
+            MembershipConfig::static_list(vec![IdentityBundle::generate().unwrap().did().clone()]);
+        GovernanceDomain::with_id(GovernanceDomainId::new(id), name.to_string(), config)
+    }
+
+    fn subject(id: &str) -> GovernanceDomain {
+        let mut config = GovernanceConfig::cooperative_default();
+        config.membership = MembershipConfig::static_list(vec![]);
+        GovernanceDomain::with_id(GovernanceDomainId::new(id), id.to_string(), config)
+            .with_human_actor_model(HumanActorModel::ContextSubjectV1)
+            .unwrap()
+    }
+
+    fn key(id: &str) -> Vec<u8> {
+        domain_key(&GovernanceDomainId::new(id))
+    }
+
+    fn typed(store: &Arc<HookStore>) -> SledGovernanceStateStore {
+        SledGovernanceStateStore::new(store.clone())
+    }
+
+    fn stored(store: &HookStore, id: &str) -> Option<Vec<u8>> {
+        store.inner.get(&key(id)).unwrap()
+    }
+
+    fn stored_model(store: &HookStore, id: &str) -> HumanActorModel {
+        let bytes = stored(store, id).expect("record present");
+        serde_json::from_slice::<GovernanceDomain>(&bytes)
+            .unwrap()
+            .human_actor_model()
+    }
+
+    fn assert_mode_change_refused(err: anyhow::Error) {
+        assert!(
+            matches!(
+                err.downcast_ref::<ActorModelError>(),
+                Some(ActorModelError::ModeChangeRefused { .. })
+            ),
+            "expected ModeChangeRefused, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn creating_an_absent_domain_succeeds_in_both_models() {
+        let store = Arc::new(HookStore::new(true));
+        let s = typed(&store);
+        s.save_domain(&legacy("l", "l")).unwrap();
+        s.save_domain(&subject("s")).unwrap();
+        assert_eq!(
+            stored_model(&store, "l"),
+            HumanActorModel::LegacyPrincipalV0
+        );
+        assert_eq!(stored_model(&store, "s"), HumanActorModel::ContextSubjectV1);
+    }
+
+    #[test]
+    fn legacy_serialization_and_replacement_are_unchanged() {
+        let store = Arc::new(HookStore::new(true));
+        let s = typed(&store);
+        let first = legacy("d", "first");
+        s.save_domain(&first).unwrap();
+        let second = legacy("d", "second");
+        s.save_domain(&second).unwrap();
+        let bytes = stored(&store, "d").unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&second).unwrap());
+        // The legacy wire form carries no actor-model field.
+        assert!(!String::from_utf8(bytes)
+            .unwrap()
+            .contains("human_actor_model"));
+    }
+
+    #[test]
+    fn subject_to_subject_update_and_legacy_to_subject_are_allowed_at_the_store() {
+        let store = Arc::new(HookStore::new(true));
+        let s = typed(&store);
+        s.save_domain(&subject("s")).unwrap();
+        s.save_domain(&subject("s")).unwrap();
+        // Whether a legacy domain may become Subject-mode is the domain
+        // builder's rule (no members may be dropped); the store only forbids
+        // leaving Subject mode.
+        s.save_domain(&legacy("l", "l")).unwrap();
+        s.save_domain(&subject("l")).unwrap();
+        assert_eq!(stored_model(&store, "l"), HumanActorModel::ContextSubjectV1);
+    }
+
+    #[test]
+    fn subject_to_legacy_is_refused_and_leaves_the_record_byte_identical() {
+        let store = Arc::new(HookStore::new(true));
+        let s = typed(&store);
+        s.save_domain(&subject("d")).unwrap();
+        let before = stored(&store, "d").unwrap();
+        assert_mode_change_refused(s.save_domain(&legacy("d", "evil")).unwrap_err());
+        assert_eq!(stored(&store, "d").unwrap(), before);
+    }
+
+    /// The deterministic race. The legacy writer's first view of the key is
+    /// "absent"; a second writer then persists a Subject domain; the legacy
+    /// writer proceeds on its stale view. It must not win.
+    #[test]
+    fn stale_legacy_writer_cannot_overwrite_an_interleaved_subject_write() {
+        let store = Arc::new(HookStore::new(true));
+        let subject_bytes = serde_json::to_vec(&subject("d")).unwrap();
+        let injected = subject_bytes.clone();
+        store.arm(
+            key("d"),
+            Box::new(move |inner, n| {
+                if n == 1 {
+                    inner.put(&key("d"), &injected).unwrap();
+                }
+            }),
+        );
+        let err = typed(&store)
+            .save_domain(&legacy("d", "stale"))
+            .expect_err("a stale legacy write must not replace a Subject domain");
+        assert_mode_change_refused(err);
+        assert_eq!(stored(&store, "d").unwrap(), subject_bytes);
+    }
+
+    /// A conflict with a harmless concurrent write is retried against the
+    /// freshly read record rather than failing or clobbering it blindly.
+    #[test]
+    fn a_conflicting_legacy_write_is_revalidated_and_then_applied() {
+        let store = Arc::new(HookStore::new(true));
+        let intruder = serde_json::to_vec(&legacy("d", "intruder")).unwrap();
+        store.arm(
+            key("d"),
+            Box::new(move |inner, n| {
+                if n == 1 {
+                    inner.put(&key("d"), &intruder).unwrap();
+                }
+            }),
+        );
+        let mine = legacy("d", "mine");
+        typed(&store).save_domain(&mine).unwrap();
+        assert_eq!(
+            stored(&store, "d").unwrap(),
+            serde_json::to_vec(&mine).unwrap()
+        );
+        assert_eq!(store.reads_of_armed_key(), 2, "one stale read, one retry");
+    }
+
+    /// A writer that keeps winning exhausts the bound, which fails closed.
+    #[test]
+    fn retry_exhaustion_fails_closed_without_overwriting() {
+        let store = Arc::new(HookStore::new(true));
+        store.arm(
+            key("d"),
+            Box::new(|inner, n| {
+                let other = serde_json::to_vec(&legacy("d", &format!("w{n}"))).unwrap();
+                inner.put(&key("d"), &other).unwrap();
+            }),
+        );
+        let err = typed(&store)
+            .save_domain(&legacy("d", "mine"))
+            .expect_err("must give up");
+        assert!(format!("{err:#}").contains("concurrent"), "{err:#}");
+        assert_eq!(store.reads_of_armed_key(), SAVE_DOMAIN_MAX_ATTEMPTS);
+        let last = format!("w{SAVE_DOMAIN_MAX_ATTEMPTS}");
+        let kept: GovernanceDomain = serde_json::from_slice(&stored(&store, "d").unwrap()).unwrap();
+        assert_eq!(kept.name, last, "the writer's own record must not land");
+    }
+
+    #[test]
+    fn an_unreadable_existing_record_is_refused_not_overwritten() {
+        let store = Arc::new(HookStore::new(true));
+        store.inner.put(&key("d"), b"\xff not a domain").unwrap();
+        let err = typed(&store).save_domain(&legacy("d", "x")).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot be read"), "{err:#}");
+        assert_eq!(stored(&store, "d").unwrap(), b"\xff not a domain".to_vec());
+    }
+
+    #[test]
+    fn a_backend_without_atomic_compare_and_put_fails_closed_and_writes_nothing() {
+        let store = Arc::new(HookStore::new(false));
+        let err = typed(&store).save_domain(&legacy("d", "x")).unwrap_err();
+        assert!(
+            err.downcast_ref::<CompareAndPutUnsupported>().is_some(),
+            "{err:#}"
+        );
+        assert!(stored(&store, "d").is_none());
+    }
+
+    /// Real threads, real sled, no hooks. Whatever the interleaving, a Subject
+    /// write that returned Ok must still be what is stored at the end.
+    #[test]
+    fn concurrent_subject_and_legacy_writers_never_regress_the_mode() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+        for round in 0..40 {
+            let store = Arc::new(HookStore::new(true));
+            let gate = Arc::new(Barrier::new(8));
+            let subject_ok = Arc::new(AtomicBool::new(false));
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let (store, gate, subject_ok) =
+                        (store.clone(), gate.clone(), subject_ok.clone());
+                    std::thread::spawn(move || {
+                        let s = typed(&store);
+                        gate.wait();
+                        if i % 2 == 0 {
+                            if s.save_domain(&subject("d")).is_ok() {
+                                subject_ok.store(true, Ordering::SeqCst);
+                            }
+                        } else {
+                            let _ = s.save_domain(&legacy("d", &format!("l{i}")));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            if subject_ok.load(Ordering::SeqCst) {
+                assert_eq!(
+                    stored_model(&store, "d"),
+                    HumanActorModel::ContextSubjectV1,
+                    "round {round}: a successful Subject write was lost to a legacy writer"
+                );
+            }
+        }
+    }
+
+    /// KNOWN LIMITATION, pinned so it is not mistaken for protection: the
+    /// invariant lives in `save_domain`. A raw `Store::delete` of the key (as
+    /// any code holding the raw store could do) followed by a save is a
+    /// "create", which is allowed. `GovernanceStateStore` has no delete.
+    #[test]
+    fn raw_store_delete_then_recreate_bypasses_the_typed_invariant() {
+        let store = Arc::new(HookStore::new(true));
+        let s = typed(&store);
+        s.save_domain(&subject("d")).unwrap();
+        store.inner.delete(&key("d")).unwrap();
+        s.save_domain(&legacy("d", "recreated")).unwrap();
+        assert_eq!(
+            stored_model(&store, "d"),
+            HumanActorModel::LegacyPrincipalV0
+        );
+    }
+}
+
+/// Proposal identity: a proposal id is created once, never reused to overwrite
+/// a row; a stored proposal never changes domain; a closed proposal is final.
+#[cfg(test)]
+mod proposal_identity_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::test_support::HookStore;
+    use super::*;
+    use icn_governance::{ProposalOutcome, ProposalPayload, ProposalState};
+    use icn_identity::IdentityBundle;
+    use icn_store::SledStore;
+
+    fn proposal(domain: &str, id: &str, title: &str) -> Proposal {
+        let mut p = Proposal::new(
+            GovernanceDomainId::new(domain),
+            IdentityBundle::generate().unwrap().did().clone(),
+            title.to_string(),
+            "d".to_string(),
+            ProposalPayload::Text { body: "b".into() },
+        );
+        p.id = ProposalId(id.to_string());
+        p
+    }
+
+    fn raw(store: &dyn Store, id: &str) -> Option<Vec<u8>> {
+        store
+            .get(&proposal_key(&ProposalId(id.to_string())))
+            .unwrap()
+    }
+
+    fn refusal(e: anyhow::Error) -> ProposalWriteRefused {
+        e.downcast::<ProposalWriteRefused>()
+            .expect("a typed ProposalWriteRefused")
+    }
+
+    fn sled() -> (Arc<SledStore>, SledGovernanceStateStore) {
+        let inner = Arc::new(SledStore::temporary().unwrap());
+        let state = SledGovernanceStateStore::new(inner.clone());
+        (inner, state)
+    }
+
+    #[test]
+    fn create_writes_a_new_proposal() {
+        let (_, state) = sled();
+        let p = proposal("d1", "p1", "first");
+        state.create_proposal(&p).unwrap();
+        let got = state.get_proposal(&p.id).unwrap().unwrap();
+        assert_eq!(got.title, "first");
+        assert_eq!(got.domain_id, GovernanceDomainId::new("d1"));
+    }
+
+    #[test]
+    fn create_refuses_a_reused_id_and_leaves_the_row_byte_identical() {
+        let (inner, state) = sled();
+        state
+            .create_proposal(&proposal("d1", "p1", "first"))
+            .unwrap();
+        let before = raw(inner.as_ref(), "p1").unwrap();
+
+        let err = state
+            .create_proposal(&proposal("d1", "p1", "second"))
+            .unwrap_err();
+        assert_eq!(
+            refusal(err),
+            ProposalWriteRefused::AlreadyExists {
+                proposal: "p1".into()
+            }
+        );
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+    }
+
+    #[test]
+    fn create_refuses_a_reused_id_from_another_domain() {
+        let (inner, state) = sled();
+        state
+            .create_proposal(&proposal("d1", "p1", "first"))
+            .unwrap();
+        let before = raw(inner.as_ref(), "p1").unwrap();
+
+        let err = state
+            .create_proposal(&proposal("d2", "p1", "hijack"))
+            .unwrap_err();
+        assert!(matches!(
+            refusal(err),
+            ProposalWriteRefused::AlreadyExists { .. }
+        ));
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+        assert_eq!(
+            state
+                .get_proposal(&ProposalId("p1".into()))
+                .unwrap()
+                .unwrap()
+                .domain_id,
+            GovernanceDomainId::new("d1")
+        );
+    }
+
+    #[test]
+    fn create_refuses_to_replace_a_closed_proposal_with_a_fresh_draft() {
+        let (inner, state) = sled();
+        let mut p = proposal("d1", "p1", "decided");
+        p.veto("stop".into()).unwrap();
+        state.save_proposal(&p).unwrap();
+        let before = raw(inner.as_ref(), "p1").unwrap();
+
+        let err = state
+            .create_proposal(&proposal("d1", "p1", "fresh draft"))
+            .unwrap_err();
+        assert!(matches!(
+            refusal(err),
+            ProposalWriteRefused::AlreadyExists { .. }
+        ));
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+    }
+
+    #[test]
+    fn concurrent_creates_of_one_id_have_exactly_one_winner() {
+        let (inner, state) = sled();
+        let state = Arc::new(state);
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    let p = proposal(&format!("d{i}"), "p1", &format!("t{i}"));
+                    state.create_proposal(&p).map(|()| i)
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let winners: Vec<usize> = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok().copied())
+            .collect();
+        assert_eq!(winners.len(), 1, "exactly one create may win: {results:?}");
+        for r in results {
+            if let Err(e) = r {
+                assert!(matches!(
+                    refusal(e),
+                    ProposalWriteRefused::AlreadyExists { .. }
+                ));
+            }
+        }
+        let stored = state
+            .get_proposal(&ProposalId("p1".into()))
+            .unwrap()
+            .unwrap();
+        let w = winners[0];
+        assert_eq!(stored.title, format!("t{w}"));
+        assert_eq!(stored.domain_id, GovernanceDomainId::new(format!("d{w}")));
+        assert!(raw(inner.as_ref(), "p1").is_some());
+    }
+
+    #[test]
+    fn a_refused_create_survives_restart_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let before;
+        {
+            let inner = Arc::new(SledStore::open(tmp.path()).unwrap());
+            let state = SledGovernanceStateStore::new(inner.clone());
+            state
+                .create_proposal(&proposal("d1", "p1", "first"))
+                .unwrap();
+            assert!(state.create_proposal(&proposal("d2", "p1", "x")).is_err());
+            inner.flush().unwrap();
+            before = raw(inner.as_ref(), "p1").unwrap();
+        }
+        let inner = Arc::new(SledStore::open(tmp.path()).unwrap());
+        let state = SledGovernanceStateStore::new(inner.clone());
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+        assert!(matches!(
+            refusal(
+                state
+                    .create_proposal(&proposal("d1", "p1", "again"))
+                    .unwrap_err()
+            ),
+            ProposalWriteRefused::AlreadyExists { .. }
+        ));
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+    }
+
+    #[test]
+    fn create_on_a_store_without_atomic_compare_fails_closed_and_writes_nothing() {
+        let inner = Arc::new(HookStore::new(false));
+        let state = SledGovernanceStateStore::new(inner.clone());
+        assert!(state.create_proposal(&proposal("d1", "p1", "t")).is_err());
+        assert!(raw(&inner.inner, "p1").is_none());
+    }
+
+    #[test]
+    fn save_refuses_a_domain_change_and_leaves_the_row_unchanged() {
+        let (inner, state) = sled();
+        state.create_proposal(&proposal("d1", "p1", "t")).unwrap();
+        let before = raw(inner.as_ref(), "p1").unwrap();
+
+        let mut moved = state
+            .get_proposal(&ProposalId("p1".into()))
+            .unwrap()
+            .unwrap();
+        moved.domain_id = GovernanceDomainId::new("d2");
+        assert_eq!(
+            refusal(state.save_proposal(&moved).unwrap_err()),
+            ProposalWriteRefused::DomainChange {
+                proposal: "p1".into(),
+                stored: "d1".into(),
+                requested: "d2".into(),
+            }
+        );
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+    }
+
+    #[test]
+    fn every_fixed_field_is_present_in_the_stored_form() {
+        // The matrix compares serialized fields by name; a renamed or skipped field would
+        // make its check vacuous, so prove each name resolves.
+        let v = serde_json::to_value(proposal("d1", "p1", "t")).unwrap();
+        for field in PROPOSAL_FIELDS_FIXED_AT_CREATION {
+            assert!(v.get(field).is_some(), "`{field}` not in the stored form");
+        }
+    }
+
+    #[test]
+    fn save_refuses_replacing_any_field_fixed_at_creation() {
+        type Edit = fn(&mut Proposal);
+        let edits: [(&str, Edit); 7] = [
+            ("proposer", |p| {
+                p.proposer = IdentityBundle::generate().unwrap().did().clone()
+            }),
+            ("title", |p| p.title = "other".into()),
+            ("description", |p| p.description = "other".into()),
+            ("payload", |p| {
+                p.payload = ProposalPayload::Text {
+                    body: "other".into(),
+                }
+            }),
+            ("scope", |p| {
+                p.scope = icn_governance::ProposalScope::Federation("f".into())
+            }),
+            ("action_items_on_accept", |p| {
+                p.action_items_on_accept = vec![icn_governance::ActionItemSpec {
+                    title: "x".into(),
+                    description: None,
+                    assignee: None,
+                    due_offset_seconds: None,
+                    priority: Default::default(),
+                    tags: vec![],
+                }]
+            }),
+            ("created_at", |p| p.created_at += 1),
+        ];
+        for (field, edit) in edits {
+            let (inner, state) = sled();
+            let mut p = proposal("d1", "p1", "t");
+            state.create_proposal(&p).unwrap();
+            let before = raw(inner.as_ref(), "p1").unwrap();
+            // Carried on an otherwise legitimate transition, so only the edit is wrong.
+            p.open(3600).unwrap();
+            edit(&mut p);
+            assert_eq!(
+                refusal(state.save_proposal(&p).unwrap_err()),
+                ProposalWriteRefused::ImmutableField {
+                    proposal: "p1".into(),
+                    field,
+                },
+                "{field}"
+            );
+            assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before, "{field}");
+        }
+    }
+
+    #[test]
+    fn save_refuses_moving_a_proposal_back_to_an_earlier_phase() {
+        let (inner, state) = sled();
+        let mut p = proposal("d1", "p1", "t");
+        state.create_proposal(&p).unwrap();
+        let draft = p.clone();
+        p.start_deliberation(60).unwrap();
+        state.save_proposal(&p).unwrap();
+        let deliberating = p.clone();
+        p.force_end_deliberation(60).unwrap();
+        state.save_proposal(&p).unwrap();
+        let before = raw(inner.as_ref(), "p1").unwrap();
+        for (earlier, stored, requested) in [
+            (&deliberating, "Open", "Deliberation"),
+            (&draft, "Open", "Draft"),
+        ] {
+            let mut back = earlier.clone();
+            back.updated_at = p.updated_at;
+            assert_eq!(
+                refusal(state.save_proposal(&back).unwrap_err()),
+                ProposalWriteRefused::IllegalTransition {
+                    proposal: "p1".into(),
+                    stored,
+                    requested,
+                }
+            );
+        }
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+        // Same-phase rewrites (an idempotent replay, an `updated_at` bump) remain allowed.
+        p.updated_at += 1;
+        state.save_proposal(&p).unwrap();
+    }
+
+    /// Every proposal state reachable through the typed lifecycle commands, paired with the
+    /// state it came from. Drives the real `Proposal` methods, so the table in
+    /// `permitted_state_change` is checked against the commands rather than restated.
+    fn command_transitions() -> Vec<(ProposalState, ProposalState)> {
+        type Cmd = fn(&mut Proposal) -> anyhow::Result<()>;
+        let cmds: [Cmd; 8] = [
+            |p| p.start_deliberation(60),
+            |p| p.open(60),
+            |p| p.force_end_deliberation(60),
+            |p| p.close(ProposalState::Rejected { closed_at: 1 }),
+            |p| p.close(ProposalState::NoQuorum { closed_at: 1 }),
+            |p| p.cancel(),
+            |p| p.veto("r".into()),
+            |p| p.force_close(ProposalOutcome::Accepted, "r".into()),
+        ];
+        let mut starts = vec![proposal("d1", "p", "t")];
+        let mut d = proposal("d1", "p", "t");
+        d.start_deliberation(60).unwrap();
+        starts.push(d.clone());
+        d.force_end_deliberation(60).unwrap();
+        starts.push(d);
+        let mut out = Vec::new();
+        for start in &starts {
+            for cmd in cmds {
+                let mut q = start.clone();
+                if cmd(&mut q).is_ok() {
+                    out.push((start.state.clone(), q.state));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_typed_lifecycle_command_is_a_permitted_state_change() {
+        let transitions = command_transitions();
+        assert!(transitions.len() >= 12, "{}", transitions.len());
+        for (from, to) in transitions {
+            assert!(
+                permitted_state_change(&from, &to),
+                "{} -> {} is made by a command but refused",
+                state_name(&from),
+                state_name(&to)
+            );
+        }
+    }
+
+    #[test]
+    fn save_refuses_transitions_no_command_makes() {
+        use ProposalState as S;
+        let draft = S::Draft;
+        let delib = S::Deliberation {
+            started_at: 1,
+            ends_at: 2,
+        };
+        let open = S::Open {
+            opened_at: 1,
+            closes_at: 2,
+        };
+        let refused = [
+            (draft.clone(), S::Accepted { closed_at: 1 }),
+            (draft.clone(), S::NoQuorum { closed_at: 1 }),
+            (delib.clone(), S::Rejected { closed_at: 1 }),
+            (delib.clone(), S::Accepted { closed_at: 1 }),
+            (open.clone(), delib.clone()),
+            (open.clone(), draft.clone()),
+            (delib.clone(), draft.clone()),
+            // An in-place edit of the current state's fields (e.g. extending a vote).
+            (
+                open.clone(),
+                S::Open {
+                    opened_at: 1,
+                    closes_at: 99,
+                },
+            ),
+        ];
+        for (from, to) in refused {
+            assert!(
+                !permitted_state_change(&from, &to),
+                "{} -> {} must be refused",
+                state_name(&from),
+                state_name(&to)
+            );
+            let (inner, state) = sled();
+            let mut p = proposal("d1", "p1", "t");
+            p.state = from.clone();
+            // Seed the row directly in the `from` state (it is the stored precondition).
+            inner
+                .put(&proposal_key(&p.id), &serde_json::to_vec(&p).unwrap())
+                .unwrap();
+            let before = raw(inner.as_ref(), "p1").unwrap();
+            let mut next = p.clone();
+            next.state = to.clone();
+            assert!(matches!(
+                refusal(state.save_proposal(&next).unwrap_err()),
+                ProposalWriteRefused::IllegalTransition { .. }
+            ));
+            assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+        }
+        // The legitimate skip: Draft -> Open (the `open` command) is permitted.
+        assert!(permitted_state_change(&draft, &open));
+    }
+
+    #[test]
+    fn save_keeps_ordinary_transitions() {
+        let (_, state) = sled();
+        let mut p = proposal("d1", "p1", "t");
+        state.create_proposal(&p).unwrap();
+        p.open(3600).unwrap();
+        state.save_proposal(&p).unwrap();
+        p.force_close(ProposalOutcome::Accepted, "r".into())
+            .unwrap();
+        state.save_proposal(&p).unwrap();
+        assert!(state
+            .get_proposal(&p.id)
+            .unwrap()
+            .unwrap()
+            .state
+            .is_closed());
+    }
+
+    #[test]
+    fn save_of_an_absent_row_still_writes_it() {
+        let (_, state) = sled();
+        let p = proposal("d1", "p1", "t");
+        state.save_proposal(&p).unwrap();
+        assert!(state.get_proposal(&p.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_closed_proposal_is_final_but_an_identical_replay_is_accepted() {
+        let (inner, state) = sled();
+        let mut p = proposal("d1", "p1", "t");
+        p.open(3600).unwrap();
+        p.force_close(ProposalOutcome::Accepted, "r".into())
+            .unwrap();
+        state.save_proposal(&p).unwrap();
+        let before = raw(inner.as_ref(), "p1").unwrap();
+
+        // Idempotent replay of the same terminal value (close-journal recovery).
+        state.save_proposal(&p).unwrap();
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+
+        // A different terminal outcome over a closed row is refused.
+        let mut other = p.clone();
+        other.state = icn_governance::ProposalState::Vetoed {
+            vetoed_at: 1,
+            reason: "late".into(),
+        };
+        assert!(matches!(
+            refusal(state.save_proposal(&other).unwrap_err()),
+            ProposalWriteRefused::ClosedIsFinal { .. }
+        ));
+        // So is reopening it.
+        let mut reopened = p.clone();
+        reopened.state = icn_governance::ProposalState::Draft;
+        assert!(matches!(
+            refusal(state.save_proposal(&reopened).unwrap_err()),
+            ProposalWriteRefused::ClosedIsFinal { .. }
+        ));
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+    }
+
+    #[test]
+    fn a_closed_proposal_keeps_its_metadata_too_not_only_its_state() {
+        // The whole closed value is final, not just `state`: a rewrite that keeps
+        // the terminal state but changes any other field is refused.
+        let (inner, state) = sled();
+        let mut p = proposal("d1", "p1", "decided");
+        p.veto("stop".into()).unwrap();
+        state.save_proposal(&p).unwrap();
+        let before = raw(inner.as_ref(), "p1").unwrap();
+
+        let mut retitled = p.clone();
+        retitled.title = "rewritten after the decision".into();
+        assert!(matches!(
+            refusal(state.save_proposal(&retitled).unwrap_err()),
+            ProposalWriteRefused::ClosedIsFinal { .. }
+        ));
+        let mut repayloaded = p.clone();
+        repayloaded.payload = ProposalPayload::Text {
+            body: "other".into(),
+        };
+        assert!(matches!(
+            refusal(state.save_proposal(&repayloaded).unwrap_err()),
+            ProposalWriteRefused::ClosedIsFinal { .. }
+        ));
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), before);
+    }
+
+    #[test]
+    fn save_rechecks_against_a_row_that_changed_after_its_read() {
+        // Another writer closes the proposal between save's read and its
+        // compare-and-put. The stale write must not land; the re-read sees the
+        // closed row and refuses.
+        let store = Arc::new(HookStore::new(true));
+        let state = SledGovernanceStateStore::new(store.clone());
+        let mut p = proposal("d1", "p1", "t");
+        state.create_proposal(&p).unwrap();
+
+        let mut vetoed = p.clone();
+        vetoed.veto("raced".into()).unwrap();
+        let vetoed_bytes = serde_json::to_vec(&vetoed).unwrap();
+        store.arm(
+            proposal_key(&p.id),
+            Box::new(move |inner, n| {
+                if n == 1 {
+                    inner
+                        .put(&proposal_key(&ProposalId("p1".into())), &vetoed_bytes)
+                        .unwrap();
+                }
+            }),
+        );
+
+        p.open(3600).unwrap();
+        assert!(matches!(
+            refusal(state.save_proposal(&p).unwrap_err()),
+            ProposalWriteRefused::ClosedIsFinal { .. }
+        ));
+        assert_eq!(
+            store.reads_of_armed_key(),
+            2,
+            "the conflict must force a re-read"
+        );
+        assert!(matches!(
+            state.get_proposal(&p.id).unwrap().unwrap().state,
+            icn_governance::ProposalState::Vetoed { .. }
+        ));
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_an_unreadable_row() {
+        let (inner, state) = sled();
+        inner
+            .put(&proposal_key(&ProposalId("p1".into())), b"not json")
+            .unwrap();
+        assert!(matches!(
+            refusal(state.save_proposal(&proposal("d1", "p1", "t")).unwrap_err()),
+            ProposalWriteRefused::Unreadable { .. }
+        ));
+        assert_eq!(raw(inner.as_ref(), "p1").unwrap(), b"not json".to_vec());
+    }
+
+    #[test]
+    fn save_gives_up_with_contended_when_the_row_never_settles() {
+        let store = Arc::new(HookStore::new(true));
+        let state = SledGovernanceStateStore::new(store.clone());
+        let mut p = proposal("d1", "p1", "t");
+        state.create_proposal(&p).unwrap();
+        // A legitimate concurrent writer: same proposal, only `updated_at` churns (every
+        // other field is fixed at creation, so churning those would be refused instead).
+        let base = p.clone();
+        store.arm(
+            proposal_key(&p.id),
+            Box::new(move |inner, n| {
+                let mut q = base.clone();
+                q.updated_at = n as u64;
+                inner
+                    .put(
+                        &proposal_key(&ProposalId("p1".into())),
+                        &serde_json::to_vec(&q).unwrap(),
+                    )
+                    .unwrap();
+            }),
+        );
+        p.open(3600).unwrap();
+        assert!(matches!(
+            refusal(state.save_proposal(&p).unwrap_err()),
+            ProposalWriteRefused::Contended { .. }
+        ));
+        assert_eq!(store.reads_of_armed_key(), SAVE_PROPOSAL_MAX_ATTEMPTS);
     }
 }

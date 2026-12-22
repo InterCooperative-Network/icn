@@ -6,5 +6,5 @@ pub use handle::CommonsHandle;
 pub use inner::CommonsInner;
 pub use store::{
     CommonsStore, CommonsStoreBackend, HolderIndexDefect, HolderMintClassification,
-    InMemoryCommonsStore, SledCommonsStore,
+    InMemoryCommonsStore, SledCommonsStore, StewardIndexDefect, StewardPrincipalClassification,
 };

@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -421,7 +420,10 @@ jobs:
     name: Test
     needs: [changes]
     timeout-minutes: 90
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 (ubuntu-latest is now ubuntu-26): there, the icnctl
+    # systemd test sees an unrelated runner unit warning (xfs_scrub_all.service:
+    # CPUAccounting= removed) and fails. Narrowing that assertion is a separate change.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -458,6 +460,28 @@ jobs:
       - name: Run integration tests (serial to avoid port conflicts)
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
         run: cargo test --workspace --test '*' -- --test-threads=1
+        working-directory: ./icn
+
+      # Default integration tests compile these assertions out; reject missing coverage.
+      - name: Run Wasmtime cache regressions (icn-compute/wasm)
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+        run: |
+          set -euo pipefail
+          expected_tests=(
+            cache_does_not_accept_invalid_wasm
+            cache_reopens_in_a_new_process
+            cold_cache_reopens_with_a_fresh_engine
+            compilation_settings_partition_cache_entries
+            invalid_cache_entries_recompile_then_reopen
+          )
+          discovered=$(cargo test --locked -p icn-compute --features wasm --test wasmtime_cache_reopen -- --list)
+          printf '%s\n' "$discovered"
+          diff -u <(printf '%s: test\n' "${expected_tests[@]}") \
+            <(printf '%s\n' "$discovered" | sed -n '/: test$/p' | LC_ALL=C sort)
+          results=$(mktemp)
+          trap 'rm -f "$results"' EXIT
+          cargo test --locked -p icn-compute --features wasm --test wasmtime_cache_reopen -- --test-threads=1 | tee "$results"
+          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$results"
         working-directory: ./icn
 
       - name: Run sled storage tests
@@ -599,17 +623,50 @@ jobs:
           cargo install cargo-audit --locked
           cargo install cargo-deny --locked
 
+      # Each gate runs independently and reports its own outcome. Before this,
+      # `cargo audit` exiting non-zero ended the job, so neither cargo-deny gate
+      # ran — an advisory failure silently took the licenses gate with it.
+      # continue-on-error keeps a step from ending the job; the aggregation step
+      # below is what actually fails.
       - name: Run cargo-audit
+        id: audit
+        continue-on-error: true
         run: cargo audit
         working-directory: ./icn
 
       - name: Run cargo-deny advisories check
+        id: deny_advisories
+        continue-on-error: true
         run: cargo deny check advisories
         working-directory: ./icn
 
       - name: Run cargo-deny licenses check
+        id: deny_licenses
+        continue-on-error: true
         run: cargo deny check licenses
         working-directory: ./icn
+
+      # The real gate. Runs even when an earlier step failed, so a single run
+      # reports every security result rather than only the first failure.
+      - name: Security gate result
+        if: always()
+        env:
+          AUDIT: ${{ steps.audit.outcome }}
+          DENY_ADVISORIES: ${{ steps.deny_advisories.outcome }}
+          DENY_LICENSES: ${{ steps.deny_licenses.outcome }}
+        run: |
+          echo "cargo audit ..................... ${AUDIT}"
+          echo "cargo deny check advisories ..... ${DENY_ADVISORIES}"
+          echo "cargo deny check licenses ....... ${DENY_LICENSES}"
+          failed=0
+          for result in "${AUDIT}" "${DENY_ADVISORIES}" "${DENY_LICENSES}"; do
+            [ "${result}" = "success" ] || failed=1
+          done
+          if [ "${failed}" -ne 0 ]; then
+            echo "::error::One or more security gates failed. Every gate above ran independently; fix each non-success result."
+            exit 1
+          fi
+          echo "All security gates passed."
 
   build:
     name: Build Release
@@ -681,9 +738,15 @@ jobs:
       # incl. docs-only — examples/ are not covered by tsc (rootDir: src). Needs
       # only python3 (preinstalled). See sdk/typescript/check_sdk_doc_terms.py and
       # docs/adr/ADR-0006.
+      #
+      # Independent of the build/typecheck/test chain below: a vocabulary nit in
+      # an example must not skip `npm run build`, `typecheck:examples` and
+      # `npm test` on a required check. continue-on-error records the outcome
+      # without ending the job; the gate at the end of this job is what fails.
       - name: SDK docs use canonical ICN ledger primitives (no pay/balance/escrow as current)
+        id: sdk_doc_terms
+        continue-on-error: true
         run: python3 check_sdk_doc_terms.py --sdk-root .
-        continue-on-error: false
 
       - name: Free disk space
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
@@ -718,6 +781,20 @@ jobs:
         # All SDK tests use mockFetch — no gateway required. Gate is blocking.
         run: npm test
 
+      # Fails the job on a docs-vocabulary violation. Runs with always() so the
+      # vocabulary result is reported even when the build/test chain above has
+      # already failed — one run, both signals.
+      - name: SDK gate result
+        if: always()
+        env:
+          DOC_TERMS: ${{ steps.sdk_doc_terms.outcome }}
+        run: |
+          echo "SDK docs vocabulary ..... ${DOC_TERMS}"
+          if [ "${DOC_TERMS}" != "success" ]; then
+            echo "::error::SDK docs/examples use non-canonical ledger vocabulary. See sdk/typescript/check_sdk_doc_terms.py and docs/adr/ADR-0006."
+            exit 1
+          fi
+
   web-ui:
     name: Web UI
     needs: [changes]
@@ -747,7 +824,8 @@ jobs:
   accessibility:
     name: Accessibility Tests
     needs: [changes]
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 (was ubuntu-latest, now ubuntu-26): Playwright 1.60 refuses chromium on ubuntu26.04-x64.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: ./web/pilot-ui
@@ -799,7 +877,8 @@ jobs:
   member-shell:
     name: Member Shell Tests
     needs: [changes]
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 (was ubuntu-latest, now ubuntu-26): Playwright 1.60 refuses chromium on ubuntu26.04-x64.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6

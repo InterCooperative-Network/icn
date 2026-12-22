@@ -134,6 +134,8 @@ async fn write_phase(sled_path: &PathBuf, domain_id: GovernanceDomainId) -> i32 
             }
         };
 
+    // This restart fixture exercises governance persistence without evidence sinks.
+    actor_handle.declare_evidence_not_provisioned();
     let shutdown_handle = actor_handle.clone();
     let manager = GovernanceManager::with_handle(
         Arc::new(actor_handle) as Arc<dyn GovernanceOps + Send + Sync>

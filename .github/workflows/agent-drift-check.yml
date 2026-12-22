@@ -28,6 +28,8 @@ on:
       - 'scripts/tests/test_icn_merge_pr_install.py'
       # icn#2661: the delivery lifecycle owner, its gate, and the provider surfaces it binds.
       - 'scripts/check-delivery-lifecycle.py'
+      - 'ops/state/truth/engineering-leverage.json'
+      - 'scripts/check-engineering-leverage.py'
       - 'scripts/tests/test_delivery_lifecycle.py'
       - '.github/copilot-instructions.md'
       - '.github/pull_request_template.md'
@@ -37,6 +39,7 @@ on:
       - 'scripts/check-preflight-consistency.sh'
       - 'scripts/check-truth-spine.py'
       - 'scripts/tests/test_public_docs_boundary.py'
+      - 'scripts/tests/test_repo_pointer_guard.py'
       - 'ops/state/config/**'
       - 'CLAUDE.md'
       - 'ops/CLAUDE.md'
@@ -50,7 +53,6 @@ on:
   pull_request:
     # No paths filter: run on ALL PRs so any new skill/agent is checked for truth_contract
     # and registry entries. The check is fast (~5s) and catches silent drift early.
-    branches: [main]
   schedule:
     - cron: '0 9 * * 1'
 
@@ -60,9 +62,19 @@ permissions:
 jobs:
   drift-check:
     name: Agent Tooling Drift Check
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 (ubuntu-latest is now ubuntu-26): scripts/test-icn-wait.sh
+    # section 11 needs a locale whose [0-9] collates as digits, absent on the ubuntu-26 image.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+
+      # Select Node explicitly: the runner default moved to Node 24 on ubuntu-26,
+      # whose headers require C++20 while better-sqlite3 9.x builds as C++17, so
+      # the ops/mcp native build below fails. Node 22 is what mcp-portability.yml
+      # already uses for the same build.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
 
       - name: Verify canonical truth files exist
         run: bash ops/scripts/drift-check.sh
@@ -106,6 +118,22 @@ jobs:
 
       - name: Sprint-state currency + SessionStart source guard tests (Refs icn#2634)
         run: python3 scripts/tests/test_sprint_state_invariants.py
+
+      - name: Provider-pointer guard rejects deceptive repo-map pointers (Refs icn#2809)
+        run: python3 scripts/tests/test_repo_pointer_guard.py
+
+      - name: Systemic-leverage policy has one canonical owner and live projections
+        run: python3 scripts/check-engineering-leverage.py
+
+      - name: Systemic-leverage classification scenarios behave as specified
+        run: python3 scripts/tests/test_engineering_leverage.py
+
+      # Registering a truth domain without regenerating the context spine must
+      # fail a gate. generated-truth.yml only warns, does not watch
+      # ops/state/truth/**, and is not required — so the enforcement lives on
+      # the required drift path and this proves it binds.
+      - name: Context spine enforcement binds on the required path
+        run: python3 scripts/tests/test_context_spine_enforcement.py
 
       # icn#2651: the canonical merge policy must not name a field that cannot hold the value it
       # is compared against, and must not duplicate values it owns. Both got past every other gate

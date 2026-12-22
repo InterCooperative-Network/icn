@@ -23,7 +23,13 @@ pub mod batch_verify;
 pub mod bundle;
 pub mod commons;
 pub mod commons_store;
+pub mod device_admission;
+pub mod device_authority;
+pub mod device_channel_binding;
+pub mod device_enrollment;
 pub mod did_signer;
+pub mod evidence_bundle;
+pub mod history_segment;
 pub mod keybundle;
 pub mod keystore;
 pub mod keystore_backend;
@@ -37,6 +43,8 @@ pub mod personhood_store;
 pub mod recovery;
 pub mod revocation;
 pub mod revocation_store;
+/// GEN-A — context-scoped Subject genesis over the N1 authority log (library-only, unwired).
+pub mod subject_context;
 pub mod sync;
 pub mod vui;
 
