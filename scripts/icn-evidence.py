@@ -418,19 +418,25 @@ def shell_script(cmd: list[str]) -> tuple[str, bool]:
     for i, w in enumerate(cmd):
         if Path(w).name not in ("sh", "bash", "zsh", "dash", "ksh"):
             continue
-        given, pipefail, rest = False, False, iter(cmd[i + 1:])
+        given, pipefail, ended, rest = False, False, False, iter(cmd[i + 1:])
         for arg in rest:
-            if arg.startswith("--") and len(arg) > 2:
+            if ended or arg[:1] not in ("-", "+"):
+                if given:
+                    first = m.group(0) if (m := LEADING_SETS.match(arg)) else ""
+                    pipefail |= bool(re.search(r"o\s+pipefail\b", first))
+                    return arg, pipefail and "pipefail" not in re.sub(r"[_\\'\"]", "", arg[len(first):].lower())     # may be turned off again
+                break
+            if arg in ("-", "--"):
+                ended = True
+            elif arg.startswith("--"):
                 if arg in ("--rcfile", "--init-file"):
                     next(rest, None)
-            elif arg[:1] in ("-", "+") and len(arg) > 1 and arg != "--":
+            else:
                 given |= arg[0] == "-" and "c" in arg
-                if "o" in arg.lower():              # `-o name`, `-eo name`, `-O name`: the option's name follows
-                    pipefail |= next(rest, "") == "pipefail" and arg[0] == "-"
-            elif arg != "--":
-                if given:
-                    return arg, (pipefail or bool((m := LEADING_SETS.match(arg)) and re.search(r"o\s+pipefail\b", m.group(0)))) and not re.search(r"\+\w*o\s+pipefail", arg)
-                break
+                for _ in range(arg.lower().count("o")):     # `-o name`, `-eo name`, `-O name`: the option's name follows
+                    name = next(rest, "").lower().replace("_", "")
+                    if name in ("pipefail", "nopipefail"):  # the last one wins; zsh also knows the `no` form
+                        pipefail = (arg[0] == "-") == (name == "pipefail")
     return "", False
 
 
@@ -1027,13 +1033,39 @@ def _real(path) -> str:
     return real.translate(_LITERAL)
 
 
-def _links(wt: Path) -> list[tuple[str, str]]:
-    """(link, place it leads to) for every link in the worktree. Ignored ones count: a task can write through them too."""
-    top, names = _real(wt), [str(f.relative_to(wt)) for f in walk(wt) if f.is_symlink()]
-    return [(posixpath.join(top, n), _real(wt / name)) for name in names for n in dict.fromkeys((name, name.translate(_LITERAL)))]
+LINKS_LIMIT = 500_000       # entries looked at below one directory
 
 
-def places(pattern: str, wt: Path, links: list[tuple[str, str]]) -> list[str]:
+class Links:
+    """Every link below the directories that the tasks' patterns lead to, by the place it really is. Ignored ones count: a task can
+    write through them too. A directory is looked through when a pattern first reaches it, also outside the worktrees."""
+    def __init__(self) -> None:
+        self.to: dict[str, str] = {}
+        self.seen: set[str] = set()
+        self.too_large: list[str] = []
+
+    def look_below(self, place: str) -> None:
+        if place == "/" or not self.seen.isdisjoint([place, *map(str, Path(place).parents)]):
+            return
+        top = place.translate(_BACK)
+        if not os.path.isdir(top):
+            return
+        self.seen.add(place)
+
+        def fail(exc: OSError):
+            raise exc
+        left = LINKS_LIMIT
+        for d, dirs, files in os.walk(top, onerror=fail):
+            left -= len(dirs) + len(files)
+            if left < 0:
+                self.too_large.append(top)
+                return
+            for f in (os.path.join(d, n) for n in dirs + files):
+                if os.path.islink(f):
+                    self.to[f.translate(_LITERAL)] = _real(f)
+
+
+def places(pattern: str, wt: Path, links: Links) -> list[str]:
     """The absolute pattern, and every other way to say where its files really are. Whoever owns a link, or may match one
     with a wildcard, is taken to own all that it leads to."""
     def head(p: str) -> str:        # the part before any wildcard: following its links is exact
@@ -1047,7 +1079,8 @@ def places(pattern: str, wt: Path, links: list[tuple[str, str]]) -> list[str]:
         at, lit = posixpath.normpath(head(p)) + "/", literal_prefix(posixpath.normpath(p))
         if posixpath.normpath(p) in (lit, lit + "**"):
             whole.add(lit.rstrip("/") or "/")       # owned with all beneath it, so a link into it adds nothing
-        for link, to in links:
+        links.look_below(_real(head(p).translate(_BACK)))
+        for link, to in links.to.items():
             if to in seen or not (link.startswith(lit) or lit.startswith(link)) or at.startswith(link + "/"):
                 continue
             if not whole.isdisjoint([to, *map(str, Path(to).parents)]):
@@ -1086,18 +1119,19 @@ def cmd_ownership(a: argparse.Namespace) -> int:
         print("ownership cannot be judged: " + "; ".join(bad), file=sys.stderr)
         return EXIT_ERROR
     conflicts, not_checked, owned = [], [], []
-    links: dict[Path, list] = {}
+    links = Links()
     for t in tasks:                 # where each path really is; in a worktree that is not on this host, where it is written to be
         wt = Path(t["worktree"])
-        if wt not in links:
-            try:
-                links[wt] = _links(wt) if wt.is_dir() else []
-            except OSError as exc:
-                print(f"ownership cannot be judged: {wt} may hold links that cannot be seen: {exc}", file=sys.stderr)
-                return EXIT_ERROR
-            if not wt.is_dir():
-                not_checked.append(str(wt))
-        owned.append([(p, places(p, wt, links[wt])) for p in t["paths"]])
+        if not wt.is_dir() and str(wt) not in not_checked:
+            not_checked.append(str(wt))
+        try:
+            owned.append([(p, places(p, wt, links)) for p in t["paths"]])
+        except OSError as exc:
+            print(f"ownership cannot be judged: {exc.filename} may hold links that cannot be seen: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    if links.too_large:
+        print(f"ownership cannot be judged: {', '.join(links.too_large)}: too many files to look through for links", file=sys.stderr)
+        return EXIT_ERROR
     for i in range(len(tasks)):
         for j in range(i + 1, len(tasks)):
             x, y = tasks[i], tasks[j]

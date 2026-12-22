@@ -546,6 +546,11 @@ with tempfile.TemporaryDirectory() as td:
     for pat, other, clash in (("*/*.rs", "a.rs", True), ("alias/a.rs", "a.rs", True), ("build/**", "a.rs", True), ("**", "a.rs", True), ("docs/**", "a.rs", False), ("src/*.rs", "a.rs", False)):
         rcs = [own([{"id": "1", "worktree": str(x), "paths": [p]}, {"id": "2", "worktree": str(y), "paths": [q]}])[0] for x, p, y, q in ((r, pat, top / "shared", other), (top / "shared", other, r, pat))]
         check(f"a link that git ignores counts: {pat} and {other} in the linked directory {'are one place' if clash else 'do not meet'}", rcs == [8 if clash else 0] * 2, rcs)
+    (top / "ext").mkdir(); (top / "ext/link").symlink_to(top / "shared"); (top / "ext/back").symlink_to(top / "ext"); (r / "far").symlink_to(top / "ext")
+    # far/*/*.md: a pattern that goes through a link is taken to own all that the link leads to
+    for pat, other, clash in (("far/*/*.rs", "a.rs", True), ("far/**", "a.rs", True), (str(top / "ext") + "/*/a.rs", "a.rs", True), ("far/*/*.md", "a.rs", True), ("far/*.rs", "a.rs", False)):
+        rcs = [own([{"id": "1", "worktree": str(x), "paths": [p]}, {"id": "2", "worktree": str(y), "paths": [q]}])[0] for x, p, y, q in ((r, pat, top / "shared", other), (top / "shared", other, r, pat))]
+        check(f"a link inside a linked directory outside the worktree: {pat.replace(str(top), '')} and {other} {'are one place' if clash else 'do not meet'}", rcs == [8 if clash else 0] * 2, rcs)
     (r / "closed").mkdir(); (r / "closed").chmod(0)
     if not os.access(r / "closed", os.R_OK):
         rc, o = own([{"id": "1", "worktree": str(r), "paths": ["*/*.rs"]}, {"id": "2", "worktree": str(top / "shared"), "paths": ["a.rs"]}])
@@ -2006,6 +2011,12 @@ with T() as td:
     for c in ("false | cat # pipefail", "# set -o pipefail\nfalse | cat", "echo '; set -o pipefail;'; false | cat", "false | cat; set -o pipefail", "set -o pipefail; set +o pipefail; false | cat",
               "if false; then set -o pipefail; fi; false | cat", "set -e; false | cat", "set -- -o pipefail; false | cat"):
         rc, o = rec(r, ev, "bash", "-c", c); check(f"pipefail that is not in force does not excuse a pipeline: {c!r}", rc == 5, o)
+    for a in ("-o pipefail +o pipefail -c", "-c -o pipefail +o pipefail", "-eo pipefail +eo pipefail -c", "-c -", "+o pipefail -c --", "-o errexit -c"):
+        rc, o = rec(r, ev, "bash", *a.split(), "false | cat"); check(f"options that leave pipefail off do not excuse a pipeline: bash {a}", rc == 5, o)
+    for c in ("shopt -uo pipefail; false | cat", "set +eo pipefail; false | cat", "set +o 'pipefail'; false | cat"):
+        rc, o = rec(r, ev, "bash", "-o", "pipefail", "-c", c); check(f"pipefail given as an option and turned off by the script: {c!r}", rc == 5, o)
+    for a in ("+o pipefail -o pipefail -c", "-oo pipefail errexit -c", "-o pipefail -c --", "--norc -c -eo pipefail"):
+        rc, o = rec(r, ev, "bash", *a.split(), "true | cat"); check(f"options that leave pipefail on are accepted: bash {a}", rc == 0, o)
     for c in ("set -o pipefail; true | cat", "set -euo pipefail\ntrue | cat", "set -e; set -o pipefail && true | cat", "  set -o pipefail -e\ntrue | cat"):
         rc, o = rec(r, ev, "bash", "-c", c); check(f"pipefail that is in force is accepted: {c!r}", rc == 0, o)
     rc, o = rec(r, ev, "bash", "-c", "echo cargo test"); check("a test command inside a shell script needs a summary too", rc == 5, o)
