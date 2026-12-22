@@ -192,7 +192,7 @@ async fn build_services(
             param_store_path.display()
         )
     })?;
-    let param_db = sled::open(&param_store_path).with_context(|| {
+    let param_db = icn_store::sled_open::open(&param_store_path).with_context(|| {
         format!(
             "Failed to open protocol params sled database: {}",
             param_store_path.display()
