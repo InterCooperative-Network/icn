@@ -585,16 +585,149 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
     return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or SHELL_INSIDE.search(" ".join([script, *args])))
 
 
-# Inside a script, `test` is a test run only where the program takes its subcommand or target: not in `--features test`, `npm install test`,
-# `make -C test all`, `make all > test` or `test -f x`. `just` and `make` are English words too, so they count only where a command starts.
-TEST_IN_SCRIPT = re.compile(r"""\b(?:cargo\S*(?:[ \t]+(?:\+\S+|--(?:locked|offline|frozen|quiet|verbose)|-[qv]+|-Z[^\s=]\S*|(?:--(?:config|manifest-path|color)|-[ZC])[ =]\S+))*
-        [ \t]+(?:(?:llvm-cov|miri|hack|careful)(?:[ \t]+-\S+)*[ \t]+)?(?:t|test|nextest)
-    |(?:npm|pnpm|yarn)(?:[ \t]+(?:run|(?:workspace|-[CFw]|--(?:prefix|filter|dir|cwd|workspace))[ \t]+[^\s;&|]+|-w|-(?![CFw][ \t]|-(?:prefix|filter|dir|cwd|workspace)[ \t])[^\s;&|]+))*[ \t]+test
-    )(?![\w./-])
-    |(?:^|[;&|({\n])[ \t]*(?:(?:exec|then|do|else|if|while|until|!|(?:time|sudo|env|nice|timeout)(?:[ \t]+(?:-\S+|\d\S*))*|sudo[ \t]+-u[ \t]+\S+|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|"'])*)[ \t]+){0,8}(?:[\w./-]*/)?(?:just|make)
-        (?:[ \t]+(?:(?:-[CdfFjIo]|--(?:directory|file|makefile|jobs|justfile|working-directory))[ \t]+[^\s;&|]+
-                   |(?!(?:-[CdfFjIo]|--(?:directory|file|makefile|jobs|justfile|working-directory))[ \t])(?:"[^"]*"|'[^']*'|[^\s;&|<>#"'])+))*[ \t]+test(?![\w./=-])
-    |\bpytest\b|\bunittest\b""", re.X)
+# Which commands of a script may run tests. The script is read once per level of quoting, word by word; only a word where the program takes its
+# subcommand or target counts: not in `--features test`, `npm install test`, `make -C test all` or `test -f x`. An unknown program in front
+# (`nohup`, `ssh host`, `docker compose run web`) may run what follows it. After one that runs nothing, `make` and `just` are English words.
+_PIECE = re.compile(r"\d*(?:&>>?|[<>]+&?)[ \t]*|[^\s\\'\"`$();&|<>#]+|\\.|\$\(|[ \t]+|.", re.S)
+_IS_TEST = re.compile(r"test(?![\w./=-])")
+RUNS_NOTHING = {"echo", "printf", "cat", "ls", "cp", "mv", "rm", "mkdir", "touch", "tee", "head", "tail", "wc", "grep", "rg", "test", "[", "cd",
+                "export", "apt", "apt-get", "brew", "dnf", "yum", "apk", "pip", "pip3"}
+GIT_RUNS_NOTHING = {"commit", "add", "log", "grep", "tag", "checkout", "switch", "branch", "show", "diff", "status", "push", "pull", "fetch", "merge"}
+KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "time", "exec"}
+_OPTS = {   # program: options that take the next word, options that do not. After any other option both readings are tried.
+    "cargo": ("--config --manifest-path --color -Z -C --target-dir --features -F --package -p --profile --test --bin --example --bench -j --jobs "
+              "--target --exclude --message-format", "--locked --offline --frozen --quiet --verbose -q -v --workspace --all --all-features --release"),
+    "make": ("-C -d -f -F -I -o -W --directory --file --makefile --justfile --working-directory", ""),
+    "npm": ("-C -F -w --prefix --filter --dir --cwd --workspace", "-s --silent --if-present --workspaces -ws -r --recursive -A --all --parallel --stream"),
+}
+_OPTS["pnpm"] = (_OPTS["npm"][0].replace(" -w", ""), _OPTS["npm"][1] + " -w")       # there it means "in the workspace root"
+_OPTS = {k: tuple(set(v.split()) for v in pair) for k, pair in _OPTS.items()}
+
+
+def _commands(script: str) -> list[list[tuple[str, bool]]]:
+    """The simple commands of a script, also those in `$(..)`, backticks and `(..)`: lists of (word, was any of it quoted)."""
+    done: list = []
+    stack: list = []                    # what surrounds the command being read: (words, word, quoted, quote, what closes this one, ..)
+    words, word, quoted, quote, closer, skip, cases = [], None, False, "", "", False, 0        # cases: `case`s not yet ended by `esac`
+    def end_word():
+        nonlocal word, quoted, skip
+        if word is not None and not skip:
+            words.append(("".join(word), quoted))
+        skip = skip and word is None
+        word, quoted = None, False
+    def add(piece):
+        nonlocal word
+        word = [] if word is None else word
+        word.append(piece)
+    def end_command():
+        nonlocal words, cases
+        end_word()
+        names = [w for w, _ in words]
+        cases += ("case" in names and "in" in names) - (names[:1] == ["esac"])
+        done.append(words)
+        words = []
+    comment = False
+    for m in _PIECE.finditer(script):
+        t = m.group(0)
+        if comment:
+            if "\n" not in t:
+                continue
+            comment = False
+        if quote == "'":
+            quote = "" if t in ("'", "\\'") else quote        # a backslash is an ordinary character here
+            add(t.removesuffix("'"))
+        elif t == "\\\n":
+            if not quote:
+                end_word()
+        elif t[0] == "\\" and len(t) == 2:
+            add(t[1:])
+        elif t == "$(" or (t == "`" and closer != "`"):
+            stack.append((words, word or [], quoted, quote, closer, skip, cases))
+            words, word, quoted, quote, closer, skip, cases = [], None, False, "", ")" if t == "$(" else "`", False, 0
+        elif not quote and t == "(":
+            stack.append((words, word, quoted, quote, closer, skip, cases))
+            words, word, quoted, closer, skip, cases = [], None, False, ")", False, 0
+        elif not quote and closer and t == closer:
+            end_command()
+            if t == "`" or cases <= 0:      # else it ends a pattern of a `case`
+                words, word, quoted, quote, closer, skip, cases = stack.pop()
+        elif t == '"':
+            quote, quoted = "" if quote else '"', True
+            add("")
+        elif quote:
+            add(t)
+        elif t == "'":
+            quote, quoted = "'", True
+            add("")
+        elif t[0] in " \t":
+            end_word()
+        elif t.strip(" \t0123456789")[:1] in ("<", ">") or t[:2] == "&>":
+            end_word()
+            skip = True                 # the next word is a file, not an argument
+        elif t[0] in ";&|)\n\r":
+            end_command()
+            skip = False
+        elif t == "#" and word is None:
+            comment = True
+        else:
+            add(t)
+    end_word()
+    return [c for c in [*done, words, *(s[0] + ([("".join(s[1]), s[2])] if s[1] else []) for s in stack)] if c]
+
+
+def _target_is_test(program: str, args: list[str], i: int) -> int:
+    """-1 when the program's subcommand, script or one of its targets, in args[i:], is `test`; else the index up to which was read."""
+    takes_value, takes_none = _OPTS[program]
+    unsure = False                      # unsure: this word may be the value of the option before it
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if w[:1] == "-" and w != "--":
+            if program == "make" and w == "-j":
+                i += i < len(args) and args[i].isdigit()
+            elif w in takes_value:
+                i += 1
+            unsure = "=" not in w and w not in takes_value and w not in takes_none
+        elif _IS_TEST.match(w) or (program == "cargo" and w in ("t", "nextest")) or (program in ("npm", "pnpm") and w in ("t", "tst")):
+            return -1
+        elif program == "make" or unsure or w == "--" or (program == "cargo" and (w[:1] == "+" or w in ("llvm-cov", "miri", "hack", "careful"))) \
+                or (program in ("npm", "pnpm") and w in ("run", "run-script", "exec", "workspaces", "foreach", "recursive")):
+            unsure = False              # not the answer yet: more targets, or the subcommand is still to come
+        elif w == "workspace":
+            i += 1
+        else:
+            return i
+    return i
+
+
+def may_run_tests(script: str, level: int = 0, only_text: bool = False) -> bool:
+    if re.search(r"\bpytest\b|\bunittest\b", script):
+        return True
+    if "test" not in script and not re.search(r"\bt(?:st)?\b", script):
+        return False
+    if level > 8:                       # quoted that deep: not read, so not cleared
+        return True
+    commands = _commands(script)
+    a_shell_reads = any(SHELL.fullmatch(n := Path(w).name) or n in TAKES_SCRIPT or n in ("xargs", "eval") for c in commands for w, _ in c)
+    for c in commands:
+        names = [w for w, _ in c]
+        first = next((k for k, w in enumerate(names) if w not in KEYWORDS and not re.match(r"[A-Za-z_]\w*\+?=", w)), len(names))
+        text = only_text or not a_shell_reads and first < len(names) and (names[first] in RUNS_NOTHING or (
+            names[first] == "git" and bool(GIT_RUNS_NOTHING & {*names}) and not {"bisect", "foreach", "rebase"} & {*names}))
+        joins = next((k for k, w in enumerate(names) if w == "eval" or w.rsplit("/", 1)[-1] in JOINS_WORDS), len(names))
+        if any(q for _, q in c[joins + 1:]) and may_run_tests(" ".join(names[joins + 1:]), level + 1, text):      # it reads them as one text
+            return True
+        read_to = dict.fromkeys(_OPTS, 0)       # a second `make` within the first one's arguments has been read already
+        for k, w in enumerate(names):
+            n = w.rsplit("/", 1)[-1]
+            program = "cargo" if "cargo" in n else "make" if n in ("just", "make") else "npm" if n in ("npm", "yarn") else "pnpm" if n == "pnpm" else None
+            if program and k >= read_to[program] and not (text and program == "make"):
+                read_to[program] = _target_is_test(program, names, k + 1)
+                if read_to[program] < 0:
+                    return True
+            if k < joins and c[k][1] and re.search(r"\s", w) and may_run_tests(w, level + 1, text):
+                return True
+    return False
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
@@ -602,7 +735,7 @@ def looks_like_tests(cmd: list[str]) -> bool:
     c = next((k for k, o in enumerate(cmd[at + 1:], at + 2) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", o)), len(cmd))
     return (any(w in ("test", "nextest") or "pytest" in w or w == "unittest" for w in cmd)
             or any(b == "t" and "cargo" in Path(a).name for a, b in zip(cmd, cmd[1:]))
-            or bool(TEST_IN_SCRIPT.search(" ".join(cmd[c:]))))
+            or may_run_tests(" ".join(cmd[c:])))
 
 
 def unseen(tests: dict) -> str:
@@ -1970,7 +2103,7 @@ def cmd_identity_check(a: argparse.Namespace) -> int:
 
 # ----------------------------------------------------------------------------- config identity
 
-SCHEMA_CFG = "icn-config-identity/3"         # /2 looked in fewer places
+SCHEMA_CFG = "icn-config-identity/4"         # earlier ones looked in fewer places
 EXIT_PARTIAL = 11
 # What a fresh session loads from a checkout. Agents are cached at session start, so a running session
 # never sees an edit to any of these; only a session STARTED after the edit does.
@@ -2176,7 +2309,7 @@ def _instruction_files(root: Path, listed: list[str], trees: set) -> dict:
 TRUNCATED_KEY = "(truncated)"
 
 
-def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> dict:
+def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 128) -> dict:
     """@-imported files named by the instruction files (followed transitively). Plain files inside the checkout
     or the user's home are hashed; a name that looks secret-bearing (spelling or resolved target) is recorded as
     skipped and NEVER opened; a missing target is recorded as missing. Bounded in depth and count; hitting a bound
@@ -2190,9 +2323,10 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
     seen = set()
     while queue:
         f, d = queue.pop(0)
-        if f in seen:
+        where = (os.path.realpath(f.parent), f.name)        # the same names mean the same files there, however long the way through links
+        if where in seen:
             continue
-        seen.add(f)
+        seen.add(where)
         if d >= depth:
             found[TRUNCATED_KEY] = "depth-limit"
             continue
@@ -2213,17 +2347,36 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
         def names(token: str):
             """The file names in what follows an `@`: the longest reading that is a file (`my rules.md`, `c++.md` and `node_modules/@x/y.md` whole,
             `x.md),` without what follows it), or else each part, as in `a.md|@b.md|`. An `@` after a letter or `/` splits only as a last resort."""
-            for part in dict.fromkeys(re.split(r"(?<![\w/])@", token)):
-                plain = p.group(0) if (p := IMPORT_PLAIN.match(part)) else ""
-                try:
-                    whole = next((n for n in (part, part.rstrip(".,;:!?)]}'\"*_>"), plain) if is_file(n)), None)
-                except PermissionError:
-                    whole = part
-                if whole or "@" not in part:
-                    yield whole or plain
+            read, single = {}, set()
+            def whole(text: str) -> tuple[str, str | None]:
+                if text not in read:
+                    plain = p.group(0) if (p := IMPORT_PLAIN.match(text)) else ""
+                    try:
+                        read[text] = plain, next((n for n in (text, text.rstrip(".,;:!?)]}'\"*_>"), plain) if is_file(n)), None)
+                    except PermissionError:
+                        read[text] = plain, text
+                return read[text]
+            parts, i = re.split(r"(?<![\w/])@", token), 0
+            while i < len(parts):
+                for n in range(min(len(parts) - i, 6), 1, -1):      # `api-@v1.md` is one name when there is such a file
+                    joined = "@".join(parts[i:i + n])
+                    if len(joined) < 4096 and (name := whole(joined)[1]) and len(name) > len(parts[i]):
+                        yield name
+                        while len(name) > len(parts[i]):            # go on after what this name took
+                            name = name[len(parts[i]) + 1:]
+                            i += 1
+                        break
                 else:
-                    for piece in dict.fromkeys(part.split("@")):
-                        yield from names(piece)
+                    part = parts[i]
+                    if part not in single:
+                        single.add(part)
+                        plain, name = whole(part)
+                        if name or "@" not in part:
+                            yield name or plain
+                        else:
+                            for piece in dict.fromkeys(part.split("@")):
+                                yield from names(piece)
+                i += 1
         for name in (n for m in IMPORT_RE.finditer(text) for n in names(m.group(1).replace("\\ ", " ")) if n):     # none in `@{x}`, `@$1`, `"@/*"`
             if len(found) >= limit:
                 found[TRUNCATED_KEY] = "count-limit"
