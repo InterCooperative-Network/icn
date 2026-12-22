@@ -23,12 +23,14 @@ FAIL: list[str] = []
 OUT: list[str] = []      # what the last run gave as step outputs
 
 
-def run(files: dict[str, str]) -> tuple[int, str, set[str], set[str]]:
+def run(files: dict[str, str], closed: tuple[str, ...] = ()) -> tuple[int, str, set[str], set[str]]:
     with tempfile.TemporaryDirectory() as td:
         d = Path(td) / "cov"
         d.mkdir()
         for name, text in files.items():
             (d / name).write_text(text)
+            if name in closed:
+                (d / name).chmod(0)
         stub = Path(td) / "llvm-profdata"
         stub.write_text(STUB)
         stub.chmod(0o755)
@@ -54,6 +56,11 @@ check("one that crashes the tool and one that is malformed are set aside, not de
 check("each is named with its reason, and the total is given",
       "c.profraw (5 bytes): llvm-profdata was killed by signal 4" in r[1] and "malformed" in r[1] and "2 of 42" in r[1], r)
 check("the counts are step outputs too", OUT == ["unreadable=2", "total=42"], OUT)
+r = run({**good, "z.profraw": "good"}, closed=("z.profraw",))
+check("a profile written under `umask 0777` is made readable and kept, not left out",
+      r[0] == 0 and "z.profraw" in r[2] and not r[3] and "made readable: z.profraw" in r[1] and OUT == ["unreadable=0", "total=41"], (r, OUT))
+r = run({**good, "z.profraw": "crash"}, closed=("z.profraw",))
+check("one that is damaged as well is still set aside, and can be read there", r[0] == 0 and r[3] == {"z.profraw"} and "made readable" in r[1], r)
 r = run({**good, "e.profraw": ""})
 check("an empty profile is not a damaged one", r[0] == 0 and "e.profraw" in r[2], r)
 r = run({**good, **{f"b{i}.profraw": "damaged" for i in range(3)}})

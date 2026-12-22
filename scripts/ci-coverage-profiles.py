@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Set aside coverage profiles that llvm-profdata cannot read, before cargo-llvm-cov merges them all.
+"""Make every coverage profile readable, and set aside those llvm-profdata still cannot read, before cargo-llvm-cov merges them all.
 
-One damaged profile makes the whole merge fail, and some damage crashes llvm-profdata instead of giving an error
-(https://github.com/llvm/llvm-project/issues/212150). Our tests kill child processes, and a process killed while it
-writes its profile can leave a damaged one. This tries every profile alone, names each one that fails, and moves it to
-a directory of its own, where the workflow keeps it.
+Two of our tests start a child under `umask 0777`. Its profile is complete, but nobody may read it, and one such profile
+makes the whole merge fail. So the owner gets the right to read each profile first, and nothing is lost.
+
+A profile that is really damaged would stop the merge too. This tries every profile alone, names each one that fails, and
+moves it to a directory of its own, where the workflow keeps it.
 
 Leaving a profile out makes coverage slightly too low, never too high. More than one in twenty is no longer slight.
 
@@ -50,6 +51,10 @@ def main(argv: list[str]) -> int:
     if not profiles:
         print(f"no profiles in {where}: the tests wrote no coverage data")
         return 1
+    closed = [f for f in profiles if not f.stat().st_mode & 0o400]
+    for f in closed:
+        f.chmod(0o600)
+        print(f"made readable: {f.name} ({f.stat().st_size} bytes)")
     with ThreadPoolExecutor(4) as pool:
         bad = [(f, why) for f, why in zip(profiles, pool.map(lambda f: problem(profdata, f), profiles)) if why]
     for f, why in bad:
