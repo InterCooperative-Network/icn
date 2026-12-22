@@ -118,6 +118,21 @@ def git(cwd: Path, *args: str, check: bool = True, unlisted: list | None = None)
     return p.stdout
 
 
+_KINDS = {"text": (lambda v: isinstance(v, str) and v.strip() != "", "a non-empty text"), "str": (lambda v: isinstance(v, str), "a text"),
+          "object": (lambda v: isinstance(v, dict), "an object"), "list": (lambda v: isinstance(v, list), "a list"),
+          "texts": (lambda v: isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v), "a list of non-empty texts"),
+          "strs": (lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v), "a list of texts")}
+
+
+def misshapen(doc, what: str, **fields: str) -> list[str]:
+    """What is wrong with the shape of `doc`, an input this tool did not just make itself. `fields` gives a kind for each field a
+    verdict rests on; with a `?` it may be absent or null. A wrong shape is an error, never an empty answer."""
+    if not isinstance(doc, dict):
+        return [f"{what} is not an object"]
+    return [f"{what}: `{k}` must be {_KINDS[kind.rstrip('?')][1]}" for k, kind in fields.items()
+            if not (kind.endswith("?") and doc.get(k) is None) and not _KINDS[kind.rstrip("?")][0](doc.get(k))]
+
+
 def walk(base: Path) -> list[Path]:
     """Everything below `base`, sorted; linked directories are listed, not entered. Unlike rglob, a directory that cannot
     be listed raises OSError instead of looking empty."""
@@ -291,8 +306,13 @@ def cmd_frame_snapshot(a: argparse.Namespace) -> int:
 def cmd_frame_check(a: argparse.Namespace) -> int:
     try:
         f = json.loads(Path(a.file).read_text())
-        assert f.get("schema") == SCHEMA_FRAME
-    except (OSError, ValueError, AssertionError) as exc:
+        bad = misshapen(f, "frame", schema="text", host="text", branch="text", head="text", created_at="text", tree="object", active_builds="list?")
+        bad = bad or misshapen(f["tree"], "tree", tree_sha256="text")
+        bad += ["`active_builds` holds something other than builds"] if not bad and not all(isinstance(b, dict) and isinstance(b.get("pid"), int) for b in f.get("active_builds") or []) else []
+        if bad or f["schema"] != SCHEMA_FRAME:
+            raise ValueError("; ".join(bad) or "not a session frame")
+        created = dt.datetime.strptime(f["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except (OSError, ValueError) as exc:
         print(f"UNKNOWN: cannot read a session frame from {a.file}: {exc}", file=sys.stderr)
         return EXIT_ERROR
     reasons: list[str] = []
@@ -317,16 +337,15 @@ def cmd_frame_check(a: argparse.Namespace) -> int:
     if cur["tree_sha256"] != f["tree"]["tree_sha256"]:
         reasons.append("working tree differs from the recorded state "
                        f"({f['tree']['tree_sha256'][:9]} -> {cur['tree_sha256'][:9]})")
-    age = (dt.datetime.now(dt.timezone.utc)
-           - dt.datetime.strptime(f["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)).total_seconds()
+    age = (dt.datetime.now(dt.timezone.utc) - created).total_seconds()
     if age < -CLOCK_SKEW_S:
         reasons.append("the frame is dated in the future, so its age is unknown")
     if age > a.max_age:
         reasons.append(f"frame is {int(age)}s old (limit {a.max_age}s)")
     builds = active_builds(root)
-    recorded = {b["pid"] for b in f.get("active_builds", [])}
+    recorded = {b["pid"] for b in (f.get("active_builds") or [])}
     new_builds = [b for b in builds if b["pid"] not in recorded]
-    gone = [b for b in f.get("active_builds", []) if b["pid"] not in {x["pid"] for x in builds}]
+    gone = [b for b in (f.get("active_builds") or []) if b["pid"] not in {x["pid"] for x in builds}]
     if new_builds:
         reasons.append(f"build running in this worktree that the frame did not know: pids {[b['pid'] for b in new_builds]}")
     if gone:
@@ -723,7 +742,7 @@ def classify_ci(doc: dict) -> dict:
     if isinstance(doc, list):
         doc = {"checks": doc, "required": None}
     if doc.get("observation_error"):
-        last = doc.get("last_known_checks", [])
+        last = doc.get("last_known_checks") or []
         return {"verdict": "UNKNOWN",
                 "rows": [{"name": c["name"], "result": "LAST_KNOWN_" + str(c.get("bucket", "?")).upper(),
                           "detail": "stale: the observation source failed after this was seen"} for c in last],
@@ -733,7 +752,7 @@ def classify_ci(doc: dict) -> dict:
     default_branch = doc.get("default_branch")
     base = doc.get("base")
     required = doc.get("required")
-    checks = doc.get("checks", [])
+    checks = doc.get("checks") or []
     pr_head = doc.get("pr_head_sha")
     notes: list[str] = []
     rows = []
@@ -797,7 +816,7 @@ def classify_ci(doc: dict) -> dict:
         worsen("PASS_UNBOUND")
         notes.append("PASS_UNBOUND: " + ", ".join(unbound) + " passed, but no check/PR head SHA is bound to "
                      "the result, so it cannot be shown to describe the current head. Re-query with the head.")
-    for need in doc.get("claim_requires", []):
+    for need in doc.get("claim_requires") or []:
         occ = by_name.get(need) or []
         c = deciding(occ) if occ else None
         other = next((x["head_sha"] for x in occ if x.get("head_sha") and pr_head and x["head_sha"] != pr_head), None)
@@ -815,6 +834,16 @@ def classify_ci(doc: dict) -> dict:
             "not_a_merge_verdict": "readiness is the icn-merge-pr outcome"}
 
 
+def ci_problems(doc) -> list[str]:
+    """Why these checks cannot be classified. A required set that is null or [] is an answer (unknown); any other non-list is a mistake."""
+    if isinstance(doc, list):
+        doc = {"checks": doc}
+    bad = misshapen(doc, "input", required="texts?", checks="list?", last_known_checks="list?", claim_requires="texts?",
+                    pr_head_sha="str?", base="str?", default_branch="str?")
+    return bad or [x for k in ("checks", "last_known_checks") for n, c in enumerate(doc.get(k) or [], 1)
+                   for x in misshapen(c, f"{k} {n}", name="text", bucket="str?", head_sha="str?")]
+
+
 CI_EXIT = {"PASS_ALL": 0, "PASS_UNBOUND": 15, "PENDING": 10, "NOT_QUALIFIED": 11, "STALE_HEAD": 12, "FAIL": 13, "UNKNOWN": 14}
 
 
@@ -823,6 +852,9 @@ def cmd_ci_classify(a: argparse.Namespace) -> int:
         doc = json.loads(Path(a.file).read_text() if a.file != "-" else sys.stdin.read())
     except (OSError, ValueError) as exc:
         print(f"cannot read input: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if bad := ci_problems(doc):
+        print("cannot classify: " + "; ".join(bad[:4]), file=sys.stderr)
         return EXIT_ERROR
     res = classify_ci(doc)
     print(json.dumps(res, indent=2))
@@ -956,7 +988,7 @@ def paths_overlap(a: str, b: str, is_file=lambda p: False) -> bool:
 def _overlap(a: str, b: str, is_file) -> bool:
     """`is_file` says whether a literal path is known to be a plain file, which has nothing beneath it."""
     a, b = posixpath.normpath(a), posixpath.normpath(b)
-    if "." in (a, b):               # the worktree root owns everything in it
+    if {".", "/", "//"} & {a, b}:   # the worktree root owns everything in it, and `/` everything there is
         return True
     ga, gb = bool(re.search(r"[*?\[]", a)), bool(re.search(r"[*?\[]", b))
     if not ga and not gb:
@@ -1036,16 +1068,16 @@ def task_problem(t) -> str | None:
         return "`paths` must list what it may write ([] when it writes nothing)"
     if any(x.startswith("~") for x in t["paths"]):
         return "`~` in `paths` is not expanded"
-    return None
+    return "; ".join(misshapen(t, "it", agent="str?", cargo_target="str?")) or None
 
 
 def cmd_ownership(a: argparse.Namespace) -> int:
     try:
         tasks = json.loads(Path(a.file).read_text())["tasks"]
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"cannot read tasks: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    bad = [f"task {n}: {why}" for n, t in enumerate(tasks if isinstance(tasks, list) else [None], 1) if (why := task_problem(t))]
+    bad = [f"task {n}: {why}" for n, t in enumerate(tasks if isinstance(tasks, list) and tasks else [None], 1) if (why := task_problem(t))]
     if bad:
         print("ownership cannot be judged: " + "; ".join(bad), file=sys.stderr)
         return EXIT_ERROR
@@ -1109,8 +1141,11 @@ def cmd_review_bind(a: argparse.Namespace) -> int:
 def cmd_review_check(a: argparse.Namespace) -> int:
     try:
         r = json.loads(Path(a.file).read_text())
-        assert r.get("schema") == SCHEMA_REVIEW
-    except (OSError, ValueError, AssertionError) as exc:
+        if bad := misshapen(r, "review", schema="text", head="text", tree_sha256="text", reviewer="str?", author="str?", scope="str?", findings="strs"):
+            raise ValueError("; ".join(bad))
+        if r["schema"] != SCHEMA_REVIEW:
+            raise ValueError("not a review binding")
+    except (OSError, ValueError) as exc:
         print(f"UNKNOWN: unreadable review binding: {exc}", file=sys.stderr)
         return EXIT_ERROR
     wt = recorded_worktree(r.get("worktree"))
@@ -1122,10 +1157,10 @@ def cmd_review_check(a: argparse.Namespace) -> int:
         print(f"STALE: the review examined {r['head'][:9]}; the tree is now {cur['head'][:9]}"
               f"{' (dirty)' if cur['dirty'] else ''}. Re-review the delta or the whole change.")
         return EXIT_STALE
-    said = [str(f) for f in r.get("findings") or []]
+    said = r["findings"]
     what = (f"scope: {r.get('scope') or 'not recorded'}; findings ({len(said)}): {' | '.join(said) or 'none'}; "
             "whether they are resolved is not checked")
-    if not (r.get("counts_as_independent") and _independent(r.get("reviewer"), r.get("author"))):
+    if not (r.get("counts_as_independent") is True and _independent(r.get("reviewer"), r.get("author"))):
         print(f"VALID for this head but NOT independent: the reviewer is the author, or one of them was not recorded; {what}")
         return EXIT_REJECTED
     print(f"VALID: independent review of the current head; {what}")
@@ -1325,10 +1360,15 @@ def compare_worktrees(a: dict, b: dict) -> tuple[str, str]:
 
 
 def classify_session(doc: dict) -> dict:
+    if not isinstance(doc, dict):
+        raise SystemExit("session-state: the input is not an object")
     here = doc.get("this_host")
     ttl = doc.get("stale_after_s", 900)
     if "now" not in doc:
         raise SystemExit("session-state needs `now` (epoch seconds): without it staleness cannot be judged")
+    bad = misshapen(doc, "input", sessions="list", this_host="str?")
+    if bad := bad or [x for n, s in enumerate(doc["sessions"], 1) for x in misshapen(s, f"session {n}", id="text", host="str?", registration="str?", ended="str?", resumed_from="str?")]:
+        raise SystemExit("session-state: " + "; ".join(bad[:4]))
     now_ts = doc["now"]
     if isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(now_ts):
         raise SystemExit("session-state: `now` must be a finite number (epoch seconds)")
@@ -1453,6 +1493,9 @@ def cmd_lifecycle(a: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"cannot read: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    if bad := misshapen(ev, "input", claims="texts?"):
+        print("lifecycle: " + "; ".join(bad), file=sys.stderr)
+        return EXIT_ERROR
     highest, blocked = None, []
     for name, needs in LIFECYCLE:
         missing = [n for n in needs if ev.get(n) is not True]
@@ -1464,7 +1507,7 @@ def cmd_lifecycle(a: argparse.Namespace) -> int:
             highest = name
     order = [n for n, _ in LIFECYCLE]
     rank = order.index(highest) if highest else -1
-    unsupported = [c for c in ev.get("claims", []) if c not in order or order.index(c) > rank]
+    unsupported = [c for c in ev.get("claims") or [] if c not in order or order.index(c) > rank]
     print(json.dumps({"highest_supported": highest, "not_yet": blocked, "unsupported_claims": unsupported}, indent=2))
     return EXIT_UNSUPPORTED if unsupported else EXIT_OK
 
@@ -1542,6 +1585,7 @@ def cmd_identity_check(a: argparse.Namespace) -> int:
         print("UNKNOWN: the record is not a JSON object", file=sys.stderr)
         return EXIT_ERROR
     problems = [f"missing {k}" for k in WS_REQUIRED if not r.get(k)]
+    problems += [f"{k} is not a text" for k in WS_REQUIRED if r.get(k) and not isinstance(r[k], str)]
     if r.get("schema") != SCHEMA_WS:
         problems.append("wrong schema")
     if r.get("last_observed"):

@@ -2044,6 +2044,31 @@ with T() as td:
     rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("...but a deleted file that the sparse rules include is one, and the advice brings it back", rc == 7 and "git show :b.txt" in o and sh(r, "show", ":b.txt") == "b\n", o)
     (r / "b.txt").write_text("hidden\n"); sh(r, "sparse-checkout", "disable"); sh(r, "update-index", "--skip-worktree", "b.txt")       # with sparse rules on, git drops the flag of a file that exists
     rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("the advice for a hidden edit does not offer an empty diff", rc == 7 and "copy" in o and "git diff" not in o, o)
+    print("--- a wrong shape is an error, never an empty answer")
+    H = "a" * 40; ok_ci = {"required": ["T"], "pr_head_sha": H, "claim_requires": ["T"], "checks": [{"name": "T", "bucket": "pass", "head_sha": H}]}
+    two = [{"id": str(n), "worktree": str(r), "paths": [f"p{n}/**"], "agent": f"g{n}", "cargo_target": f"/t/{n}"} for n in (1, 2)]
+    ses = {"now": 1000, "this_host": "h", "sessions": [{"id": "a", "host": "h", "registration": "ok", "last_seen": 990}]}
+    sh(r, "checkout", "-q", "."); snapshot(r, f); fr = json.loads(f.read_text()); rv = Path(td) / "rv.json"; tool("review", "bind", "--repo", str(r), "--reviewer", "b", "--author", "a", "--out", str(rv)); rv = json.loads(rv.read_text())
+    for cmd, good, at, wrong in (
+            ("ci-classify", ok_ci, "required", ({}, "", "T", [""], [1], [{}], True)), ("ci-classify", ok_ci, "claim_requires", ({}, "", [1])), ("ci-classify", ok_ci, "checks", ({}, "", "x", [1], [{}], [{"name": ""}])),
+            ("ci-classify", ok_ci, "pr_head_sha", (1, ["x"], {})), ("ownership", {"tasks": two}, "tasks", ([], {}, "", None, [1], [two[0], {**two[1], "agent": 1}], [two[0], {**two[1], "cargo_target": ["x"]}])),
+            ("session-state", ses, "sessions", ({}, "", None, [1], [{}], [{"id": ["a"]}], [{"id": "a", "host": ["h"]}])), ("session-state", ses, "this_host", (1, ["h"])),
+            ("lifecycle", {"change_exists": True, "claims": ["implemented"]}, "claims", ({}, "", "implemented", [1])),
+            ("frame check", fr, "active_builds", ("", {}, [1], [{}])), ("frame check", fr, "tree", ("x", [], {}, None)), ("frame check", fr, "created_at", (1, None, "", "yesterday")), ("frame check", fr, "head", (1, None)),
+            ("review check", rv, "reviewer", (1, ["b"], True)), ("review check", rv, "findings", (None, "", "x", {}, [1])), ("review check", rv, "head", (None, 1))):
+        go = lambda doc: tool(*cmd.split(), j(Path(td) / "shape.json", doc))
+        rc, o = go(good); bad = [(w, x) for w in wrong for x in [go({**good, at: w})[0]] if x != 2]
+        check(f"{cmd}: every wrong `{at}` is refused with an error", rc == 0 and not bad, (rc, bad, o[:300]))
+        check(f"{cmd}: a whole input that is no object is refused", all(go(w)[0] != 0 for w in (None, 1, "x", [1])))
+    idn = Path(td) / "idn.json"; tool("identity", "snapshot", "--repo", str(r), "--out", str(idn), *sum((["--" + k, "x"] for k in ("session", "scope", "owner", "evidence", "state")), [])); idn = json.loads(idn.read_text())
+    rcs = [tool("identity", "check", j(Path(td) / "n.json", d))[0] for d in [idn] + [{**idn, k: ["x"]} for k in ("owner", "scope", "state", "session", "branch")]]; check("identity check: a field that is no text is refused", rcs[0] == 0 and 0 not in rcs[1:], rcs)
+    rc, o = tool("ci-classify", j(Path(td) / "n.json", {**ok_ci, "required": None})); check("a required set that is null stays an answer: unknown", rc == 14, o)
+    rc, o = tool("review", "check", j(Path(td) / "n.json", {**rv, "counts_as_independent": "x"})); check("independence is true or it is not claimed", rc != 0 and "NOT independent" in o, o)
+    for d, g, want in (("/", "src/**/*.rs", True), (".", "src/**/*.rs", True), ("//", "**", True), ("/", "x.txt", True), ("src", "src/**/*.rs", True), ("docs", "src/**/*.rs", False)):
+        t2 = [{**two[0], "paths": [d]}, {**two[1], "paths": [g]}]
+        rc, o = tool("ownership", j(Path(td) / "o.json", {"tasks": t2})); rc2, _ = tool("ownership", j(Path(td) / "o.json", {"tasks": [{**t2[0], "paths": [g]}, {**t2[1], "paths": [d]}]}))
+        check(f"owning {d!r} {'overlaps' if want else 'does not overlap'} {g!r}, in either order", (rc != 0, rc2 != 0) == (want, want) and "cannot" not in o, o)
+    (r / "loop").symlink_to("loop"); rc, o = tool("ownership", j(Path(td) / "o.json", {"tasks": [{**two[0], "paths": ["loop"]}, {**two[1], "paths": ["src/**/*.rs"]}]})); check("a link that cannot be followed may lead anywhere", rc != 0 and "conflicts" in o, o); (r / "loop").unlink()
     c = Path(td) / "ci.json"; row = lambda n, b: {"name": n, "bucket": b, "head_sha": "a" * 40}
     rc, o = tool("ci-classify", j(c, {"required": ["T"], "pr_head_sha": "a" * 40, "checks": [row("T", "pass"), row("Audit", "fail"), row("Docs", "skipping")]}))
     check("a failing check that is not required is named, without changing the verdict", rc == 0 and "not passing: Audit" in o, o)
