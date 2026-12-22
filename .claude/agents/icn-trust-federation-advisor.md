@@ -99,9 +99,7 @@ Always try `try_read()` before `block_in_place()`. The `trust_oracle_block_in_pl
 
 ## Open Issues (flag, don't guess)
 
-- `#1053`/`#1047`: Reverse edge index for O(1) input lookup — current graph uses linear scan for incoming edges
-- `#1054`: Flamegraph profiling to validate bottleneck percentage claims
-- `#996`: Fault injection and stress tests for cache invalidation
+Query them live, for example `gh issue list --search "trust graph in:title,body"`; a list kept here would go stale. Say so when a task depends on an open one.
 
 ## Verification
 
