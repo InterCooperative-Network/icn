@@ -1988,6 +1988,16 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = tool("seal", "verify", str(d), "--manifest", "S.sha")
     check("the plain file name still verifies", rc == 0 and "SEAL OK" in o, o)
 
+print("--- seal: every name it accepts can be verified again ---")
+with tempfile.TemporaryDirectory() as td:
+    wrong = []
+    for k, name in enumerate(["end\n", "mid\ndle", "end\r", "mid\rdle", "end\u2028", "end\x0b", "end\x85", "\n", "end\n\n", " space ", "two  spaces", "tab\t", "# files=9", "\u00e9", "a  b\u200b"]):
+        d = Path(td) / str(k); d.mkdir(); (d / name).write_text("x\n"); (d / "plain.log").write_text("y\n")
+        rc, o = tool("seal", "create", str(d)); rc2, o2 = tool("seal", "verify", str(d))
+        if (rc == 0) != (rc2 == 0) or (rc == 0) != (k > 8) or "Traceback" in o + o2:
+            wrong.append((name, rc, rc2, o))
+    check("seal: a name with a line break anywhere is refused, and every accepted name verifies", not wrong, wrong)
+
 print("--- a directory that cannot be listed is never passed over in silence ---")
 if os.geteuid() == 0:
     print("  skip  root can list every directory")
@@ -2165,7 +2175,7 @@ with T() as td:
     for c in ("set -o pipefail; true | cat", "set -euo pipefail\ntrue | cat", "set -e; set -o pipefail && true | cat", "  set -o pipefail -e\ntrue | cat"):
         rc, o = rec(r, ev, "bash", "-c", c); check(f"pipefail that is in force is accepted: {c!r}", rc == 0, o)
     rc, o = rec(r, ev, "bash", "-c", "echo cargo test"); check("a test command inside a shell script needs a summary too", rc == 5, o)
-    rc, o = rec(r, ev, "bash", "-c", "test -e a.txt || exit 3"); check("the shell's own `test` is not a test run, and `||` is not a pipe", rc == 0, o)
+    rc, o = rec(r, ev, "bash", "-c", "[ -e a.txt ] || exit 3"); rc2, o2 = rec(r, ev, "test", "-e", "a.txt"); check("the program `test` is not a test run, and `||` is not a pipe", rc == 0 and rc2 == 0, o + o2)
     rc, o = tool("record", "run", "--task", "m", "--out", str(ev), "--cwd", str(r), "--expect-marker", "", "--", "true"); check("a marker that matches nothing at all is refused", rc == 5, o)
 
 with T() as td:
@@ -2331,10 +2341,12 @@ with tempfile.TemporaryDirectory() as td:
               if not _m.looks_like_tests(["bash", "-c", c])] + [c for c in (['flock', 'L', '-c', 'make test'], ['script', '-qc', 'make test', '/dev/null'], ['env', '-S', 'cargo test'], ['npm', 't'], ['cargo', 't']) if not _m.looks_like_tests(c)]
     wrong = [c for c in ('make test/unit', 'cargo build --test-threads', 'make all | tee test.log', 'cargo run --bin test-server', 'cat test/x', 'cargo clippy --all-targets -- -D warnings', 'cargo build --features test-utils', 'make -C test/x all', 'python3 scripts/check-truth.py') if _m.looks_like_tests(["bash", "-c", c])]
     check("a command that mentions a test is known as one however it is written, and other words are not", not missed and not wrong, (missed, wrong))
-    ours = [c for c in ("test -f x && cargo build", "cargo build\ntest -f Cargo.toml", "cargo build; test -d y", "if test -e a; then make all; fi") if _m.looks_like_tests(["bash", "-c", c])]
-    theirs = [c for c in (["make", "test", "-n"], ["npm", "test", "-s", "x"], ["bash", "-c", "make test -n all"], ["bash", "-c", "test -n x; make test"], ["bash", "-c", "make \\\ntest -n x"],
-                          ["bash", "-c", "test -n \"$(make test)\""]) if not _m.looks_like_tests(c)]
-    check("the shell's own `test -f` is not a test run, and make's target is, with the same option", not ours and not theirs, (ours, theirs))
+    arg = [c for c in (["bash", "-c", 'args=(test -w packages/foo); npm "${args[@]}"'], ["bash", "-c", "args=(\n  test -r --workspace\n)\ncargo \"${args[@]}\""], ["bash", "-c", "xargs npm <<EOF\ntest -w packages/foo\nEOF"],
+                       ["ssh", "host", "npm", "test -w packages/foo"], ["bash", "-c", "cargo $1", "_", "test -r --workspace"], ["bash", "-c", "make -C ./to-do test -s all"], ["bash", "-c", "make do test -s all"],
+                       ["bash", "-c", "make V=a\\& test -s all"], ["bash", "-c", 'make "${T-test}"'], ["bash", "-c", "npm run ${1-test}"], ["bash", "-c", "cargo ${1:-t}"], ["bash", "-c", "cargo ${1-t}"], ["bash", "-c", "make ${x/y/test}"],
+                       ["npm", "sit"], ["npm", "tes"], ["npm", "clean-install-test"], ["npm", "install-ci-test"], ["npm", "ts"], ["bash", "-c", "unittest-parallel -q"], ["py.test", "-q"], ["make", "./test"],
+                       ["make", "test", "-n"], ["bash", "-c", "make \\\ntest -n x"], ["bash", "-c", "test -n \"$(make test)\""]) if not _m.looks_like_tests(c)]
+    check("the word counts wherever it stands: as an argument, in an array, a here-document, a default value or a short form", not arg, arg)
     quiet = ("bash", "-c", "true cargo clippy --features test"); rc, o = rec("mention", *quiet); rc2, o2 = rec("declared", *quiet, extra=("--runs-no-tests",)); rc3, o3 = tool("record", "check", str(ev / "declared.1.json"))
     check("a command that only mentions a test is refused, and told how to say so", rc == 5 and "--runs-no-tests" in o, o)
     check("...and accepted with that word, which the record repeats", rc2 == 0 and "declared that the command runs no tests" in o2 and rc3 == 0 and "declared that the command runs no tests" in o3, o2 + o3)
@@ -2494,7 +2506,9 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = tool("config", "check", str(c)); check("config: a limit reached on one side is `unknown`, not a change", rc == 6 and "beyond the number" in o, (rc, o))
     rc, o = cfg(nothing, nothing, require=("instruction-files",), provider="somebot"); check("config: of an unknown provider it is not known what it reads", rc == 6, o)
     rc, o = cfg(put("CLAUDE.md", 'paths: "@/*": ["./src/*"], @{x}, @$1, @~{user}\n'), nothing, require=("imports",)); check("config: an `@` that names no file does not make the imports partial", rc == 0, o)
-    rc, o = cfg(both(put("CLAUDE.md", "@d/self/x.md\n"), put("d/x.md", "@self/x.md\n"), lambda r: (r / "d/self").symlink_to(".")), nothing, require=("imports",)); check("config: a link to its own directory does not make the imports partial", rc == 0, o)
+    rc, o = cfg(both(put("CLAUDE.md", "@d/self/x.md\n"), put("d/x.md", "@self/x.md\n"), lambda r: (r / "d/self").symlink_to(".")), nothing, require=("imports",)); check("config: imports through a link to its own directory have no end, and are called partial", rc == 6, (rc, o))
+    rc, o = cfg(both(put("CLAUDE.md", "@a/s/x.md\n@link/x.md\n"), put("a/s/x.md", "@../k.md\n"), put("a/k.md", "@w.md\n"), put("w.md", "one\n"), lambda r: (r / "k.md").symlink_to("a/k.md"), lambda r: (r / "link").symlink_to("a/s")), put("w.md", "two\n"))
+    check("config: `../` next to a link is another file than next to what it leads to, and both are followed", rc == 3, (rc, o))
     rc, o = cfg(nothing, nothing); check("config: the user's own agents and skills are named as not covered", "user-prompt-trees" in o, o)
     stat_ = ("--stat-surface", "settings=.claude/settings.x"); rc, o = cfg(put(".claude/settings.x", "{}"), nothing, snap=stat_, cwd=Path(td)); rc2, o2 = cfg(put(".claude/settings.x", "{}"), put(".claude/settings.x", "{ }"), snap=stat_, cwd=Path(td))
     check("config: a relative --stat-surface means the same file from any directory", (rc, rc2) == (0, 3), (o, o2))

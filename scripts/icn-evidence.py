@@ -587,19 +587,15 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
 
 # Whether a command runs tests cannot be told from its text: programs wrap programs, and shells expand words. So the rule asks less and misses
 # less: a command that MENTIONS a test, wherever, needs a test summary in its log, or the caller's word that it runs none (`--runs-no-tests`).
-# Names such as `test-utils`, `tests/x`, `--test-threads` or `unit-test` are other words.
-MENTIONS_TESTS = re.compile(r"pytest|\bunittest\b(?!-)|(?::-|(?<![\w./-]))(?:test|nextest)(?![\w./-])")
-ALIASES = re.compile(r"(?<![\w./-])(?:t|tst|it|cit|install-test|install-ci-test)(?![\w./-])")      # of cargo and of npm
-
-
-# The shell's own `test -f x`: only where a command starts, only with an operator, and only inside one argument (`make test -n` is make's).
-SHELL_TEST = re.compile(r"(?:\A|(?<!\\)\n|[;&|(]|\b(?:if|then|else|elif|do|while|until)[ \t])[ \t]*test[ \t]+-[defhnrswxzL][ \t]")
+# Names such as `test-utils`, `tests/x`, `--test-threads` or `unit-test` are other words. The shell's own `test -f x` is not told apart: where a
+# word is a command and where an argument is again a question about what the shell would do.
+_BEFORE, _AFTER = r"(?:\$\{[^{}\s]{0,200}[-=+?/]|(?<![\w./-])(?:\./)?|:-)", r"(?![\w./-])"        # `${T-test}` too
+MENTIONS_TESTS = re.compile(r"pytest|py\.test|\bunittest(?:-parallel)?\b(?!-)|" + _BEFORE + "(?:test|nextest)" + _AFTER)
+ALIASES = re.compile(_BEFORE + r"(?:ts?|te?st?|tes|c?it|sit?|(?:clean-)?install-(?:ci-?)?(?:t|te|tes|test)?)" + _AFTER)        # of cargo and npm
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
-    if cmd[:1] == ["test"]:
-        cmd = cmd[1:]
-    text = " ".join(SHELL_TEST.sub(" ; ", c) for c in cmd)
+    text = " ".join(cmd[1:] if cmd[:1] == ["test"] else cmd)        # the program `test` itself
     # as written; without quotes and line continuations (`te"st"`); and with `\n` in a quoted text as the space it becomes
     for t in (text, re.sub(r"\\\n|[\\'\"]", "", text), re.sub(r"\\[nrt]", " ", text)):
         if MENTIONS_TESTS.search(t) or (ALIASES.search(t) and re.search("cargo|npm|yarn", t)):
@@ -759,7 +755,7 @@ STRICTER = ("the command has a pipeline that may hide a failure, and the record 
             "tool, whose rule was looser, or edited since. Run the command again")
 
 
-STRICTER_TESTS = ("the command runs tests but its log has no test summary, and the record does not say so: it was written by an earlier version of "
+STRICTER_TESTS = ("the command mentions a test but its log has no test summary, and the record does not say so: it was written by an earlier version of "
                   "this tool, whose rule was looser, or edited since. Run the command again")
 EARLIER = (STRICTER, STRICTER_TESTS)
 
@@ -2199,10 +2195,9 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 128) ->
     seen = set()
     while queue:
         f, d = queue.pop(0)
-        where = (os.path.realpath(f.parent), f.name)        # the same names mean the same files there, however long the way through links
-        if where in seen:
+        if f in seen:           # by its spelling: `../x` means another file next to a link than next to what the link leads to
             continue
-        seen.add(where)
+        seen.add(f)
         if d >= depth:
             found[TRUNCATED_KEY] = "depth-limit"
             continue
@@ -2484,7 +2479,7 @@ def cmd_seal_create(a: argparse.Namespace) -> int:
         if any((d / n).is_symlink() for n in names):
             print("REFUSED: the directory contains symlinks; a seal over links proves nothing about their targets")
             return EXIT_SEAL
-        if odd := [n for n in names if len(n.splitlines()) != 1 or n != n.encode(errors="replace").decode()]:
+        if odd := [n for n in names if n.splitlines() != [n] or n != n.encode(errors="replace").decode()]:
             print(f"REFUSED: a file name with a line break or bytes that are not UTF-8 cannot be listed in a seal: {odd[0]!r}")
             return EXIT_SEAL
         lines = [f"{hashlib.sha256((d / n).read_bytes()).hexdigest()}  {n}" for n in names]
