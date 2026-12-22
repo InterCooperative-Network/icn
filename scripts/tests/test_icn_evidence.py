@@ -2099,6 +2099,8 @@ with T() as td:
                 ["env", "FILTER=a|b", "bash", "-c", P], ["docker", "run", "--rm", "--entrypoint", "bash", "alpine", "-c", P], ["docker", "run", "--entrypoint=bash", "img", "-c", P],
                 ["docker", "run", "bash:5", "-c", P], ["su", "-s", "/bin/bash", "www-data", "-c", P], ["su", "--shell=/bin/bash", "u", "-c", P], ["sudo", "-u", "zsh", "bash", "-c", P],
                 ["bash", "-o", "pipefail", "-c", f"ssh host '{P}'"], ["bash", "-o", "pipefail", "-c", f"flock /dev/null -c '{P}'"], ["bash", "-o", "pipefail", "-c", f"sh -ce '{P}'"],
+                ["env", f"CMD={P}", "bash", "-c", 'eval "$CMD"'], ["bash", "-o", "pipefail", "-c", f"ssh host 'set -e\n{P}'"], ["bash", "-o", "pipefail", "-c", f"ssh host \\\n '{P}'"],
+                ["bash", "-o", "pipefail", "-c", f"ssh 'host' \"echo 'x'; {P}\""], ["env", "-u", "X", "-S", "bash -c", P], ["flock", "/dev/null", f"-c{P}"], ["bash", "-o", "pipefail", "-c", f"bash \\\n -c '{P}'"],
                 ["bash", "-o", "pipefail", "-c", f"bash <<< '{P}'"], ["fish", "-o", "pipefail", "-c", P], ["bash-static", "-c", P], ["bash", "-o", "pipefail", "-c", f"s${{z}}et +o pipe${{z}}fail; {P}"]):
         check(f"a pipeline that may hide a failure: {cmd}", _m.masked_pipeline(cmd))
     for cmd in (["bash", "-o", "pipefail", "-c", P], ["bash", "-euo", "pipefail", "-c", P], ["bash", "-lc", f"set -euo pipefail; {P}"], ["timeout", "9", "bash", "-eo", "pipefail", "-c", P],
@@ -2107,10 +2109,12 @@ with T() as td:
                 ["bash", "-c", f"set -euo pipefail; shopt -s globstar; set -- a b; {P}"], ["bash", "-O", "globstar", "-o", "pipefail", "-c", P], ["bash", "-o", "pipefail", "-ic", P],
                 ["bash", "-c", "set -euo pipefail; echo 'data set' | cat"], ["bash", "-o", "pipefail", "-c", 'grep -E "$1" f | cat', "_", "a|b"], ["bash", "-o", "pipefail", "-c", P, "bash"],
                 ["env", "FILTER=a|b", "bash", "-o", "pipefail", "-c", P], ["flock", "/dev/null", "bash", "-o", "pipefail", "-c", P], ["bash", "-o", "pipefail", "-c", "ssh host uptime | tee log"],
-                ["bash", "-o", "pipefail", "-c", "echo 1+foo | cat"], ["docker", "exec", "c", "bash", "-o", "pipefail", "-c", P], ["bash", "scripts/w.sh", "bash", "-o", "pipefail", "-c", P],
+                ["bash", "-o", "pipefail", "-c", 'ssh host "cargo test" | tee log'], ["bash", "-o", "pipefail", "-c", "flock l cargo test 'x' | tee log"], ["bash", "-o", "pipefail", "-c", "ssh h 'a || b' | tee log"],
+                ["env", "R=x", "cargo", "nextest", "run", "--status-level", "fail", "-E", "test(a) | test(b)"], ["env", "A=b", "cargo", "test", "--", "--skip", "a|b"], ["env", "A=b", "rg", "-S", "a|b"],
+                ["env", "FILTER=a|b", "bash", "-c", "cargo test"], ["bash", "-o", "pipefail", "-c", "echo 1+foo | cat"], ["docker", "exec", "c", "bash", "-o", "pipefail", "-c", P], ["bash", "scripts/w.sh", "bash", "-o", "pipefail", "-c", P],
                 ["grep", "-rE", "a|b", "d/script"], ["env", "SHELL=/bin/bash", "grep", "-E", "a|b", "f"], ["bash", "-lc", "set -euo pipefail; bash scripts/x.sh | tee log"]):
         check(f"not a pipeline that may hide a failure: {cmd}", not _m.masked_pipeline(cmd))
-    t0 = time.time(); _m.masked_pipeline(["bash", "-o", "pipefail", "-c", "sh " * 40000 + "| x"]); _m.masked_pipeline(["bash", "-o", "pipefail", "-c", "ssh ' " * 20000 + "| x"])
+    t0 = time.time(); _m.masked_pipeline(["bash", "-o", "pipefail", "-c", "sh " * 40000 + "| x"]); [_m.masked_pipeline(["bash", "-o", "pipefail", "-c", x * 20000 + "| x"]) for x in ("ssh ' ", "ssh \" ", "ssh 'a' ")]
     check("a very long script is judged in reasonable time", time.time() - t0 < 20, time.time() - t0)
     check("a script whose file name holds `unittest` is not taken for a test run", not _m.looks_like_tests(["bash", "unittest-report.sh"]) and _m.looks_like_tests(["bash", "-lc", "cd x; pytest"]))
     for c in ("shopt -uo pipefail; false | cat", "set +eo pipefail; false | cat", "set +o 'pipefail'; false | cat"):

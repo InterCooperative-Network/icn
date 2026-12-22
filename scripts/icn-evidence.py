@@ -416,14 +416,32 @@ SHELL = re.compile(_SHELL + r"(?::[\w.-]+)?")                                 # 
 DASH_C = re.compile(r"-[a-zA-Z]*c[a-zA-Z]*|--c(?:all|ommand)?(?:=.*)?", re.S)
 JOINS_WORDS = ("ssh", "watch", "parallel")                                 # these run their arguments, joined, through another shell
 TAKES_SCRIPT = JOINS_WORDS + ("script", "su", "runuser", "sg", "flock")
-# within a longer text: `bash ... -c`, `bash <<`, and a program that takes a script, with a quoted pipeline
-SHELL_INSIDE = re.compile(rf"(?<![\w.-]){_SHELL}(?:(?=\s)[^\n;&|]{{0,300}}?\s['\"]?-[a-zA-Z]*c[a-zA-Z]*(?!\w)|\s*<<)"
-                          rf"|(?<![\w.-])(?:{'|'.join(TAKES_SCRIPT)})\s[^\n;&|]{{0,300}}?['\"][^'\"\n]{{0,2000}}?\|")
+# within a longer text: `bash ... -c`, `bash <<`, and a program that takes a script, with a pipe inside one of its quoted arguments
+_ONE_PIPE = r"(?<!\|)\|(?!\|)"
+SHELL_INSIDE = re.compile(rf"(?<![\w.-]){_SHELL}(?:(?=\s)(?:\\\n|[^\n;&|]){{0,300}}?\s['\"]?-[a-zA-Z]{{0,30}}c[a-zA-Z]{{0,30}}(?!\w)|\s*<<)"
+                          rf"|(?<![\w.-])(?:{'|'.join(TAKES_SCRIPT)})(?=\s)(?:[^\n;&|'\"\\]|\\.|\\\n|'[^']*'|\"(?:[^\"\\]|\\.|\\\n)*\"){{0,300}}?"
+                          rf"(?:'[^'|]*(?:\|\|[^'|]*)*{_ONE_PIPE}|\"[^\"|]*(?:\|\|[^\"|]*)*{_ONE_PIPE})")
 UNDOES_PIPEFAIL = re.compile(r"pipefail|setopt|\bemulate\b|\beval\b|(?<!\S)\+[a-z]*o\b|\bshopt\s+(?:-\w+\s+)*-\w*u")
 
 
 def has_pipe(text: str) -> bool:
     return "|" in text.replace("||", "")
+
+
+def _dash_c(w: str) -> bool:
+    return bool(DASH_C.fullmatch(w) or has_pipe(w) and re.match(r"-[a-zA-Z]*c", w))      # also `-c'a | b'` as one word
+
+
+def _env_splits(words: list[str]) -> bool:
+    """Do env's own options hold `-S`, which makes a command line out of one word?"""
+    value = False
+    for w in words:
+        if not value and re.match(r"-[a-zA-Z0]*S|--s", w):
+            return True
+        if not value and not re.match(r"-|\w+=", w):
+            return False
+        value = not value and bool(re.fullmatch(r"-[a-zA-Z0]*[uC]|--unset|--chdir", w))
+    return False
 
 
 def masked_pipeline(cmd: list[str]) -> bool:
@@ -438,19 +456,21 @@ def masked_pipeline(cmd: list[str]) -> bool:
     before = set(names[:last])
     if before & {*TAKES_SCRIPT} - {"flock"} or any(SHELL_INSIDE.search(w) for w in cmd):
         return True
-    if "env" in before and any(re.match(r"-[a-zA-Z0]*S|--s", w) for w in cmd) or {"npx", "npm"} & before and any(DASH_C.fullmatch(w) for w in cmd):
+    if any(_env_splits(cmd[i + 1:]) for i, n in enumerate(names[:last]) if n == "env") or {"npx", "npm"} & before and any(_dash_c(w) for w in cmd):
         return True
+    if any(SHELL.fullmatch(n) for n in names[last:]) and any(re.search(r"\beval\b", w) for w in cmd[last + 1:]):
+        return True         # the pipeline came in as a variable
     if any((m := re.match(r"--[\w-]+=(.+)", w, re.S)) and SHELL.fullmatch(Path(m.group(1)).name) for w in cmd):
         return True         # `--entrypoint=bash`: what follows is for that shell, in an order only the program knows
     for i in [k for k, n in enumerate(names[:last]) if n == "flock"]:
-        if any(DASH_C.fullmatch(w) for w in cmd[i + 1:min([k for k in shells if k > i], default=len(cmd))]):
+        if any(_dash_c(w) for w in cmd[i + 1:min([k for k in shells if k > i], default=len(cmd))]):
             return True
     for i, following in zip(shells, [*shells[1:], len(cmd)]):
         verdict = _shell_masks(names[i], cmd[i + 1:])
         if verdict is not None:
             return verdict
         # what looks like a script file may be a container's or a user's name (`--entrypoint bash alpine -c ...`)
-        if any(DASH_C.fullmatch(w) for w in cmd[i + 1:following]):
+        if any(_dash_c(w) for w in cmd[i + 1:following]):
             return True
     return False
 
