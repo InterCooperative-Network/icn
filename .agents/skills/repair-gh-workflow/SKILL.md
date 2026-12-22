@@ -119,10 +119,9 @@ gh run list --workflow <workflow-file> --limit 3 --json status,conclusion,databa
 
 | Workflow | File | Failure pattern | Fix class |
 |----------|------|----------------|-----------|
-| `Sync Website Stats` | `sync-stats.yml` | Push to protected main | Cache warm → `continue-on-error: true` (applied PR #1393) |
+| `Sync Website Stats` | `sync-stats.yml` | Push to protected main | Cache warm → `continue-on-error: true` |
 | `CI` | `ci.yml` | Various; required gates | Fix code, not workflow |
-| `Build and Deploy to K3s` | `deploy.yml` | Registry push / K3s apply | Infra issue; check cluster |
-| `Benchmarks` | `benchmarks.yml` | Compare fails on base delta | Non-blocking; ignore unless spike |
+| `Benchmarks` | `benchmark.yml` | Compare fails on base delta | Non-blocking; ignore unless spike |
 
 ## Guardrails
 
