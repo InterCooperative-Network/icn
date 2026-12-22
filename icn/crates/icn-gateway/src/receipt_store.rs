@@ -3332,7 +3332,7 @@ mod tests {
         // An upgrade-era encoding of the same decision (an extra field) is the
         // same decision: the re-put is a no-op and the stored bytes are kept.
         {
-            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
             let key = ReceiptStore::make_key(GOVERNANCE_PREFIX, &receipt.decision_hash);
             let mut v = serde_json::to_value(&receipt).unwrap();
             v["future_field"] = serde_json::json!(1);
@@ -3346,7 +3346,7 @@ mod tests {
             store.db.flush().unwrap();
         }
         // Restart: the record and both indexes are still there, unchanged.
-        let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+        let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
         let listed = store.list_governance_by_proposal("prop-atomic").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].domain_id, receipt.domain_id);
@@ -3717,7 +3717,7 @@ mod tests {
             store.put_institutional_effect(&first).unwrap();
             store.db.flush().unwrap();
         }
-        let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+        let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
         let err = store
             .put_institutional_effect(&ier("prop-1", "freeze_member", 2))
             .unwrap_err();
@@ -5037,7 +5037,7 @@ mod tests {
             store.db.flush().unwrap();
         }
 
-        let store = ReceiptStore::new(sled::open(path.path()).unwrap());
+        let store = ReceiptStore::new(icn_store::sled_open::open(path.path()).unwrap());
         assert_eq!(
             store.get_authority_grant(&grant.id).unwrap(),
             Some(expected)
@@ -7099,7 +7099,7 @@ mod tests {
                 store.put_mandate(&first).unwrap();
                 store.db.flush().unwrap();
             }
-            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
             let err = store
                 .put_mandate(&mandate("p-reopen", [1u8; 32], [7u8; 32], 11))
                 .unwrap_err();

@@ -458,7 +458,7 @@ pub async fn init_compute_services(deps: ComputeDeps) -> anyhow::Result<ComputeS
     #[cfg(feature = "wasm")]
     {
         let wasm_store_path = deps.store_path.join("wasm");
-        match sled::open(&wasm_store_path) {
+        match icn_store::sled_open::open(&wasm_store_path) {
             Ok(db) => {
                 let registry = std::sync::Arc::new(icn_compute::WasmRegistry::with_store(db));
                 compute_actor.set_wasm_registry(registry.clone());

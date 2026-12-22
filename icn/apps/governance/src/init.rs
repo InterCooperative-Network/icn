@@ -142,7 +142,7 @@ pub async fn init_governance_actor_with_store(
     // Wire action item store for the decision-to-action bridge.
     // Opens a dedicated sled DB alongside the governance state store.
     let action_item_path = store_path.join("governance_action_items");
-    let action_item_db = sled::open(&action_item_path)
+    let action_item_db = icn_store::sled_open::open(&action_item_path)
         .map_err(|e| anyhow::anyhow!("Failed to open action item store: {e}"))?;
     let action_store: Arc<dyn icn_governance::ActionItemStoreBackend> = Arc::new(
         crate::manager::SledActionItemStore::new(Arc::new(action_item_db)),

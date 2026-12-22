@@ -826,7 +826,7 @@ mod tests {
 
         // Reopen store and verify nonce was persisted
         {
-            let db = sled::open(&db_path).unwrap();
+            let db = icn_store::sled_open::open(&db_path).unwrap();
             let store = CoopStore::new(Arc::new(db));
             let nonce = store.get_treasury_nonce("did:icn:persistent").unwrap();
             assert_eq!(nonce, 2, "Nonce must survive store reopen");

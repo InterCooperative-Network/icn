@@ -123,7 +123,7 @@ impl HybridBlobStore {
         blob_dir: &Path,
         max_blob_size: Option<u64>,
     ) -> Result<Self, StateError> {
-        let meta_db = sled::open(meta_db_path).map_err(|e| {
+        let meta_db = crate::sled_open::open(meta_db_path).map_err(|e| {
             StateError::StorageError(format!("failed to open blob metadata db: {e}"))
         })?;
 
