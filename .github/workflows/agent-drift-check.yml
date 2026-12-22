@@ -79,6 +79,11 @@ jobs:
       - name: Verify canonical truth files exist
         run: bash ops/scripts/drift-check.sh
 
+      - name: Files named in agent instructions exist
+        run: |
+          python3 scripts/check-prompt-path-refs.py
+          python3 scripts/tests/test_check_prompt_path_refs.py
+
       - name: Preflight/root guidance consistency (Refs icn#2140)
         run: bash scripts/check-preflight-consistency.sh
 

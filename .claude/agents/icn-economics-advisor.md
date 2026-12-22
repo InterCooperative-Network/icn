@@ -25,7 +25,7 @@ You have deep expertise in:
 | Commons credit mechanics | `crates/icn-ledger/src/commons_credits.rs` |
 | SettlementEngine | `crates/icn-ledger/src/settlement.rs` |
 | Credit policy | `crates/icn-ledger/src/credit_policy.rs` |
-| Fork detection | `crates/icn-ledger/src/fork_detector.rs` |
+| Fork detection | `crates/icn-ledger/src/fork_resolution.rs` |
 | Ledger app wiring | `apps/ledger/` |
 | Commons pool (advisory) | `crates/icn-compute/src/commons_pool.rs` |
 | E7 credit ceiling | `crates/icn-compute/src/policy.rs` |
