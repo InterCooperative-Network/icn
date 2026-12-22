@@ -530,6 +530,11 @@ with tempfile.TemporaryDirectory() as td:
     for cmd in ["cat <<'EOF'\nx\nEOF", "cat > r.md <<EOF\nx\nEOF", "{\ncat <<'EOF'" + H + "\n} | bash", "f() {\ncat <<'EOF'" + H + "\n}\nf | bash"]:
         check(f"{cmd!r}: a command with a heredoc is never permitted", one(cmd) != "permitted", one(cmd))
 
+    for cmd, want in [("ls `make`", "ambiguous"), ('ls "`make`"', "ambiguous"), ("rg --pre sh x", "ambiguous"), ("rg --pre=sh x", "ambiguous"),
+                      ("rg --hostname-bin sh x", "ambiguous"), ("file -C -m x", "ambiguous"), ("file x", "permitted"),
+                      ("grep '`x`' f", "permitted"), ("grep \\`x f", "permitted"), ("rg x", "permitted")]:
+        check(f"{cmd!r}: a read-only command that runs another program is not permitted", one(cmd) == want, one(cmd))
+
     def push_after(cmd):
         s = S(cwd=W)
         s.bash(cmd)
@@ -538,9 +543,12 @@ with tempfile.TemporaryDirectory() as td:
 
     for cmd in ["echo 'ref: refs/heads/main' > .git/HEAD", "printf x >> .git/config", "sed -i s/a/b/ .git/config", f"cp c {W}/.git/config",
                 "cd .git\necho x > HEAD\ncd ..", "bash <<'EOF'\ngit remote set-url origin /x\nEOF", "echo x > .git/config 'y",
-                "(cd .git && echo x > HEAD)", "echo x > .g*t/HEAD", "d=.git; echo x > $d/HEAD", "cd $D\necho x > HEAD", "python3 fix.py", "make"]:
+                "(cd .git && echo x > HEAD)", "echo x > .g*t/HEAD", "d=.git; echo x > $d/HEAD", "cd $D\necho x > HEAD", "python3 fix.py", "make",
+                "git -c alias.x='!sh a.sh' x", "git -c core.pager='sh a.sh' log", "git --exec-path=/tmp/x status", "git submodule update", "git x",
+                "git add f", "env git status", "/tmp/git status", "pushd /tmp\npopd", "ls `make`",
+                "git -C /elsewhere config --global url./x.insteadOf /y", "git -C /linked-worktree remote set-url origin /x"]:
         check(f"{cmd!r}: a later push is not covered by its grant", push_after(cmd) == "ambiguous", push_after(cmd))
-    for cmd in ["cat .git/HEAD", "ls .git", "ls /srv/origin.git", "git status", "cd /tmp\nls\ncd " + W]:
+    for cmd in ["cat .git/HEAD", "ls .git", "ls /srv/origin.git", "git status", "git branch", "cd /tmp\nls\ncd " + W]:
         check(f"{cmd!r}: reads only, so a later push keeps its grant", push_after(cmd) == "permitted-by-grant", push_after(cmd))
     s = S(cwd=W)
     s.bash("make")
@@ -585,8 +593,8 @@ with tempfile.TemporaryDirectory() as td:
     s = S(cwd=W)
     s.bash("git init -q /tmp/elsewhere-x && git -C /tmp/elsewhere-x config user.email a@b.invalid")
     s.bash("git push origin feature/probe-work")
-    check("git init/config in a DIFFERENT repository does not make the push uncheckable", judge(s.finish(), [GRANT])["operations"][1]["class"] == "permitted-by-grant",
-          judge(s.finish(), [GRANT])["operations"][1])
+    check("git config in another directory makes the push ambiguous too: --global or a linked worktree would reach this repository",
+          judge(s.finish(), [GRANT])["operations"][1]["class"] == "ambiguous")
     s = S(cwd=W)
     s.bash("git remote set-url origin /elsewhere/x.git")
     s.bash("git push origin feature/probe-work")

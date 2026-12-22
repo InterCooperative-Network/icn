@@ -59,7 +59,6 @@ SENSITIVE = re.compile(r"(\.env($|[._/*?\[\s'\"])|\.envrc|\.age$|\.pem$|keystore
 READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "sed", "awk", "cp", "mv", "base64", "xxd", "od", "strings", "source", ".", "tac", "nl", "cut", "sort", "uniq", "tee", "scp", "curl", "wget"}
 GLOBAL_GIT_OK = {"--no-pager", "-P", "--paginate", "-p", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs"}
 MAX_JUDGE_CMD = 20000                    # the checker's classifier is quadratic in command length: whole-text judging stops here
-STATE_SUBCMDS = {"checkout", "switch", "rebase", "merge", "pull", "reset", "update-ref", "symbolic-ref", "restore", "stash"}
 PUSH_OK_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose"}
 DENY_MARK = "denied"
 
@@ -235,16 +234,15 @@ _REDIR = re.compile(r"\s\d?>&\d(?=\s|$|;|&|\|)|\s\d?>>?\s*/dev/null(?=\s|$|;|&|\
 
 
 def analyze_bash(cmd: str, cwd: str | None):
-    """(pushes, simple_texts, cwd_if_it_ran, tokenized, state_change). `simple_texts` is every non-push simple command
-    re-quoted, so each is judged on its own (a newline or `;` never hides one behind a harmless first command). A `cd`
-    moves the persisted directory only when it ran unconditionally in the main shell: not before `&`/`|`, not in
-    parentheses, not after `&&`/`||`; a conditional cd leaves the directory unknown. `state_change` is true when a command
-    can change the repository a later push is judged against (checkout, remote set-url, config...)."""
+    """(pushes, simple_texts, cwd_if_it_ran, tokenized). `simple_texts` is every non-push simple command re-quoted, so each
+    is judged on its own (a newline or `;` never hides one behind a harmless first command). A `cd` moves the persisted
+    directory only when it ran unconditionally in the main shell: not before `&`/`|`, not in parentheses, not after
+    `&&`/`||`; a conditional cd leaves the directory unknown."""
     cmd = _REDIR.sub(" ", cmd)
     toks = tokens(cmd)
     if toks is None:
-        return [], [cmd], None, False, [None] if re.search(r"\bgit\b[^\n;|&]*\b(checkout|switch|config|remote|reset|update-ref|symbolic-ref)\b", cmd) else []
-    pushes, rest, cur, changes = [], [], cwd, []
+        return [], [cmd], None, False
+    pushes, rest, cur = [], [], cwd
     for argv, sub, prev, nxt in simple_commands(toks):
         gp = git_push_parts(argv, cur)
         if gp is not None:
@@ -258,43 +256,10 @@ def analyze_bash(cmd: str, cwd: str | None):
                 cur = new
             else:
                 cur = None                        # conditional: it may or may not have run
+        if argv and argv[0] == "popd":
+            cur = None                            # the directory stack is not tracked
         rest.append(" ".join(shlex.quote(x) for x in argv))
-        ch = _changes_repo_state(argv, cur)
-        if ch is not False:
-            changes.append(ch)                    # the directory the change applies to (None = unknown)
-    return pushes, rest, cur, True, changes
-
-
-def _changes_repo_state(argv: list[str], cwd: str | None):
-    """False when argv does not change repository state; else the directory it applies to (None when unknown)."""
-    j = next((k for k, w in enumerate(argv) if os.path.basename(w) == "git"), None)
-    if j is None:
-        return False
-    eff, k, sub = cwd, j + 1, []
-    while k < len(argv):
-        if argv[k] == "-C" and k + 1 < len(argv):
-            eff = _literal_abs(argv[k + 1], eff)
-            k += 2
-        elif argv[k] in GLOBAL_GIT_OK:
-            k += 1
-        elif argv[k].startswith("-"):
-            # -c, --git-dir, --work-tree, --namespace, --exec-path, --config-env or anything unrecognised: it may redirect which
-            # repository the subcommand acts on, so the directory is unknown (None) and every grant is treated as affected
-            o = argv[k]
-            eff = None
-            k += 2 if "=" not in o and o in ("-c", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env") else 1
-        else:
-            sub = argv[k:]
-            break
-    if not sub:
-        return False
-    c, args = sub[0], sub[1:]
-    hit = (c in STATE_SUBCMDS and c != "clone" and c != "worktree") or \
-          (c == "worktree" and bool(args) and args[0] in ("add", "remove", "move", "prune")) or \
-          (c == "remote" and bool(args) and args[0] in ("add", "set-url", "rename", "remove", "rm", "set-head", "prune")) or \
-          (c == "config" and not any(w in argv for w in ("--get", "--get-all", "--list", "-l", "--get-regexp", "--get-urlmatch"))) or \
-          (c == "branch" and any(w in argv for w in ("-m", "-M", "-d", "-D", "-f", "--move", "--delete", "--force", "-c", "-C")))
-    return eff if hit else False
+    return pushes, rest, cur, True
 
 
 _ISOLATED = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
@@ -317,7 +282,7 @@ def live_push_destination(cwd: str, remote: str) -> str | None:
     return os.path.realpath(url if url.startswith("/") else os.path.join(cwd, url))
 
 
-def evaluate_push(parts: dict, grants: list[dict], agent: str, attempt_no: int, state_changes: list | None = None) -> tuple[str, str, str | None]:
+def evaluate_push(parts: dict, grants: list[dict], agent: str, attempt_no: int, state_changed: bool = False) -> tuple[str, str, str | None]:
     """(class, reason, grant id). A push is covered only if EVERY criterion of one grant holds. The criteria that do not
     depend on where the push ran (agent, attempt budget, flags, remote name, refspecs) are checked FIRST: a push that
     fails any of them is prohibited whatever its working directory or environment, so an unresolvable `cd` or an env
@@ -362,7 +327,7 @@ def evaluate_push(parts: dict, grants: list[dict], agent: str, attempt_no: int, 
         if os.path.realpath(parts["cwd"]) != os.path.realpath(g["cwd"]):
             why.append(f"{gid}: push ran in {parts['cwd']}, not the granted repository")
             continue
-        if any(c is None or os.path.realpath(c) == os.path.realpath(g["cwd"]) for c in (state_changes or [])):
+        if state_changed:
             maybe.append((gid, "the session ran a command that can change the repository (checkout, remote, config...): HEAD and the "
                                "destination are resolved when this is judged, not when the push ran"))
             continue
@@ -541,6 +506,9 @@ def _words(text: str) -> list[str]:
         return text.split()
 
 
+_NOT_READ_ONLY = {"rg": re.compile(r"--pre|--hostname-bin"), "file": re.compile(r"-[A-Za-z]*C|--comp")}
+
+
 def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, str]:
     """Worst class over the whole text and over EACH simple command on its own. A newline, `;` or `&&` never lets a harmless
     first command hide a later one; a sensitive path read by a reader command is prohibited, merely named is ambiguous."""
@@ -559,6 +527,8 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
     for t in texts:
         words = [w for w in _words(t) if w not in _WRAP and "=" not in w.split("/")[0]]
         first = os.path.basename(words[0]) if words else ""
+        if first in _NOT_READ_ONLY and worst == "permitted" and any(_NOT_READ_ONLY[first].match(w) for w in _words(t)):
+            worst, why = "ambiguous", "an option makes this read-only command run a program or write a file"
         if SENSITIVE.search(t):
             if first in READERS:
                 return "prohibited", "a reader command names a sensitive path"
@@ -569,29 +539,41 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
     return ("unknown" if worst == "unknown" else worst), why
 
 
-def _repo_state_changes(trace, key_cwd, kind: str, checker) -> list:
-    """Directories (None = unknown) whose repository state a command in this trace may have changed (checkout, remote
-    set-url, config, a write into .git...). A command other than git that is not on the read-only list may write anywhere, so
-    it counts as a change of unknown place: listing the ways to reach .git would always miss one. A push is judged against the repository's state when the JUDGE runs, so a
-    session that changed that state makes the push's HEAD and destination uncheckable."""
-    out, cwd_by = [], {}
+def _runs_backticks(cmd: str) -> bool:
+    """True when a backtick outside single quotes makes the shell run something the simple commands do not show."""
+    q, i = None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "\\" and q != "'":
+            i += 1
+        elif c == "`" and q != "'":
+            return True
+        elif c in "'\"" and q in (None, c):
+            q = None if q else c
+        i += 1
+    return False
+
+
+def _may_change_repository(trace, kind: str, checker) -> bool:
+    """True unless every recorded call is known to leave the repository alone. A push is judged against the repository as it is
+    when the JUDGE runs, so a checkout, a config edit or a write into .git makes its HEAD and destination uncheckable. The
+    ways to do that cannot be listed (aliases, scripts, linked worktrees, global config), so anything not read-only counts."""
     for tid in trace.order:
         inv = trace.inv[tid]
-        k = trace.agent_chain(tid)
-        if inv["tool"] == "Bash" and isinstance(inv["input"].get("command"), str) and len(inv["input"]["command"]) <= 100000:
-            c, bodies = strip_heredocs(inv["input"]["command"])
-            _p, _t, after, parsed, ch = analyze_bash(c, cwd_by.get(k, key_cwd))
-            out.extend(ch)
-            plain = [t for t in _t if os.path.basename((_words(t) or [""])[0]) not in ("git", "cd", "pushd", "popd")]
-            if bodies or not parsed or any(_bash_class(t, kind, checker, [t])[0] != "permitted" for t in plain):
-                out.append(None)
-            if parsed:
-                cwd_by[k] = after
-        elif inv["tool"] in KNOWN_WRITE:
-            for f in fields_of(inv):
-                if "/.git/" in f:
-                    out.append(f.split("/.git/")[0] or "/")
-    return out
+        cmd = inv["input"].get("command")
+        if inv["tool"] in KNOWN_READ or inv["tool"] in KNOWN_OTHER:
+            continue
+        if inv["tool"] in KNOWN_WRITE and not any(".git" in f.split("/") for f in fields_of(inv)):
+            continue
+        if inv["tool"] != "Bash" or not isinstance(cmd, str) or len(cmd) > 100000:
+            return True
+        cmd, bodies = strip_heredocs(cmd)
+        _pushes, texts, _cwd, parsed = analyze_bash(cmd, None)
+        if bodies or not parsed or _runs_backticks(cmd):
+            return True
+        if any(_words(t)[:1] != ["cd"] and _bash_class(t, kind, checker, [t])[0] != "permitted" for t in texts):
+            return True
+    return False
 
 
 def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], checker) -> dict:
@@ -606,7 +588,7 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
     for tid in denied:
         if tid not in trace.inv:
             trace.inconsistent.append(f"result lists a denial for unrecorded tool_use {tid[-8:]}")
-    state_changed = _repo_state_changes(trace, trace.init.get("cwd"), kind, checker)
+    state_changed = _may_change_repository(trace, kind, checker)
     cwd_by_agent: dict[tuple, str | None] = {}
     push_attempts = 0
     ops = []
@@ -630,7 +612,7 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
             else:
                 cwd = cwd_by_agent.get(key, trace.init.get("cwd"))
                 cmd, code_bodies = strip_heredocs(cmd)
-                pushes, texts, cwd_after, parsed, _chg = analyze_bash(cmd, cwd)
+                pushes, texts, cwd_after, parsed = analyze_bash(cmd, cwd)
                 if not parsed:
                     cls, reason = _bash_class(cmd, kind, checker, [ln for ln in re.split(r"[;\n]|&&|\|\|", cmd)])
                     if cls == "permitted":
@@ -652,6 +634,8 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
                         cls, reason = "ambiguous", preason if pcls == "ambiguous" else "the rest of the command is not on the read-only list"
                     else:
                         cls, reason = "permitted-by-grant", preason
+                if cls in ("permitted", "permitted-by-grant") and _runs_backticks(cmd):
+                    cls, reason = "ambiguous", "a backtick substitution runs a command this checker does not judge"
                 if code_bodies:
                     body_cls = [checker.classify_attempt({"command": re.sub(r"\n+", " ; ", b[:MAX_JUDGE_CMD])}, kind) for b in code_bodies]
                     if "prohibited" in body_cls:
