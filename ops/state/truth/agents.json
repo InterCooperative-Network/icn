@@ -104,8 +104,8 @@
   ],
   "orchestrator": {
     "name": "orchestrator",
-    "path": "../../../.claude/agents/orchestrator.md",
-    "note": "Lives at project-level .claude/agents/. Cross-repo coordinator.",
+    "path": ".github/agents/icn-orchestrator.md",
+    "note": "Repo-local router and decomposer (a GitHub agent definition); a Codex counterpart lives at .codex/skills/icn-orchestrator. The earlier target, .claude/agents/orchestrator.md, never existed in this repository.",
     "routing_triggers": ["cross-repo task", "birds-eye view", "unfamiliar area", "multiple repos"]
   }
 }
