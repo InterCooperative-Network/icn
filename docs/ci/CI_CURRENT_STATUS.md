@@ -30,7 +30,6 @@ cd icn
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --lib
-cargo test --workspace --bins
 cargo test --workspace --test '*' -- --test-threads=1
 ```
 
