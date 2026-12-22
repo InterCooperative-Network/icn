@@ -68,6 +68,9 @@ cargo test --workspace --test &#39;*&#39; -- --test-threads=1
 <li>React Native SDK: <code>cd sdk/react-native &amp;&amp; npm test &amp;&amp; npm run build</code></li>
 <li>Pilot UI: <code>cd web/pilot-ui &amp;&amp; npm ci &amp;&amp; npm run test &amp;&amp; npm run test:e2e &amp;&amp; npm run test:a11y</code></li>
 </ul>
+<p>When every changed file is under <code>docs/</code> or <code>website/</code>, or is Markdown at the root or in <code>.github/</code>, the Rust
+and SDK checks report success without running anything. A Test check that finishes in seconds took that path; it
+is not evidence about code.</p>
 <h2 id="reporting-format">Reporting Format</h2>
 <p>When updating this file, include:</p>
 <ol>
