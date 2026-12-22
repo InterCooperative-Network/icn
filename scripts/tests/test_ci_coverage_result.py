@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""The Test Coverage job must not be green when its test run failed.
+
+The step that runs the tests had `continue-on-error`, so a panic in a test ended the run early and the job still
+reported success. The job itself is observational and must stay non-blocking (docs/ci/GATE_RATCHET_PLAN.md).
+
+    python3 scripts/tests/test_ci_coverage_result.py
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+CI = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+FAIL: list[str] = []
+
+
+def check(desc: str, ok: bool, detail: object = "") -> None:
+    print(("  ok   " if ok else "  FAIL ") + desc + ("" if ok else f" :: {detail}"))
+    if not ok:
+        FAIL.append(desc)
+
+
+def job(text: str, key: str) -> str:
+    found = re.search(rf"^  {key}:\n((?:    .*\n|\n)+)", text, re.M)
+    assert found, f"no job {key!r} in ci.yml"
+    return found.group(1)
+
+
+def problems(text: str) -> list[str]:
+    """Why a failed coverage run would be hidden, or would block; empty when neither."""
+    body, out = job(text, "coverage"), []
+    head, _, steps = body.partition("    steps:\n")
+    if "    continue-on-error: true\n" not in head:
+        out.append("job-level continue-on-error is gone: coverage would fail the workflow")
+    runs = [s for s in re.split(r"(?m)^      - ", steps) if re.search(r"^ +run: .*cargo llvm-cov", s, re.M)]
+    if len(runs) != 1:
+        out.append(f"expected one step that runs cargo llvm-cov, found {len(runs)}")
+    for s in runs:
+        if re.search(r"^ +continue-on-error:", s, re.M):
+            out.append("the test step has continue-on-error: a failed run reports success")
+        if re.search(r"\|\||;|\|(?!\|)|set \+e", re.search(r"^ +run: (.*)$", s, re.M).group(1)):
+            out.append("the test command can hide its exit status")
+    return out
+
+
+def main() -> int:
+    text = CI.read_text()
+    check("a failed coverage run is reported, and does not block", problems(text) == [], problems(text))
+
+    run = "        run: cargo llvm-cov --workspace --lcov --output-path ./lcov.info\n"
+    check("the coverage command is the one the controls below change", text.count(run) == 1)
+    for name, bad in (
+            ("step-level continue-on-error", text.replace(run, run + "        continue-on-error: true\n")),
+            ("a phase-dependent continue-on-error", text.replace(
+                run, run + "        continue-on-error: ${{ env.GATE_RATCHET_PHASE_COVERAGE != 'blocking' }}\n")),
+            ("a swallowed exit status", text.replace(run, run.rstrip("\n") + " || true\n")),
+            ("a blocking job", text.replace(job(text, "coverage"), job(text, "coverage").replace(
+                "    continue-on-error: true\n", "", 1)))):
+        check(f"control: {name} is rejected", bad != text and problems(bad) != [])
+
+    print("\nall checks passed" if not FAIL else f"\nFAILED: {len(FAIL)}")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
