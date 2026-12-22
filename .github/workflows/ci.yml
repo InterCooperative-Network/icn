@@ -659,7 +659,8 @@ jobs:
             *) m="NOT EXECUTED: a setup step failed before the tests. It says nothing about the tests." ;;
           esac
           if [ "$REPORT" = success ]; then
-            r="written: $(awk -F: '/^LF:/ {f += $2} /^LH:/ {h += $2} END {if (f) printf "%.1f%% of %d lines ran", 100 * h / f, f; else printf "it names no lines"}' icn/lcov.info)."
+            lines=$(awk -F: '/^LF:/ {f += $2} /^LH:/ {h += $2} END {if (f) printf "%.1f%% of %d lines ran", 100 * h / f, f; else printf "it names no lines"}' icn/lcov.info 2>/dev/null) || lines="its lines could not be counted"
+            r="written: $lines."
           else
             r="NOT WRITTEN."
           fi
