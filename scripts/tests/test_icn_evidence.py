@@ -1992,6 +1992,8 @@ for flag in ("--skip-worktree", "--assume-unchanged"):
     edits(f"{flag}, deleted", lambda r: None, lambda r, flag=flag: (sh(r, "update-index", flag, "a.txt"), (r / "a.txt").unlink()))
     edits(f"{flag}, replaced by a directory", lambda r: None, lambda r, flag=flag: (sh(r, "update-index", flag, "a.txt"), (r / "a.txt").unlink(), (r / "a.txt").mkdir()))
     edits(f"{flag}, replaced by a link", lambda r: None, lambda r, flag=flag: (sh(r, "update-index", flag, "a.txt"), (r / "a.txt").unlink(), (r / "a.txt").symlink_to("one\n")))
+    edits(f"{flag}, submodule deleted", sub, lambda r, flag=flag: (sh(r, "update-index", flag, "m"), shutil.rmtree(r / "m")))
+    edits(f"{flag}, submodule replaced by a file", sub, lambda r, flag=flag: (sh(r, "update-index", flag, "m"), shutil.rmtree(r / "m"), (r / "m").write_text("x")))
     edits(f"{flag}, submodule at another commit", sub, lambda r, flag=flag: (sh(r, "update-index", flag, "m"), mv(r)))
 
 with T() as td:
@@ -2031,6 +2033,9 @@ with T() as td:
     s = Path(td) / "seal"; s.mkdir(); (s / "e.txt").write_text("evidence"); rc, o = tool("seal", "create", str(s), "--manifest", "e.txt"); check("a seal never overwrites evidence", (s / "e.txt").read_text() == "evidence", o)
     os.mkfifo(s / "p"); rc, o = tool("seal", "create", str(s)); check("a FIFO is not silently left out of a seal", rc != 0, o)
 
+with T() as td:
+    r = repo(td); f = Path(td) / "f.json"; sub(r); snapshot(r, f); sh(r, "update-index", "--skip-worktree", "m"); shutil.rmtree(r / "m"); (r / "m").mkdir()
+    rc, o = tool("frame", "check", str(f)); check("a hidden submodule that is merely not checked out is not an edit", rc == 0, o)
 with T() as td:
     r = repo(td); f = Path(td) / "f.json"; (r / "b.txt").write_text("b\n"); sh(r, "add", "b.txt"); sh(r, "commit", "-qm", "b")
     w2(r); snapshot(r, f); sh(r, "add", "a.txt"); rc, o = tool("frame", "check", str(f)); check("staging an edit as it stands is not a change of the tree", rc == 0, o)

@@ -165,11 +165,11 @@ def hidden_edits(root: Path) -> list[tuple[str, str]]:
         meta, _, rel = rest.partition("\t")
         mode, was_id = meta.split()[:2]
         f = root / rel
-        if mode == "160000":            # a submodule: its commit, when it is checked out at all
+        if mode == "160000" and is_kind(f, stat.S_ISDIR):      # a submodule: its commit. A directory without .git is one not checked out
             now_is = git(f, "rev-parse", "HEAD").strip() if os.path.lexists(f / ".git") else was_id
             if now_is != was_id:
                 out.append((rel, now_is))
-        elif f.is_symlink() or is_kind(f, stat.S_ISREG):
+        elif mode != "160000" and (f.is_symlink() or is_kind(f, stat.S_ISREG)):
             link = f.is_symlink()
             p = subprocess.run(["git", "hash-object", "--stdin"] if link else ["git", "hash-object", "--", rel], cwd=root,
                                input=os.readlink(f).encode() if link else b"", capture_output=True, env=git_env())
@@ -181,7 +181,7 @@ def hidden_edits(root: Path) -> list[tuple[str, str]]:
         elif sparse and tag in "Ss":
             left_out.append(rel)
         else:
-            out.append((rel, GONE))     # deleted, or a directory stands in its place
+            out.append((rel, GONE))     # deleted, or something of another kind stands in its place
     if left_out:                        # of these, the ones the sparse rules do include were deleted (needs git 2.41 or later)
         p = subprocess.run(["git", "sparse-checkout", "check-rules", "-z"], cwd=root, input="\0".join(left_out).encode() + b"\0", capture_output=True, env=git_env())
         out += [(n, GONE) for n in p.stdout.decode().split("\0") if n] if p.returncode == 0 else []
