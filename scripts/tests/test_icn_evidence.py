@@ -538,6 +538,19 @@ with tempfile.TemporaryDirectory() as td:
                          {"id": "b", "worktree": str(top / two[0]), "paths": [two[1]]}])
             check(f"two worktrees, {one[0]}: {one[1]} and {two[0]}: {two[1]} {'are one place' if clash else 'do not meet'}",
                   rc == (8 if clash else 0), str(c))
+with tempfile.TemporaryDirectory() as td:
+    top = Path(os.path.realpath(td))
+    (top / "shared").mkdir()
+    r = repo(str(top))
+    (r / ".gitignore").write_text("alias\nbuild/\n"); (r / "alias").symlink_to(top / "shared"); (r / "build").mkdir(); (r / "build/out").symlink_to(top / "shared")
+    for pat, other, clash in (("*/*.rs", "a.rs", True), ("alias/a.rs", "a.rs", True), ("build/**", "a.rs", True), ("**", "a.rs", True), ("docs/**", "a.rs", False), ("src/*.rs", "a.rs", False)):
+        rcs = [own([{"id": "1", "worktree": str(x), "paths": [p]}, {"id": "2", "worktree": str(y), "paths": [q]}])[0] for x, p, y, q in ((r, pat, top / "shared", other), (top / "shared", other, r, pat))]
+        check(f"a link that git ignores counts: {pat} and {other} in the linked directory {'are one place' if clash else 'do not meet'}", rcs == [8 if clash else 0] * 2, rcs)
+    (r / "closed").mkdir(); (r / "closed").chmod(0)
+    if not os.access(r / "closed", os.R_OK):
+        rc, o = own([{"id": "1", "worktree": str(r), "paths": ["*/*.rs"]}, {"id": "2", "worktree": str(top / "shared"), "paths": ["a.rs"]}])
+        check("a directory that cannot be listed may hold links: no answer", rc == 2 and "cannot be judged" in o, (rc, o))
+    (r / "closed").chmod(0o755)
 f = Path(tempfile.mkdtemp()) / "t.json"
 f.write_text(json.dumps({"tasks": [{"id": "a", "worktree": "/not/here", "paths": ["a"]}, {"id": "b", "worktree": "/not/here", "paths": ["b"]}]}))
 rc, o = tool("ownership", str(f))

@@ -1028,14 +1028,9 @@ def _real(path) -> str:
 
 
 def _links(wt: Path) -> list[tuple[str, str]]:
-    """(link, place it leads to) for every link git does not ignore, or all links outside git."""
-    if subprocess.run(["git", "-C", str(wt), "rev-parse", "--git-dir"], capture_output=True, env=git_env()).returncode == 0:
-        names = git(wt, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0")
-    else:
-        names = [str(f.relative_to(wt)) for f in walk(wt)]
-    top = _real(wt)
-    return [(posixpath.join(top, n), _real(wt / name)) for name in names if name and os.path.islink(wt / name)
-            for n in dict.fromkeys((name, name.translate(_LITERAL)))]
+    """(link, place it leads to) for every link in the worktree. Ignored ones count: a task can write through them too."""
+    top, names = _real(wt), [str(f.relative_to(wt)) for f in walk(wt) if f.is_symlink()]
+    return [(posixpath.join(top, n), _real(wt / name)) for name in names for n in dict.fromkeys((name, name.translate(_LITERAL)))]
 
 
 def places(pattern: str, wt: Path, links: list[tuple[str, str]]) -> list[str]:
@@ -1047,10 +1042,19 @@ def places(pattern: str, wt: Path, links: list[tuple[str, str]]) -> list[str]:
     found, top = [], _real(wt)
     for p in spellings(pattern):
         found += [posixpath.join(top, p), _real(wt / head(p)) + ("" if head(p) == p else "/" + p[len(head(p)):])]
+    seen, whole = set(found), set()
     for p in found:                 # grows while it is read: what a link leads to may hold further links
-        at = posixpath.normpath(head(p)) + "/"
-        found += [to for link, to in links
-                  if to not in found and not at.startswith(link + "/") and paths_overlap(p, link, _is_file)]
+        at, lit = posixpath.normpath(head(p)) + "/", literal_prefix(posixpath.normpath(p))
+        if posixpath.normpath(p) in (lit, lit + "**"):
+            whole.add(lit.rstrip("/") or "/")       # owned with all beneath it, so a link into it adds nothing
+        for link, to in links:
+            if to in seen or not (link.startswith(lit) or lit.startswith(link)) or at.startswith(link + "/"):
+                continue
+            if not whole.isdisjoint([to, *map(str, Path(to).parents)]):
+                continue
+            if paths_overlap(p, link, _is_file):
+                found.append(to)
+                seen.add(to)
     return list(dict.fromkeys(found))
 
 
@@ -1086,7 +1090,11 @@ def cmd_ownership(a: argparse.Namespace) -> int:
     for t in tasks:                 # where each path really is; in a worktree that is not on this host, where it is written to be
         wt = Path(t["worktree"])
         if wt not in links:
-            links[wt] = _links(wt) if wt.is_dir() else []
+            try:
+                links[wt] = _links(wt) if wt.is_dir() else []
+            except OSError as exc:
+                print(f"ownership cannot be judged: {wt} may hold links that cannot be seen: {exc}", file=sys.stderr)
+                return EXIT_ERROR
             if not wt.is_dir():
                 not_checked.append(str(wt))
         owned.append([(p, places(p, wt, links[wt])) for p in t["paths"]])
