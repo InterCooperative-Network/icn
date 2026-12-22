@@ -9,9 +9,9 @@ Trace the feature or concept described by the user across the entire ICN workspa
 
 **Step 1: Identify entry points**
 Search for the concept in:
-- Cargo workspace members (`cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; d=json.load(sys.stdin); [print(p['name'],p['manifest_path']) for p in d['packages']]"`)
-- Source files: `rg -l "<concept>" crates/ bins/`
-- Test files: `rg -l "<concept>" crates/**/tests/ crates/**/*_test.rs`
+- Cargo workspace members (`cargo metadata --manifest-path icn/Cargo.toml --no-deps --format-version 1 | python3 -c "import json,sys; d=json.load(sys.stdin); [print(p['name'],p['manifest_path']) for p in d['packages']]"`)
+- Source files (from the repository root): `rg -l "<concept>" icn/crates/ icn/bins/`
+- Test files: `rg -l "<concept>" icn/crates/ -g '**/tests/**' -g '*_test.rs'`
 - Docs: `rg -l "<concept>" docs/`
 
 **Step 2: Map crate ownership**
@@ -28,12 +28,12 @@ Follow the feature through:
 **Step 4: Find the API surface**
 - REST routes in `icn-gateway` that expose this feature
 - JSON-RPC methods in `icn-rpc`
-- `icnctl` subcommands in `bins/icnctl`
+- `icnctl` subcommands in `icn/bins/icnctl`
 - TypeScript SDK bindings in `sdk/`
 
 **Step 5: Find the tests**
 - Unit tests in the owning crate
-- Integration tests in `crates/icn-testkit/`
+- Integration tests in `icn/crates/icn-testkit/`
 - End-to-end tests in `demo/` or `scripts/`
 - Missing test coverage (flag explicitly)
 
@@ -62,13 +62,13 @@ N. Exit: ...
 - CLI: icnctl ...
 
 ### Tests
-- [x] Unit: crates/icn-xxx/tests/...
+- [x] Unit: icn/crates/icn-xxx/tests/...
 - [ ] Integration: MISSING (note gap)
 - [x] E2E: demo/...
 
 ### Docs
 - docs/feature-name.md (up to date / stale)
-- ADR: docs/architecture/adr-NNN.md (or: no ADR)
+- ADR: docs/adr/ADR-NNNN-<slug>.md (or: no ADR)
 
 ### Gaps & Risks
 - ...
