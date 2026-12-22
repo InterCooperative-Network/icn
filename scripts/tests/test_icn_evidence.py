@@ -2540,7 +2540,12 @@ with tempfile.TemporaryDirectory() as td:
 
     rc, o, rec_ = run_record(r, Path(td) / "ev", sys.executable, "-c", "print('running ' + '9' * 5000 + ' tests')")
     check("record: a number of thousands of digits in the log is no crash", rec_ is not None and "Traceback" not in o and not rec_["accepted"], (rc, o[-300:]))
-    for n, form in enumerate(("-munittest", "--test")):
+    for n, digits in enumerate(("0" * 21 + "3", "0" * 5000 + "3", "9" * 4000)):
+        rc, o, rec_ = run_record(r, Path(td) / "ev", sys.executable, "-c", f"print('== 1 passed, {digits} failed in 0.1s ==')")
+        check(f"record: failures behind many digits are still failures ({n})", rc != 0 and rec_ is not None and not rec_["accepted"] and rec_["tests"]["failed"] > 0, (rc, o[-300:]))
+    huge = _m.parse_tests("running 12345678901234567890 tests\n" + LIBTEST.format("12345678901234567890", 0, 0))
+    check("record: a number of 20 digits keeps its value", huge["passed"] == huge["ran"] == 12345678901234567890, huge)
+    for n, form in enumerate(("-munittest", "-bmunittest", "--test")):
         rc, o = tool("record", "run", "--task", f"m{n}", "--out", str(Path(td) / "ev"), "--cwd", str(r), "--", "/bin/sh", "-c", f": python3 {form}")
         check(f"record: `{form}` mentions a test", rc != 0 and "vacuous" in o, (rc, o))
     tool("record", "run", "--task", "ok", "--out", str(Path(td) / "ev"), "--cwd", str(r), "--", "true"); ok = str(Path(td) / "ev/ok.1.json")
@@ -2554,6 +2559,11 @@ with tempfile.TemporaryDirectory() as td:
     for script, want in (("x=$(a | b)", False), ("x=$(a | b; c)", True), ("x=$(a | b;  )", False), ("x=$(a | b\nc)", True), ("x=$(c; a | b)", False), ("x=$(a || b; c)", False), ("x=$( (a | b); c)", True),
                          ("x=$(a | b)$(c | d)", True), ("echo $(a | b)", True), ("x=$(a; (b); c | d)", False), ("x=$(a | (b; c) )", True)):
         check(f"record: {script!r} hides a failure: {want}", _m.masked_pipeline([*B, script]) is want)
+    (Path(td) / "other").mkdir()
+    for a, b, want in (("target", "target", 0), ("target", "../whole/repo/target", 8), (f"{td}/shared", f"{td}/shared/", 8), ("../shared", f"{td}/shared", 0), (".", None, 0)):
+        got = two({"cargo_target": a}, {"cargo_target": b, "worktree": str(Path(td) / "other")})
+        check(f"ownership: cargo targets {a.replace(td, '<dir>')} and {str(b).replace(td, '<dir>')} of two worktrees give {want}", got == want, got)
+
     idn = ("--session", "s", "--scope", "s", "--owner", "o", "--evidence", "e", "--state", "s")
     r = Path(clean_path("out")); (r / ".git/info/exclude").write_text("ignored\n"); (r / "ignored").write_text("mine\n")
     for cmd in (("frame", "snapshot"), ("config", "snapshot", "--provider", "claude"), ("identity", "snapshot", *idn)):
@@ -2563,6 +2573,8 @@ with tempfile.TemporaryDirectory() as td:
             check(f"{cmd[0]} snapshot does not write to {where} of the checkout", rc == 2 and before == ((r / where).read_bytes() if (r / where).exists() else None), (rc, o))
         out = Path(td) / f"{cmd[0]}.json"; got = [tool(*cmd, "--repo", str(r), "--out", str(out))[0] for _ in "12"]
         check(f"{cmd[0]} snapshot replaces its own earlier record", got == [0, 0], got)
+    was = (Path(td) / "frame.json").read_bytes(); rc, o = tool("identity", "snapshot", *idn, "--repo", str(r), "--out", str(Path(td) / "frame.json"))
+    check("a record of one kind does not replace one of another", rc == 2 and was == (Path(td) / "frame.json").read_bytes(), (rc, o))
     sh(r, "worktree", "add", "-q", str(Path(td) / "second")); rc, o = tool("frame", "snapshot", "--repo", str(Path(td) / "second"), "--out", str(r / ".git/x.json"))
     check("frame snapshot does not write among git's files of a linked worktree", rc == 2 and not (r / ".git/x.json").exists(), (rc, o))
 

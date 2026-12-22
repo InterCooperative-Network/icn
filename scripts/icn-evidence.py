@@ -310,7 +310,7 @@ def inside_tree(root: Path, out: str | None) -> str | None:
 
 
 def emit(obj: dict, path: str | None) -> None:
-    """Write a record. An existing file is replaced only when it is empty or itself a record of this tool."""
+    """Write a record. An existing file is replaced only when it is empty or itself a record of the same kind."""
     text = json.dumps(obj, indent=2, sort_keys=True) + "\n"
     if path:
         if os.path.isfile(path) and os.path.getsize(path):
@@ -318,8 +318,8 @@ def emit(obj: dict, path: str | None) -> None:
                 old = json.loads(Path(path).read_bytes())
             except (ValueError, RecursionError):
                 old = None
-            if not (isinstance(old, dict) and str(old.get("schema")).startswith("icn-")):
-                raise SystemExit(f"{path} exists and is no record of this tool, so it is not overwritten")
+            if not (isinstance(old, dict) and str(old.get("schema")).split("/")[0] == obj["schema"].split("/")[0]):
+                raise SystemExit(f"{path} exists and is no {obj['schema'].split('/')[0]} record, so it is not overwritten")
         Path(path).write_text(text)
     else:
         sys.stdout.write(text)
@@ -437,8 +437,8 @@ COLOUR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def count(digits: str) -> int:
-    """A number from a log. Python refuses to read thousands of digits; no run has that many tests, so the first 18 will do."""
-    return int(digits[:18])
+    """A number from a log. Python refuses to read or write thousands of digits; such a number only has to stay a large one."""
+    return int(digits) if len(digits) <= 600 else 10 ** 600
 
 
 def parse_tests(log: str) -> dict:
@@ -612,7 +612,7 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
 # Names such as `test-utils`, `tests/x`, `--test-threads` or `unit-test` are other words. The shell's own `test -f x` is not told apart: where a
 # word is a command and where an argument is again a question about what the shell would do.
 _BEFORE, _AFTER = r"(?:\$\{[^{}\s]{0,200}[-=+?/]|(?<![\w./-])(?:\./)?|:-)", r"(?![\w./-])"        # `${T-test}` too
-MENTIONS_TESTS = re.compile(r"pytest|py\.test|(?:\b|-m)unittest(?:-parallel)?\b(?!-)|(?<![\w./-])--test(?![\w./-])|" + _BEFORE + "(?:test|nextest)" + _AFTER)
+MENTIONS_TESTS = re.compile(r"pytest|py\.test|(?:\b|-[a-zA-Z]*m)unittest(?:-parallel)?\b(?!-)|(?<![\w./-])--test(?![\w./-])|" + _BEFORE + "(?:test|nextest)" + _AFTER)
 ALIASES = re.compile(_BEFORE + r"(?:ts?|te?st?|tes|c?it|sit?|(?:clean-)?install-(?:ci-?)?(?:t|te|tes|test)?)" + _AFTER)        # of cargo and npm
 
 
@@ -1423,11 +1423,11 @@ def cmd_ownership(a: argparse.Namespace) -> int:
         print(f"ownership cannot be judged: {', '.join(links.too_large)}: too many files to look through for links", file=sys.stderr)
         return EXIT_ERROR
     def target(t: dict) -> str:         # a relative one is below its own worktree
-        return os.path.join(t.get("worktree") or "", t.get("cargo_target") or "")
+        return os.path.join(t["worktree"], t["cargo_target"])
     for i in range(len(tasks)):
         for j in range(i + 1, len(tasks)):
             x, y = tasks[i], tasks[j]
-            if x.get("cargo_target") and (same_place(x.get("cargo_target"), y.get("cargo_target")) or same_place(*map(target, (x, y)))):
+            if x.get("cargo_target") and y.get("cargo_target") and same_place(target(x), target(y)):
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "shared cargo target",
                                   "detail": x["cargo_target"],
                                   "resolve": "serialize the builds, or give each its own target directory"})
