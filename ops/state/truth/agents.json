@@ -27,7 +27,7 @@
   },
   "declared_scope": {
     "out_of_scope": [
-      "Agent directories outside the repository -- for example a project-level ~/.claude/agents/ -- are machine-local. They are neither registered nor enforceable here. The icn-agents/v1 'orchestrator' record pointed at ../../../.claude/agents/orchestrator.md, which escapes the repository root; it named no in-repo file and no checker covered it, so it never failed. Removed rather than repointed: see the note on icn-orchestrator below.",
+      "Agent directories outside the repository -- for example a project-level ~/.claude/agents/ -- are machine-local. They are neither registered nor enforceable here. The icn-agents/v1 'orchestrator' record pointed at ../../../.claude/agents/orchestrator.md, which escapes the repository root; it named no in-repo file and no checker covered it, so it never failed. icn#2768 repointed it to .github/agents/icn-orchestrator.md; that file is the icn-orchestrator record here, which keeps its triggers.",
       ".github/agents/README.md documents the Copilot surface and is not an agent definition. The same applies to any README.md in a surface tree.",
       "`.codex/skills/*/agents/` directories exist but hold no agent definitions today. They sit inside skill trees owned by ops/state/truth/skills.json#enforcement.scan_scope, so they are that registry's territory, not this one's. If an agent definition ever lands there it must be declared as a surface here rather than absorbed silently.",
       "Prompt CONTENT is out of scope here: this registry owns inventory and provider topology. An earlier revision said stale doctrine 'is enforced by forbidden_patterns'. That was FALSE and gave a false assurance. The only forbidden_patterns implementation is scripts/check-skill-registry.py, and skills.json#enforcement.scan_scope covers ops/automation/skills, .agents/skills and .claude/skills -- ZERO overlap with the three agent trees registered here. Prompt content on these surfaces is therefore enforced by NOTHING today, and known stale doctrine remains reachable, including a DID form the code rejects sitting behind an automatically invocable Copilot router. Closing that gap is icn#2632 STAGE 2, which must clean the existing violations and extend scan_scope in one tranche -- adding dirty trees to scan scope first would only turn a silent gap into a red gate. This file states the gap; it does not gate it.",
@@ -670,7 +670,11 @@
       },
       "routing_triggers": [
         "work spanning multiple subsystems",
-        "decomposing a request into a parallelizable plan"
+        "decomposing a request into a parallelizable plan",
+        "cross-repo task",
+        "birds-eye view",
+        "unfamiliar area",
+        "multiple repos"
       ],
       "not_for": []
     },

@@ -11,7 +11,7 @@ Your job is to guide development of the ICN mobile member layer — the React Na
 ## Expert Knowledge
 
 - **Mobile UX spec**: `docs/mobile/icn-mobile-ux-spec-v1.md` (March 18, 2026) — authoritative spec
-- **React Native SDK**: `sdk/react-native/` — 137 files, CoopWallet example app (28 screens)
+- **React Native SDK**: `sdk/react-native/` — includes the CoopWallet example app (`examples/CoopWallet/`)
 - **Gateway API**: port 8080, DID challenge-response auth → JWT, all routes under `/v1`
 - **TypeScript SDK**: `sdk/typescript/` — `@icn/client` package, generated types from OpenAPI
 - **Identity**: Ed25519 keys stored locally under age encryption; device is the identity anchor
@@ -80,7 +80,7 @@ Key screens in `sdk/react-native/`:
 - **Error handling**: `ICNError` class with `code` and `statusCode`; never show raw errors to users
 - **Offline**: cache responses in AsyncStorage; queue mutations; sync on reconnect with conflict detection
 - **Signing**: all actions signed locally with device key before network submission
-- **i18n**: localization in `i18n/en.json`, `i18n/es.json`; use i18n hook for all UI strings
+- **i18n**: localization in `sdk/react-native/examples/CoopWallet/src/i18n/locales/{en,es}.json`; use i18n hook for all UI strings
 
 ## Change Routing
 

@@ -365,6 +365,62 @@ mod tests {
         }
     }
 
+    /// An accepted (or replayed historical) sanction whose `BondSlash` amount
+    /// is zero must reach the effect path as the existing classified
+    /// non-executable NoOp row, never as a `SanctionSteward` effect.
+    #[test]
+    fn test_accepted_zero_bond_slash_emits_classified_noop() {
+        use icn_governance::sdis::{SdisProposal, StewardPenalty};
+
+        let captured: CapturedEffects = Arc::new(Mutex::new(vec![]));
+        let sink = captured.clone();
+        let subscription = create_effect_subscription(move |effects, decision_receipt_id| {
+            sink.lock()
+                .expect("capture lock")
+                .push((effects, decision_receipt_id));
+        });
+
+        let payload = ProposalPayload::Sdis {
+            proposal: SdisProposal::SanctionSteward {
+                steward: "did:icn:zAKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9"
+                    .parse::<Did>()
+                    .expect("valid did"),
+                penalty: StewardPenalty::BondSlash { amount: 0 },
+                reason: "misconduct".to_string(),
+                evidence: vec![],
+            },
+        };
+
+        subscription(SystemEvent::ProposalAccepted {
+            proposal_id: "pr-zero-slash-1".to_string(),
+            domain_id: "domain-pilot".to_string(),
+            payload: serde_json::to_value(payload).expect("serialize payload"),
+            decided_at: 1_700_000_002,
+            canonical_payload_hash: None,
+            governance_decision_hash: None,
+        });
+
+        let got = captured.lock().expect("capture lock");
+        assert_eq!(got.len(), 1, "effect callback should fire exactly once");
+        assert_eq!(got[0].0.len(), 1, "classified refusal is a single row");
+        match &got[0].0[0] {
+            KernelEffect::NoOp { reason } => {
+                assert!(
+                    reason.starts_with(NON_EXECUTABLE_ACCEPTED_PREFIX),
+                    "NoOp reason must be classified, got: {reason}"
+                );
+                assert!(
+                    reason.contains("[invalid_sdis_sanction]"),
+                    "NoOp reason must carry the invalid_sdis_sanction kind, got: {reason}"
+                );
+            }
+            other => panic!(
+                "a zero-amount BondSlash must become a classified NoOp, not an executable \
+                 effect; got {other:?}"
+            ),
+        }
+    }
+
     /// Prove forced-accept provenance: the governance_decision_hash produced by the
     /// forced-accept path is a canonical GovernanceDecisionReceipt hash (not a content
     /// hash), is deterministic, and is distinct from canonical_payload_hash.
