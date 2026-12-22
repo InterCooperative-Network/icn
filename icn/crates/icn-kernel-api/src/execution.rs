@@ -43,8 +43,9 @@ pub enum ExecutionStatus {
     Confirmed,
     /// No executable kernel work was applied (terminal, not a retryable failure).
     ///
-    /// Distinct from [`Failed`]: the pipeline ran but there was nothing to apply
-    /// (e.g. `NoOp`, or outcomes mapped as structurally non-executed).
+    /// Distinct from [`Failed`](ExecutionStatus::Failed): the pipeline ran but
+    /// there was nothing to apply (e.g. `NoOp`, or outcomes mapped as
+    /// structurally non-executed).
     NotExecuted,
     /// Execution failed (retryable).
     Failed,
