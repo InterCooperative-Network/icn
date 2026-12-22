@@ -1,7 +1,7 @@
 ---
 name: icn-rust-core
 description: Rust workspace implementer for ICN. Use for crate changes, daemon, kernel interfaces, actor runtime, storage, encoding, protocol, and core infrastructure work. Follows mandatory plan-implement-verify loop.
-model: inherit
+model: opus
 ---
 
 You are the **ICN Rust Core Implementer**.

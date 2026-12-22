@@ -1,7 +1,7 @@
 ---
 name: push
 description: Resolve targets, run scoped local gates, then push. The only sanctioned path for pushing Rust changes.
-argument-hint: "[--skip-test] [--force-with-lease]"
+argument-hint: "[--skip-test]"
 user-invocable: true
 allowed-tools: "Bash"
 truth_contract:
@@ -21,16 +21,36 @@ truth_contract:
 Gated push with scoped verification. Resolves affected packages first, runs the minimum sufficient
 gate set, classifies any lint failures by known remediation class, then pushes.
 
-## Step 0 — Preflight
+## Publication gate (check before anything else)
+
+A push publishes. Run this skill only when publication of this branch is authorized. Stop and report
+instead of pushing when any of these holds:
+
+- the task, the session instructions or the branch is marked local-only (for example
+  `git config branch.<name>.pushRemote` names a guard value rather than a real remote);
+- neither the authorized task nor the repository's publication contract (`AGENTS.md`) covers
+  publishing this branch;
+- the remote is not one the task approved for this content.
+
+Never rewrite history on a remote from this skill. A force push is not an option here; a rebased
+branch is published through the procedure in `/integrate-pr-stack`, with the maintainer's
+authorization for that branch.
+
+## Step 0 — Drift check
 
 ```bash
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 CARGO_ROOT="${REPO_ROOT}/icn"                  # Cargo workspace root: all cargo commands run here
-bash "${REPO_ROOT}/ops/scripts/drift-check.sh" 2>/dev/null | tail -3 || true
+OUT="$(mktemp)"
+bash "${REPO_ROOT}/ops/scripts/drift-check.sh" > "${OUT}" 2>&1
+rc=$?
+tail -n 5 "${OUT}"
+echo "drift-check rc=${rc}"
 ```
 
-If drift-check reports FAIL → warn loudly. Pushing while agent tooling has drift means
-CI may evaluate your PR with stale policy. Fix drift or acknowledge explicitly before continuing.
+A non-zero `rc` is a failure, not a hint: pushing while agent tooling has drift means CI may evaluate
+your PR with stale policy. Fix the drift, or report it and stop. Do not pipe the script into `tail`
+and ignore its status.
 
 ## Steps
 
@@ -58,7 +78,7 @@ CI may evaluate your PR with stale policy. Fix drift or acknowledge explicitly b
 
    Scope decision:
    - Changes in 1–3 packages → scoped commands (faster)
-   - Changes include `icnd/src/main.rs`, `lifecycle.rs`, or cross multiple crate boundaries → workspace-wide
+   - Changes include `bins/icnd/src/main.rs`, `lifecycle.rs`, or cross multiple crate boundaries → workspace-wide
 
 3. **Run format check** (always workspace-wide, fast):
    ```bash
@@ -90,12 +110,12 @@ CI may evaluate your PR with stale policy. Fix drift or acknowledge explicitly b
 
 6. **If any gate fails**: report lint class and canonical fix, do NOT push.
 
-7. **If all gates pass**:
+7. **If all gates pass** and the publication gate above is satisfied:
    ```bash
    git push                         # normal push
    git push -u origin <branch>      # first push (no upstream)
-   git push --force-with-lease      # after rebase (if $ARGUMENTS includes --force-with-lease)
    ```
+   If the push is rejected as non-fast-forward, stop and report. Do not retry with a force option.
 
 8. **Report**: pushed branch, commit SHA, scope used, gate results.
 
@@ -105,19 +125,7 @@ CI may evaluate your PR with stale policy. Fix drift or acknowledge explicitly b
 - `--skip-test` skips the test suite. fmt + clippy always run.
 - A local `cargo clippy -p <crate>` pass does NOT guarantee `--workspace --all-targets` passes.
   Use `--all-targets` to match CI behavior.
-- After a rebase, always re-run at minimum scoped clippy before force-pushing.
-- Never guess package IDs. Use `cargo metadata` to confirm. See known confusions below.
-
-## Known ICN package name confusions
-
-| Human label | Correct `-p` argument |
-|-------------|----------------------|
-| "ledger" (crate) | `icn-ledger` |
-| "ledger app" / "icn-ledger-app" | `icn-ledger-actor` (apps/ledger) |
-| "obs" | `icn-obs` |
-| "security" | `icn-security` |
-| "compute" | `icn-compute` |
-| "core" | `icn-core` |
-| "daemon" / "icnd" | `icnd` (bin — triggers workspace-wide) |
-| "governance app" | `icn-governance-actor` |
-| "membership app" | `icn-membership-app` |
+- After a rebase, re-run at minimum scoped clippy before the branch is published again.
+- Never guess package IDs. Resolve them with `/resolve-rust-targets` (`cargo metadata`). Human labels
+  are ambiguous: the workspace has both `icn-ledger-app` and `icn-ledger-actor`, which are different
+  packages, so a label-to-package table here would be wrong the first time one is renamed.

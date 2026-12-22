@@ -589,6 +589,11 @@ export interface components {
             org_type: string;
             status: string;
         };
+        /**
+         * @description HTTP 503 body of a refused proposal close: either the evidence-initialization
+         *     refusal (with `reason`) or the suspension-standing refusal (without).
+         */
+        CloseProposalUnavailableResponse: components["schemas"]["GovernanceEvidenceUnavailableResponse"] | components["schemas"]["GovernanceStandingUnavailableResponse"];
         /** @description Health status of an individual component */
         ComponentHealth: {
             details?: string | null;
@@ -769,6 +774,14 @@ export interface components {
             error: string;
             /** @description Why the actor could not admit this terminal transition. */
             reason: components["schemas"]["EvidenceUnavailableReason"];
+        };
+        /**
+         * @description HTTP 503 when a governance mutation is refused because the suspension
+         *     standing of a domain member could not be established. Carries no `reason`.
+         */
+        GovernanceStandingUnavailableResponse: {
+            /** @description Client-safe explanation. */
+            error: string;
         };
         /** @description Health check response */
         HealthResponse: {
@@ -1740,13 +1753,13 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Governance evidence is initializing or failed to initialize */
+            /** @description The close was not carried out: governance evidence is initializing or failed to initialize (body carries `reason`), or the suspension standing of a domain member could not be established, including when the domain's members could not be resolved (body carries `error` only; `reason` is absent) */
             503: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GovernanceEvidenceUnavailableResponse"];
+                    "application/json": components["schemas"]["CloseProposalUnavailableResponse"];
                 };
             };
         };

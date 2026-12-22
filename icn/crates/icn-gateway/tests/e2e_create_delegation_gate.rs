@@ -267,7 +267,13 @@ async fn test_suspended_member_cannot_create_delegation() {
     let suspended_for_checker = suspended.clone();
     let suspension_checker: SuspensionChecker = Arc::new(move |did: Did, domain_id: String| {
         let s = suspended_for_checker.clone();
-        Box::pin(async move { s.read().await.contains(&(did.to_string(), domain_id)) })
+        Box::pin(async move {
+            if s.read().await.contains(&(did.to_string(), domain_id)) {
+                icn_governance_actor::http::configure::SuspensionStanding::Suspended
+            } else {
+                icn_governance_actor::http::configure::SuspensionStanding::NotSuspended
+            }
+        })
     });
 
     // ── Build test app ────────────────────────────────────────────────────────
@@ -508,7 +514,13 @@ async fn test_suspended_member_cannot_create_blanket_delegation() {
     let suspended_for_checker = suspended.clone();
     let suspension_checker: SuspensionChecker = Arc::new(move |did: Did, domain_id: String| {
         let s = suspended_for_checker.clone();
-        Box::pin(async move { s.read().await.contains(&(did.to_string(), domain_id)) })
+        Box::pin(async move {
+            if s.read().await.contains(&(did.to_string(), domain_id)) {
+                icn_governance_actor::http::configure::SuspensionStanding::Suspended
+            } else {
+                icn_governance_actor::http::configure::SuspensionStanding::NotSuspended
+            }
+        })
     });
 
     // ── Build test app ────────────────────────────────────────────────────────

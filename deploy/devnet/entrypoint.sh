@@ -35,6 +35,11 @@ if [ ! -f "$CONFIG_FILE" ]; then
 fi
 
 # Override config for devnet: enable gateway, set ports.
+# The in-container gateway binds 0.0.0.0 because Docker can only publish a
+# non-loopback listener (docker-compose.yml publishes it on the host's 127.0.0.1).
+# Consequence: the dev standing bootstrap (POST /v1/commons/dev/bootstrap-standing)
+# is mounted only on a loopback bind, so it is never available on this devnet, and
+# the compose file deliberately sets no dev-bootstrap gate env.
 # Patch in-place if [gateway] section already exists (icnd --init writes one);
 # append a new section only if it's absent.
 if grep -q '^\[gateway\]' "$CONFIG_FILE" 2>/dev/null; then

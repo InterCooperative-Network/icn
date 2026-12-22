@@ -742,7 +742,7 @@ async fn legacy_grant_is_revoked_by_journaled_remove_steward_after_init() {
 
     // Make the grant legacy: drop its by-grantee index entries.
     {
-        let db = sled::open(d.data.join("gateway_store")).unwrap();
+        let db = icn_store::sled_open::open(d.data.join("gateway_store")).unwrap();
         let keys: Vec<_> = db
             .scan_prefix(BY_GRANTEE_PREFIX)
             .map(|kv| kv.unwrap().0)

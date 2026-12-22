@@ -3,22 +3,23 @@
 # open-proxmox-demo.sh — one command to open the ICN member-shell DEV/DEMO.
 # ----------------------------------------------------------------------------
 # DEV/DEMO ONLY. Run this from your workstation (your laptop or dev box). It:
-#   1. opens SSH tunnels so the browser uses the sealed demo origins and you
-#      reach the node through forwards you control:
-#        localhost:18080 -> node instance gateway      :8080  (binds 0.0.0.0)
-#        localhost:18090 -> node instance member-shell :8090  (binds 0.0.0.0)
-#        localhost:18091 -> node instance demo-session 127.0.0.1:8091 (loopback)
-#      Binding note: only the demo-session endpoint binds loopback. In the demo
-#      profile the gateway (--gateway-bind 0.0.0.0:8080) and member-shell
-#      (--bind 0.0.0.0) bind all interfaces, so on a BRIDGED Proxmox/cloud VM
-#      they are reachable on that VM's network — run the demo node on a trusted
-#      or isolated network. The tunnel works regardless; this is a DEV/DEMO
-#      image, not a hardened deployment.
+#   1. opens ONE SSH tunnel to the node instance's in-VM restricted proxy:
+#        localhost:18080 -> node instance nginx 127.0.0.1:8088
+#      The proxy serves the landing page and member shell and forwards only
+#      the restricted API surface (health, key-based sign-in, /v1/gov GET|POST)
+#      to the gateway, which binds 127.0.0.1:8080 inside the VM. Nothing else
+#      is tunnelled: no gateway port, no session endpoint (there is none).
 #   2. waits for the member-shell to answer through the tunnel,
-#   3. opens your browser to the member-shell in live mode.
-# After the browser opens you do NOT touch the terminal again: click
-# "Start local demo" in the page — standing and an action card load with no
-# gateway typing and no JWT copy/paste. Ctrl-C here later to close the tunnel.
+#   3. prints how to get a session and opens your browser to the shell.
+# Sessions are minted ONLY by a local operator action on the node:
+#     ssh <node> sudo icn-demo-session-link --role organizer   (or member)
+# It prints the link to open and a short-lived credential to paste into the
+# page. No browser request can mint a session. Ctrl-C here closes the tunnel.
+#
+# Note on bridged VMs: in the demo profile the proxy listens on guest :8088 on
+# all guest interfaces (QEMU user-net hostfwd needs that). On a BRIDGED
+# Proxmox/cloud VM that makes the restricted surface reachable on the VM's
+# network too — run demo nodes on an isolated network, or use the LAN profile.
 #
 # Terminology: the appliance is a reproducible VM image; this connects to a
 # RUNNING NODE INSTANCE (a VM booted from it) on a hypervisor host. Not a
@@ -40,36 +41,19 @@
 #   ICN_DEMO_SSH_KEY      demo private key (direct route)
 #   ICN_DEMO_JUMP         user@host of a jump host (jump route)
 #   ICN_DEMO_REMOTE_KEY   demo key path on the jump host
-#   ICN_DEMO_GW_PORT      host port -> gateway   (default 18080)
-#   ICN_DEMO_SESSION_PORT host port -> session   (default 18091)
-#   ICN_DEMO_NO_BROWSER=1 set up tunnels + print the URL, do not open a browser
-# The shell host port is FIXED at 18090: it is the member-shell page Origin,
-# which the node's gateway (ICN_CORS_ORIGINS) and demo session endpoint both
-# pin. GW/SESSION are tunnel destinations (never an Origin), so they stay
-# overridable; the shell port is not.
+#   ICN_DEMO_NO_BROWSER=1 set up the tunnel + print the URL, do not open a browser
+# The host port is FIXED at 18080: http://localhost:18080 is the page Origin,
+# which the node's gateway CORS allowlist (ICN_CORS_ORIGINS) pins.
 # ============================================================================
 set -uo pipefail
 
 VM_IP="${ICN_DEMO_VM_IP:?set ICN_DEMO_VM_IP to your running node instance IP (e.g. 192.0.2.50)}"
 SSH_USER="${ICN_DEMO_SSH_USER:-debian}"
-GW_PORT="${ICN_DEMO_GW_PORT:-18080}"
-# FIXED, deliberately not overridable. The member-shell page Origin is
-# http://localhost:18090; the node's gateway (ICN_CORS_ORIGINS) and the demo
-# session endpoint both pin that origin. A custom shell port would pass the
-# session seed but fail every authenticated gateway fetch (CORS), so we do not
-# expose a shell-port knob. GW_PORT / SESSION_PORT are tunnel destinations, not
-# Origins, and remain overridable.
-SHELL_PORT=18090
-SESSION_PORT="${ICN_DEMO_SESSION_PORT:-18091}"
+# FIXED, deliberately not overridable: http://localhost:18080 is the page Origin
+# the node's gateway CORS allowlist pins (20-demo-profile.conf).
+PROXY_PORT=18080
 JUMP="${ICN_DEMO_JUMP:-}"
-# Carry the chosen ports to the shell so it talks to the gateway + session
-# endpoint on whatever ports this launcher actually forwarded (honoring the
-# ICN_DEMO_*_PORT overrides), not hard-coded defaults.
-# The Rehearsal Node headline surface is the organizer review->confirm flow
-# (?surface=organizer). The page's "Continue as the assigned member" link drops
-# surface=organizer and mints a fresh member session from the same launcher ports.
-SHELL_URL="http://localhost:${SHELL_PORT}/member-shell/?mode=live&surface=organizer&demo=launcher&gw=${GW_PORT}&session=${SESSION_PORT}"
-GATEWAY_URL="http://localhost:${GW_PORT}"
+SHELL_URL="http://localhost:${PROXY_PORT}/member-shell/?mode=live&surface=organizer&demo=launcher"
 
 log()  { printf '[demo-open] %s\n' "$*"; }
 err()  { printf '[demo-open] ERROR: %s\n' "$*" >&2; }
@@ -77,46 +61,23 @@ err()  { printf '[demo-open] ERROR: %s\n' "$*" >&2; }
 # curl is used for the post-tunnel readiness wait — require it up front.
 command -v curl >/dev/null 2>&1 || { err "curl is required but not found on PATH."; exit 2; }
 
-# ---- preflight: overridable ports must be strict decimal 1..65535 ----
-# The jump route flattens the forward flags into a remote shell command
-# (printf -v INNER ... "${FWD[*]}"), so a non-numeric port value would be
-# word-split and executed on the jump host. The free-port /dev/tcp probe
-# below silently tolerates junk values (a failed redirect just skips the
-# branch), so validate BEFORE any use. SHELL_PORT is a fixed literal.
-for pv in "ICN_DEMO_GW_PORT=$GW_PORT" "ICN_DEMO_SESSION_PORT=$SESSION_PORT"; do
-  pv_name="${pv%%=*}"
-  pv_val="${pv#*=}"
-  case "$pv_val" in
-    ''|*[!0-9]*)
-      err "$pv_name must be a decimal TCP port (1-65535); got: '$pv_val'"
-      exit 2
-      ;;
-  esac
-  if [ "$pv_val" -lt 1 ] || [ "$pv_val" -gt 65535 ]; then
-    err "$pv_name out of range 1-65535: $pv_val"
-    exit 2
-  fi
-done
-
 # ---- preflight: required host ports free ----
-for p in "$GW_PORT" "$SHELL_PORT" "$SESSION_PORT"; do
-  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
-    exec 3>&- 3<&- 2>/dev/null || true
-    err "host port $p is already in use. Override ICN_DEMO_GW_PORT (gateway) or ICN_DEMO_SESSION_PORT (demo-session) to a free tunnel port; the shell port 18090 is FIXED (the gateway + demo-session CORS allow-lists pin the shell origin), so if 18090 is the conflict, free that port instead of overriding it."
-    exit 2
-  fi
-done
+if (exec 3<>"/dev/tcp/127.0.0.1/$PROXY_PORT") 2>/dev/null; then
+  exec 3>&- 3<&- 2>/dev/null || true
+  err "host port $PROXY_PORT is already in use. It is FIXED (the node's gateway CORS allowlist pins http://localhost:$PROXY_PORT); free it and re-run."
+  exit 2
+fi
 
-# NOTE: no pre-tunnel reachability probe. The node's services bind 127.0.0.1
-# inside the VM, so a probe to ${VM_IP}:8080 from here would (correctly) fail
-# on a properly sealed node even when SSH works perfectly. The direct route
+# NOTE: no pre-tunnel reachability probe. The gateway binds 127.0.0.1 inside
+# the VM, so a probe to ${VM_IP}:8080 from here would (correctly) fail on a
+# properly sealed node even when SSH works perfectly. The direct route
 # only requires SSH + the demo key, as documented; the jump route requires SSH
 # to the jump host. We validate end-to-end reachability AFTER the tunnel is up,
-# over the real path (curl localhost:${SHELL_PORT}), which is what actually
+# over the real path (curl localhost:${PROXY_PORT}), which is what actually
 # matters. SSH/connectivity failures surface there with an actionable message.
 
 # ---- build the SSH tunnel command for the chosen route ----
-FWD=( -L "${GW_PORT}:127.0.0.1:8080" -L "${SHELL_PORT}:127.0.0.1:8090" -L "${SESSION_PORT}:127.0.0.1:8091" )
+FWD=( -L "127.0.0.1:${PROXY_PORT}:127.0.0.1:8088" )
 COMMON=( -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 )
 
 if [ -n "$JUMP" ]; then
@@ -130,9 +91,7 @@ if [ -n "$JUMP" ]; then
   printf -v INNER 'ssh -N %s -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -i %q %q@%q' \
     "${FWD[*]}" "$REMOTE_KEY" "$SSH_USER" "$VM_IP"
   TUNNEL_CMD=( ssh "${COMMON[@]}"
-    -L "${GW_PORT}:127.0.0.1:${GW_PORT}"
-    -L "${SHELL_PORT}:127.0.0.1:${SHELL_PORT}"
-    -L "${SESSION_PORT}:127.0.0.1:${SESSION_PORT}"
+    -L "127.0.0.1:${PROXY_PORT}:127.0.0.1:${PROXY_PORT}"
     "$JUMP" "$INNER" )
 else
   KEY="${ICN_DEMO_SSH_KEY:?set ICN_DEMO_SSH_KEY to the demo private key path}"
@@ -159,11 +118,11 @@ for _ in $(seq 1 30); do
                    || err "  with the key in ICN_DEMO_SSH_KEY? (or set ICN_DEMO_JUMP to route through a host that can)."
     exit 5
   fi
-  if curl -sf -m 3 "http://localhost:${SHELL_PORT}/member-shell/index.html" >/dev/null 2>&1; then ok=1; break; fi
+  if curl -sf -m 3 "http://localhost:${PROXY_PORT}/member-shell/index.html" >/dev/null 2>&1; then ok=1; break; fi
   sleep 1
 done
-[ "$ok" = 1 ] || { err "tunnel is up but the member-shell did not answer on localhost:${SHELL_PORT}. Is the node booted and the demo profile running (systemctl status icnd icn-demo-session)?"; exit 6; }
-log "Tunnel up. Shell reachable on localhost:${SHELL_PORT}."
+[ "$ok" = 1 ] || { err "tunnel is up but the member-shell did not answer on localhost:${PROXY_PORT}. Is the node booted and the demo profile running (systemctl status icnd nginx)?"; exit 6; }
+log "Tunnel up. Shell reachable on localhost:${PROXY_PORT}."
 
 # ---- open the browser ----
 open_browser() {
@@ -180,10 +139,12 @@ cat <<EOF
 
   ===================== ICN REHEARSAL NODE — LOCAL OPEN =====================
    Organizer shell : ${SHELL_URL}
-   Gateway         : ${GATEWAY_URL}  (pre-filled in the page; do not type it)
-   In the browser: click "Start organizer rehearsal" — review one fictional
-   item, confirm it, then "Continue as the assigned member" and complete it.
-   No JWT to copy. No gateway to type. No terminal needed after this.
+   Get a session (operator action ON THE NODE, e.g. over SSH):
+       sudo icn-demo-session-link --role organizer
+     It prints the link above and a short-lived credential: paste it into
+     the page and connect. Review one fictional item, confirm it, then run
+       sudo icn-demo-session-link            (member session)
+     and continue as the assigned member. No browser request mints sessions.
    Fictional rehearsal data on an isolated node — not a pilot, not federation.
    Stop the demo: press Ctrl-C in this terminal to close the tunnel.
   ==========================================================================

@@ -1355,15 +1355,12 @@ impl icn_governance::GovernanceOps for GovernanceHandle {
         .await
     }
 
-    /// Override the trait default so a scoped HTTP close can carry the
-    /// presented capability scope into the actor, enabling a process-authorized
-    /// `GovernanceDecisionReceiptV3` (#1868).
-    ///
-    /// Behavior note: like the trait default, this does **not** wire
-    /// `excluded_delegators` into the command (the actor's delegation-exclusion
-    /// path is unchanged by this slice — it is submitted as `None`, exactly as
-    /// the default's delegation to `close_proposal_filtered`/`close_proposal`
-    /// produced). The only added behavior is threading `capability_scope`.
+    /// Override the trait default so a close carries its filters into the
+    /// actor: the presented capability scope (a scoped HTTP close emits a
+    /// process-authorized `GovernanceDecisionReceiptV3`, #1868) and the
+    /// suspension exclusions both governance write surfaces compute
+    /// (`icn_governance::suspension::close_delegation_exclusions`): an
+    /// excluded member's weight does not flow through a delegation.
     async fn close_proposal_with_suspension(
         &self,
         proposal_id: ProposalId,
@@ -1371,14 +1368,10 @@ impl icn_governance::GovernanceOps for GovernanceHandle {
         excluded_delegators: Option<std::collections::HashSet<Did>>,
         capability_scope: Option<String>,
     ) -> Result<()> {
-        // Unchanged from the trait default: excluded_delegators is not wired
-        // into the actor command in this slice. Carrying the presented scope is
-        // the only added behavior.
-        let _ = excluded_delegators;
         self.submit(GovernanceCommand::CloseProposal {
             proposal_id,
             eligible_voters,
-            excluded_delegators: None,
+            excluded_delegators,
             capability_scope,
         })
         .await

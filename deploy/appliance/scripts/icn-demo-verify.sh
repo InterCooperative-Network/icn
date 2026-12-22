@@ -261,8 +261,9 @@ command -v python3 >/dev/null || fatal "python3 missing"
 [ -n "${ICN_KEYSTORE_PASSPHRASE:-}" ] || fatal "ICN_KEYSTORE_PASSPHRASE not present in $ENV_FILE"
 # The read-JWT is minted by TRUSTED LOCAL issuance (--local-mint), signing with
 # THIS VM's own instance-local gateway secret (mode 0600 owned icn:icn). It does
-# NOT use the public self-asserted /auth/verify flow, which stays fail-closed on
-# the demo's routable 0.0.0.0 bind (#2075) — so the mint needs the secret present.
+# NOT use the public self-asserted /auth/verify flow, whose coop issuance stays
+# fail-closed without ICN_DEV_MODE (#2075; the demo profile does not set it) — so
+# the mint needs the secret present.
 [ -n "${ICN_GATEWAY_JWT_SECRET:-}" ] || fatal "ICN_GATEWAY_JWT_SECRET not present in $ENV_FILE — needed for trusted local read-JWT issuance (icnctl --local-mint)"
 ICN_PASSPHRASE="$ICN_KEYSTORE_PASSPHRASE"
 

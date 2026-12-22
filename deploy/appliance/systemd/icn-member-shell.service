@@ -8,9 +8,9 @@
 # no hardening beyond systemd sandboxing. The shell itself labels its modes
 # honestly (fixture vs live-local); this unit adds no claims.
 #
-# Port 8090 (0.0.0.0): inside a QEMU user-mode-network VM this is reachable
-# from the host only through an explicit hostfwd mapping. The gateway the
-# shell's live mode talks to stays JWT-authenticated.
+# Port 8090 on 127.0.0.1 only: the browser path is the in-VM nginx proxy
+# (icn-demo-site.conf), which serves the same static tree directly. This server
+# stays for in-VM checks only and is not host-forwarded.
 
 [Unit]
 Description=ICN member-shell static server (DEV/DEMO ONLY)
@@ -24,7 +24,7 @@ Type=simple
 User=icn
 Group=icn
 WorkingDirectory=/usr/share/icn/static/web
-ExecStart=/usr/bin/python3 -m http.server 8090 --bind 0.0.0.0 --directory /usr/share/icn/static/web
+ExecStart=/usr/bin/python3 -m http.server 8090 --bind 127.0.0.1 --directory /usr/share/icn/static/web
 
 Restart=always
 RestartSec=5

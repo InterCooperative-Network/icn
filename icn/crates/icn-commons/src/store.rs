@@ -20,7 +20,7 @@
 //! ```
 
 use anyhow::{Context, Result};
-use icn_governance::{Amendment, Appeal, Charter, StewardRecord};
+use icn_governance::{Amendment, Appeal, Charter, StewardId, StewardRecord, StewardStatus};
 use icn_identity::{
     identifier_bytes_of_spelling, CommonsHolderRecord, Did, PersonhoodAnchor, RevocationRecord,
 };
@@ -227,6 +227,179 @@ pub enum HolderMintClassification {
 }
 
 // ============================================================================
+// Steward-by-holder-DID write integrity (N2-A)
+// ============================================================================
+
+/// Byte length of a [`StewardId`]; its stored form is `hex::encode` of these
+/// bytes, so 64 lowercase hex digits.
+const STEWARD_ID_BYTES: usize = 32;
+
+/// Why the steward-by-holder-DID namespace could not be read as evidence about
+/// one principal.
+///
+/// Carried as a class and never as content, for the reason
+/// [`HolderIndexDefect`] is: a diagnostic that reproduced the spelling or the
+/// stored steward id would put the office holder's identity into logs and error
+/// bodies the refusal exists to protect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StewardIndexDefect {
+    /// A key under the prefix carries a suffix that is not UTF-8 or does not
+    /// parse as a DID, or a row's value is not the hex steward id
+    /// `put_steward` writes. Such a row names *some* principal this read cannot
+    /// identify, so it cannot be ruled out as the one being asked about.
+    MalformedRow,
+    /// A row names this principal, but the steward id it carries resolves to no
+    /// primary record. The evidence that a steward exists is real; writing
+    /// over it would discard durable evidence this layer has no authority to
+    /// discard.
+    PrimaryMissing,
+    /// A row resolves to a primary filed under a different holder spelling than
+    /// the row's own suffix. `put_steward` derives the key from
+    /// `steward.holder_did`, so every row it writes agrees with its body; a
+    /// disagreement is a defect, and re-filing it would be a normalization no
+    /// rule here permits.
+    PrimaryMismatch,
+}
+
+impl StewardIndexDefect {
+    /// A stable, payload-free reason class for diagnostics.
+    pub fn reason_class(self) -> &'static str {
+        match self {
+            StewardIndexDefect::MalformedRow => "steward_index_malformed",
+            StewardIndexDefect::PrimaryMissing => "steward_index_primary_missing",
+            StewardIndexDefect::PrimaryMismatch => "steward_index_primary_mismatch",
+        }
+    }
+}
+
+/// What the steward-by-holder-DID namespace proves about one holder principal.
+///
+/// The index is keyed by the holder's *textual* spelling, and its value — a
+/// `StewardId` — is `SHA-256("steward:" ‖ steward_did.as_str())`, a hash over
+/// another spelling. Two spellings of one holder therefore reach two
+/// independent steward records, which the N2-A startup gate refuses
+/// (`icn-commons/steward_by_did`, `FailClosed`). An exact-key miss proves only
+/// that one spelling is unused; this states the difference so neither the
+/// writer nor registration can act on a spelling answer as if it were a
+/// principal answer. Principals are compared with `Did` equality, which
+/// decodes — the same relation the collision scan groups rows by.
+#[derive(Debug)]
+pub enum StewardPrincipalClassification {
+    /// A row under this holder's exact spelling resolves to a primary record
+    /// filed under that same spelling. Boxed: much larger than the others.
+    Held(Box<StewardRecord>),
+    /// A row under a *different* spelling of this holder principal exists. No
+    /// rule chooses which office holder survives, so a writer must stop.
+    SamePrincipalOtherSpelling,
+    /// No row names this principal, and every row was readable enough for that
+    /// to be a proof rather than a guess.
+    ProvenAbsent,
+    /// The namespace cannot be read as evidence about this principal.
+    Unreadable(StewardIndexDefect),
+}
+
+/// How [`CommonsStore::put_steward`] may write a record that passed its check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StewardWriteMode {
+    /// Primary record and its steward-by-holder-DID row.
+    Full,
+    /// Primary record only: an authority-reducing transition on a pre-guard
+    /// orphaned or unindexed record. The index is left exactly as found.
+    RecordOnly,
+}
+
+/// Whether moving a steward from status `from` to `to` strictly reduces the
+/// authority it holds.
+///
+/// `Active` is the only status that can act (`can_attest`). `Suspended` is
+/// reversible (`reinstate`), `Retired` and `Revoked` are terminal, and
+/// `Revoked` additionally records cause. The allowed moves are therefore
+/// exactly the lifecycle callers that remove authority — `suspend_steward`,
+/// `retire_steward`, `revoke_steward` — applied in the reducing direction:
+///
+/// - `Active → Suspended | Retired | Revoked`
+/// - `Suspended → Retired | Revoked`
+/// - `Retired → Revoked`
+///
+/// Everything else — `reinstate` (`Suspended → Active`), re-suspending with a
+/// new reason, rewriting a revocation — is not a reduction.
+fn steward_status_reduces(from: &StewardStatus, to: &StewardStatus) -> bool {
+    use StewardStatus::{Active, Retired, Revoked, Suspended};
+    matches!(
+        (from, to),
+        (Active, Suspended { .. } | Retired | Revoked { .. })
+            | (Suspended { .. }, Retired | Revoked { .. })
+            | (Retired, Revoked { .. })
+    )
+}
+
+/// Whether `incoming` differs from the `existing` filed record only by
+/// removing authority.
+///
+/// Required, all of:
+/// - identity fields (`steward_id`, `steward_did`, `holder_did`) byte-identical;
+/// - status unchanged or moved by [`steward_status_reduces`];
+/// - bond unchanged or lower (`slash_steward_bond[_for_decision]`);
+/// - `applied_sanctions` a superset of the filed set, with AT MOST ONE new
+///   marker per write, and only alongside a sanction's effect: the status
+///   unchanged and either the bond lowered or the bond already zero (a valid
+///   sanction whose bond is exhausted still records its marker). The store
+///   limits markers per write; it does not bind a marker to a dispatched
+///   decision, so marker provenance is not established here;
+/// - at least one actual reduction: a reducing status move, a lower bond, or
+///   a single sanction marker recorded at zero bond;
+/// - every other field — term, jurisdiction, specializations, contact,
+///   reputation, attestation and dispute counters, approval, timestamps of
+///   creation — unchanged. `updated_at` may move.
+///
+/// The last rule is checked by normalizing the four permitted fields and
+/// comparing the serialized records, so a field added to `StewardRecord`
+/// later is held equal by default (fail-closed) rather than silently allowed.
+fn steward_write_reduces_authority(
+    existing: &StewardRecord,
+    incoming: &StewardRecord,
+) -> Result<bool> {
+    if existing.steward_id != incoming.steward_id
+        || existing.steward_did.as_str() != incoming.steward_did.as_str()
+        || existing.holder_did.as_str() != incoming.holder_did.as_str()
+    {
+        return Ok(false);
+    }
+    let status_reduced = steward_status_reduces(&existing.status, &incoming.status);
+    if !status_reduced && existing.status != incoming.status {
+        return Ok(false);
+    }
+    if incoming.bond_amount > existing.bond_amount
+        || !existing
+            .applied_sanctions
+            .is_subset(&incoming.applied_sanctions)
+    {
+        return Ok(false);
+    }
+    let added_markers = incoming.applied_sanctions.len() - existing.applied_sanctions.len();
+    let bond_lowered = incoming.bond_amount < existing.bond_amount;
+    let zero_bond_sanction = existing.bond_amount == 0 && incoming.bond_amount == 0;
+    if added_markers > 1
+        || (added_markers == 1
+            && (existing.status != incoming.status || !(bond_lowered || zero_bond_sanction)))
+    {
+        return Ok(false);
+    }
+    if !status_reduced && !bond_lowered && added_markers == 0 {
+        return Ok(false);
+    }
+
+    let mut normalized = incoming.clone();
+    normalized.status = existing.status.clone();
+    normalized.bond_amount = existing.bond_amount;
+    normalized.applied_sanctions = existing.applied_sanctions.clone();
+    normalized.updated_at = existing.updated_at;
+    let a = serde_json::to_vec(&normalized).context("Serialization failed")?;
+    let b = serde_json::to_vec(existing).context("Serialization failed")?;
+    Ok(a == b)
+}
+
+// ============================================================================
 // Storage Backend Trait
 // ============================================================================
 
@@ -384,112 +557,12 @@ pub struct SledCommonsStore {
     db: sled::Db,
 }
 
-/// Returns `true` when a `sled::Error` indicates that the OS file lock
-/// for the database is currently held by another process (or the
-/// previous in-process flusher hasn't exited yet).
-///
-/// Two shapes are matched, both representing the same underlying race:
-///
-/// 1. **Bare `WouldBlock`.** Some platforms / future sled versions
-///    can surface the kernel's `EAGAIN` from `flock(LOCK_NB)`
-///    directly as `Error::Io(io::Error::new(ErrorKind::WouldBlock, ...))`.
-/// 2. **Sled 0.34's wrapped form.** sled 0.34.7 wraps the
-///    `try_lock_exclusive` failure as
-///    `Error::Io(io::Error::new(ErrorKind::Other, format!("could not
-///    acquire lock on {:?}: {:?}", path, e)))`. The outer `kind()` is
-///    `Other`, not `WouldBlock`. The classifier must detect this
-///    wrapped form by message substring, otherwise the retry loop in
-///    `SledCommonsStore::open` would never trigger for the actual
-///    real-world race this primitive is meant to defend against.
-///    See `sled-0.34.7/src/config.rs::Config::try_lock` for the wrap
-///    site.
-///
-/// Other I/O errors (`NotFound`, `PermissionDenied`, etc.) and
-/// non-I/O sled errors do not match.
-fn is_sled_lock_contention(e: &sled::Error) -> bool {
-    match e {
-        sled::Error::Io(io_err) => match io_err.kind() {
-            // Direct `EAGAIN` surface (some platforms / future sled).
-            std::io::ErrorKind::WouldBlock => true,
-            // Sled 0.34's wrap: `kind = Other` with a message that
-            // begins with "could not acquire lock". The substring
-            // match is intentionally narrow; any other `Other` I/O
-            // error must NOT be retried.
-            std::io::ErrorKind::Other => {
-                let msg = io_err.to_string();
-                msg.contains("could not acquire lock")
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 impl SledCommonsStore {
-    /// Open a persistent Sled database at the given path.
-    ///
-    /// Retries briefly on lock contention. sled 0.34 spawns a
-    /// background flusher thread that holds the OS `flock(LOCK_EX)` on
-    /// the database directory's lockfile. On `Db::drop`, sled signals
-    /// the flusher to stop but does **not** synchronously join it —
-    /// the flock is released only when the flusher actually exits.
-    /// Without a retry, an immediate-reopen pattern (drop a manager,
-    /// open a new one against the same path) races against sled's
-    /// internal shutdown. sled 0.34.7 surfaces the `flock(LOCK_NB)`
-    /// failure as a wrapped `io::Error` with `kind = Other` and a
-    /// message beginning with "could not acquire lock"; see
-    /// `is_sled_lock_contention` for the exact match. This is
-    /// load-dependent and primarily fires on busy CI runners but is
-    /// also reachable in production daemon-restart scenarios.
-    ///
-    /// The retry loop:
-    /// - retries only on lock-contention errors per
-    ///   `is_sled_lock_contention`; every other error path is
-    ///   surfaced immediately (`NotFound`, `PermissionDenied`,
-    ///   deserialization, corruption, etc.);
-    /// - performs at most one cold-open attempt + `MAX_RETRIES`
-    ///   sleeping retries (so up to `1 + MAX_RETRIES` total
-    ///   `sled::open()` calls — currently up to 9);
-    /// - uses exponential backoff capped at a `MAX_TOTAL_BACKOFF_MS`
-    ///   total sleep budget (500ms) so a genuinely-stuck lockfile
-    ///   fails fast;
-    /// - is a no-op on the cold-open path (single attempt, no sleep).
+    /// Open a persistent Sled database at the given path. A lock that is about to be released is waited for, briefly
+    /// (see [`icn_store::sled_open::open`]).
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        // Number of *retries* after the initial cold-open attempt.
-        // Total `sled::open()` calls in the worst case is therefore
-        // `1 + MAX_RETRIES`. Naming this MAX_RETRIES (rather than
-        // MAX_ATTEMPTS) matches the loop semantics: `attempt` counts
-        // how many retries have already slept.
-        const MAX_RETRIES: u32 = 8;
-        const INITIAL_BACKOFF_MS: u64 = 10;
-        const MAX_TOTAL_BACKOFF_MS: u64 = 500;
-
-        let path = path.as_ref();
-        let mut retries: u32 = 0;
-        let mut total_slept_ms: u64 = 0;
-        loop {
-            match sled::open(path) {
-                Ok(db) => return Ok(SledCommonsStore { db }),
-                Err(e)
-                    if is_sled_lock_contention(&e)
-                        && retries < MAX_RETRIES
-                        && total_slept_ms < MAX_TOTAL_BACKOFF_MS =>
-                {
-                    let remaining_budget = MAX_TOTAL_BACKOFF_MS - total_slept_ms;
-                    let backoff_ms = (INITIAL_BACKOFF_MS << retries).min(remaining_budget);
-                    debug!(
-                        retry = retries,
-                        backoff_ms,
-                        path = ?path,
-                        "Sled open hit lock-contention; backing off and retrying"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                    total_slept_ms += backoff_ms;
-                    retries += 1;
-                }
-                Err(e) => return Err(e).context("Failed to open Sled database"),
-            }
-        }
+        let db = icn_store::sled_open::open(path).context("Failed to open Sled database")?;
+        Ok(SledCommonsStore { db })
     }
 
     /// Create a temporary Sled database (deleted on drop)
@@ -1223,8 +1296,197 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
     // StewardRecord Operations
     // ========================================================================
 
-    /// Store a StewardRecord
+    /// Classify what the steward-by-holder-DID namespace proves about `holder`.
+    ///
+    /// Follows [`Self::classify_holder_mint`] (#2627 M3): the exact spelling is
+    /// read first, because the ordinary case — one canonical spelling, and every
+    /// lifecycle update of a healthy record — must not pay for a scan; only a
+    /// miss reads the whole namespace, and absence of the *principal* is
+    /// established there, never inferred from the one key that missed.
+    ///
+    /// This is deliberately not a change to [`Self::get_steward_by_did`]: reads
+    /// stay fail-closed per spelling. It answers only what a write, and the
+    /// registration that precedes one, must ask.
+    pub fn classify_steward_principal(
+        &self,
+        holder: &Did,
+    ) -> Result<StewardPrincipalClassification> {
+        let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &holder.to_string());
+        if let Some(id_bytes) = self.store.get(&did_key)? {
+            let Ok(id) = String::from_utf8(id_bytes) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            if id.len() != 2 * STEWARD_ID_BYTES
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            }
+            let Some(steward) = self.get_steward(&id)? else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::PrimaryMissing,
+                ));
+            };
+            // Byte-identical, not merely the same principal: a primary filed
+            // under one spelling but carrying another is an index/body
+            // disagreement whichever principal it names.
+            if steward.holder_did.as_str() != holder.as_str() {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::PrimaryMismatch,
+                ));
+            }
+            return Ok(StewardPrincipalClassification::Held(Box::new(steward)));
+        }
+
+        // Rows are compared by decoded identifier bytes, as the anchor classifier
+        // does, not by parsing each suffix into a validated `Did`. A holder
+        // spelling from `Did::from_anchor_id` decodes to a principal but is not
+        // an Ed25519 point, so `Did::from_str` rejects it; reading such a row as
+        // malformed would make one legitimate row refuse every later steward
+        // write. `identifier_bytes_of_spelling` is the decode `Did` equality
+        // delegates to, so this is the same relation: equal bytes are the same
+        // principal, and a holder that decodes to nothing equals no other
+        // spelling (its exact spelling already missed above).
+        let want = identifier_bytes_of_spelling(holder.as_str()).ok();
+        for (key, _) in self.store.scan(STEWARD_BY_DID_PREFIX)? {
+            // A key without the prefix it was scanned under is a backend
+            // contract this store cannot interpret; skipping it would turn
+            // unreadable evidence back into inferred absence.
+            let Some(suffix) = key.strip_prefix(STEWARD_BY_DID_PREFIX) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            let Ok(spelling) = std::str::from_utf8(suffix) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            // A suffix that names no ICN principal is unreadable evidence.
+            let Ok(row_bytes) = identifier_bytes_of_spelling(spelling) else {
+                return Ok(StewardPrincipalClassification::Unreadable(
+                    StewardIndexDefect::MalformedRow,
+                ));
+            };
+            if want == Some(row_bytes) {
+                return Ok(StewardPrincipalClassification::SamePrincipalOtherSpelling);
+            }
+        }
+
+        Ok(StewardPrincipalClassification::ProvenAbsent)
+    }
+
+    /// Refuse a steward write that would leave the steward-by-holder-DID index
+    /// disagreeing with the records it names, before any byte is written.
+    ///
+    /// The checks, in order:
+    /// 1. the record's `steward_id` is the id its own `steward_did` derives, so
+    ///    the primary key and the index value name the steward the body does;
+    /// 2. if a primary is already filed under that id, its `steward_did` and
+    ///    `holder_did` are byte-identical to this record's — identity fields
+    ///    are immutable once filed, so an update cannot move a steward to
+    ///    another holder and leave the old holder's row pointing at it;
+    /// 3. the holder principal (`Did` equality) is classified: a row under the
+    ///    exact spelling must already name *this* steward; a row under another
+    ///    spelling of the holder refuses (the startup gate would refuse it);
+    ///    an unreadable namespace refuses; and proven absence admits only a
+    ///    record that is not yet filed — an existing primary with no index row
+    ///    is refused rather than silently re-indexed.
+    ///
+    /// One exception, so that index state written before this guard can never
+    /// block removing authority: an *orphaned* primary (its holder's row names
+    /// another steward) or an *unindexed* one (no row) may still take an
+    /// authority-reducing transition — see [`steward_write_reduces_authority`]
+    /// — as a [`StewardWriteMode::RecordOnly`] write that creates, moves or
+    /// rewrites no index row. Every other write to such a record refuses.
+    ///
+    /// Refusal is the whole remedy: nothing is adopted, re-keyed, merged,
+    /// repaired or removed. Diagnostics carry reason classes, never DIDs.
+    fn check_steward_write(&self, steward: &StewardRecord) -> Result<StewardWriteMode> {
+        if steward.steward_id != StewardId::from_did(&steward.steward_did) {
+            return Self::refuse_steward_write("steward_record_identity_mismatch");
+        }
+        let id = steward.id().to_hex();
+        let filed = self.get_steward(&id)?;
+        if let Some(existing) = &filed {
+            if existing.steward_did.as_str() != steward.steward_did.as_str()
+                || existing.holder_did.as_str() != steward.holder_did.as_str()
+            {
+                return Self::refuse_steward_write("steward_record_identity_mismatch");
+            }
+        }
+        match self.classify_steward_principal(&steward.holder_did)? {
+            StewardPrincipalClassification::Held(held) => {
+                if held.steward_id != steward.steward_id {
+                    if Self::reduction_of(filed.as_ref(), steward)? {
+                        return Ok(Self::record_only("steward_principal_held_by_other_steward"));
+                    }
+                    return Self::refuse_steward_write("steward_principal_held_by_other_steward");
+                }
+            }
+            StewardPrincipalClassification::SamePrincipalOtherSpelling => {
+                return Self::refuse_steward_write("steward_principal_already_indexed");
+            }
+            StewardPrincipalClassification::Unreadable(defect) => {
+                return Self::refuse_steward_write(defect.reason_class());
+            }
+            StewardPrincipalClassification::ProvenAbsent => {
+                if filed.is_some() {
+                    if Self::reduction_of(filed.as_ref(), steward)? {
+                        return Ok(Self::record_only("steward_primary_unindexed"));
+                    }
+                    return Self::refuse_steward_write("steward_primary_unindexed");
+                }
+            }
+        }
+        Ok(StewardWriteMode::Full)
+    }
+
+    /// Whether `incoming` is an authority-reducing transition of the record
+    /// already `filed` under its id. No filed record ⇒ no (a registration).
+    fn reduction_of(filed: Option<&StewardRecord>, incoming: &StewardRecord) -> Result<bool> {
+        match filed {
+            Some(existing) => steward_write_reduces_authority(existing, incoming),
+            None => Ok(false),
+        }
+    }
+
+    fn record_only(index_state: &'static str) -> StewardWriteMode {
+        warn!(
+            target: "commons_audit",
+            action = "steward_write_record_only",
+            index_state = index_state,
+            "Writing an authority-reducing steward transition to the primary record \
+             only; the steward-by-holder-DID index is left exactly as found"
+        );
+        StewardWriteMode::RecordOnly
+    }
+
+    fn refuse_steward_write<T>(reason: &'static str) -> Result<T> {
+        warn!(
+            target: "commons_audit",
+            action = "steward_write_refused",
+            reason = reason,
+            "Refusing a steward write that would leave the steward-by-holder-DID \
+             index disagreeing with the records it names"
+        );
+        anyhow::bail!(reason)
+    }
+
+    /// Store a StewardRecord.
+    ///
+    /// The only writer of `commons/stewards/by_did/`. Every write — the first
+    /// registration and each lifecycle transition — passes
+    /// `check_steward_write` first, so the index this writes is one the
+    /// N2-A startup gate opens.
     pub fn put_steward(&self, steward: &StewardRecord) -> Result<()> {
+        let mode = self.check_steward_write(steward)?;
+
         let id = steward.id().to_hex();
         let did = steward.holder_did.to_string();
 
@@ -1233,9 +1495,12 @@ impl<S: CommonsStoreBackend> CommonsStore<S> {
         let value = Self::serialize(steward)?;
         self.store.put(&key, &value)?;
 
-        // Update DID index
-        let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &did);
-        self.store.put(&did_key, id.as_bytes())?;
+        // Update DID index — never for a record-only write, which must not
+        // create, move or rewrite a row the guard refused to vouch for.
+        if mode == StewardWriteMode::Full {
+            let did_key = Self::make_key(STEWARD_BY_DID_PREFIX, &did);
+            self.store.put(&did_key, id.as_bytes())?;
+        }
 
         // Update cache
         self.steward_cache
@@ -1545,154 +1810,23 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
     use tempfile::tempdir;
 
-    /// Deterministic end-to-end test of the retry path through real
-    /// sled lock contention.
-    ///
-    /// A "blocker" `sled::Db` is opened first, holding the OS
-    /// `flock(LOCK_EX)` on the database directory's lockfile. A
-    /// background thread is scheduled to drop the blocker after a
-    /// short delay, simulating the previous instance's shutdown
-    /// (including sled's own flusher-thread shutdown delay). The main
-    /// thread then calls `SledCommonsStore::open` against the same
-    /// path. Without the retry loop this would surface sled 0.34's
-    /// wrapped lock-contention error immediately. With the retry
-    /// loop, subsequent attempts succeed once the blocker thread has
-    /// dropped the prior `Db` and sled has released the kernel lock.
-    ///
-    /// This test is deterministic by construction: the blocker is a
-    /// real sled handle (not a synthetic error), the timing is
-    /// well within the configured retry budget (`MAX_TOTAL_BACKOFF_MS`
-    /// = 500ms), and we assert the blocker actually dropped before
-    /// the main thread observed success.
+    /// How a lock is waited for is tested in `icn_store::sled_open`. This checks that the store opens through it and
+    /// that a database somebody else holds is still refused.
     #[test]
-    fn sled_open_retries_through_flock_contention_to_success() {
-        let tmp = tempdir().expect("tempdir");
+    fn a_held_database_is_refused_and_opens_after_it_is_released() {
+        let tmp = tempdir().unwrap();
         let path = tmp.path().join("commons.sled");
-
-        // Open the blocker first — this acquires the OS flock.
-        let blocker = sled::open(&path).expect("blocker open should succeed");
-
-        // Confirm the lock is currently held: a second sled::open()
-        // against the same path must fail with a lock-contention
-        // error that our classifier recognises. We test this through
-        // the inherent `sled::open()` (not `SledCommonsStore::open`)
-        // so the assertion is independent of the retry loop being
-        // tested.
-        let immediate_attempt = sled::open(&path);
-        match immediate_attempt {
-            Err(e) => assert!(
-                is_sled_lock_contention(&e),
-                "while blocker holds the flock, the immediate-open \
-                 attempt must surface a lock-contention error our \
-                 classifier recognises; got: {e:?}"
-            ),
-            Ok(_unexpected) => panic!(
-                "while blocker holds the flock, sled::open must fail; \
-                 got Ok unexpectedly"
-            ),
-        }
-
-        // Schedule the blocker drop on a background thread. The
-        // delay is comfortably less than the retry budget but
-        // greater than the initial backoff so the retry loop is
-        // forced to spin at least once.
-        let blocker_dropped = Arc::new(AtomicBool::new(false));
-        let bd_clone = blocker_dropped.clone();
-        let blocker_handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            drop(blocker);
-            bd_clone.store(true, Ordering::SeqCst);
-        });
-
-        // Call into the retry loop. This must succeed within the
-        // configured retry budget.
-        let store = SledCommonsStore::open(&path).expect(
-            "SledCommonsStore::open must succeed via the retry loop \
-             once the blocker thread releases the flock",
-        );
-
-        // The blocker thread must have actually run and dropped
-        // before the main thread observed success.
-        blocker_handle.join().expect("blocker thread panicked");
+        let holder = sled::open(&path).unwrap();
+        let err = SledCommonsStore::open(&path)
+            .err()
+            .expect("must be refused");
         assert!(
-            blocker_dropped.load(Ordering::SeqCst),
-            "blocker drop must have executed before SledCommonsStore::open returned"
+            format!("{err:#}").contains("could not acquire lock"),
+            "{err:#}"
         );
-
-        drop(store);
-    }
-
-    /// The lock-contention classifier must match both shapes the
-    /// real sled stack can surface for a held flock:
-    /// (a) bare `io::ErrorKind::WouldBlock` (some platforms / future
-    ///     sled versions / direct `EAGAIN` surface), and
-    /// (b) sled 0.34's wrapped form: `kind = Other` with a message
-    ///     that begins with `"could not acquire lock"` (the actual
-    ///     production case in this workspace, see
-    ///     `sled-0.34.7/src/config.rs::Config::try_lock`).
-    ///
-    /// All other I/O errors (`NotFound`, `PermissionDenied`,
-    /// generic `Other` without the lock prefix, etc.) and non-I/O
-    /// sled errors must NOT match — otherwise the retry loop would
-    /// mask genuine failures.
-    #[test]
-    fn is_sled_lock_contention_classifier_matches_both_shapes() {
-        // Shape (a): bare WouldBlock.
-        let would_block = sled::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "simulated EAGAIN from flock",
-        ));
-        assert!(
-            is_sled_lock_contention(&would_block),
-            "bare WouldBlock must be classified as lock contention"
-        );
-
-        // Shape (b): sled 0.34's wrap. Reproduces the exact format
-        // string from `sled-0.34.7/src/config.rs` so the substring
-        // match is pinned to real production wording.
-        let sled_wrapped = sled::Error::Io(std::io::Error::other(
-            "could not acquire lock on \"/tmp/.tmpXXXXXX/db\": \
-             Os { code: 11, kind: WouldBlock, message: \"Resource temporarily unavailable\" }",
-        ));
-        assert!(
-            is_sled_lock_contention(&sled_wrapped),
-            "sled 0.34's wrapped lock-contention error must be \
-             classified as lock contention"
-        );
-
-        // Negative: another `Other`-kind I/O error without the lock
-        // prefix must NOT match — the substring check is intentionally
-        // narrow.
-        let other_unrelated = sled::Error::Io(std::io::Error::other("some unrelated I/O failure"));
-        assert!(
-            !is_sled_lock_contention(&other_unrelated),
-            "generic `Other` I/O errors without the lock prefix must \
-             NOT be classified as lock contention"
-        );
-
-        // Negative: PermissionDenied.
-        let permission_denied = sled::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "simulated EACCES",
-        ));
-        assert!(
-            !is_sled_lock_contention(&permission_denied),
-            "PermissionDenied must NOT be classified as lock contention"
-        );
-
-        // Negative: NotFound.
-        let not_found = sled::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "simulated ENOENT",
-        ));
-        assert!(
-            !is_sled_lock_contention(&not_found),
-            "NotFound must NOT be classified as lock contention"
-        );
+        drop(holder);
+        SledCommonsStore::open(&path).unwrap();
     }
 }

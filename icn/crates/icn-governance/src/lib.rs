@@ -80,6 +80,7 @@ pub mod steward;
 pub mod steward_store;
 pub mod store;
 pub mod subject_recognition;
+pub mod suspension;
 pub mod tally;
 pub mod verify;
 pub mod vote;
@@ -176,6 +177,7 @@ pub use steward::{
 };
 pub use steward_store::{InMemoryStewardStore, StewardStore, StewardStoreBackend};
 pub use store::{GovernanceStore, InMemoryGovernanceStore, PaginatedResult};
+pub use suspension::{StandingRefusal, SuspensionStanding};
 pub use tally::{
     compute_detailed_tally_with_delegations, compute_tally_with_delegations, DelegatedTallyResult,
     VoteTally,

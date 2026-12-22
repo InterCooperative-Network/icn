@@ -3,45 +3,31 @@
 # ICN_APPLIANCE_LAN_PROFILE=1. Sorts AFTER 20-demo-profile.conf, so its
 # last-assignment-wins directives override the demo profile's.
 #
-# Three overrides, all load-bearing for the single-origin security posture:
+# The gateway bind is NOT overridden here: the demo drop-in already binds
+# 127.0.0.1:8080, and nginx (the restricted surface shared with the demo site)
+# is the only LAN path to it. Two overrides, both load-bearing for the
+# single-origin posture:
 #
-# 1. Gateway bind 127.0.0.1:8080 (the demo drop-in binds 0.0.0.0:8080).
-#    On a bridged LAN VM, 0.0.0.0 makes the dev gateway — which runs with
-#    ICN_ENABLE_ADMIN_ENDPOINTS=true — directly reachable at http://<vm>:8080,
-#    bypassing the in-VM TLS reverse proxy and the single-origin CORS/Origin
-#    controls, and exposing dev/admin routes to the LAN. nginx proxies to
-#    127.0.0.1:8080, so rebinding to loopback keeps the browser path working
-#    while making nginx the ONLY LAN path to the gateway. This is the
-#    CLAUDE.md "never enable a dev posture on a routable bind" rule applied to
-#    the LAN profile. (The user-net QEMU smoke path is unaffected: smoke-local
-#    reaches the gateway over an SSH/hostfwd tunnel to the guest, and this
-#    profile is not applied to smoke images.)
-#    ExecStart is reset (empty) then re-set — systemd requires the reset to
-#    replace an inherited ExecStart.
-#
-# 2. ICN_CORS_ORIGINS REPLACES the demo drop-in's value with the demo
+# 1. ICN_CORS_ORIGINS REPLACES the demo drop-in's value with the demo
 #    loopback set PLUS the single LAN origin the reverse proxy serves. Exact
 #    scheme://host[:port] matches only — the gateway's CORS matcher does no
 #    wildcarding (crates/icn-gateway/src/security.rs).
 #
-# 3. GATEWAY_BASE_URL is the operator's assertion of the origin a *second
+# 2. GATEWAY_BASE_URL is the operator's assertion of the origin a *second
 #    device* can reach this appliance at. QR login and enrollment embed it in
 #    the QR payload, and the scanning phone posts its bearer credential to it
 #    (examples/mobile-app/.../QRScannerScreen.tsx), so it is a credential
 #    destination and must be operator-owned (#2569). Two reasons it cannot be
 #    inferred at request time:
-#      - the gateway is bound to 127.0.0.1 by override 1, so nothing about the
-#        connection describes a LAN-reachable origin; and
-#      - nginx below is `default_server`, so a caller-chosen Host reaches the
+#      - the gateway is bound to 127.0.0.1, so nothing about the connection
+#        describes a LAN-reachable origin; and
+#      - nginx is `default_server`, so a caller-chosen Host reaches the
 #        gateway over loopback wearing this host's proxy trust.
 #    @LAN_ORIGIN@ is the same already-validated, already-canonicalized origin
 #    used for CORS above, so this adds no new configuration surface.
+#    Note: the restricted proxy surface does not forward /v1/sessions, so QR
+#    issuance is not reachable over the LAN today; the variable only keeps the
+#    gateway's QR authority operator-owned if that surface is ever widened.
 [Service]
-ExecStart=
-# --config is carried over from the base unit. This override REPLACES
-# ExecStart and sorts AFTER 20-demo-profile.conf, so omitting it would drop
-# the LAN profile back to Config::default() and the node-DID treasury
-# fallback — icn#2755, reintroduced by the last drop-in to win.
-ExecStart=/usr/local/bin/icnd --config /var/lib/icn/icn.toml --data-dir /var/lib/icn --gateway-enable --gateway-bind 127.0.0.1:8080
-Environment=ICN_CORS_ORIGINS=http://localhost:8090,http://127.0.0.1:8090,http://localhost:18090,http://127.0.0.1:18090,@LAN_ORIGIN@
+Environment=ICN_CORS_ORIGINS=http://localhost:18080,http://127.0.0.1:18080,@LAN_ORIGIN@
 Environment=GATEWAY_BASE_URL=@LAN_ORIGIN@

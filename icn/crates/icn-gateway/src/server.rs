@@ -930,6 +930,26 @@ impl GatewayServer {
             .unwrap_or(false);
         let mount_admin_recovery = admin_endpoints_allowed(admin_opt_in, &self.bind_addr);
 
+        // Dev standing bootstrap (`POST /v1/commons/dev/bootstrap-standing`):
+        // mounted only with the opt-in AND an explicit test/rehearsal posture
+        // AND a loopback bind. Off loopback the route is not registered.
+        let mount_dev_bootstrap_standing =
+            api::commons::dev_bootstrap_standing_mountable_from_env(&self.bind_addr);
+        // The same env gates evaluated as if on loopback: whether the operator
+        // asked for the route at all (used only to warn that it stays unmounted).
+        let dev_bootstrap_requested = api::commons::dev_bootstrap_standing_mountable_from_env(
+            &SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        if dev_bootstrap_requested && !mount_dev_bootstrap_standing {
+            warn!(
+                "ICN_ENABLE_ADMIN_ENDPOINTS and a dev governance posture are set but the \
+                 gateway is bound to non-loopback {} — the dev standing bootstrap \
+                 (/v1/commons/dev/bootstrap-standing) stays UNMOUNTED (fail-closed). Bind to \
+                 loopback for local dev.",
+                self.bind_addr
+            );
+        }
+
         // Self-serve SDIS enrollment: absent unless the operator explicitly
         // declares an isolated rehearsal deployment. See
         // `self_serve_enrollment_allowed` for why this gate is not bind-keyed.
@@ -1074,7 +1094,7 @@ impl GatewayServer {
             (None, None) => {
                 let db = if let Some(ref data_dir) = self.data_dir {
                     let db_path = data_dir.join(crate::shared_store::GATEWAY_STORE_DIR);
-                    match sled::open(&db_path) {
+                    match icn_store::sled_open::open(&db_path) {
                         Ok(db) => {
                             info!("Opened gateway storage at {:?}", db_path);
                             db
@@ -1545,8 +1565,8 @@ impl GatewayServer {
         //   FreezeMember    → ledger.freeze_member_with_metadata() + commons Suspended
         //   UnfreezeMember  → ledger.unfreeze_member_with_metadata() + commons Member
         //   DeployCharter   → commons.store_charter() (minimal stub, enables jurisdiction binding)
-        //   AppointSteward  → commons.register_steward(jurisdiction = domain_id)
-        //   RevokeSteward   → commons.revoke_steward()
+        //   AppointSteward / RevokeSteward → no-op here: owned by the kernel
+        //                     executor path (SdisServiceImpl → commons)
         //   (other types)   → no-op until wired
         let ledger_mgr_for_gov = ledger_manager.clone();
         let commons_mgr_for_gov = commons_manager.clone();
@@ -1824,22 +1844,35 @@ impl GatewayServer {
         // Steward standing gate: SDIS proposal types (AppointSteward, RemoveSteward)
         // may only be submitted by active stewards. Wired here so commons remains
         // the sole source of truth for institutional authority.
-        let commons_mgr_for_steward = commons_manager.clone();
-        let steward_checker: icn_governance_actor::http::configure::StewardStandingChecker =
-            std::sync::Arc::new(move |did| {
-                let commons = commons_mgr_for_steward.clone();
-                Box::pin(async move { commons.is_active_steward(&did).await.unwrap_or(false) })
-            });
+        let steward_checker = steward_standing_checker(commons_manager.clone());
 
-        // Suspension gate: voters with MemberStatus::Suspended (set by an accepted
-        // FreezeMember proposal) are blocked from casting votes. Wired here so the
-        // governance app never imports icn-coop types — the closure is the only
-        // crossing point, same pattern as member_checker and steward_checker.
+        // Suspension gate: members with MemberStatus::Suspended (set by an accepted
+        // FreezeMember proposal) are blocked from submitting, opening, voting and
+        // delegating, and excluded from delegation expansion at close. A read that
+        // cannot establish standing maps to `Unavailable`, which the handlers
+        // refuse (503) — never to "not suspended". Wired here so the governance
+        // app never imports icn-coop types — the closure is the only crossing
+        // point, same pattern as member_checker and steward_checker.
         let coop_manager_for_suspension = coop_manager.clone();
         let suspension_checker: icn_governance_actor::http::configure::SuspensionChecker =
             std::sync::Arc::new(move |did, domain_id| {
                 let mgr = coop_manager_for_suspension.clone();
-                Box::pin(async move { mgr.is_member_suspended(&domain_id, &did).await })
+                Box::pin(async move {
+                    use icn_governance_actor::http::configure::SuspensionStanding;
+                    match mgr.is_member_suspended(&domain_id, &did).await {
+                        Ok(true) => SuspensionStanding::Suspended,
+                        Ok(false) => SuspensionStanding::NotSuspended,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                %did,
+                                domain_id = %domain_id,
+                                "suspension standing could not be established"
+                            );
+                            SuspensionStanding::Unavailable
+                        }
+                    }
+                })
             });
 
         // SDIS dispatch ownership.
@@ -1885,7 +1918,8 @@ impl GatewayServer {
             // outside the gateway's meaning-firewall domain-ref budget.
             // In TrustService mode (daemon-backed): calls get_dids_above_threshold
             // through the kernel/app boundary. In standalone mode: resolver is None,
-            // so TrustThreshold domains fail-open (excluded_delegators = None).
+            // so a TrustThreshold close is refused (503): its members, and so
+            // its suspension exclusions, cannot be established.
             membership_resolver: {
                 use icn_governance::{MembershipResolver, TrustServiceMembershipResolver};
                 trust_service_for_gov.map(|svc| -> std::sync::Arc<dyn MembershipResolver> {
@@ -2515,6 +2549,9 @@ impl GatewayServer {
                         .service(
                             web::scope("/commons")
                                 .configure(api::commons::configure)
+                                .configure(api::commons::configure_dev_routes(
+                                    mount_dev_bootstrap_standing,
+                                ))
                                 .wrap(middleware::from_fn(
                                     crate::rate_limit::trust_rate_limit_middleware,
                                 ))
@@ -2716,6 +2753,32 @@ fn get_static_dir() -> PathBuf {
 
     // Fallback to current directory
     PathBuf::from("static")
+}
+
+/// The production steward standing gate for SDIS proposals (AppointSteward,
+/// RemoveSteward), backed by commons as the sole source of institutional
+/// authority. Public so integration tests exercise this exact wiring.
+///
+/// Standing is domain-scoped: the proposer's steward record must be active
+/// (the same predicate as `is_active_steward`) AND its jurisdiction must be the
+/// deciding domain. A record with no jurisdiction grants nothing; any lookup
+/// failure fails closed.
+pub fn steward_standing_checker(
+    commons: Arc<CommonsManager>,
+) -> icn_governance_actor::http::configure::StewardStandingChecker {
+    Arc::new(move |did, domain_id: String| {
+        let commons = commons.clone();
+        Box::pin(async move {
+            match commons.get_steward_by_did(&did).await {
+                Ok(Some(steward)) => {
+                    steward.is_active()
+                        && steward.can_attest()
+                        && steward.jurisdiction.as_deref() == Some(domain_id.as_str())
+                }
+                Ok(None) | Err(_) => false,
+            }
+        })
+    })
 }
 
 #[cfg(test)]

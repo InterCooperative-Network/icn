@@ -28,7 +28,7 @@ use icn_gateway::{
 use icn_governance::{GovernanceDomainId, GovernanceParams, MembershipConfig, MembershipSource};
 use icn_governance_actor::{
     events::NoopEventEmitter,
-    http::configure::{GovernanceContext, MemberStandingChecker, StewardStandingChecker},
+    http::configure::{GovernanceContext, MemberStandingChecker},
     manager::GovernanceManager,
 };
 use icn_identity::{
@@ -93,13 +93,6 @@ fn make_member_checker(commons: Arc<CommonsManager>) -> MemberStandingChecker {
     })
 }
 
-fn make_steward_checker(commons: Arc<CommonsManager>) -> StewardStandingChecker {
-    Arc::new(move |did: Did| {
-        let c = commons.clone();
-        Box::pin(async move { c.is_active_steward(&did).await.unwrap_or(false) })
-    })
-}
-
 async fn build_app(
     commons_mgr: Arc<CommonsManager>,
     actor_did: &Did,
@@ -134,7 +127,7 @@ async fn build_app(
         on_proposal_accepted: None,
         on_proposal_accepted_with_evidence: None,
         member_checker: Some(make_member_checker(commons_mgr.clone())),
-        steward_checker: Some(make_steward_checker(commons_mgr)),
+        steward_checker: Some(icn_gateway::server::steward_standing_checker(commons_mgr)),
         suspension_checker: None,
         membership_resolver: None,
         sdis_service: None,

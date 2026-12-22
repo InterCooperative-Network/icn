@@ -229,6 +229,11 @@ pub enum CoopMessage {
         coop_id: String,
         reply: oneshot::Sender<Result<Vec<Member>>>,
     },
+    GetMember {
+        coop_id: String,
+        did: Did,
+        reply: oneshot::Sender<Result<Member>>,
+    },
     GetMemberCoops {
         did: Did,
         reply: oneshot::Sender<Result<Vec<String>>>,
@@ -419,6 +424,14 @@ impl CoopActor {
                 }
                 CoopMessage::ListMembers { coop_id, reply } => {
                     let result = self.store.list_members(&coop_id);
+                    let _ = reply.send(result);
+                }
+                CoopMessage::GetMember {
+                    coop_id,
+                    did,
+                    reply,
+                } => {
+                    let result = self.store.get_member(&coop_id, &did);
                     let _ = reply.send(result);
                 }
                 CoopMessage::GetMemberCoops { did, reply } => {

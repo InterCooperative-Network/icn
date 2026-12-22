@@ -18,8 +18,9 @@ use icn_governance::{
 use crate::context::RpcContext;
 use crate::error_codes::{
     AUTHENTICATION_REQUIRED, INVALID_PARAMS, NOT_FOUND, PERMISSION_DENIED, RESOURCE_NOT_AVAILABLE,
+    SERVICE_UNAVAILABLE,
 };
-use crate::server::RpcServer;
+use crate::server::{RpcServer, SuspensionStanding};
 use crate::types::{
     CastVoteRequest, CloseProposalRequest, CreateDelegationRequest, CreateDomainRequest,
     CreateProposalRequest, CreateProposalResponse, GovernanceDomainInfo, GovernanceParamsInfo,
@@ -461,6 +462,19 @@ pub async fn handle_governance_proposal_create(
         }
     };
 
+    if let Some(refused) = actor_standing_refusal(
+        id,
+        state,
+        governance_handle,
+        ctx,
+        Jurisdiction::Domain(&request.domain_id),
+        "submit proposals",
+    )
+    .await
+    {
+        return refused;
+    }
+
     let domain_id = icn_governance::GovernanceDomainId(request.domain_id);
 
     // Build payload from request enum
@@ -603,6 +617,19 @@ pub async fn handle_governance_proposal_open(
 
     let proposal_id = icn_governance::ProposalId(request.proposal_id);
 
+    if let Some(refused) = actor_standing_refusal(
+        id,
+        state,
+        governance_handle,
+        ctx,
+        Jurisdiction::Proposal(&proposal_id),
+        "open proposals",
+    )
+    .await
+    {
+        return refused;
+    }
+
     match governance_handle
         .open_proposal(proposal_id, request.voting_period_seconds)
         .await
@@ -698,6 +725,19 @@ pub async fn handle_governance_vote_cast(
         }
     };
 
+    if let Some(refused) = actor_standing_refusal(
+        id,
+        state,
+        governance_handle,
+        Some(ctx),
+        Jurisdiction::Proposal(&proposal_id),
+        "cast votes",
+    )
+    .await
+    {
+        return refused;
+    }
+
     match governance_handle
         .cast_vote(proposal_id, ctx.caller_did.clone(), choice, request.comment)
         .await
@@ -776,13 +816,199 @@ pub async fn handle_governance_proposal_close(
 
     let proposal_id = icn_governance::ProposalId(request.proposal_id);
 
-    match governance_handle.close_proposal(proposal_id).await {
+    // No suspension checker: no suspension authority, so there are no
+    // exclusions to compute and the close is the plain close.
+    let closed = match state.suspension_checker() {
+        None => governance_handle.close_proposal(proposal_id).await,
+        Some(checker) => {
+            let excluded =
+                match close_exclusions(id, state, governance_handle, checker, &proposal_id).await {
+                    Ok(excluded) => excluded,
+                    Err(refused) => return refused,
+                };
+            governance_handle
+                .close_proposal_with_suspension(proposal_id, None, excluded, None)
+                .await
+        }
+    };
+    match closed {
         Ok(()) => {
             let result = serde_json::json!({ "success": true });
             RpcResponse::success(id, result)
         }
         Err(e) => close_refusal_response(id, e),
     }
+}
+
+/// The members of the closing proposal's domain whose weight must not flow
+/// through a delegation (the shared rule in `icn_governance::suspension`).
+///
+/// Every read the rule depends on is refused as `SERVICE_UNAVAILABLE` when it
+/// fails: the proposal, its domain, a member's standing, or the member set of
+/// a `TrustThreshold` domain (including when no membership resolver is wired).
+/// Nothing is closed on refusal.
+async fn close_exclusions(
+    id: u64,
+    state: &RpcServer,
+    governance_handle: &dyn icn_governance::GovernanceOps,
+    checker: &crate::server::SuspensionChecker,
+    proposal_id: &icn_governance::ProposalId,
+) -> Result<Option<std::collections::HashSet<icn_identity::Did>>, RpcResponse> {
+    let unreadable = |what: String| {
+        RpcResponse::error(
+            id,
+            SERVICE_UNAVAILABLE,
+            format!(
+                "Suspension standing of the members could not be established ({what}); \
+                 the proposal was not closed"
+            ),
+        )
+    };
+    let proposal = match governance_handle.get_proposal(proposal_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return Err(RpcResponse::error(
+                id,
+                NOT_FOUND,
+                "Proposal not found".to_string(),
+            ))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, %proposal_id, "close refused: proposal could not be read");
+            return Err(unreadable(format!(
+                "proposal {proposal_id} could not be read"
+            )));
+        }
+    };
+    let domain = match governance_handle.get_domain(&proposal.domain_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return Err(RpcResponse::internal_error(
+                id,
+                format!("Domain not found: {}", proposal.domain_id),
+            ))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, %proposal_id, "close refused: domain could not be read");
+            return Err(unreadable(format!(
+                "domain {} could not be read",
+                proposal.domain_id
+            )));
+        }
+    };
+    icn_governance::suspension::close_delegation_exclusions(
+        &domain,
+        state.membership_resolver(),
+        |did, domain_id| checker(did, domain_id),
+    )
+    .await
+    .map_err(|refusal| {
+        tracing::warn!(%refusal, %proposal_id, "close refused: suspension exclusions unknown");
+        standing_refusal_response(id, &refusal, "close proposals")
+    })
+}
+
+/// Where a governance write lands: the domain whose institutional
+/// restrictions bind the actor.
+enum Jurisdiction<'a> {
+    /// The write names its domain (proposal create).
+    Domain(&'a str),
+    /// The write acts on a proposal; its domain is the proposal's.
+    Proposal(&'a icn_governance::ProposalId),
+}
+
+/// The RPC response for a write refused by the shared suspension rule:
+/// `PERMISSION_DENIED` when the actor is suspended, `SERVICE_UNAVAILABLE`
+/// when standing (or a member set) could not be established.
+fn standing_refusal_response(
+    id: u64,
+    refusal: &icn_governance::StandingRefusal,
+    action: &str,
+) -> RpcResponse {
+    if refusal.is_suspended() {
+        RpcResponse::error(
+            id,
+            PERMISSION_DENIED,
+            format!("{refusal}; suspended members may not {action}"),
+        )
+    } else {
+        RpcResponse::error(
+            id,
+            SERVICE_UNAVAILABLE,
+            format!("{refusal}; the request was not carried out"),
+        )
+    }
+}
+
+/// The suspension gate of a governance write (create, open, vote), applied
+/// before anything is written. `Some(response)` refuses.
+///
+/// The same rule as the governance HTTP routes
+/// (`icn_governance::suspension::actor_may_write`): the authenticated actor's
+/// standing in the write's jurisdiction is read; `Suspended` is
+/// `PERMISSION_DENIED`, a standing that cannot be read, or a jurisdiction that
+/// cannot be resolved because the proposal cannot be read, is
+/// `SERVICE_UNAVAILABLE`. A token scope and an authenticated DID are
+/// necessary, not standing: where a suspension authority exists an
+/// unauthenticated write has no actor whose standing could be read and is
+/// `AUTHENTICATION_REQUIRED`.
+///
+/// A server with no suspension checker has no suspension authority by design
+/// (standalone): no gate. `RpcServer::run` refuses a governance wiring that
+/// omits the checker, so this cannot be reached by omission in a served node.
+async fn actor_standing_refusal(
+    id: u64,
+    state: &RpcServer,
+    governance_handle: &dyn icn_governance::GovernanceOps,
+    ctx: Option<&RpcContext>,
+    jurisdiction: Jurisdiction<'_>,
+    action: &str,
+) -> Option<RpcResponse> {
+    let checker = state.suspension_checker()?;
+    let Some(ctx) = ctx else {
+        return Some(RpcResponse::error(
+            id,
+            AUTHENTICATION_REQUIRED,
+            format!("Authentication required to {action}"),
+        ));
+    };
+    let domain_id = match jurisdiction {
+        Jurisdiction::Domain(domain_id) => domain_id.to_string(),
+        Jurisdiction::Proposal(proposal_id) => {
+            match governance_handle.get_proposal(proposal_id).await {
+                Ok(Some(found)) => found.domain_id.0,
+                Ok(None) => {
+                    return Some(RpcResponse::error(
+                        id,
+                        NOT_FOUND,
+                        "Proposal not found".to_string(),
+                    ))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        caller = %ctx.caller_did,
+                        %proposal_id,
+                        "governance write refused: proposal could not be read"
+                    );
+                    return Some(RpcResponse::error(
+                        id,
+                        SERVICE_UNAVAILABLE,
+                        format!(
+                            "Suspension standing of {} could not be established \
+                             (proposal {proposal_id} could not be read); \
+                             the request was not carried out",
+                            ctx.caller_did
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+    let answer = checker(ctx.caller_did.clone(), domain_id.clone()).await;
+    icn_governance::suspension::actor_may_write(answer, &ctx.caller_did, &domain_id)
+        .err()
+        .map(|refusal| standing_refusal_response(id, &refusal, action))
 }
 
 /// The RPC response for a refused `governance.proposal.close`.
@@ -858,50 +1084,92 @@ fn delegation_scope_to_string(scope: &DelegationScope) -> String {
     }
 }
 
-/// Return the domain in which `delegator` is suspended for this scope.
+/// Outcome of the delegation suspension gate for one scope.
+#[derive(Debug, PartialEq, Eq)]
+enum ScopeStanding {
+    /// No suspension found (or no checker / no domain to check).
+    Clear,
+    /// The delegator is suspended in this domain.
+    Suspended(String),
+    /// Standing could not be established; the string says what was unreadable.
+    Unavailable(String),
+}
+
+/// Map one checker answer for `domain_id` onto the scope outcome, through
+/// the shared rule (`icn_governance::suspension::actor_may_write`).
+fn scope_standing(
+    answer: SuspensionStanding,
+    delegator: &icn_identity::Did,
+    domain_id: String,
+) -> ScopeStanding {
+    match icn_governance::suspension::actor_may_write(answer, delegator, &domain_id) {
+        Ok(()) => ScopeStanding::Clear,
+        Err(refusal) if refusal.is_suspended() => ScopeStanding::Suspended(domain_id),
+        Err(_) => {
+            ScopeStanding::Unavailable(format!("standing in domain {domain_id} could not be read"))
+        }
+    }
+}
+
+/// The suspension standing of `delegator` for this delegation scope.
 ///
 /// This mirrors the governance HTTP gate: domain scopes are checked directly,
 /// proposal scopes resolve their domain, and blanket scopes enumerate static-list
-/// domains the delegator belongs to. Missing checker or lookup errors preserve the
-/// existing fail-open behavior used by the HTTP path.
-async fn suspended_domain_for_scope(
+/// domains the delegator belongs to. A failed read (checker answer, domain
+/// enumeration, proposal lookup) is `Unavailable`, never `Clear`. A proposal the
+/// governance store does not hold has no domain to check and stays `Clear`; with
+/// no checker installed the gate is not configured and stays `Clear`.
+async fn delegator_standing_for_scope(
     state: &RpcServer,
     governance_handle: &dyn icn_governance::GovernanceOps,
     delegator: &icn_identity::Did,
     scope: &DelegationScope,
-) -> Option<String> {
-    let checker = state.suspension_checker()?;
+) -> ScopeStanding {
+    let Some(checker) = state.suspension_checker() else {
+        return ScopeStanding::Clear;
+    };
 
     match scope {
         DelegationScope::Blanket => {
-            let domains = governance_handle.list_domains().await.ok()?;
+            let domains = match governance_handle.list_domains().await {
+                Ok(domains) => domains,
+                Err(e) => {
+                    tracing::warn!(error = %e, %delegator, "governance domains could not be enumerated");
+                    return ScopeStanding::Unavailable(
+                        "governance domains could not be enumerated".to_string(),
+                    );
+                }
+            };
             for domain in domains {
                 if domain.config.membership.source.contains_static(delegator) {
                     let domain_id = domain.id.to_string();
-                    if checker(delegator.clone(), domain_id.clone()).await {
-                        return Some(domain_id);
+                    let answer = checker(delegator.clone(), domain_id.clone()).await;
+                    let standing = scope_standing(answer, delegator, domain_id);
+                    if standing != ScopeStanding::Clear {
+                        return standing;
                     }
                 }
             }
-            None
+            ScopeStanding::Clear
         }
         DelegationScope::Domain(domain) => {
             let domain_id = domain.to_string();
-            checker(delegator.clone(), domain_id.clone())
-                .await
-                .then_some(domain_id)
+            let answer = checker(delegator.clone(), domain_id.clone()).await;
+            scope_standing(answer, delegator, domain_id)
         }
-        DelegationScope::Proposal(proposal) => {
-            let domain_id = governance_handle
-                .get_proposal(proposal)
-                .await
-                .ok()??
-                .domain_id
-                .to_string();
-            checker(delegator.clone(), domain_id.clone())
-                .await
-                .then_some(domain_id)
-        }
+        DelegationScope::Proposal(proposal) => match governance_handle.get_proposal(proposal).await
+        {
+            Ok(Some(found)) => {
+                let domain_id = found.domain_id.to_string();
+                let answer = checker(delegator.clone(), domain_id.clone()).await;
+                scope_standing(answer, delegator, domain_id)
+            }
+            Ok(None) => ScopeStanding::Clear,
+            Err(e) => {
+                tracing::warn!(error = %e, %delegator, "delegation proposal could not be read");
+                ScopeStanding::Unavailable(format!("proposal {proposal} could not be read"))
+            }
+        },
     }
 }
 
@@ -969,17 +1237,29 @@ pub async fn handle_governance_delegation_create(
         Err(e) => return RpcResponse::error(id, INVALID_PARAMS, e),
     };
 
-    if let Some(domain_id) =
-        suspended_domain_for_scope(state, governance_handle, &ctx.caller_did, &scope).await
-    {
-        return RpcResponse::error(
-            id,
-            PERMISSION_DENIED,
-            format!(
-                "Delegator {} is suspended in domain {domain_id}; suspended members may not create delegations",
-                ctx.caller_did
-            ),
-        );
+    match delegator_standing_for_scope(state, governance_handle, &ctx.caller_did, &scope).await {
+        ScopeStanding::Clear => {}
+        ScopeStanding::Suspended(domain_id) => {
+            return RpcResponse::error(
+                id,
+                PERMISSION_DENIED,
+                format!(
+                    "Delegator {} is suspended in domain {domain_id}; suspended members may not create delegations",
+                    ctx.caller_did
+                ),
+            );
+        }
+        ScopeStanding::Unavailable(what) => {
+            return RpcResponse::error(
+                id,
+                SERVICE_UNAVAILABLE,
+                format!(
+                    "Suspension standing of {} could not be established ({what}); \
+                     the delegation was not created",
+                    ctx.caller_did
+                ),
+            );
+        }
     }
 
     // SECURITY: delegator is the authenticated caller, never read from params.
@@ -1122,6 +1402,10 @@ pub async fn handle_governance_delegation_revoke(
 }
 
 #[cfg(test)]
+#[path = "governance_write_standing_tests.rs"]
+mod write_standing_tests;
+
+#[cfg(test)]
 mod delegation_auth_tests {
     use super::*;
     use icn_identity::KeyPair;
@@ -1195,8 +1479,10 @@ mod delegation_auth_tests {
         }
 
         // ---- unused methods (never reached by delegation handlers) ----
+        /// Domain enumeration is unreadable in this mock (an injected read
+        /// failure), so the blanket-delegation gate's failure path is testable.
         async fn list_domains(&self) -> anyhow::Result<Vec<icn_governance::GovernanceDomain>> {
-            unimplemented!()
+            anyhow::bail!("injected governance domain read failure")
         }
         async fn list_domains_paginated(
             &self,
@@ -1215,11 +1501,13 @@ mod delegation_auth_tests {
         async fn list_proposals(&self) -> anyhow::Result<Vec<icn_governance::Proposal>> {
             unimplemented!()
         }
+        /// Proposal reads fail in this mock (an injected read failure), so the
+        /// proposal-scoped delegation gate's failure path is testable.
         async fn get_proposal(
             &self,
             _id: &icn_governance::ProposalId,
         ) -> anyhow::Result<Option<icn_governance::Proposal>> {
-            unimplemented!()
+            anyhow::bail!("injected governance proposal read failure")
         }
         async fn create_domain(
             &self,
@@ -1522,7 +1810,13 @@ mod delegation_auth_tests {
         server.set_governance_handle(gov.clone());
         server.set_suspension_checker(Arc::new(move |did, domain_id| {
             let suspended_alice = suspended_alice.clone();
-            Box::pin(async move { did == suspended_alice && domain_id == "workers" })
+            Box::pin(async move {
+                if did == suspended_alice && domain_id == "workers" {
+                    SuspensionStanding::Suspended
+                } else {
+                    SuspensionStanding::NotSuspended
+                }
+            })
         }));
         let state = Arc::new(server);
         let ctx = RpcContext::new(alice, None, vec![]);
@@ -1535,6 +1829,78 @@ mod delegation_auth_tests {
 
         let err = resp.error.expect("suspended caller must be rejected");
         assert_eq!(err.code, PERMISSION_DENIED);
+        assert!(gov.delegations.lock().unwrap().is_empty());
+    }
+
+    /// A server whose suspension checker never reports a suspension.
+    fn state_with_never_suspended_checker(gov: RecordingGovernance) -> Arc<RpcServer> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut server = RpcServer::new(
+            addr,
+            std::sync::Arc::new(icn_identity::KeyPair::generate().unwrap()),
+        );
+        server.set_governance_handle(gov);
+        server.set_suspension_checker(Arc::new(|_did, _domain_id| {
+            Box::pin(async { SuspensionStanding::NotSuspended })
+        }));
+        Arc::new(server)
+    }
+
+    /// Create a delegation with `scope` against a governance handle whose
+    /// domain and proposal reads fail.
+    async fn create_with_unreadable_governance(scope: &str) -> (Option<i32>, usize) {
+        let gov = RecordingGovernance::default();
+        let state = state_with_never_suspended_checker(gov.clone());
+        let ctx = RpcContext::new(new_did(), None, vec![]);
+        let params = serde_json::json!({ "delegate": new_did().to_string(), "scope": scope });
+        let resp = handle_governance_delegation_create(1, &params, &state, Some(&ctx)).await;
+        let stored = gov.delegations.lock().unwrap().len();
+        (resp.error.map(|e| e.code), stored)
+    }
+
+    /// Blanket scope: the domains the delegator belongs to cannot be
+    /// enumerated, so their standing is unknown. Refused as unavailable,
+    /// nothing stored.
+    #[tokio::test]
+    async fn create_blanket_refused_as_unavailable_when_domains_unreadable() {
+        assert_eq!(
+            create_with_unreadable_governance("blanket").await,
+            (Some(SERVICE_UNAVAILABLE), 0)
+        );
+    }
+
+    /// Proposal scope: the proposal's domain cannot be read, so the
+    /// delegator's standing is unknown. Refused as unavailable, nothing stored.
+    #[tokio::test]
+    async fn create_proposal_scope_refused_as_unavailable_when_proposal_unreadable() {
+        assert_eq!(
+            create_with_unreadable_governance("proposal:p-1").await,
+            (Some(SERVICE_UNAVAILABLE), 0)
+        );
+    }
+
+    /// A checker that cannot establish standing refuses the create as
+    /// unavailable (not as a suspension, and never admits it).
+    #[tokio::test]
+    async fn create_refused_as_unavailable_when_checker_cannot_read_standing() {
+        let gov = RecordingGovernance::default();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut server = RpcServer::new(
+            addr,
+            std::sync::Arc::new(icn_identity::KeyPair::generate().unwrap()),
+        );
+        server.set_governance_handle(gov.clone());
+        server.set_suspension_checker(Arc::new(|_did, _domain_id| {
+            Box::pin(async { SuspensionStanding::Unavailable })
+        }));
+        let state = Arc::new(server);
+        let ctx = RpcContext::new(new_did(), None, vec![]);
+        let params = serde_json::json!({
+            "delegate": new_did().to_string(),
+            "scope": "domain:workers",
+        });
+        let resp = handle_governance_delegation_create(1, &params, &state, Some(&ctx)).await;
+        assert_eq!(resp.error.map(|e| e.code), Some(SERVICE_UNAVAILABLE));
         assert!(gov.delegations.lock().unwrap().is_empty());
     }
 

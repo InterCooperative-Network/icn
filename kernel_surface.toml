@@ -275,6 +275,11 @@ public_methods = ["open", "get", "put", "delete"]
 notes = "Sled implementation - kernel primitive"
 
 [[crates.icn-store.exports]]
+name = "sled_open::open"
+kind = "function"
+notes = "Opens a sled database, briefly waiting for a lock that is about to be released - kernel primitive"
+
+[[crates.icn-store.exports]]
 name = "TransactionalStore"
 kind = "trait"
 methods = ["begin", "commit", "rollback"]

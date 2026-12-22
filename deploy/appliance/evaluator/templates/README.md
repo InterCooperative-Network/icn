@@ -54,7 +54,7 @@ boot local VM
 open member shell in browser
    |
    v
-start local demo
+paste the session printed by `sudo icn-demo-session-link` (run in the VM)
    |
    v
 complete action card

@@ -40,36 +40,40 @@
 
     <section aria-labelledby="run-h">
       <h2 id="run-h">Run the rehearsal</h2>
+      <p>
+        Sessions are started by the <strong>operator, inside the appliance
+        VM</strong> — never from this page. Run one of these on the VM (console
+        or SSH); each prints a link to open here and a short-lived, role-scoped
+        session credential to paste into that page. The credential lives only in
+        the page&rsquo;s memory and is never put in a link.
+      </p>
       <ul class="actions">
         <li>
-          <a class="action" href="/member-shell/?mode=live&amp;surface=organizer&amp;demo=launcher&amp;fresh=1">
-            <span class="action-title">Start a new rehearsal</span>
-            <span class="action-desc">Retires the previous run&rsquo;s unfinished
-            items and opens a fresh organizer session. Receipts from earlier
-            runs remain — they are permanent process facts.</span>
-          </a>
+          <span class="action-title">Start a new rehearsal</span>
+          <code>sudo icn-demo-session-link --role organizer --fresh</code>
+          <span class="action-desc">Retires the previous run&rsquo;s unfinished
+          items and mints a fresh organizer session. Receipts from earlier
+          runs remain — they are permanent process facts.</span>
         </li>
         <li>
-          <a class="action" href="/member-shell/?mode=live&amp;surface=organizer&amp;demo=launcher">
-            <span class="action-title">Continue as organizer</span>
-            <span class="action-desc">Review the pending item, edit it, assign
-            it, preview the exact resulting action, and confirm — the
-            confirmation is bound to a digest of exactly what was previewed.</span>
-          </a>
+          <span class="action-title">Continue as organizer</span>
+          <code>sudo icn-demo-session-link --role organizer</code>
+          <span class="action-desc">Review the pending item, edit it, assign
+          it, preview the exact resulting action, and confirm — the
+          confirmation is bound to a digest of exactly what was previewed.</span>
         </li>
         <li>
-          <a class="action" href="/member-shell/?mode=live&amp;demo=launcher">
-            <span class="action-title">Continue as member</span>
-            <span class="action-desc">Opens a fresh, least-privilege member
-            session (the organizer session is never reused or upgraded), shows
-            the assigned action, and lets you complete it.</span>
-          </a>
+          <span class="action-title">Continue as member</span>
+          <code>sudo icn-demo-session-link</code>
+          <span class="action-desc">A fresh, least-privilege member session
+          (the organizer session is never reused or upgraded): shows the
+          assigned action and lets you complete it.</span>
         </li>
       </ul>
       <p class="muted">
-        Sessions start with one click — no account, no credential to paste.
-        Each button asks this appliance for a short-lived, role-scoped session
-        that lives only in the page&rsquo;s memory.
+        No browser request can mint a session or seed this node: this origin
+        exposes only health, key-based sign-in and the governance API.
+        Workspace counts: <code>sudo icn-demo-status</code> on the VM.
       </p>
     </section>
 
@@ -127,9 +131,10 @@
         <h3>Endpoints on this origin</h3>
         <ul class="fact-list">
           <li><code>/member-shell/</code> — the member/organizer surface (static).</li>
-          <li><code>/v1/…</code> — the gateway API (authenticated; uniform 401 without a valid session).</li>
-          <li><code>/v1/dev/demo/session</code> — dev/demo-only session mint (fixed commands, origin-checked, non-production gate).</li>
-          <li><code>/v1/dev/demo/status</code> — read-only sanitized status (counts only).</li>
+          <li><code>/v1/health</code> — gateway health (unauthenticated, no data).</li>
+          <li><code>/v1/auth/challenge</code>, <code>/v1/auth/verify</code> — key-based sign-in (POST only).</li>
+          <li><code>/v1/gov/…</code> — the governance API (GET/POST; authenticated, 401 without a valid session).</li>
+          <li>Every other <code>/v1</code> path returns 404 here, including all dev, commons, admin and metrics routes.</li>
         </ul>
         <h3>Raw status</h3>
         <pre id="diag-status">not loaded</pre>
@@ -140,12 +145,13 @@
           <li><strong>Service unavailable</strong> — the appliance VM may be
             starting; wait a minute and use &ldquo;Check again&rdquo;. If it
             persists, the operator can check <code>systemctl status icnd
-            icn-member-shell icn-demo-session nginx</code> on the VM.</li>
-          <li><strong>Session expired / request refused (401)</strong> — return
-            here and start the role again; sessions are short-lived on purpose.</li>
+            nginx</code> on the VM.</li>
+          <li><strong>Session expired / request refused (401)</strong> — ask the
+            operator to run <code>sudo icn-demo-session-link</code> for the role
+            again; sessions are short-lived on purpose.</li>
           <li><strong>Wrong role (403)</strong> — expected: organizer-only and
-            member-only actions refuse the other role. Switch roles from this
-            page.</li>
+            member-only actions refuse the other role. Switch roles with a new
+            operator session link.</li>
           <li><strong>Stale preview (409)</strong> — expected: the item changed
             after the preview; re-open the preview and confirm the current
             digest.</li>
@@ -154,8 +160,9 @@
             to run the loop again.</li>
           <li><strong>Full appliance reset</strong> (operator, destructive):
             <code>sudo icn-demo-reset</code> on the VM wipes local state and
-            regenerates per-instance secrets. The browser
-            &ldquo;Start a new rehearsal&rdquo; action is the normal reset.</li>
+            regenerates per-instance secrets. <code>sudo
+            icn-demo-session-link --role organizer --fresh</code> is the normal
+            reset.</li>
           <li><strong>Verify evidence</strong> (operator): <code>sudo
             icn-demo-verify --rehearsal</code> on the VM re-checks the receipt
             ladder and the no-identity/no-credential invariant of the export.</li>

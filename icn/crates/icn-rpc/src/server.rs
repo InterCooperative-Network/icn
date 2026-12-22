@@ -63,9 +63,21 @@ use crate::types::{RpcRequest, RpcResponse};
 use icn_gossip::GossipActor;
 use std::sync::LazyLock;
 
-/// Async predicate used to deny governance actions by suspended members.
+/// Suspension standing of a principal in a governance domain, as read by the
+/// app-provided [`SuspensionChecker`].
+///
+/// The type and the rule applied to it are shared with the governance HTTP
+/// routes (`icn_governance::suspension`). `Unavailable` means standing could
+/// not be established; it is never "not suspended".
+pub type SuspensionStanding = icn_governance::SuspensionStanding;
+
+/// Async lookup used to deny governance actions by suspended members.
 pub type SuspensionChecker = Arc<
-    dyn Fn(Did, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    dyn Fn(
+            Did,
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = SuspensionStanding> + Send>>
         + Send
         + Sync,
 >;
@@ -118,6 +130,9 @@ pub struct RpcServer {
     coop_handle: Option<CoopHandle>,
     /// App-provided suspension lookup used by governance mutation handlers.
     suspension_checker: Option<SuspensionChecker>,
+    /// Member set of `TrustThreshold` domains, for close-time suspension
+    /// exclusions. Without one such a close is refused as unavailable.
+    membership_resolver: Option<Arc<dyn icn_governance::MembershipResolver>>,
     listen_addr: SocketAddr,
 }
 
@@ -144,6 +159,7 @@ impl RpcServer {
             rate_limiter: None,
             coop_handle: None,
             suspension_checker: None,
+            membership_resolver: None,
             listen_addr,
         }
     }
@@ -178,6 +194,7 @@ impl RpcServer {
             rate_limiter: None,
             coop_handle: None,
             suspension_checker: None,
+            membership_resolver: None,
             listen_addr,
         }
     }
@@ -269,7 +286,16 @@ impl RpcServer {
     }
 
     /// Set the trust service (called after trust app initializes)
+    ///
+    /// Also installs the trust-service membership resolver the governance
+    /// HTTP routes use for `TrustThreshold` domains, unless a resolver was
+    /// set explicitly.
     pub fn set_trust_service(&mut self, service: Arc<dyn TrustService>) {
+        if self.membership_resolver.is_none() {
+            self.membership_resolver = Some(Arc::new(
+                icn_governance::TrustServiceMembershipResolver::new(service.clone()),
+            ));
+        }
         self.trust_service = Some(service);
     }
 
@@ -410,8 +436,38 @@ impl RpcServer {
         self.suspension_checker.as_ref()
     }
 
+    /// Set the membership resolver used for `TrustThreshold` close exclusions.
+    pub fn set_membership_resolver(
+        &mut self,
+        resolver: Arc<dyn icn_governance::MembershipResolver>,
+    ) {
+        self.membership_resolver = Some(resolver);
+    }
+
+    /// The membership resolver for `TrustThreshold` close exclusions, if any.
+    pub fn membership_resolver(&self) -> Option<&dyn icn_governance::MembershipResolver> {
+        self.membership_resolver.as_deref()
+    }
+
+    /// Refuse a governance wiring with no suspension checker.
+    ///
+    /// The governance write methods gate on the checker; a server that serves
+    /// governance without one would let every write through unchecked. A node
+    /// with no suspension authority by design installs a checker that says so
+    /// rather than omitting it.
+    pub fn check_governance_wiring(&self) -> Result<()> {
+        if self.governance_handle.is_some() && self.suspension_checker.is_none() {
+            anyhow::bail!(
+                "RPC governance is wired without a suspension checker; \
+                 refusing to serve governance writes unchecked"
+            );
+        }
+        Ok(())
+    }
+
     /// Start the RPC server
     pub async fn run(self) -> Result<()> {
+        self.check_governance_wiring()?;
         let listener = TcpListener::bind(self.listen_addr).await?;
         info!("RPC server listening on {}", self.listen_addr);
 

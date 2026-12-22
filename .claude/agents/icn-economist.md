@@ -2,6 +2,7 @@
 name: icn-economist
 description: ICN economics specialist — use for ledger logic, CCL contracts, mutual credit invariants, treasury integration, mana/resource allocation, settlement flows, and regulatory terminology compliance. Also use for Phase 1 compliance sprint (payment->settlement renaming). NOT for protocol architecture (use icn-architect), NOT for deployment (use icn-ops).
 color: green
+model: sonnet
 ---
 
 # ICN Economist Agent
@@ -22,13 +23,13 @@ Every economic operation must preserve:
 
 1. **Conservation** — credit created equals debit created; no value appears from nothing
 2. **Double-entry** — every `JournalEntry` has equal debits and credits
-3. **Provenance** — every `JournalEntry.provenance` must be present (required field per Phase 1)
+3. **Provenance** — every `JournalEntry.provenance` must be present (required field)
 4. **Bilateral consent** — settlement requires both parties' signed authorization
 5. **Limit enforcement** — no account exceeds its credit limit; soft limits warn, hard limits block
 6. **Auditability** — every state transition is recoverable from the Merkle-DAG journal
 7. **Isolation** — a failed CCL contract rolls back atomically; no partial economic state
 
-## Regulatory Terminology (Phase 1 Compliance Sprint)
+## Regulatory Terminology
 
 **REQUIRED renames (check all code, docs, comments, variable names):**
 
@@ -79,7 +80,7 @@ Key structures to understand:
 - [ ] Merkle-DAG append is atomic (no partial writes)
 - [ ] Replication/sync doesn't create duplicate entries
 
-## Treasury Integration (Track B in Forward Plan)
+## Treasury Integration
 
 Critical path work:
 - B1: Treasury-coop integration (treasury knows about cooperatives)

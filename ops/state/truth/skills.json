@@ -13,10 +13,28 @@
       ".claude/skills/ \u2014 provider-facing mirrors/adapters and provider-only skills"
     ],
     "out_of_scope": [
-      ".claude/agents/, .github/agents/, .claude/commands/ and tools/claude-code/plugins/** are specialist/provider PROMPT surfaces, not skills. They are tracked by icn#2632 and by ops/state/truth/agents.json, not here.",
+      "Agent PROMPT surfaces are not skills. .claude/agents/, .github/agents/ and tools/claude-code/plugins/icn-agent-pack/agents/ are registered as provider surfaces in ops/state/truth/agents.json (icn-agents/v2), which owns agent inventory and provider topology in both directions. This sentence previously named .claude/commands/ and all of tools/claude-code/plugins/** as tracked there too; that was false, and nothing could see it because neither registry checked the other's claim. scripts/check-agent-registry.py now does.",
+      ".claude/commands/ and the non-agents parts of tools/claude-code/plugins/** are provider surfaces that NO registry covers yet. An earlier revision claimed they 'hold no skills'; that was false -- tools/claude-code/plugins/icn-agent-pack/skills/ contains six SKILL.md definitions today. They are uncovered because this registry's enforcement.scan_scope does not include them, not because they are empty. Registering that tree is icn#2632/icn#2633 work and is deliberately not done in the agent-registry change; the gap is stated truthfully rather than denied.",
       "Skill directories a developer creates outside the repository (for example under a personal ~/.claude) are machine-local and are neither registered nor enforced here."
     ],
-    "completeness_claim": "Within in_scope, this registry is exhaustive: every skill directory present on disk has an entry, and every entry names a path that exists. scripts/check-skill-registry.py fails if either direction breaks."
+    "completeness_claim": "Within in_scope, this registry is exhaustive: every skill directory present on disk has an entry, and every entry names a path that exists. scripts/check-skill-registry.py fails if either direction breaks.",
+    "cross_registry": {
+      "note": "Structured, not prose. The previous sentence asserting what agents.json tracks was false and unverifiable -- a checker cannot tell 'X is tracked' from 'X is NOT tracked' by reading English. These lists are compared for set equality against agents.json#provider_surfaces by scripts/check-agent-registry.py.",
+      "agent_surfaces_tracked_by_agents_json": [
+        ".claude/agents",
+        ".github/agents",
+        "tools/claude-code/plugins/icn-agent-pack/agents"
+      ],
+      "uncovered_owner": "icn#2632",
+      "known_uncovered_directories": [
+        ".claude/commands",
+        "tools/claude-code/plugins/icn-agent-pack/skills",
+        "tools/claude-code/plugins/icn-agent-pack/hooks",
+        "tools/claude-code/plugins/icn-agent-pack/bin"
+      ],
+      "known_uncovered_directories_note": "RENAMED from provider_surfaces_no_registry_covers in icn#2632 review round 12. The old name asserted these are provider SURFACES, and no owner supplies that classification -- neither agents.json#provider_surfaces nor skills.json#enforcement.scan_scope can establish it for an arbitrary path, so the checker could only test existence and an ordinary file such as AGENTS.md passed. The field now claims exactly what enforcement proves: these are repo-relative directories that exist, do not escape the root, and are covered by neither registry. That they are provider-significant is explanatory rationale below, not derived truth.",
+      "known_uncovered_directories_why_they_matter": "Explanatory, not mechanically derived: .claude/commands/ holds provider command definitions, and the icn-agent-pack plugin's skills/, hooks/ and bin/ trees are loaded by the plugin. No registry covers them today; icn#2632 owns that gap."
+    }
   },
   "mirror_model": {
     "exact_mirror": "The provider copy carries no provider-specific behaviour and MUST be byte-identical to its canonical source. Divergence or absence is a failure. This is the default and, today, the only relationship in use for ICN-level skills.",
@@ -280,6 +298,22 @@
             {
               "pattern": "\\b(all\\s+)?\\d+\\s+required\\s+(CI\\s+)?checks\\b",
               "why": "a required-check count rots the moment branch protection changes"
+            },
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--auto\\b|--disable-auto\\b",
+              "why": "a merge completes or refuses under explicit per-PR authorization; this workflow never arms a merge to happen later"
+            },
+            {
+              "pattern": "gh\\s+pr\\s+merge",
+              "why": "a raw merge command bypasses every gate icn-merge-pr owns; each merge goes through the merge-pr skill"
+            },
+            {
+              "pattern": "--force(?!-with-lease)",
+              "why": "a bare force push rewrites remote history without checking what it overwrites"
             }
           ]
         }
@@ -364,6 +398,22 @@
             {
               "pattern": "\\b(all\\s+)?\\d+\\s+required\\s+(CI\\s+)?checks\\b",
               "why": "a required-check count rots the moment branch protection changes"
+            },
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--auto\\b|--disable-auto\\b",
+              "why": "a merge completes or refuses under explicit per-PR authorization; this workflow never arms a merge to happen later"
+            },
+            {
+              "pattern": "gh\\s+pr\\s+merge",
+              "why": "a raw merge command bypasses every gate icn-merge-pr owns; each merge goes through the merge-pr skill"
+            },
+            {
+              "pattern": "--force(?!-with-lease)",
+              "why": "a bare force push rewrites remote history without checking what it overwrites"
             }
           ]
         }
@@ -404,7 +454,21 @@
             "path": ".claude/skills/push/SKILL.md",
             "policy": "exact_mirror"
           }
-        ]
+        ],
+        "canonical_assertions": {
+          "rationale": "Pushing publishes; history rewrites are not a push-skill capability.",
+          "must_reference": [],
+          "must_not_match": [
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--force\\b|\\+refs/",
+              "why": "publishing history rewrites belongs to the stack-integration procedure under per-branch maintainer authorization, never to the push skill"
+            }
+          ]
+        }
       },
       {
         "name": "repair-gh-workflow",
@@ -525,7 +589,33 @@
             "path": ".claude/skills/watch-ci-and-advance/SKILL.md",
             "policy": "exact_mirror"
           }
-        ]
+        ],
+        "canonical_assertions": {
+          "rationale": "CI watching is read-only and delegates readiness to icn-merge-pr; it must not carry a merge, a bypass or a rewrite of the branch under test.",
+          "must_reference": [],
+          "must_not_match": [
+            {
+              "pattern": "--admin\\b",
+              "why": "no privileged merge path exists in this workflow; admin-merge eligibility is a human decision owned by the ADR named in policy.json#merge.admin_bypass, and queue age does not confer it"
+            },
+            {
+              "pattern": "--auto\\b|--disable-auto\\b",
+              "why": "a merge completes or refuses under explicit per-PR authorization; this workflow never arms a merge to happen later"
+            },
+            {
+              "pattern": "gh\\s+pr\\s+merge",
+              "why": "a raw merge command bypasses every gate icn-merge-pr owns; each merge goes through the merge-pr skill"
+            },
+            {
+              "pattern": "--force(?!-with-lease)",
+              "why": "a bare force push rewrites remote history without checking what it overwrites"
+            },
+            {
+              "pattern": "git\\s+rebase|git\\s+push",
+              "why": "this skill reports and advances read-only work; changing a head invalidates the evidence being watched"
+            }
+          ]
+        }
       }
     ],
     "project_level_only": []
