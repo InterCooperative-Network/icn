@@ -288,6 +288,12 @@ pub fn translate_payload_to_effects(
                 ..
             } => {
                 use icn_governance::sdis::StewardPenalty;
+                // A monetary sanction must move a positive amount. Refuse a
+                // zero or negative BondSlash as a classified non-executable
+                // decision rather than clamping it into a vacuous slash.
+                proposal.validate().map_err(|detail| {
+                    TranslationError::unsupported("invalid_sdis_sanction", detail)
+                })?;
                 match penalty {
                     StewardPenalty::Warning => Ok(vec![KernelEffect::NoOp {
                         reason: format!(
@@ -304,9 +310,20 @@ pub fn translate_payload_to_effects(
                         })])
                     }
                     StewardPenalty::BondSlash { amount } => {
+                        // `validate` above guarantees amount > 0; convert
+                        // checked so no path can clamp it to zero.
+                        let bond_slash_amount = u64::try_from(*amount)
+                            .ok()
+                            .filter(|a| *a > 0)
+                            .ok_or_else(|| {
+                                TranslationError::unsupported(
+                                    "invalid_sdis_sanction",
+                                    format!("BondSlash amount must be > 0, got {amount}"),
+                                )
+                            })?;
                         Ok(vec![KernelEffect::Sdis(SdisEffect::SanctionSteward {
                             steward_did: steward.to_string(),
-                            bond_slash_amount: (*amount).max(0) as u64,
+                            bond_slash_amount,
                             suspend_reason: String::new(),
                             reason: reason.clone(),
                             proposal_id: decision_receipt_id.to_string(),

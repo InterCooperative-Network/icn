@@ -15,6 +15,11 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+/// Error class for a refused zero-value monetary sanction. Contains no DIDs.
+const ZERO_AMOUNT_SANCTION_ERROR: &str =
+    "invalid_sdis_sanction: bond_slash_amount must be > 0; a zero-value monetary sanction \
+     is refused (suspension is the separate SuspendSteward effect)";
+
 pub struct SdisServiceImpl {
     commons: Arc<icn_commons::CommonsHandle>,
 }
@@ -506,6 +511,26 @@ impl SdisService for SdisServiceImpl {
                      idempotency key"
                         .to_string(),
                 ),
+                receipt_ref: None,
+            });
+        }
+
+        // A monetary sanction must move a positive amount. A zero-value slash
+        // would write a decision marker for a sanction that changed nothing
+        // (or, with `suspend_reason`, suspend through a monetary effect).
+        // Refuse it from the request alone, before any commons read or write.
+        // Suspension is the separate SuspendSteward effect.
+        if request.bond_slash_amount == 0 {
+            warn!(
+                proposal_id = %request.proposal_id,
+                "Rejecting SanctionSteward: zero bond_slash_amount (no monetary sanction)"
+            );
+            return Ok(SanctionStewardResult {
+                success: false,
+                remaining_bond: 0,
+                suspended: false,
+                state_change_hash: String::new(),
+                error: Some(ZERO_AMOUNT_SANCTION_ERROR.to_string()),
                 receipt_ref: None,
             });
         }

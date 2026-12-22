@@ -2481,6 +2481,30 @@ impl KernelSdisExecutor {
                 reason,
                 proposal_id,
             } => {
+                // A zero-value monetary sanction is structurally invalid,
+                // whether it comes from a direct constructor or from an
+                // execution record persisted before amounts were validated.
+                // Classify it as not executed (terminal, no retry) without
+                // consulting the service: reporting Applied would be a false
+                // success, and Failed would retry a deterministic refusal.
+                if *bond_slash_amount == 0 {
+                    warn!(
+                        proposal_id = %proposal_id,
+                        "SanctionSteward with zero bond_slash_amount: not executed"
+                    );
+                    return Ok(EffectResult {
+                        effect_id: decision_receipt_id.to_string(),
+                        success: false,
+                        message: "not executed: invalid_sdis_sanction: bond_slash_amount must be \
+                                  > 0; a zero-value monetary sanction is refused"
+                            .to_string(),
+                        state_change_hash: None,
+                        ledger_entry_id: None,
+                        not_executed: true,
+                        receipt_ref: None,
+                        outcome: None,
+                    });
+                }
                 let request = icn_kernel_api::SanctionStewardRequest {
                     steward_did: steward_did.clone(),
                     bond_slash_amount: *bond_slash_amount,

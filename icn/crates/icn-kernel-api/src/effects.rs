@@ -523,9 +523,13 @@ pub enum SdisEffect {
     ///
     /// Deducts `bond_slash_amount` from the steward's on-chain bond.
     /// Also suspends the steward when `suspend_reason` is non-empty.
+    ///
+    /// `bond_slash_amount` must be > 0. A zero-value monetary sanction is
+    /// refused and classified as not executed; it never stands in for a
+    /// suspension, which is expressed with [`SdisEffect::SuspendSteward`].
     SanctionSteward {
         steward_did: String,
-        /// Amount to slash from bond (governance credits).
+        /// Amount to slash from bond (governance credits). Must be > 0.
         bond_slash_amount: u64,
         /// If non-empty, also suspend with this reason after slashing.
         suspend_reason: String,

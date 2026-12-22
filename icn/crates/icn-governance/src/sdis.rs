@@ -176,7 +176,8 @@ pub enum StewardPenalty {
 
     /// Bond reduction
     BondSlash {
-        /// Amount to slash from bond
+        /// Amount to slash from bond. Must be > 0: a zero or negative amount
+        /// is refused by [`SdisProposal::validate`] and by translation.
         amount: i64,
     },
 
@@ -389,7 +390,29 @@ pub struct SdisVotingRequirements {
 
 impl SdisProposal {
     /// Validate proposal-intrinsic preconditions.
+    ///
+    /// A monetary sanction ([`StewardPenalty::BondSlash`]) must move a
+    /// positive amount. A zero or negative amount is refused instead of
+    /// being clamped into a sanction that changes nothing. Suspension is
+    /// expressed with [`StewardPenalty::Suspension`] /
+    /// [`SdisProposal::SuspendSteward`], never with a zero-value slash.
+    ///
+    /// This is code-level validation. The persisted `i64` field is
+    /// unchanged, so stored proposals holding a non-positive amount still
+    /// deserialize and are refused when validated or translated.
     pub fn validate(&self) -> Result<(), String> {
+        if let SdisProposal::SanctionSteward {
+            penalty: StewardPenalty::BondSlash { amount },
+            ..
+        } = self
+        {
+            if *amount <= 0 {
+                return Err(format!(
+                    "BondSlash amount must be > 0, got {amount}; a zero-value monetary \
+                     sanction is refused (express suspension with StewardPenalty::Suspension)"
+                ));
+            }
+        }
         Ok(())
     }
 
