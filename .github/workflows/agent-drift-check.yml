@@ -183,6 +183,9 @@ jobs:
           echo "$out" | grep -qE 'sprint: (none active|[0-9]+ \(|unresolved)' \
             || { echo "session-orient.sh emitted no resolvable sprint state"; exit 1; }
 
+      - name: A failed coverage run is reported as failed, and does not block
+        run: python3 scripts/tests/test_ci_coverage_result.py
+
       - name: Validate JSON truth files are parseable
         run: |
           set -e

@@ -602,10 +602,11 @@ jobs:
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
 
+      # No step-level continue-on-error: it turned a failed test run into a green check. The job-level
+      # setting above is what keeps this job from blocking the workflow.
       - name: Generate coverage
         run: cargo llvm-cov --workspace --lcov --output-path ./lcov.info
         working-directory: ./icn
-        continue-on-error: ${{ env.GATE_RATCHET_PHASE_COVERAGE != 'blocking' }}
 
       - name: Upload coverage to Codecov
         if: hashFiles('./icn/lcov.info') != ''
