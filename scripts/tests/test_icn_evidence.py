@@ -2326,9 +2326,9 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = rec("quiet", sys.executable, "-B", "test_x.py"); rc2, o2 = tool("record", "check", str(ev / "quiet.1.json"))
     check("a test file that runs nothing is not passed off as tests: acceptance says none was seen", "No test summary was seen" in o and "No test summary was seen" in o2, o + o2)
     rc, o = rec("some", "echo", "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"); check("...and is silent about it when tests were seen", rc == 0 and "No test summary" not in o, o)
-    missed = [c for c in ("cargo --locked test --no-run", "cargo --manifest-path x/Cargo.toml test", "just test", "npm run test > log", "cd x && cargo +nightly nextest run", "make -C x test")
+    missed = [c for c in ("cargo --locked test --no-run", "cargo --manifest-path x/Cargo.toml test", "just test", "npm run test > log", "make clean test", "make V=1 test", "cargo miri test", "cargo -Zfoo test", "cargo llvm-cov --workspace nextest", "just lint test", "npm --prefix web test", "pnpm --filter ui test", "yarn workspace ui test", "cd x && cargo +nightly nextest run", "make -C x test")
               if not _m.looks_like_tests(["bash", "-c", c])]
-    wrong = [c for c in ("cargo clippy --features test", "cargo build --profile test", "make -C test all", "echo just a test", "cargo build\ntest -f Cargo.toml", "cargo build && test -f x", "cargo build; test -d y", "cargo build --test-threads", "make all | tee test.log", "cargo run --bin test-server", "cat test/x") if _m.looks_like_tests(["bash", "-c", c])]
+    wrong = [c for c in ("cargo clippy --features test", "cargo build --profile test", "make -C test all", "npm --prefix test run build", "cargo build\ntest -f Cargo.toml", "cargo build && test -f x", "cargo build; test -d y", "cargo build --test-threads", "make all | tee test.log", "cargo run --bin test-server", "cat test/x") if _m.looks_like_tests(["bash", "-c", c])]
     check("a test command inside `bash -c` is known as one, with options too, and `test -f` is not", not missed and not wrong, (missed, wrong))
     for desc, args, want in (
             ("a marker that is no regular expression", ("record", "run", "--task", "m", "--out", str(ev), "--cwd", str(r), "--expect-marker", "foo(bar", "--", "touch", str(Path(td) / "ran")), "not a regular expression"),
@@ -2384,6 +2384,7 @@ with tempfile.TemporaryDirectory() as td:
         check(f"a session that is {x['b']['state']} may still hold its worktree: a possible conflict that names its state", "conflict" not in x["a"] and any(x["b"]["state"] in p for p in x["a"].get("possible_conflict", [])), x)
     x = by(S([{"id": "a", "host": "dev", "worktree": w}, {"id": "b", "host": "dev", "worktree": w, "ended": "clean"}])); check("...one that ended cleanly does not", "possible_conflict" not in x["a"] and "conflict" not in x["a"], x)
     x = by(S([{"id": "a", "host": "dev", "worktree": w, "ended": "abnormal"}, {"id": "b", "host": "dev", "worktree": w, "resumed_from": "a"}])); check("...nor does one that was interrupted and is resumed by the other", "possible_conflict" not in x["b"], x)
+    x = by(S([{"id": "a", "host": "dev", "worktree": w, "ended": "abnormal", "resumed_from": "c"}, {"id": "b", "host": "dev", "worktree": w, "ended": "abnormal", "resumed_from": "a"}, {"id": "c", "host": "dev", "worktree": w, "resumed_from": "b"}])); check("...nor through a chain of them, even one that runs in a circle", "possible_conflict" not in x["c"], x)
     (Path(td) / "ln").symlink_to(r); full = S([{"id": "a", "host": "dev.example.org", "worktree": w}, {"id": "b", "host": "dev.example.org", "worktree": td + "/ln\n"}], here="dev.example.org", machine="dev"); check("the full name of this machine is this machine", all("conflict" in s for s in full), full)
     x = by(S([{"id": "a", "host": "dev"}])); check("a live session without a worktree is said to be uncheckable", "no worktree" in str(x["a"].get("uncertainty")), x)
     x = by(S([{"id": "a", "host": "dev", "worktree": w}], machine="laptop")); check("an observation made on another machine is not resolved on this one", x["a"]["worktree_identity"]["resolution"] == "remote-unresolved" and "other than" in str(x["a"]["uncertainty"]), x)
@@ -2429,6 +2430,9 @@ with tempfile.TemporaryDirectory() as td:
             ("in a skill of a nested repository", both(clone("vendor"), put("vendor/.claude/skills/x/SKILL.md")), put("vendor/.claude/skills/x/SKILL.md", "two")),
             ("in a linked skill tree further down", both(put("shared/s/SKILL.md"), put("pkg/.claude/x"), lambda r: (r / "pkg/.claude/skills").symlink_to("../../shared")), put("shared/s/SKILL.md", "two")),
             ("in the second of two imports without a space between", both(put("CLAUDE.md", "|@docs/a.md|@docs/b.md|\n"), put("docs/a.md"), put("docs/b.md")), put("docs/b.md", "two")),
+            ("in an import under a scoped name", both(put("CLAUDE.md", "@node_modules/@x/y.md, and @docs/a.md\n"), put("node_modules/@x/y.md"), put("docs/a.md")), put("node_modules/@x/y.md", "two")),
+            ("in a submodule that is not initialised but holds files", both(clone("vendor"), lambda r: (sh(r, "add", "vendor"), sh(r, "commit", "-qm", "sub"), (r / "vendor/.git").rename(r.parent / "kept"))), put("vendor/CLAUDE.md")),
+            ("in a skill below a linked pkg/.claude", both(put("shared/skills/s/SKILL.md"), put("pkg/x"), lambda r: (r / "pkg/.claude").symlink_to("../shared")), put("shared/skills/s/SKILL.md", "two")),
             ("a skill further down", put("pkg/.claude/skills/x/SKILL.md"), put("pkg/.claude/skills/x/SKILL.md", "two")), ("a rule added further down", nothing, put("pkg/.claude/rules/x.md")),
             ("an import with a space in its name", both(put("CLAUDE.md", "see @docs/my\\ rules.md now\n"), put("docs/my rules.md")), put("docs/my rules.md", "two")),
             ("an import named c++.md", both(put("CLAUDE.md", "see @docs/c++.md.\n"), put("docs/c++.md")), put("docs/c++.md", "two")),
@@ -2438,6 +2442,12 @@ with tempfile.TemporaryDirectory() as td:
         rc, o = cfg(ready, change); check(f"config: a change is seen {desc}", rc == 3, (rc, o)); rc, o = cfg(ready, nothing); check(f"config: ...and none is reported without one ({desc})", rc == 0, (rc, o))
     broken = both(clone("vendor"), put("vendor/.git/index", "not an index"))
     rc, o = cfg(broken, nothing); check("config: a nested repository that git cannot read makes sameness unknown", rc == 6, (rc, o))
+    top = Path(td) / "hollow"; top.mkdir(); r = repo(str(top)); clone("vendor")(r); sh(r, "add", "vendor"); (r / "vendor/.git").rename(top / "kept"); (r / "vendor/.git").mkdir(); (r / "vendor/CLAUDE.md").write_text("x")
+    names = _m._every_name(r, un := [])[0]; rc, o = tool("config", "snapshot", "--repo", str(r), "--provider", "claude")
+    check("config: a submodule whose .git is empty is read from disk, not looked up in the outer repository for ever; git's own refusal is an error", "vendor/CLAUDE.md" in names and rc == 2 and "vendor/.git" in o, (names, un, rc, o))
+    top = Path(td) / "who"; top.mkdir(); r = repo(str(top)); (r / "CLAUDE.md").write_text("ask @~nobody5/x.md\n"); c = top / "c.json"; tool("config", "snapshot", "--repo", str(r), "--out", str(c), "--provider", "claude")
+    got = [tool("config", "check", str(c), cwd=d)[0] for d in (r, Path("/"))]; check("config: an import from an unknown user's home is unknown, from whatever directory", got == [6, 6], got)
+    d = json.loads(c.read_text()); c.write_text(json.dumps({**d, "schema": "icn-config-identity/2"})); rc, o = tool("config", "check", str(c)); check("config: a record of an earlier version says to take a new one", rc == 2 and "new snapshot" in o, o)
     big = lambda r: [(r / "vendor/target").mkdir()] + [(r / f"vendor/target/{i}").touch() for i in range(300)]
     rc, o = cfg(both(clone("vendor"), put("vendor/z/CLAUDE.md"), lambda r: (r / "vendor/.gitignore").write_text("target/")), big); check("config: a build in a nested repository is not a change of configuration", rc == 0, (rc, o))
     def linked(r):

@@ -586,8 +586,10 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
 
 
 # Inside a script, `test` is a test run only where the program takes its subcommand: not in `--features test`, `make -C test all` or `test -f x`.
-TEST_IN_SCRIPT = re.compile(r"""\b(?:cargo\S*(?:[ \t]+(?:\+\S+|--(?:locked|offline|frozen|quiet|verbose)|-[qv]+|(?:--(?:config|manifest-path|color)|-[ZC])[ =]\S+))*[ \t]+(?:llvm-cov[ \t]+)?(?:t|test|nextest)
-    |(?:just|npm|pnpm|yarn|make)(?:[ \t]+(?:run|-[Cfj][ \t]+\S+|-(?![Cfj][ \t])\S+))*[ \t]+test)(?![\w./-])|\bpytest\b|\bunittest\b""", re.X)
+TEST_IN_SCRIPT = re.compile(r"""\b(?:cargo\S*(?:[ \t]+(?:\+\S+|--(?:locked|offline|frozen|quiet|verbose)|-[qv]+|-Z\S+|(?:--(?:config|manifest-path|color)|-[ZC])[ =]\S+))*
+        [ \t]+(?:(?:llvm-cov|miri|hack|careful)(?:[ \t]+-\S+)*[ \t]+)?(?:t|test|nextest)
+    |(?:just|npm|pnpm|yarn|make)(?:[ \t]+(?:(?:-[CdfFjw]|--(?:prefix|filter|workspace|directory|file|justfile|working-directory))[ \t]+[^\s;&|]+
+                                   |(?!(?:-[CdfFjw]|--(?:prefix|filter|workspace|directory|file|justfile|working-directory))[ \t])[^\s;&|]+))*[ \t]+test)(?![\w./-])|\bpytest\b|\bunittest\b""", re.X)
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
@@ -1743,10 +1745,18 @@ def classify_session(doc: dict) -> dict:
             if ident.get("uncertainty"):
                 o.setdefault("uncertainty", []).append(ident["uncertainty"])
             entries.append((s, o, ident))
+    before = {s.get("id"): s.get("resumed_from") for s in doc["sessions"]}
+    state = {o["id"]: o["state"] for o in out}
+    def taken_over(s: dict) -> set:
+        """The interrupted sessions this one continues, directly or through others that were interrupted too."""
+        seen, at = set(), s.get("resumed_from")
+        while at not in seen and state.get(at) == "interrupted":
+            seen.add(at); at = before.get(at)
+        return seen
     for i in range(len(entries)):
         for j in range(i + 1, len(entries)):
             (si, oi, xi), (sj, oj, xj) = entries[i], entries[j]
-            if any(x.get("resumed_from") == y.get("id") and o["state"] == "interrupted" for x, y, o in ((si, sj, oj), (sj, si, oi))):
+            if si.get("id") in taken_over(sj) or sj.get("id") in taken_over(si):
                 continue        # it took over from the one that was interrupted
             hi, hj = _norm_host(si.get("host")), _norm_host(sj.get("host"))
             hrel = _host_rel(hi, hj)
@@ -1978,7 +1988,7 @@ SENSITIVE_NAME = re.compile(
     r"\.netrc|_netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|\.htpasswd|authorized_keys|known_hosts|identity\.json|hosts\.yml)$"
     r"|(^|/)(\.ssh|\.aws|\.gnupg|\.icn|\.kube|\.docker|\.azure|\.config/gh|\.config/gcloud)(/|$)|/var/lib/icn", re.I)
 SKIPPED = "skipped-sensitive"
-IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:\\ |[^\s\\@])+)")
+IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:\\ |[^\s\\])+)")
 IMPORT_PLAIN = re.compile(r"[\w.~/-]*[\w-]")      # the part before any punctuation of the sentence around it
 
 
@@ -2099,10 +2109,14 @@ def _linked_instruction_files(root: Path, links: list[str], direct: dict) -> dic
 
 def _every_name(root: Path, unlisted: list) -> tuple[list[str], list[str]]:
     """(every file git sees, nested repositories): tracked, untracked and ignored, since a session loads an ignored file like any other.
-    Of a repository inside this one (a submodule, a clone, a worktree) git lists the directory only, so it is asked again there."""
+    Of a repository inside this one (a submodule, a clone, a worktree) git lists the directory only, so it is asked again there. If there
+    is no usable repository in it after all, git would answer for the outer one: then the directory itself is read."""
     names, nested, queue = set(), [], [""]
     for at in queue:
         try:
+            if at and git(root / at, "rev-parse", "--show-prefix").strip():
+                names.update(p.relative_to(root).as_posix() for p in walk(root / at) if p.is_symlink() or not p.is_dir())
+                continue
             said = git(root / at, "ls-files", "-z", "--cached", "--others", unlisted=unlisted)
         except (SystemExit, OSError) as exc:
             if not at:
@@ -2112,11 +2126,18 @@ def _every_name(root: Path, unlisted: list) -> tuple[list[str], list[str]]:
         for r in said.split("\0"):
             if not r:
                 continue
-            r = at + r
-            if os.path.lexists(root / r / ".git") and not os.path.islink(root / r.rstrip("/")):
-                nested.append(r.rstrip("/")); queue.append(r.rstrip("/") + "/")
+            r = (at + r).rstrip("/")
+            try:
+                inside = stat.S_ISDIR(os.lstat(root / r).st_mode)       # git names a directory only when it does not look inside
+            except FileNotFoundError:
+                inside = False
+            except OSError as exc:
+                unlisted.append(str(exc))
+                continue
+            if inside:
+                nested.append(r); queue.append(r + "/")
             else:
-                names.add(r.rstrip("/"))
+                names.add(r)
     return sorted(names), sorted(nested)
 
 
@@ -2165,20 +2186,27 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
                 text = fh.read(1 << 20).decode("utf-8", "replace")    # at most 1 MiB is scanned for imports
         except (OSError, ValueError):
             continue
-        for m in IMPORT_RE.finditer(text):
+        def at(n: str) -> Path:
+            return (Path(n).expanduser() if n.startswith("~") else Path(n)) if n.startswith(("/", "~")) else f.parent / n
+        def is_file(n: str) -> bool:
+            try:
+                return bool(n) and is_kind(at(n), stat.S_ISREG)
+            except RuntimeError:        # `~` with a name that is no user here
+                return False
+        def names(token: str):
+            """The file names in what follows an `@`: the longest reading that is a file (`my rules.md`, `c++.md` and `node_modules/@x/y.md` whole,
+            `x.md),` without what follows it), or else each part, as in `a.md|@b.md|`."""
+            try:
+                whole = next((n for n in (token, token.rstrip(".,;:!?)]}'\"*_>")) if is_file(n)), None)
+            except PermissionError:
+                whole = token
+            if whole or "@" not in token:
+                return [whole or (p.group(0) if (p := IMPORT_PLAIN.match(token)) else "")]
+            return [n for part in token.split("@") for n in names(part)]
+        for name in (n for m in IMPORT_RE.finditer(text) for n in names(m.group(1).replace("\\ ", " ")) if n):     # none in `@{x}`, `@$1`, `"@/*"`
             if len(found) >= limit:
                 found[TRUNCATED_KEY] = "count-limit"
                 break
-            whole = m.group(1).replace("\\ ", " ")
-            plain = p.group(0) if (p := IMPORT_PLAIN.match(whole)) else ""
-            at = lambda n: Path(n if n.startswith("/") else os.path.expanduser(n) if n.startswith("~") else f.parent / n)
-            # the longest reading that is a file: `my rules.md` and `c++.md` whole, `x.md),` without what follows it
-            try:
-                name = next((n for n in (whole, whole.rstrip(".,;:!?)]}'\"*_>")) if n and is_kind(at(n), stat.S_ISREG)), plain)
-            except PermissionError:
-                name = whole
-            if not name:
-                continue                # `@{x}`, `@$1`, `"@/*"`: no file name
             try:
                 tgt = at(name)
                 key = str(Path(os.path.normpath(tgt)))
@@ -2214,6 +2242,17 @@ def _stat_meta(path: str) -> dict:
     return {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "mode": oct(st.st_mode & 0o7777)}
 
 
+def _trees_through_links(root: Path, listed: list[str]) -> set:
+    """`pkg/.claude/skills` when `pkg/.claude` is a link: git lists the link and nothing below it."""
+    out = set()
+    for r in listed:
+        for k in CFG_TREES:
+            head, _, rest = k.partition("/")
+            if r.endswith("/" + head) and os.path.islink(root / r) and is_kind(root / r / rest, stat.S_ISDIR):
+                out.add(f"{r}/{rest}")
+    return out
+
+
 def config_identity(root: Path, provider: str, user_files: list[str], stat_surfaces: dict | None = None) -> dict:
     files = {rel: _hash_if_file(root / rel) for rel in CFG_FILES}
     ufiles = {}
@@ -2228,7 +2267,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     known = any(p in provider.lower() for p in PROVIDERS)
     skipped: list = []
     linked: list = []                 # linked directories whose content was not read
-    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in (NESTED_TREE.match(r + "/") for r in listed) if m}))}
+    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in (NESTED_TREE.match(r + "/") for r in listed) if m} | _trees_through_links(root, listed)))}
     readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
     # A relative import is looked for next to the file as named and, if that is a link, next to what it leads to.
     rules = [r for r in listed if re.search(r"(^|/)\.claude/(rules|commands)/.*\.md$", r) and is_kind(root / r, stat.S_ISREG) and not _sensitive(root / r)]
@@ -2291,6 +2330,9 @@ def cmd_config_check(a: argparse.Namespace) -> int:
     types = {"files": dict, "trees": dict, "user_files": dict, "instruction_files": dict, "imports": dict,
              "stat_surfaces": dict, "stat_paths": dict, "surfaces": dict, "worktree": str, "generation": str}
     missing += [f"{k}(type)" for k, ty in types.items() if k in rec and not isinstance(rec[k], ty)]
+    if re.fullmatch(r"icn-config-identity/[12]", str(rec.get("schema"))):
+        print("ERROR: recorded by an earlier version of this tool, which looked in fewer places: take a new snapshot", file=sys.stderr)
+        return EXIT_ERROR
     if rec.get("schema") != SCHEMA_CFG or missing:
         print(f"ERROR: wrong schema or missing fields {missing}", file=sys.stderr)
         return EXIT_ERROR
