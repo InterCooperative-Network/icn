@@ -1699,7 +1699,7 @@ mod init_protection_unit_tests {
         );
     }
 
-    /// Review r2 N1: the staging NAME is re-pointed while the run is in progress.
+    /// The staging NAME is re-pointed while the run is in progress.
     #[test]
     fn a_staging_name_that_no_longer_refers_to_the_created_directory_is_never_published_from_or_removed(
     ) {
@@ -1755,7 +1755,7 @@ mod init_protection_unit_tests {
         }
     }
 
-    /// Review r2 N2: the object at the canonical name is not the linked inode.
+    /// The object at the canonical name is not the linked inode.
     #[test]
     fn a_canonical_name_that_is_not_the_linked_file_is_neither_adopted_nor_removed() {
         let d = tempfile::TempDir::new().unwrap();
