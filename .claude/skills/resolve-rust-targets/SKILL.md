@@ -100,8 +100,8 @@ cargo test --workspace
 
 Common confusions from the transcript:
 - `"ledger"` → `icn-ledger` (crate) or `icn-ledger-actor` (app) — both exist
-- `"ledger app"` → `icn-ledger-actor`
-- `"icn-ledger-app"` → does not exist; nearest is `icn-ledger-actor`
+- `"ledger app"` → ambiguous: `icn-ledger-app` (`icn/apps/ledger-app/`) and `icn-ledger-actor` (`icn/apps/ledger/`) are different packages; confirm with `cargo metadata`
+- `"icn-ledger-app"` → exists (`icn/apps/ledger-app/`); do not substitute `icn-ledger-actor`
 - `"obs"` → `icn-obs`
 - `"security"` → `icn-security`
 - `"compute"` → `icn-compute`
@@ -123,4 +123,4 @@ Suggested scoped command:
 - Never run `cargo clippy --workspace` when scoped commands are sufficient.
 - When a package name yields "error: package ID specification did not match", immediately run
   this skill with the human label to find the correct name before retrying.
-- Bins (`icnd`) depend on everything; touching `icnd/src/main.rs` requires workspace-wide verify.
+- Bins (`icnd`) depend on everything; touching `bins/icnd/src/main.rs` requires workspace-wide verify.
