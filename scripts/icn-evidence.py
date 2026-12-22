@@ -130,7 +130,8 @@ def run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
             env["GIT_INDEX_FILE"] = os.path.join(td, "index")
         except FileNotFoundError:
             pass                    # nothing was ever staged here
-        return subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, env=env)
+        # a split index would leave a new part of itself beside the original, and a changed index calls the repository's own hook
+        return subprocess.run([*GIT, "-c", "core.splitIndex=false", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, capture_output=True, env=env)
 
 
 def git(cwd: Path, *args: str, check: bool = True, unlisted: list | None = None) -> str:
@@ -300,14 +301,25 @@ def inside_tree(root: Path, out: str | None) -> str | None:
     if not out:
         return None
     p, top = Path(os.path.realpath(out)), Path(os.path.realpath(root))
-    if not p.is_relative_to(top) or p.is_relative_to(top / ".git") or run_git(top, "check-ignore", "-q", "--", str(p)).returncode == 0:
+    own = run_git(top, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").stdout.splitlines()
+    if any(p.is_relative_to(d) for d in [top / ".git", *(os.path.realpath(os.fsdecode(d)) for d in own)]):
+        return f"{out} is among git's own files. Give a place outside the checkout"
+    if not p.is_relative_to(top) or run_git(top, "check-ignore", "-q", "--", str(p)).returncode == 0:
         return None
     return f"{out} is inside the checkout and not ignored by git: writing it changes the tree it would describe. Give a place outside the checkout"
 
 
 def emit(obj: dict, path: str | None) -> None:
+    """Write a record. An existing file is replaced only when it is empty or itself a record of this tool."""
     text = json.dumps(obj, indent=2, sort_keys=True) + "\n"
     if path:
+        if os.path.isfile(path) and os.path.getsize(path):
+            try:
+                old = json.loads(Path(path).read_bytes())
+            except (ValueError, RecursionError):
+                old = None
+            if not (isinstance(old, dict) and str(old.get("schema")).startswith("icn-")):
+                raise SystemExit(f"{path} exists and is no record of this tool, so it is not overwritten")
         Path(path).write_text(text)
     else:
         sys.stdout.write(text)
@@ -424,6 +436,11 @@ UNITTEST = re.compile(r"^Ran (\d+) tests? in [^\n]*\n\s*^(OK|FAILED|NO TESTS RAN
 COLOUR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
+def count(digits: str) -> int:
+    """A number from a log. Python refuses to read thousands of digits; no run has that many tests, so the first 18 will do."""
+    return int(digits[:18])
+
+
 def parse_tests(log: str) -> dict:
     """Counts from every libtest, nextest, pytest and unittest summary in the log. `ran` is what libtest DISCOVERED (ignored
     tests included), so whether anything was executed is judged from passed + failed, never from `ran`."""
@@ -431,14 +448,14 @@ def parse_tests(log: str) -> dict:
     res = [m.groups() for m in RESULT.finditer(log)]
     out = {
         "suites": len(res),
-        "passed": sum(int(r[1]) for r in res), "failed": sum(int(r[2]) for r in res),
-        "ignored": sum(int(r[3]) for r in res), "filtered_out": sum(int(r[5]) for r in res),
-        "ran": sum(int(n) for n in RUNNING.findall(log)),
+        "passed": sum(count(r[1]) for r in res), "failed": sum(count(r[2]) for r in res),
+        "ignored": sum(count(r[3]) for r in res), "filtered_out": sum(count(r[5]) for r in res),
+        "ran": sum(count(n) for n in RUNNING.findall(log)),
         "any_suite_failed": any(r[0] == "FAILED" for r in res),
     }
     for m in [*PYTEST.finditer(log), *NEXTEST.finditer(log)]:
         words = re.findall(r"(\d+) ((?:subtests |exec )?[a-z]+)", m.group(1))
-        said = [(int(n), WORDS.get(w)) for n, w in words]
+        said = [(count(n), WORDS.get(w)) for n, w in words]
         if not any(w in WORDS for _, w in words) and m.group(1) != "no tests ran":
             continue                # some other program's "12 files in 0.5s"
         out["suites"] += 1
@@ -448,10 +465,10 @@ def parse_tests(log: str) -> dict:
                 out["ran"] += n if k in ("passed", "failed") else 0
                 out["any_suite_failed"] |= k == "failed" and n > 0
     for m in UNITTEST.finditer(log):
-        n = {k: int(v) for k, v in re.findall(r"([a-z ]+)=(\d+)", (m.group(3) or "").replace(", ", ","))}
+        n = {k: count(v) for k, v in re.findall(r"([a-z ]+)=(\d+)", (m.group(3) or "").replace(", ", ","))}
         bad = n.get("failures", 0) + n.get("errors", 0) + n.get("unexpected successes", 0)
         idle = n.get("skipped", 0) + n.get("expected failures", 0)       # as for pytest's xfailed
-        good = max(0, int(m.group(1)) - bad - idle)
+        good = max(0, count(m.group(1)) - bad - idle)
         out["suites"] += 1
         out["passed"] += good; out["failed"] += bad; out["ignored"] += idle; out["ran"] += good + bad
         out["any_suite_failed"] |= m.group(2) == "FAILED"
@@ -488,16 +505,19 @@ def drops_status(script: str) -> bool:
     found = list(re.finditer(r"[<>]\(|\$\((?!\()", script))
     if "`" in script or len(found) > 200:
         return True
-    outer = 0
+    outer, closed, is_open = 0, {}, []
+    for m in re.finditer(r"[()]", script):
+        if m.group() == "(":
+            is_open.append(m.end())
+        elif is_open:
+            closed[is_open.pop()] = m.end()
     for m in found:
-        depth, end = 1, m.end()
-        while end < len(script) and depth:
-            depth += {"(": 1, ")": -1}.get(script[end], 0)
-            end += 1
+        end = closed.get(m.end(), len(script))
         body = script[m.end():end - 1]
         if not has_pipe(body):
             continue
-        if m.start() < outer or re.search(r"(?<!\|)\|(?!\|)[^;\n]*[;\n]\s*\S", body):
+        behind = re.search(r"(?<!\|)\|(?!\|)[^;\n]*(?:[;\n]|\Z)", body)        # the first pipeline; after it comes the most text
+        if m.start() < outer or behind and body[behind.end():].strip():
             return True
         outer = end
         before = script[:m.start()]
@@ -537,6 +557,8 @@ def masked_pipeline(cmd: list[str]) -> bool:
     if last is None:
         return False
     names = ["" if re.match(r"\w+=", w) else Path(w).name for w in cmd]     # `SHELL=/bin/bash` names no program
+    if sum(1 for n, w in zip(names, cmd) if n in ("env", "flock") or SHELL.fullmatch(n) or not n and has_pipe(w)) > 50:
+        return True         # nobody writes this, and each is compared with all that follows
     shells = [i for i, n in enumerate(names[:last]) if SHELL.fullmatch(n)]
     before = set(names[:last])
     if before & {*TAKES_SCRIPT} - {"flock"} or any(SHELL_INSIDE.search(w) for w in cmd):
@@ -590,7 +612,7 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
 # Names such as `test-utils`, `tests/x`, `--test-threads` or `unit-test` are other words. The shell's own `test -f x` is not told apart: where a
 # word is a command and where an argument is again a question about what the shell would do.
 _BEFORE, _AFTER = r"(?:\$\{[^{}\s]{0,200}[-=+?/]|(?<![\w./-])(?:\./)?|:-)", r"(?![\w./-])"        # `${T-test}` too
-MENTIONS_TESTS = re.compile(r"pytest|py\.test|\bunittest(?:-parallel)?\b(?!-)|" + _BEFORE + "(?:test|nextest)" + _AFTER)
+MENTIONS_TESTS = re.compile(r"pytest|py\.test|(?:\b|-m)unittest(?:-parallel)?\b(?!-)|(?<![\w./-])--test(?![\w./-])|" + _BEFORE + "(?:test|nextest)" + _AFTER)
 ALIASES = re.compile(_BEFORE + r"(?:ts?|te?st?|tes|c?it|sit?|(?:clean-)?install-(?:ci-?)?(?:t|te|tes|test)?)" + _AFTER)        # of cargo and npm
 
 
@@ -884,11 +906,15 @@ def cmd_record_check(a: argparse.Namespace) -> int:
         print("UNKNOWN: --expect-digest / --sealed-by was given but empty; an empty value is not evidence", file=sys.stderr)
         return EXIT_ERROR
     import signal
+    limit = os.environ.get("ICN_EVIDENCE_RECOMPUTE_TIMEOUT", "10")
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", limit):      # 0 would switch the limit off
+        print("ERROR: ICN_EVIDENCE_RECOMPUTE_TIMEOUT must be a whole number of seconds from 1 to 999999", file=sys.stderr)
+        return EXIT_ERROR
 
     def _timeout(*_):
-        raise TimeoutError("recomputation exceeded 10 s (an expect_markers pattern from the record may be pathological)")
+        raise TimeoutError(f"recomputation exceeded {limit} s (an expect_markers pattern from the record may be pathological)")
     old = signal.signal(signal.SIGALRM, _timeout)
-    signal.alarm(int(os.environ.get("ICN_EVIDENCE_RECOMPUTE_TIMEOUT", "10")))
+    signal.alarm(int(limit))
     try:
         inconsistent = record_consistency_problems(r, logp.read_text(errors="replace"))
     except (TimeoutError, ValueError, TypeError, KeyError, AttributeError, IndexError, re.error, RecursionError) as exc:
@@ -1218,9 +1244,14 @@ def paths_overlap(a: str, b: str, is_file=lambda p: False) -> bool:
     return any(_overlap(x, y, is_file) for x in spellings(a) for y in spellings(b))
 
 
+def with_below(p: str) -> str:
+    """`crates/icn-*/` means everything beneath, as in `scope`. (A plain `crates/icn-core/` owns that anyway.)"""
+    return p + "**" if p.endswith("/") and literal_prefix(p) != p else p
+
+
 def _overlap(a: str, b: str, is_file) -> bool:
     """`is_file` says whether a literal path is known to be a plain file, which has nothing beneath it."""
-    a, b = posixpath.normpath(a), posixpath.normpath(b)
+    a, b = posixpath.normpath(with_below(a)), posixpath.normpath(with_below(b))
     if {".", "/", "//"} & {a, b}:   # the worktree root owns everything in it, and `/` everything there is
         return True
     ga, gb = bool(re.search(r"[*?\[]", a)), bool(re.search(r"[*?\[]", b))
@@ -1307,7 +1338,7 @@ def places(pattern: str, wt: Path, links: Links) -> list[str]:
         return lit if lit == p else lit[:lit.rfind("/") + 1]
     found, top = [], _real(wt)
     # `app/[id]` is a pattern, and also the name of a directory that is owned with all beneath it
-    for p in dict.fromkeys(q for p in spellings(pattern) for q in ([p] if re.search(r"[*?]", p) else [p, p.translate(_LITERAL)])):
+    for p in dict.fromkeys(with_below(q) for p in spellings(pattern) for q in ([p] if re.search(r"[*?]", p) else [p, p.translate(_LITERAL)])):
         base = _real(str(wt / head(p)).translate(_BACK))
         found += [posixpath.join(top, p), base if head(p) == p or base == "/" else base + "/" + p[len(head(p)):]]
     seen, whole = set(found), set()
@@ -1391,10 +1422,12 @@ def cmd_ownership(a: argparse.Namespace) -> int:
     if links.too_large:
         print(f"ownership cannot be judged: {', '.join(links.too_large)}: too many files to look through for links", file=sys.stderr)
         return EXIT_ERROR
+    def target(t: dict) -> str:         # a relative one is below its own worktree
+        return os.path.join(t.get("worktree") or "", t.get("cargo_target") or "")
     for i in range(len(tasks)):
         for j in range(i + 1, len(tasks)):
             x, y = tasks[i], tasks[j]
-            if x.get("cargo_target") and same_place(x.get("cargo_target"), y.get("cargo_target")):
+            if x.get("cargo_target") and (same_place(x.get("cargo_target"), y.get("cargo_target")) or same_place(*map(target, (x, y)))):
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "shared cargo target",
                                   "detail": x["cargo_target"],
                                   "resolve": "serialize the builds, or give each its own target directory"})
@@ -1925,6 +1958,8 @@ def cmd_identity_snapshot(a: argparse.Namespace) -> int:
     if empty := [f"--{k}" for k in ("session", "scope", "owner", "evidence", "state") if not getattr(a, k).strip()]:
         raise SystemExit(f"identity snapshot: empty: {', '.join(empty)}")
     root = toplevel(Path(a.repo or "."))
+    if why := inside_tree(root, a.out):
+        raise SystemExit(f"identity snapshot: {why}")
     rec = {"schema": SCHEMA_WS, "host": socket.gethostname(),
            "repository": redact_url(git(root, "config", "--get", "remote.origin.url", check=False).strip()) or f"local:{root.name}",
            "worktree": str(root), "branch": git(root, "branch", "--show-current").strip() or "(detached)",
@@ -2345,7 +2380,10 @@ def cmd_config_snapshot(a: argparse.Namespace) -> int:
             print(f"--stat-surface wants NAME=PATH with NAME in {list(ALWAYS_UNOBSERVED)}: {item!r}", file=sys.stderr)
             return EXIT_ERROR
         stats[name] = str(Path(pth).expanduser().absolute())       # `config check` may run from another directory
-    emit(config_identity(toplevel(Path(a.repo or ".")), a.provider, a.user_file or [], stats), a.out)
+    root = toplevel(Path(a.repo or "."))
+    if why := inside_tree(root, a.out):
+        raise SystemExit(f"config snapshot: {why}")
+    emit(config_identity(root, a.provider, a.user_file or [], stats), a.out)
     return EXIT_OK
 
 
@@ -2367,7 +2405,7 @@ def cmd_config_check(a: argparse.Namespace) -> int:
     missing = [k for k in ("worktree", "files", "trees", "user_files", "instruction_files", "imports", "stat_surfaces",
                            "surfaces", "generation") if k not in rec]
     types = {"files": dict, "trees": dict, "user_files": dict, "instruction_files": dict, "imports": dict,
-             "stat_surfaces": dict, "stat_paths": dict, "surfaces": dict, "worktree": str, "generation": str}
+             "stat_surfaces": dict, "stat_paths": dict, "surfaces": dict, "worktree": str, "generation": str, "provider": str}
     missing += [f"{k}(type)" for k, ty in types.items() if k in rec and not isinstance(rec[k], ty)]
     if re.fullmatch(r"icn-config-identity/[12]", str(rec.get("schema"))):
         print("ERROR: recorded by an earlier version of this tool, which looked in fewer places: take a new snapshot", file=sys.stderr)
@@ -2620,7 +2658,7 @@ def main(argv: list[str]) -> int:
         if not isinstance(exc.code, str):
             raise
         print(exc.code, file=sys.stderr)
-    except (OSError, RuntimeError, UnicodeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
     return EXIT_ERROR
 

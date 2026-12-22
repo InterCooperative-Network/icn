@@ -2483,7 +2483,8 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = cfg(both(put(".claude/rules/r.md", "@../../docs/a.md\n"), put("docs/a.md"), shut), put("docs/a.md", "two"), require=("imports",)); check("config: a rule that must not be opened does not hide the imports of the others", rc == 3, (rc, o))
     many = lambda r: ((r.parent / "many").mkdir(), [(r.parent / "many" / str(i)).write_text("") for i in range(30)], (r / "pkg").symlink_to("../many"))
     ext = both(lambda r: (r.parent / "ext/.claude/skills/s").mkdir(parents=True), put("../ext/.claude/skills/s/SKILL.md"), lambda r: (r / "pkg").symlink_to("../ext"))
-    rc, o = cfg(ext, lambda r: ((r.parent / "ext/shut").mkdir(), (r.parent / "ext/shut").chmod(0))); check("config: a directory behind a link that cannot be listed any more is unknown, not a change", rc == 6, (rc, o))
+    if os.geteuid() != 0:       # root can list every directory
+        rc, o = cfg(ext, lambda r: ((r.parent / "ext/shut").mkdir(), (r.parent / "ext/shut").chmod(0))); check("config: a directory behind a link that cannot be listed any more is unknown, not a change", rc == 6, (rc, o))
     rc, o = cfg(both(lambda r: (r / "mod").mkdir(), put("mod/x"), lambda r: (sh(r, "add", "-A"), sh(r, "commit", "-qm", "mod"), (r / "mod/x").unlink(), (r / "mod").rmdir(), (r / "mod").write_text("a file"))), nothing); check("config: a tracked directory that is a file now is no obstacle", rc == 0, (rc, o))
     import time as _t; t0 = _t.monotonic(); _m.looks_like_tests(["bash", "-c", "cargo" + " -Z=a" * 40 + " build"]); [_m.looks_like_tests(["bash", "-c", "test " + (u * 50000)[:50000] + " build"]) for u in ("npm -w ", ";time 5", "A=(", "cargo-", "npm -a ", "make a ", "\\a", "$(", "'\"", "\"$(", "`")]; check("hostile command lines are read in no time", _t.monotonic() - t0 < 2, _t.monotonic() - t0)
     top = Path(td) / "limit"; top.mkdir(); r = repo(str(top)); many(r); _m.LINKED_LIMIT, was = 5, _m.LINKED_LIMIT; got = _m.config_identity(r, "claude", [])["surfaces"]; _m.LINKED_LIMIT = was
@@ -2512,6 +2513,64 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = cfg(nothing, nothing); check("config: the user's own agents and skills are named as not covered", "user-prompt-trees" in o, o)
     stat_ = ("--stat-surface", "settings=.claude/settings.x"); rc, o = cfg(put(".claude/settings.x", "{}"), nothing, snap=stat_, cwd=Path(td)); rc2, o2 = cfg(put(".claude/settings.x", "{}"), put(".claude/settings.x", "{ }"), snap=stat_, cwd=Path(td))
     check("config: a relative --stat-surface means the same file from any directory", (rc, rc2) == (0, 3), (o, o2))
+
+print("--- a review of the whole tool ---")
+with tempfile.TemporaryDirectory() as td:
+    def clean_path(name: str) -> str:
+        (d := Path(td) / name).mkdir(); return str(repo(str(d)))
+    r = Path(clean_path("whole")); (r / "crates/icn-core/src").mkdir(parents=True); (r / "crates/icn-core/src/lib.rs").write_text("x\n"); at = "crates/icn-core/src/lib.rs"
+    f = Path(td) / "o.json"; digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def two(a: dict, b: dict) -> int:
+        f.write_text(json.dumps({"tasks": [{"id": "a", "worktree": str(r), "paths": [], **a}, {"id": "b", "worktree": str(r), "paths": [], **b}]})); return tool("ownership", str(f))[0]
+    for pat in ("crates/icn-*/", "crates/*/", "crates/icn-?ore/", "crates/icn-[a-d]ore/", "crates/{icn-*,x}/", "crates/icn-core/"):
+        check(f"ownership: {pat} owns what is beneath it", two({"paths": [pat]}, {"paths": [at]}) == 8 and two({"paths": [at]}, {"paths": [pat]}) == 8)
+    check("ownership: a wildcard with a final slash does not own what lies elsewhere", two({"paths": ["crates/icn-*/"]}, {"paths": ["docs/x.md", "crates/other/x"]}) == 0)
+    for a, b, want in (("target", "./target", 8), ("target", f"{r}/target", 8), ("target", "target2", 0), ("target", None, 0)):
+        check(f"ownership: cargo targets {a} and {str(b).replace(str(r), '<worktree>')} give {want}", two({"cargo_target": a}, {"cargo_target": b}) == want)
+
+    r2 = Path(clean_path("split")); sh(r2, "config", "core.hooksPath", str(r2 / ".git/hooks")); hook = r2 / ".git/hooks/post-index-change"
+    hook.parent.mkdir(exist_ok=True); hook.write_text(f"#!/bin/sh\necho x >> {td}/HOOKED\n"); hook.chmod(0o755)
+    sh(r2, "config", "core.splitIndex", "true"); sh(r2, "config", "splitIndex.maxPercentChange", "0"); sh(r2, "update-index", "--split-index"); (Path(td) / "HOOKED").unlink(missing_ok=True)
+    seen = lambda: sorted((p.name, digest(p)) for p in (r2 / ".git").glob("*index*")); os.utime(r2 / "a.txt", (1_600_000_000,) * 2); was = seen()
+    rc, o = tool("frame", "snapshot", "--repo", str(r2)); tool("scope", "--repo", str(r2), "--allow", "a.txt")
+    check("a split index: nothing is added beside it, and the repository's hook is not run", was == seen() and not (Path(td) / "HOOKED").exists() and len(was) > 1, (was, seen()))
+    check("a split index: a file that was only touched is no edit", rc == 0 and json.loads(o)["tree"]["dirty"] is False, o)
+    (r2 / "a.txt").write_text("edited\n"); rc, o = tool("frame", "snapshot", "--repo", str(r2)); check("a split index: an edit is one", json.loads(o)["tree"]["dirty"] is True, o)
+
+    rc, o, rec_ = run_record(r, Path(td) / "ev", sys.executable, "-c", "print('running ' + '9' * 5000 + ' tests')")
+    check("record: a number of thousands of digits in the log is no crash", rec_ is not None and "Traceback" not in o and not rec_["accepted"], (rc, o[-300:]))
+    for n, form in enumerate(("-munittest", "--test")):
+        rc, o = tool("record", "run", "--task", f"m{n}", "--out", str(Path(td) / "ev"), "--cwd", str(r), "--", "/bin/sh", "-c", f": python3 {form}")
+        check(f"record: `{form}` mentions a test", rc != 0 and "vacuous" in o, (rc, o))
+    tool("record", "run", "--task", "ok", "--out", str(Path(td) / "ev"), "--cwd", str(r), "--", "true"); ok = str(Path(td) / "ev/ok.1.json")
+    for v, want in (("abc", 2), ("0", 2), ("-1", 2), ("5", 0)):
+        rc, o = tool("record", "check", ok, env={**os.environ, "ICN_EVIDENCE_RECOMPUTE_TIMEOUT": v}); check(f"record check: a time limit of {v} gives {want}", rc == want and "Traceback" not in o, (rc, o))
+    tool("config", "snapshot", "--repo", str(r), "--provider", "claude", "--out", str(Path(td) / "c.json")); d = json.loads((Path(td) / "c.json").read_text())
+    for v in (None, 5, True, [], {}):
+        f.write_text(json.dumps({**d, "provider": v})); rc, o = tool("config", "check", str(f)); check(f"config check: provider {v!r} is an error, not a crash", rc == 2 and "Traceback" not in o, (rc, o))
+
+    B = ["bash", "-o", "pipefail", "-c"]
+    for script, want in (("x=$(a | b)", False), ("x=$(a | b; c)", True), ("x=$(a | b;  )", False), ("x=$(a | b\nc)", True), ("x=$(c; a | b)", False), ("x=$(a || b; c)", False), ("x=$( (a | b); c)", True),
+                         ("x=$(a | b)$(c | d)", True), ("echo $(a | b)", True), ("x=$(a; (b); c | d)", False), ("x=$(a | (b; c) )", True)):
+        check(f"record: {script!r} hides a failure: {want}", _m.masked_pipeline([*B, script]) is want)
+    idn = ("--session", "s", "--scope", "s", "--owner", "o", "--evidence", "e", "--state", "s")
+    r = Path(clean_path("out")); (r / ".git/info/exclude").write_text("ignored\n"); (r / "ignored").write_text("mine\n")
+    for cmd in (("frame", "snapshot"), ("config", "snapshot", "--provider", "claude"), ("identity", "snapshot", *idn)):
+        for where in ("a.txt", "new.json", ".git/index", ".git/new.json", "ignored"):
+            before = (r / where).read_bytes() if (r / where).exists() else None
+            rc, o = tool(*cmd, "--repo", str(r), "--out", str(r / where))
+            check(f"{cmd[0]} snapshot does not write to {where} of the checkout", rc == 2 and before == ((r / where).read_bytes() if (r / where).exists() else None), (rc, o))
+        out = Path(td) / f"{cmd[0]}.json"; got = [tool(*cmd, "--repo", str(r), "--out", str(out))[0] for _ in "12"]
+        check(f"{cmd[0]} snapshot replaces its own earlier record", got == [0, 0], got)
+    sh(r, "worktree", "add", "-q", str(Path(td) / "second")); rc, o = tool("frame", "snapshot", "--repo", str(Path(td) / "second"), "--out", str(r / ".git/x.json"))
+    check("frame snapshot does not write among git's files of a linked worktree", rc == 2 and not (r / ".git/x.json").exists(), (rc, o))
+
+print("--- absurdly long command lines ---")
+long = {"pipes": ["bash", "-o", "pipefail", "-c", "x=$(" + "a |" * 33000 + ")"], "assignments": ["env", *(f"A{i}=a|b" for i in range(8500)), "bash"], "flock": ["flock"] * 16000 + ["a|b"],
+        "env": ["env", "-u"] * 12000 + ["a|b"], "shells": ["bash", "s"] * 14000 + ["a|b"], "open": ["bash", "-o", "pipefail", "-c", "$(" * 190 + "a|b;" * 24000]}
+for name, c in long.items():
+    t0 = time.process_time(); _m.masked_pipeline(c); took = time.process_time() - t0; check(f"record: 100 kB of {name} are judged in a moment", took < 3, took)
 
 print()
 print(f"{'FAILED: ' + str(len(FAIL)) if FAIL else 'all checks passed'}")
