@@ -1905,6 +1905,119 @@ with tempfile.TemporaryDirectory() as td:
     check("a log left by an interrupted run is kept, and the next run takes the next number",
           (ev / "u.1.log").read_text().startswith("left") and (ev / "u.2.json").exists() and not (ev / "u.1.json").exists())
 
+print("--- nothing that went unseen may read as fine ---")
+T = tempfile.TemporaryDirectory
+
+
+def rec(r, ev, *cmd):
+    rc, o = tool("record", "run", "--task", "t", "--out", str(ev), "--cwd", str(r), "--", *cmd)
+    return rc, o.splitlines()[0]
+
+
+def j(p, obj):
+    p.write_text(json.dumps(obj))
+    return str(p)
+
+
+with T() as td:
+    r, ev = repo(td), Path(td) / "ev"
+    for c in (["bash", "-lc", "false | cat"], ["env", "bash", "-c", "false | cat"], ["bash", "-e", "-u", "-c", "false | cat"], ["timeout", "9", "sh", "-c", "false | cat"]):
+        rc, o = rec(r, ev, *c); check(f"masked pipeline refused: {c}", rc == 5, o)
+    rc, o = rec(r, ev, "bash", "-o", "pipefail", "-c", "true | cat"); check("pipefail given as an option is accepted", rc == 0, o)
+    (r / "test_s.py").write_text("import unittest\nclass A(unittest.TestCase):\n    @unittest.skip('x')\n    def test_a(self): pass\n")
+    (r / "test_p.py").write_text("import unittest\nclass A(unittest.TestCase):\n    def test_a(self): pass\n")
+    rc, o = rec(r, ev, sys.executable, "-B", "-m", "unittest", "test_s"); check("unittest, all skipped, refused", rc == 5, o)
+    rc, o = rec(r, ev, sys.executable, "-B", "-m", "unittest", "test_p"); check("unittest, one passed, accepted", rc == 0 and "passed=1" in o, o)
+    fake = r / "cargo"; fake.write_text("#!/bin/sh\necho Finished\n"); fake.chmod(0o755)
+    rc, o = rec(r, ev, str(fake), "t", "--no-run"); check("`cargo t --no-run` refused", rc == 5, o)
+    rc, o = rec(r, ev, "printf", "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 40 tests\n")
+    check("a suite that never reported its result is refused", rc == 5, o)
+    rc, o = rec(r, ev, "bash", "-c", "echo cargo test"); check("a test command inside a shell script needs a summary too", rc == 5, o)
+    rc, o = rec(r, ev, "bash", "-c", "test -e a.txt || exit 3"); check("the shell's own `test` is not a test run, and `||` is not a pipe", rc == 0, o)
+    rc, o = tool("record", "run", "--task", "m", "--out", str(ev), "--cwd", str(r), "--expect-marker", "", "--", "true"); check("a marker that matches nothing at all is refused", rc == 5, o)
+
+with T() as td:
+    top = Path(os.path.realpath(td)); (top / "r/icn/src").mkdir(parents=True)
+    def own(*tasks): return tool("ownership", j(top / "t.json", {"tasks": list(tasks)}))
+    a, w = {"id": "a", "worktree": str(top / "r"), "paths": ["x"]}, str(top / "r")
+    for n, b in (("no paths", {"id": "b", "worktree": w}), ("no worktree", {"id": "b", "paths": ["x"]}),
+                 ("paths a string", {"id": "b", "worktree": w, "paths": "x"}), ("relative worktree", {"id": "b", "worktree": "r", "paths": ["x"]})):
+        rc, o = own(a, b); check(f"a task with {n} is not reported as clean", rc != 0, o)
+    rc, o = own(a, {"id": "b", "worktree": w, "paths": []}); check("an explicit empty list means it writes nothing", rc == 0, o)
+    rc, o = own({**a, "paths": ["f{1..3}.rs"]}, {"id": "b", "worktree": w, "paths": ["f2.rs"]}); check("a brace range meets its members", rc == 8, o)
+    rc, o = own({**a, "paths": ["icn/src/a.rs"]}, {"id": "b", "worktree": w + "/icn", "paths": ["src/a.rs"]}); check("nested worktrees meet", rc == 8, o)
+    rc, o = own(a, {"id": "b", "worktree": w, "paths": [w + "/x"]}); check("absolute and relative path meet", rc == 8, o)
+    rc, o = own({**a, "worktree": "/no/such/r", "paths": ["icn/a"]}, {"id": "b", "worktree": "/no/such/r/icn", "paths": ["a"]}); check("nested absent worktrees meet", rc == 8, o)
+
+def edits(name, prep, edit):
+    with T() as td:
+        r = repo(td); prep(r); f, v = Path(td) / "f.json", Path(td) / "v.json"; snapshot(r, f)
+        tool("review", "bind", "--repo", str(r), "--out", str(v), "--reviewer", "x", "--author", "y"); edit(r)
+        rc, o = tool("frame", "check", str(f)); check(f"{name}: frame is STALE", rc == 3, o)
+        rc, o = tool("review", "check", str(v)); check(f"{name}: review is STALE", rc == 3, o)
+        rc, o = tool("scope", "--repo", str(r), "--allow", "none"); check(f"{name}: scope shows it", rc == 7, o)
+w2 = lambda r: (r / "a.txt").write_text("two\n")
+edits("diff.external", lambda r: sh(r, "config", "diff.external", "true"), w2)
+def tc(r): (r / ".git/info/attributes").write_text("*.txt diff=q\n"); sh(r, "config", "diff.q.textconv", "echo same #")
+edits("textconv", tc, w2)
+def st(r): w2(r); sh(r, "add", "a.txt"); (r / "a.txt").write_text("one\n")
+edits("staged only", lambda r: None, st)
+def sub(r):
+    s = r.parent / "s"; s.mkdir(); sh(s, "init", "-q", "."); (s / "z").write_text("1"); sh(s, "add", "z"); sh(s, "commit", "-qm", "1")
+    sh(r, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(s), "m"); sh(r, "config", "-f", ".gitmodules", "submodule.m.ignore", "all"); sh(r, "add", ".gitmodules"); sh(r, "commit", "-qm", "m")
+def mv(r): (r / "m/z").write_text("2"); sh(r / "m", "commit", "-qam", "2")
+edits("submodule ignore=all", sub, mv)
+def sw(flag):
+    def e(r): sh(r, "update-index", flag, "a.txt"); w2(r)
+    return e
+for flag in ("--skip-worktree", "--assume-unchanged"): edits(f"{flag}", lambda r: None, sw(flag))
+
+with T() as td:
+    r = repo(td); v = Path(td) / "v.json"
+    rc, o = tool("review", "bind", "--repo", str(r), "--out", str(v), "--reviewer", "", "--author", "y"); rc2, o2 = tool("review", "check", str(v)) if v.exists() else (2, "")
+    check("an empty reviewer is not independent", rc != 0 or rc2 != 0, o2)
+    tool("review", "bind", "--repo", str(r), "--out", str(v), "--reviewer", "x", "--author", "x"); d = json.loads(v.read_text()); d["counts_as_independent"] = True; j(v, d)
+    rc, o = tool("review", "check", str(v)); check("independence is recomputed", rc != 0, o)
+    tool("review", "bind", "--repo", str(r), "--out", str(v), "--reviewer", "x", "--author", "y", "--scope", "docs only", "--findings", "BLOCKER: boom")
+    rc, o = tool("review", "check", str(v)); check("scope and findings are shown", "docs only" in o and "boom" in o, o)
+
+with T() as td:
+    r = repo(td); v = Path(td) / "i.json"; A = ["--session", "s", "--scope", "s", "--owner", "o", "--evidence", "e", "--state", "st"]
+    tool("identity", "snapshot", "--repo", str(r), "--out", str(v), *A); (r / "b").write_text("b"); sh(r, "add", "b"); sh(r, "commit", "-qm", "b")
+    rc, o = tool("identity", "check", str(v)); check("a moved commit is not plain VALID", rc != 0 or "not checked" in o, o)
+    d = json.loads(v.read_text()); d["worktree"] = "relative"; j(v, d); rc, o = tool("identity", "check", str(v)); check("a relative worktree is INVALID", rc != 0, o)
+
+with T() as td:
+    r = repo(td); v = Path(td) / "c.json"; (r / "CLAUDE.md").write_text("see @README and @docs/Makefile\n"); (r / "README").write_text("1"); (r / "docs").mkdir(); (r / "docs/Makefile").write_text("1")
+    (r.parent / ".claude").mkdir(); (r.parent / ".claude/CLAUDE.md").write_text("1"); snap = lambda *x: tool("config", "snapshot", "--repo", str(r), "--out", str(v), "--provider", "p", *x)
+    for n, f in (("@README", r / "README"), ("@docs/Makefile", r / "docs/Makefile"), ("an ancestor's .claude/CLAUDE.md", r.parent / ".claude/CLAUDE.md")):
+        snap(); f.write_text(f.read_text() + "2"); rc, o = tool("config", "check", str(v), "--declared-scope-covered-only"); check(f"a change to {n} is seen", rc == 3, o)
+    snap("--user-file", str(Path(td) / "typo.md")); check("an absent user file is not 'covered'", json.loads(v.read_text())["surfaces"]["user-files"] != "covered", v.read_text()[-600:])
+
+with T() as td:
+    for n, x, extra in (("milliseconds", 1e12, {}), ("the future", 2000, {}), ("a NaN limit", 1, {"stale_after_s": float("nan")}), ("an infinite limit", 1, {"stale_after_s": float("inf")})):
+        rc, o = tool("session-state", j(Path(td) / "s.json", {"now": 1000, "this_host": "h", **extra, "sessions": [{"id": "a", "host": "h", "registration": "ok", "last_seen": x}]}))
+        check(f"{n} is not shown as live", rc != 0 or '"state": "registered-local"' not in o, o)
+
+with T() as td:
+    r = repo(td); (r / "ab/src").mkdir(parents=True); (r / "ab/src/a.rs").write_text("l\n" * 20); sh(r, "add", "-A"); sh(r, "commit", "-qm", "x"); (r / "src").mkdir()
+    (r / "ab/src/a.rs").rename(r / "src/b.rs"); sh(r, "add", "-N", "src/b.rs")
+    rc, o = tool("scope", "--repo", str(r), "--allow", "src/**"); check("the old path of an unstaged rename is out of scope", rc == 7 and "ab/src/a.rs" in o, o)
+    f = Path(td) / "f.json"; snapshot(r, f); d = json.loads(f.read_text()); d["created_at"] = "2099-01-01T00:00:00Z"; j(f, d); rc, o = tool("frame", "check", str(f)); check("a frame from the future is not VALID", rc != 0, o)
+    o2 = Path(td) / "other"; o2.mkdir(); sh(o2, "init", "-q", "-b", "elsewhere", "."); (o2 / "q").write_text("q"); sh(o2, "add", "q"); sh(o2, "commit", "-qm", "q")
+    tool("frame", "snapshot", "--repo", str(r), "--out", str(f), env={**os.environ, "GIT_DIR": str(o2 / ".git"), "GIT_WORK_TREE": str(o2)}); check("--repo wins over an inherited GIT_DIR", json.loads(f.read_text())["branch"] == "main", f.read_text()[:300])
+    s = Path(td) / "seal"; s.mkdir(); (s / "e.txt").write_text("evidence"); rc, o = tool("seal", "create", str(s), "--manifest", "e.txt"); check("a seal never overwrites evidence", (s / "e.txt").read_text() == "evidence", o)
+    os.mkfifo(s / "p"); rc, o = tool("seal", "create", str(s)); check("a FIFO is not silently left out of a seal", rc != 0, o)
+
+with T() as td:
+    r = repo(td); f = Path(td) / "f.json"; (r / "b.txt").write_text("b\n"); sh(r, "add", "b.txt"); sh(r, "commit", "-qm", "b")
+    w2(r); snapshot(r, f); sh(r, "add", "a.txt"); rc, o = tool("frame", "check", str(f)); check("staging an edit as it stands is not a change of the tree", rc == 0, o)
+    sh(r, "update-index", "--skip-worktree", "b.txt"); (r / "b.txt").unlink(); rc, o = tool("frame", "check", str(f)); check("a file left out by a sparse checkout is not an edit", rc == 0, o)
+    (r / "b.txt").write_text("hidden\n"); rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("the advice for a hidden edit does not offer an empty diff", rc == 7 and "copy" in o and "git diff" not in o, o)
+    c = Path(td) / "ci.json"; row = lambda n, b: {"name": n, "bucket": b, "head_sha": "a" * 40}
+    rc, o = tool("ci-classify", j(c, {"required": ["T"], "pr_head_sha": "a" * 40, "checks": [row("T", "pass"), row("Audit", "fail"), row("Docs", "skipping")]}))
+    check("a failing check that is not required is named, without changing the verdict", rc == 0 and "not passing: Audit" in o, o)
+
 print()
 print(f"{'FAILED: ' + str(len(FAIL)) if FAIL else 'all checks passed'}")
 sys.exit(1 if FAIL else 0)

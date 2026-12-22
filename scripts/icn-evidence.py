@@ -53,6 +53,7 @@ Three small, deterministic, offline commands that replace prose procedures agent
                          excludes itself by exact relative PATH only (a nested file with the same name is
                          still sealed), records the file count, and `verify` fails on any missing, extra,
                          changed or symlinked entry. An unsealed directory is not evidence.
+                         Empty directories are not recorded; a pipe, socket or device is refused.
 
 No network. No mutation of the repository.
 Frames, identity records and seals name the host, user and absolute local paths: keep them out of public places.
@@ -85,6 +86,7 @@ EXIT_OK, EXIT_ERROR, EXIT_STALE, EXIT_WRONG_HOST, EXIT_REJECTED, EXIT_UNKNOWN = 
 EXIT_OUT_OF_SCOPE, EXIT_OWNERSHIP = 7, 8
 EXIT_UNSUPPORTED = 9
 EXIT_SEAL = 10
+CLOCK_SKEW_S = 60                # how far ahead another clock may be before a timestamp is not believed
 MAX_HASH_BYTES = 5 * 1024 * 1024
 
 
@@ -92,10 +94,16 @@ def now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def git_env() -> dict:
+    """Without the variables that point git at a repository other than the directory it runs in (set inside git hooks)."""
+    drop = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_NAMESPACE")
+    return {**{k: v for k, v in os.environ.items() if k not in drop}, "LC_ALL": "C"}
+
+
 def git(cwd: Path, *args: str, check: bool = True, unlisted: list | None = None) -> str:
     """git passes over a directory it cannot list with a warning and exit 0. That is an error here, unless the caller
     takes the warnings in `unlisted` and reports them itself."""
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=git_env())
     if check and p.returncode != 0:
         raise SystemExit(f"git {' '.join(args)} failed in {cwd}: {p.stderr.strip()[:200]}")
     missed = [ln for ln in p.stderr.splitlines() if "could not open directory" in ln]
@@ -136,15 +144,43 @@ def toplevel(cwd: Path) -> Path:
     return Path(git(cwd, "rev-parse", "--show-toplevel").strip())
 
 
+def hidden_edits(root: Path) -> list[tuple[str, str]]:
+    """(path, object id of its content) for each file that differs from the index although `git diff` and `git status` are told to
+    pass over it (`update-index --skip-worktree` or `--assume-unchanged`). Absent ones are left out: a sparse checkout is full of them."""
+    out = []
+    for e in git(root, "ls-files", "-v", "-s", "-z").split("\0"):
+        tag, _, rest = e.partition(" ")
+        if not (tag == "S" or tag.islower()):
+            continue
+        meta, _, rel = rest.partition("\t")
+        f = root / rel
+        if f.is_symlink():
+            now_id = subprocess.run(["git", "hash-object", "--stdin"], cwd=root, input=os.readlink(f).encode(), capture_output=True, env=git_env()).stdout.decode().strip()
+        elif is_kind(f, stat.S_ISREG):
+            now_id = git(root, "hash-object", "--", rel).strip()
+        else:
+            continue
+        if now_id != meta.split()[1]:
+            out.append((rel, now_id))
+    return out
+
+
 def fingerprint(root: Path) -> dict:
-    """A hash of HEAD, tracked edits and the full content and executable bit of untracked, non-ignored files.
-    Known blind spots (by design, stated): git-ignored files, `update-index --assume-unchanged`
-    edits, and the inside of nested repositories/submodules. 'clean' when there is nothing beyond HEAD."""
+    """A hash of HEAD, tracked edits and the full content and executable bit of untracked, non-ignored files. A file whose
+    staged content is neither HEAD's nor the working tree's counts with both.
+    Known blind spots (by design, stated): git-ignored files, the inside of nested repositories/submodules, and edits
+    that git itself undoes when it stores the file (line endings, filters). 'clean' when there is nothing beyond HEAD."""
     head = git(root, "rev-parse", "HEAD").strip()
-    dp = subprocess.run(["git", "diff", "HEAD", "--binary"], cwd=root, capture_output=True)
+    # Without these options the repository's own configuration can make an edit look like nothing.
+    plain = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
+    staged, unstaged = (set(git(root, "diff", *plain, "--no-renames", "--name-only", "-z", *w).split("\0")) - {""} for w in (("--cached", "HEAD"), ()))
+    dp = subprocess.run(["git", "diff", *plain, "--binary", "HEAD"], cwd=root, capture_output=True, env=git_env())
     if dp.returncode != 0:
         raise SystemExit(f"git diff failed in {root}: refusing to fingerprint a tree it cannot read")
     diff = dp.stdout
+    if both := staged & unstaged:
+        diff += "".join(f"staged {e}\n" for e in git(root, "ls-files", "-s", "-z").split("\0") if e.partition("\t")[2] in both).encode()
+    diff += b"".join(f"hidden {n} {oid}\n".encode() for n, oid in hidden_edits(root))
     untracked = [u for u in git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if u]
     h = hashlib.sha256()
     h.update(diff)
@@ -259,6 +295,8 @@ def cmd_frame_check(a: argparse.Namespace) -> int:
                        f"({f['tree']['tree_sha256'][:9]} -> {cur['tree_sha256'][:9]})")
     age = (dt.datetime.now(dt.timezone.utc)
            - dt.datetime.strptime(f["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)).total_seconds()
+    if age < -CLOCK_SKEW_S:
+        reasons.append("the frame is dated in the future, so its age is unknown")
     if age > a.max_age:
         reasons.append(f"frame is {int(age)}s old (limit {a.max_age}s)")
     builds = active_builds(root)
@@ -293,8 +331,12 @@ WORDS = {"passed": "passed", "xfailed": "ignored", "xpassed": "passed", "failed"
          "errors": "failed", "timed": "failed", "skipped": "ignored", "deselected": "filtered_out"}
 
 
+# unittest: "Ran 3 tests in 0.001s", then "OK", "FAILED (failures=1, skipped=1)" or "NO TESTS RAN". "Ran" includes the skipped.
+UNITTEST = re.compile(r"^Ran (\d+) tests? in [^\n]*\n\s*^(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?", re.M)
+
+
 def parse_tests(log: str) -> dict:
-    """Counts from every libtest, nextest and pytest summary in the log. `ran` is what libtest DISCOVERED (ignored
+    """Counts from every libtest, nextest, pytest and unittest summary in the log. `ran` is what libtest DISCOVERED (ignored
     tests included), so whether anything was executed is judged from passed + failed, never from `ran`."""
     res = [m.groups() for m in RESULT.finditer(log)]
     out = {
@@ -311,11 +353,42 @@ def parse_tests(log: str) -> dict:
                 out[WORDS[word]] += int(n)
                 out["ran"] += int(n) if WORDS[word] in ("passed", "failed") else 0
                 out["any_suite_failed"] |= WORDS[word] == "failed" and int(n) > 0
+    for m in UNITTEST.finditer(log):
+        n = {k: int(v) for k, v in re.findall(r"([a-z ]+)=(\d+)", (m.group(3) or "").replace(", ", ","))}
+        bad = n.get("failures", 0) + n.get("errors", 0) + n.get("unexpected successes", 0)
+        idle = n.get("skipped", 0) + n.get("expected failures", 0)       # as for pytest's xfailed
+        good = max(0, int(m.group(1)) - bad - idle)
+        out["suites"] += 1
+        out["passed"] += good; out["failed"] += bad; out["ignored"] += idle; out["ran"] += good + bad
+        out["any_suite_failed"] |= m.group(2) == "FAILED"
     return out
 
 
+def shell_script(cmd: list[str]) -> tuple[str, bool]:
+    """(script, whether pipefail is set) when the command hands a script to a shell, also behind `env`, `timeout` and the like."""
+    for i, w in enumerate(cmd):
+        if Path(w).name not in ("sh", "bash", "zsh", "dash", "ksh"):
+            continue
+        given, pipefail, rest = False, False, iter(cmd[i + 1:])
+        for arg in rest:
+            if arg.startswith("--") and len(arg) > 2:
+                if arg in ("--rcfile", "--init-file"):
+                    next(rest, None)
+            elif arg[:1] in ("-", "+") and len(arg) > 1 and arg != "--":
+                given |= arg[0] == "-" and "c" in arg
+                if "o" in arg.lower():              # `-o name`, `-eo name`, `-O name`: the option's name follows
+                    pipefail |= next(rest, "") == "pipefail" and arg[0] == "-"
+            elif arg != "--":
+                if given:
+                    return arg, pipefail or "pipefail" in arg
+                break
+    return "", False
+
+
 def looks_like_tests(cmd: list[str]) -> bool:
-    return any(w in ("test", "nextest") for w in cmd) or any("pytest" in w for w in cmd)
+    return (any(w in ("test", "nextest") or "pytest" in w or w == "unittest" for w in cmd)
+            or any(b == "t" and "cargo" in Path(a).name for a, b in zip(cmd, cmd[1:]))
+            or bool(re.search(r"cargo\S*\s+(\+\S+\s+)?(t|test|nextest)\b|\bpytest\b|\bunittest\b", shell_script(cmd)[0])))
 
 
 def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, markers: list[str], pre: dict, post: dict) -> list[str]:
@@ -325,23 +398,26 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
     # A summary in the log proves this was a test run, whatever the command is called: a wrapper script or a test binary
     # run directly has no "test" in it. The command's words matter only when there is no summary to read.
     if looks_like_tests(command) and tests["suites"] == 0:
-        flags.append("vacuous: no test summary was recognised (libtest, nextest and pytest are understood), so it is "
+        flags.append("vacuous: no test summary was recognised (libtest, nextest, pytest and unittest are understood), so it is "
                      "not shown that any test ran")
     elif tests["suites"] > 0 and tests["passed"] + tests["failed"] == 0:
         flags.append("vacuous: a test run executed no tests (ignored, xfailed and filtered tests do not count)")
+    if len(RUNNING.findall(log)) > len(RESULT.findall(log)):
+        flags.append("unfinished: a suite announced its tests but never reported a result, so some of them may not have run")
     if tests["passed"] == 0 and tests["filtered_out"] > 0:
         flags.append("filtered: every test was filtered out")
     if tests["any_suite_failed"] and exit_status == 0:
         flags.append("inconsistent: a suite reported FAILED but the command exited 0")
     for marker in markers:
-        if not re.search(marker, log):
+        if re.search(marker, ""):
+            flags.append(f"intended-gate-not-reached: {marker!r} also matches an empty output, so it shows nothing")
+        elif not re.search(marker, log):
             flags.append(f"intended-gate-not-reached: output never matched {marker!r}; a test can pass or "
                          "fail without reaching the branch it claims to cover")
-    if (len(command) >= 3 and Path(command[0]).name in ("sh", "bash", "zsh", "dash") and "-c" in command[1:3]):
-        script = command[command.index("-c") + 1] if command.index("-c") + 1 < len(command) else ""
-        if "|" in script.replace("||", "") and "pipefail" not in script:
-            flags.append("pipeline-without-pipefail: the exit status may be the last stage's, masking an "
-                         "earlier failure (run the command directly, or set pipefail)")
+    script, pipefail = shell_script(command)
+    if "|" in script.replace("||", "") and not pipefail:
+        flags.append("pipeline-without-pipefail: the exit status may be the last stage's, masking an "
+                     "earlier failure (run the command directly, or set pipefail)")
     if pre["tree_sha256"] != post["tree_sha256"] or pre["head"] != post["head"]:
         flags.append("source changed while the command ran: the result does not describe either tree")
     return flags
@@ -475,8 +551,8 @@ def _seal_state_or_raise(d: Path, manifest: str) -> tuple[int, str, dict]:
         return EXIT_SEAL, ("REFUSED: --manifest must be a plain file name inside the sealed directory, not a path "
                            f"(got {manifest!r}); pass the directory as the first argument and only the manifest's name here"), {}
     mp = d / manifest
-    if not mp.is_file():
-        return EXIT_SEAL, "NOT SEALED: no manifest", {}
+    if mp.is_symlink() or not mp.is_file():
+        return EXIT_SEAL, "NOT SEALED: no manifest" + (" (it is a link)" if mp.is_symlink() else ""), {}
     try:
         lines = mp.read_text().splitlines()
     except (OSError, UnicodeDecodeError):
@@ -702,6 +778,9 @@ def classify_ci(doc: dict) -> dict:
             notes.append(f"claim not supported: {need!r} is not shown to have passed on this head "
                          f"({why}); do not state that area was verified")
             worsen("NOT_QUALIFIED")
+    other_red = sorted(n for n, occ in by_name.items() if n not in required and deciding(occ).get("bucket") not in ("pass", "pending", "skipping"))
+    if other_red:
+        notes.append("not required, but not passing: " + ", ".join(other_red))
     return {"verdict": verdict, "rows": rows, "notes": notes,
             "not_a_merge_verdict": "readiness is the icn-merge-pr outcome"}
 
@@ -758,21 +837,13 @@ def glob_re(pattern: str, wide: bool = False) -> re.Pattern:
     return re.compile("^" + out + "$")
 
 
+HIDDEN = "hidden"              # stands where git gives a two-letter status
+
+
 def changed_paths(root: Path) -> list[tuple[str, str]]:
-    raw = git(root, "status", "--porcelain", "-z", "--untracked-files=all")
-    parts = raw.split("\0")
-    res, i = [], 0
-    while i < len(parts):
-        e = parts[i]
-        if len(e) > 3:
-            status, path = e[:2], e[3:]
-            res.append((status, path))
-            if status[0] in "RC":
-                i += 1                      # the next field is the rename/copy source
-                if status[0] == "R" and i < len(parts):
-                    res.append(("D ", parts[i]))   # the old path is gone: judge it as a deletion too
-        i += 1
-    return res
+    """(status, path) of everything that differs from HEAD. A rename counts as a deletion and an addition."""
+    raw = git(root, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none")
+    return [(e[:2], e[3:]) for e in raw.split("\0") if len(e) > 3] + [(HIDDEN, n) for n, _ in hidden_edits(root)]
 
 
 def recovery(status: str, path: str) -> str:
@@ -781,6 +852,9 @@ def recovery(status: str, path: str) -> str:
     q = shlex.quote(path)
     if status == "??":
         return f"untracked: inspect before removing; it may be another session's file ({q})"
+    if status == HIDDEN:
+        return (f"git is told to pass over edits to this file (skip-worktree or assume-unchanged), so no diff shows them: copy {q} "
+                "to a safe place before anything else; another session's edits must be left alone")
     name = path.replace("%", "%25").replace("/", "%2F")      # one name per path, or a second file overwrites the first
     save = [f"git diff {c}--binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(name + ext)}"
             for c, ext in (("", ".patch"), ("--cached ", ".staged.patch"))]
@@ -825,8 +899,8 @@ def glob_reaches_below(glob: str, directory: str) -> bool:
 
 def spellings(pattern: str) -> list[str]:
     """The pattern with `{a,b}` written out, plus the pattern itself (a file name may hold braces). A pattern with a backslash,
-    too many alternatives or an absurd length is cut at its first special character and owns everything that starts the same way."""
-    if "\\" in pattern or (len(pattern) > 500 and re.search(r"[*?\[{]", pattern)):
+    a range such as `{1..3}`, too many alternatives or an absurd length is cut at its first special character and owns everything that starts the same way."""
+    if "\\" in pattern or re.search(r"\{[^{}]*\.\.[^{}]*\}", pattern) or (len(pattern) > 500 and re.search(r"[*?\[{]", pattern)):
         return [re.split(r"[*?\[{\\]", pattern)[0] + "**"]
     done, todo = [pattern], [pattern]
     while todo:
@@ -890,7 +964,7 @@ def _real(path) -> str:
 
 def _links(wt: Path) -> list[tuple[str, str]]:
     """(link, place it leads to) for every link git does not ignore, or all links outside git."""
-    if subprocess.run(["git", "-C", str(wt), "rev-parse", "--git-dir"], capture_output=True).returncode == 0:
+    if subprocess.run(["git", "-C", str(wt), "rev-parse", "--git-dir"], capture_output=True, env=git_env()).returncode == 0:
         names = git(wt, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0")
     else:
         names = [str(f.relative_to(wt)) for f in walk(wt)]
@@ -919,24 +993,38 @@ def _is_file(place: str) -> bool:
     return os.path.isfile(place.translate(_BACK))
 
 
+def task_problem(t) -> str | None:
+    """What keeps a task's ownership from being judged. `"paths": []` is an answer (it writes nothing), a missing list is not."""
+    if not isinstance(t, dict) or not isinstance(t.get("id"), str) or not t["id"]:
+        return "needs an `id`"
+    if recorded_worktree(t.get("worktree")) is None:
+        return "`worktree` must be an absolute path"
+    if not isinstance(t.get("paths"), list) or not all(isinstance(x, str) and x and "\0" not in x for x in t["paths"]):
+        return "`paths` must list what it may write ([] when it writes nothing)"
+    if any(x.startswith("~") for x in t["paths"]):
+        return "`~` in `paths` is not expanded"
+    return None
+
+
 def cmd_ownership(a: argparse.Namespace) -> int:
     try:
         tasks = json.loads(Path(a.file).read_text())["tasks"]
     except (OSError, ValueError, KeyError) as exc:
         print(f"cannot read tasks: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    bad = [f"task {n}: {why}" for n, t in enumerate(tasks if isinstance(tasks, list) else [None], 1) if (why := task_problem(t))]
+    if bad:
+        print("ownership cannot be judged: " + "; ".join(bad), file=sys.stderr)
+        return EXIT_ERROR
     conflicts, not_checked, owned = [], [], []
     links: dict[Path, list] = {}
-    for t in tasks:                 # where each path really is, or None when the worktree is not on this host
-        wt = recorded_worktree(t.get("worktree"))
-        if wt is None or not wt.is_dir():
-            if t.get("worktree") not in not_checked:
-                not_checked.append(t.get("worktree"))
-            owned.append(None)
-            continue
+    for t in tasks:                 # where each path really is; in a worktree that is not on this host, where it is written to be
+        wt = Path(t["worktree"])
         if wt not in links:
-            links[wt] = _links(wt)
-        owned.append([(p, places(p, wt, links[wt])) for p in t.get("paths", [])])
+            links[wt] = _links(wt) if wt.is_dir() else []
+            if not wt.is_dir():
+                not_checked.append(str(wt))
+        owned.append([(p, places(p, wt, links[wt])) for p in t["paths"]])
     for i in range(len(tasks)):
         for j in range(i + 1, len(tasks)):
             x, y = tasks[i], tasks[j]
@@ -945,14 +1033,8 @@ def cmd_ownership(a: argparse.Namespace) -> int:
                                   "detail": x["cargo_target"],
                                   "resolve": "serialize the builds, or give each its own target directory"})
             same = same_place(x.get("worktree"), y.get("worktree"))
-            if owned[i] is not None and owned[j] is not None:       # whichever worktrees they are named in
-                met = [(pa, pb) for pa, at in owned[i] for pb, bt in owned[j]
-                       if any(paths_overlap(m, n, _is_file) for m in at for n in bt)]
-            elif same:
-                met = [(pa, pb) for pa in x.get("paths", []) for pb in y.get("paths", []) if paths_overlap(pa, pb)]
-            else:
-                met = []
-            for pa, pb in met:
+            for pa, pb in [(pa, pb) for pa, at in owned[i] for pb, bt in owned[j]      # whichever worktrees they are named in
+                           if any(paths_overlap(m, n, _is_file) for m in at for n in bt)]:
                 at = f"in {x.get('worktree')}" if same else f"({x.get('worktree')} and {y.get('worktree')} lead to one place)"
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers", "detail": f"{pa} vs {pb} {at}",
                                   "resolve": "name one owner, or order the tasks; the coordinator integrates"})
@@ -971,13 +1053,21 @@ def cmd_ownership(a: argparse.Namespace) -> int:
 SCHEMA_REVIEW = "icn-review-binding/1"
 
 
+def _independent(reviewer, author) -> bool:
+    who = [str(x or "").strip().lower() for x in (reviewer, author)]
+    return all(who) and who[0] != who[1]
+
+
 def cmd_review_bind(a: argparse.Namespace) -> int:
+    if not a.reviewer.strip():
+        print("review bind: --reviewer must name someone", file=sys.stderr)
+        return EXIT_ERROR
     root = toplevel(Path(a.repo or "."))
     fp = fingerprint(root)
     rec = {"schema": SCHEMA_REVIEW, "created_at": now(), "reviewer": a.reviewer, "author": a.author or "",
            "worktree": str(root), "head": fp["head"], "tree_sha256": fp["tree_sha256"],
            "scope": a.scope or "", "findings": a.findings or [],
-           "counts_as_independent": bool(a.author) and a.reviewer.strip().lower() != a.author.strip().lower(),
+           "counts_as_independent": _independent(a.reviewer, a.author),
            "note": "binds findings to this head only; agreement by another reviewer is not verification"}
     emit(rec, a.out)
     return EXIT_OK
@@ -999,10 +1089,13 @@ def cmd_review_check(a: argparse.Namespace) -> int:
         print(f"STALE: the review examined {r['head'][:9]}; the tree is now {cur['head'][:9]}"
               f"{' (dirty)' if cur['dirty'] else ''}. Re-review the delta or the whole change.")
         return EXIT_STALE
-    if not r["counts_as_independent"]:
-        print("VALID for this head but NOT independent: the reviewer is the author or no author was recorded")
+    said = [str(f) for f in r.get("findings") or []]
+    what = (f"scope: {r.get('scope') or 'not recorded'}; findings ({len(said)}): {' | '.join(said) or 'none'}; "
+            "whether they are resolved is not checked")
+    if not (r.get("counts_as_independent") and _independent(r.get("reviewer"), r.get("author"))):
+        print(f"VALID for this head but NOT independent: the reviewer is the author, or one of them was not recorded; {what}")
         return EXIT_REJECTED
-    print("VALID: independent review of the current head")
+    print(f"VALID: independent review of the current head; {what}")
     return EXIT_OK
 
 
@@ -1088,7 +1181,7 @@ def _probe_git(real: str) -> dict:
     stable across a rename or a symlinked spelling) and the common dir (the repository)."""
     try:
         p = subprocess.run(["git", "-C", real, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
-                            "--git-common-dir"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+                            "--git-common-dir"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL, env=git_env())
     except (OSError, subprocess.SubprocessError):
         return {}
     lines = p.stdout.split("\n")
@@ -1206,6 +1299,9 @@ def classify_session(doc: dict) -> dict:
     now_ts = doc["now"]
     if isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(now_ts):
         raise SystemExit("session-state: `now` must be a finite number (epoch seconds)")
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not number(ttl) or ttl < 0:
+        raise SystemExit("session-state: `stale_after_s` must be a finite number of seconds")
     out = []
     for s in doc.get("sessions", []):
         host = s.get("host")
@@ -1218,6 +1314,8 @@ def classify_session(doc: dict) -> dict:
             st, why = "interrupted", "ended abnormally; its work is not finished"
         elif reg == "ok" and last is None:
             st, why = "stale", "registered but no last_seen: freshness cannot be shown, so it is not treated as live"
+        elif reg == "ok" and (not number(last) or last - now_ts > CLOCK_SKEW_S):
+            st, why = "stale", "last_seen is not a time before `now` (milliseconds instead of seconds?), so freshness cannot be shown"
         elif reg == "ok" and now_ts - last > ttl:
             st, why = "stale", f"registered but silent for {now_ts - last}s (limit {ttl}s)"
         elif reg == "ok" and (not _norm_host(host) or not _norm_host(here)):
@@ -1418,6 +1516,8 @@ def cmd_identity_check(a: argparse.Namespace) -> int:
             dt.datetime.fromisoformat(str(r["last_observed"]).replace("Z", "+00:00"))
         except ValueError:
             problems.append("last_observed is not an ISO timestamp")
+    if r.get("worktree") and recorded_worktree(r["worktree"]) is None:
+        problems.append("worktree is not an absolute path")
     if r.get("commit") and not re.fullmatch(r"[0-9a-f]{40}", str(r["commit"])):
         problems.append("commit is not a full 40-hex object id")
     if r.get("repository") and redact_url(r["repository"]) != " ".join(str(r["repository"]).split()):
@@ -1428,7 +1528,8 @@ def cmd_identity_check(a: argparse.Namespace) -> int:
         print("INVALID: " + "; ".join(problems))
         return EXIT_REJECTED
     print("VALID: complete host-qualified workspace identity (host, supplied path"
-          + (", resolved path, canonical git worktree" if r.get("git_dir") else "; no canonical git identity recorded") + ")")
+          + (", resolved path, canonical git worktree" if r.get("git_dir") else "; no canonical git identity recorded") + "). This is about the record's form: "
+          "not checked is whether the worktree still exists or is still at that branch and commit (`frame check` does that)")
     return EXIT_OK
 
 
@@ -1458,7 +1559,7 @@ SENSITIVE_NAME = re.compile(
     r"\.netrc|_netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|\.htpasswd|authorized_keys|known_hosts|identity\.json|hosts\.yml)$"
     r"|(^|/)(\.ssh|\.aws|\.gnupg|\.icn|\.kube|\.docker|\.azure|\.config/gh|\.config/gcloud)(/|$)|/var/lib/icn", re.I)
 SKIPPED = "skipped-sensitive"
-IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:~|\.{1,2}|/)?[\w.~/-]*[\w-]\.[\w]+|(?:~|\.{1,2}|/)[\w.~/-]+)")
+IMPORT_RE = re.compile(r"(?<![\w`@/])@([\w.~/-]*[\w-])")
 
 
 def _sensitive(f) -> bool:
@@ -1557,7 +1658,7 @@ def _instruction_files(root: Path) -> dict:
         if Path(rel).name in INSTR_NAMES and (d := _hash_if_file(root / rel)):
             found[rel] = d
     for anc in root.parents:
-        for n in INSTR_NAMES:
+        for n in (*INSTR_NAMES, ".claude/CLAUDE.md"):
             f = anc / n
             if d := _hash_if_file(f):
                 found[str(f)] = d
@@ -1652,7 +1753,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
                 "prompt-trees": "partial" if any(not s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
                 "hook-scripts": "partial" if any(s.startswith(".claude/hooks") for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
-                "user-files": ("partial" if unobs(ufiles.values()) else "covered") if ufiles else "not-observed",
+                "user-files": ("partial" if unobs(ufiles.values()) or None in ufiles.values() else "covered") if ufiles else "not-observed",
                 "imports": "partial" if unobs(imports.values()) else "covered",
                 "memory-index": ("partial" if unobs(memory) else "covered") if memory else "not-observed"}
     for s in ALWAYS_UNOBSERVED:
@@ -1713,7 +1814,7 @@ def cmd_config_check(a: argparse.Namespace) -> int:
     if not root.is_dir():
         print("UNKNOWN: the recorded worktree no longer exists at that path (moved or removed); nothing about the configuration was verified")
         return EXIT_UNKNOWN
-    if subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
+    if subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir"], capture_output=True, env=git_env()).returncode != 0:
         print("ERROR: the recorded worktree is no longer a git checkout", file=sys.stderr)
         return EXIT_ERROR
     sp = rec.get("stat_paths") or {}
@@ -1779,6 +1880,8 @@ def seal_files(d: Path, manifest_rel: str) -> list[str]:
             out.append(rel)            # listed so verify can refuse it
         elif is_kind(p, stat.S_ISREG):
             out.append(rel)
+        elif not is_kind(p, stat.S_ISDIR):
+            raise OSError(0, "neither a file nor a directory", str(p))
     return out
 
 
@@ -1786,6 +1889,10 @@ def cmd_seal_create(a: argparse.Namespace) -> int:
     d = Path(a.dir).resolve()
     if "/" in a.manifest or a.manifest in ("", ".", ".."):
         print("REFUSED: --manifest must be a plain file name inside the sealed directory")
+        return EXIT_SEAL
+    mp = d / a.manifest
+    if mp.is_symlink() or (mp.exists() and not (mp.is_file() and re.match(rb"# files=\d", mp.read_bytes()))):
+        print(f"REFUSED: {a.manifest} exists and is not a seal manifest; it would be overwritten")
         return EXIT_SEAL
     try:
         names = seal_files(d, a.manifest)
