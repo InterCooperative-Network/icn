@@ -268,21 +268,59 @@ pub fn config_file_path(data_dir: &Path) -> PathBuf {
 ///
 /// `create_new` is `O_CREAT | O_EXCL`: the kernel refuses an existing regular file, a directory, and any symlink
 /// (including a dangling one, which a plain create would follow and populate at its target). Two racing callers
-/// cannot both succeed. If the write itself fails after the file was created, the partial file this call created is
-/// removed again, so a failure never leaves a half-written file behind. Nothing else is touched.
-pub fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+/// cannot both succeed. If the write itself fails after the file was created, the partial file is removed again, but only
+/// while `path` still names it: a file that replaced it in the meantime is left alone. Nothing else is touched.
+///
+/// Returns the open file, so a caller that may have to take it back later can check it with [`names_this_file`].
+pub fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<std::fs::File> {
     use std::io::Write;
+    create_new_then(path, |file| {
+        file.write_all(contents)?;
+        file.sync_all()
+    })
+}
+
+fn create_new_then(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<std::fs::File> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
-    if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
-        drop(file);
-        // This call created the file (create_new succeeded), so removing it is removing our own partial write.
-        let _ = std::fs::remove_file(path);
+    if let Err(e) = write(&mut file) {
+        match names_this_file(path, &file) {
+            Ok(true) => {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {}
+            _ => tracing::warn!(
+                path = %path.display(),
+                "a failed write left this path alone: it is no longer the file that was being written"
+            ),
+        }
         return Err(e);
     }
-    Ok(())
+    Ok(file)
+}
+
+/// Does `path` itself (not a symlink's target) still name the very file or directory that `file` has open?
+///
+/// Keep `file` open for as long as the answer matters. Once a deleted file is closed its inode number can be given to
+/// the next file created, so comparing remembered numbers would take a replacement for the original.
+pub fn names_this_file(path: &Path, file: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (there, open) = (std::fs::symlink_metadata(path)?, file.metadata()?);
+        Ok(there.dev() == open.dev() && there.ino() == open.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        // Unknown is an error, so a caller that would remove the file leaves it alone.
+        let _ = (path, file);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 impl Config {
@@ -304,10 +342,9 @@ impl Config {
     ///
     /// Unlike [`Self::to_file`], this never replaces and never writes through a symlink (see [`write_new_file`]):
     /// it is for first-time creation, where an existing file is somebody else's state.
-    pub fn to_file_new(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<()> {
+    pub fn to_file_new(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<std::fs::File> {
         let contents = toml::to_string_pretty(self)?;
-        write_new_file(path.as_ref(), contents.as_bytes())?;
-        Ok(())
+        Ok(write_new_file(path.as_ref(), contents.as_bytes())?)
     }
 
     /// Get the keystore path
@@ -1619,6 +1656,42 @@ enabled = false
         let err = write_new_file(&p, b"second").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&p).unwrap(), b"first", "must not replace");
+    }
+
+    #[test]
+    fn a_failed_write_removes_its_own_partial_file_and_nothing_else() {
+        let fail = || Err(std::io::Error::other("simulated write failure"));
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("icn.toml");
+        create_new_then(&p, |_| fail()).unwrap_err();
+        assert!(!p.exists(), "the partial file must be removed");
+
+        // Deleted and written anew by someone else: the case where a filesystem may reuse the inode number.
+        create_new_then(&p, |_| {
+            std::fs::remove_file(&p)?;
+            std::fs::write(&p, b"THEIRS")?;
+            fail()
+        })
+        .unwrap_err();
+        assert_eq!(std::fs::read(&p).unwrap(), b"THEIRS");
+        std::fs::remove_file(&p).unwrap();
+
+        let theirs = d.path().join("theirs");
+        create_new_then(&p, |_| {
+            std::fs::write(&theirs, b"THEIRS")?;
+            std::fs::rename(&theirs, &p)?;
+            fail()
+        })
+        .unwrap_err();
+        assert_eq!(std::fs::read(&p).unwrap(), b"THEIRS");
+        std::fs::remove_file(&p).unwrap();
+
+        create_new_then(&p, |_| {
+            std::fs::remove_file(&p)?;
+            fail()
+        })
+        .unwrap_err();
+        assert!(!p.exists());
     }
 
     #[test]

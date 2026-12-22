@@ -14,6 +14,7 @@ mod governance_store_wiring;
 use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
+use icn_core::config::names_this_file;
 use icn_core::{Config, GenesisBundle, Runtime};
 use icn_identity::{AgeKeyStore, KeyStore};
 use icn_kernel_api::protocol_params::ProtocolParameterStore;
@@ -465,13 +466,12 @@ fn refuse_if_init_would_overwrite(paths: &[&std::path::Path]) -> Result<()> {
     )
 }
 
-/// The private directory this run created for the keystore, identified by WHERE it is (device, inode) and who owns
-/// it, not just by its name. A name can be re-pointed by anyone who can write the data directory; an inode cannot.
+/// The private directory this run created for the keystore, identified by an open handle to it and by who owns
+/// it, not just by its name. A name can be re-pointed by anyone who can write the data directory; a handle cannot.
 #[derive(Clone, Debug)]
 struct StagingDir {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
+    handle: std::sync::Arc<std::fs::File>,
     uid: u32,
 }
 
@@ -481,12 +481,9 @@ impl StagingDir {
         self.path.join(STAGED_KEYSTORE_FILE)
     }
 
-    /// Is the name still the very directory this run created (a directory, not a symlink, same device and inode)?
+    /// Is the name still the very directory this run created?
     fn is_still_ours(&self) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        std::fs::symlink_metadata(&self.path)
-            .map(|m| m.file_type().is_dir() && m.dev() == self.dev && m.ino() == self.ino)
-            .unwrap_or(false)
+        names_this_file(&self.path, &self.handle).unwrap_or(false)
     }
 
     fn require_ours(&self) -> Result<()> {
@@ -505,7 +502,7 @@ impl StagingDir {
 /// One thing this run is responsible for taking back.
 enum Created {
     /// A file created exclusively by this run, removed ONLY while the name still refers to that file.
-    File { path: PathBuf, dev: u64, ino: u64 },
+    File { path: PathBuf, file: std::fs::File },
     /// The keystore staging directory: its file and then the directory are removed ONLY while the name still refers
     /// to the directory this run created.
     Staging(StagingDir),
@@ -516,8 +513,8 @@ enum Created {
 /// A path is registered only when this run is KNOWN to have created it: after a create-exclusive writer succeeded, or
 /// (for the staging directory) after the exclusive `mkdir` succeeded, or (for `identity.age`) after the no-replace link
 /// succeeded AND was confirmed to be the file this run wrote. A refused or failed creation registers nothing, so the
-/// guard never removes anything that was there before. Every entry is removed only while its device and inode are still
-/// the ones registered, so a file that replaced ours is kept. The staging directory is removed with `remove_dir`, never
+/// guard never removes anything that was there before. Every entry is held open and removed only while its name still
+/// refers to the open file ([`names_this_file`]), so a file that replaced ours is kept. The staging directory is removed with `remove_dir`, never
 /// recursively. `commit` keeps everything.
 ///
 /// Limits: removal is by name, so a process that can write the data directory can still swap an entry in the instant
@@ -530,24 +527,11 @@ struct InitCreated {
 }
 
 impl InitCreated {
-    /// Register a file this run just created. One that cannot be inspected is not registered, so it is never removed.
-    fn record(&mut self, path: &std::path::Path) {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => self.record_identified(path, &meta),
-            Err(e) => eprintln!(
-                "WARNING: cannot inspect {} ({}); it will be left in place if initialization fails.",
-                path.display(),
-                e.kind()
-            ),
-        }
-    }
-
-    fn record_identified(&mut self, path: &std::path::Path, meta: &std::fs::Metadata) {
-        use std::os::unix::fs::MetadataExt as _;
+    /// Register a file this run created, by the handle it was created with.
+    fn record(&mut self, path: &std::path::Path, file: std::fs::File) {
         self.entries.push(Created::File {
             path: path.to_path_buf(),
-            dev: meta.dev(),
-            ino: meta.ino(),
+            file,
         });
     }
 
@@ -562,15 +546,14 @@ impl InitCreated {
 
 impl Drop for InitCreated {
     fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt as _;
         if self.keep {
             return;
         }
         for entry in self.entries.iter().rev() {
             // Best effort: a failure to clean up must not mask the error that got us here.
             match entry {
-                Created::File { path, dev, ino } => match std::fs::symlink_metadata(path) {
-                    Ok(m) if m.dev() == *dev && m.ino() == *ino => {
+                Created::File { path, file } => match names_this_file(path, file) {
+                    Ok(true) => {
                         let _ = std::fs::remove_file(path);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -601,7 +584,7 @@ impl Drop for InitCreated {
 /// `AlreadyExists` and the foreign object is neither touched nor ever registered for removal. The directory's
 /// device, inode and owner are recorded at creation so later steps can tell whether the name still refers to it.
 fn begin_keystore_staging(dir: &std::path::Path, created: &mut InitCreated) -> Result<StagingDir> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    use std::os::unix::fs::DirBuilderExt as _;
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
     builder.create(dir).with_context(|| {
@@ -610,28 +593,38 @@ fn begin_keystore_staging(dir: &std::path::Path, created: &mut InitCreated) -> R
             dir.display()
         )
     })?;
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => meta,
-        other => {
-            // Created a moment ago but cannot be identified: whatever is at that name now is not registered.
-            anyhow::bail!(
-                "Cannot identify the private keystore directory {} that was just created ({}); it is left in place",
-                dir.display(),
-                match other {
-                    Ok(_) => "it is not a directory".to_string(),
-                    Err(e) => e.kind().to_string(),
-                }
-            );
-        }
-    };
+    // Created a moment ago. If it cannot be identified, whatever is at that name now is not registered.
+    let (handle, uid) = open_unfollowed(dir, std::fs::FileType::is_dir).with_context(|| {
+        format!(
+            "Cannot identify the private keystore directory {} that was just created; it is left in place",
+            dir.display()
+        )
+    })?;
     let staging = StagingDir {
         path: dir.to_path_buf(),
-        dev: meta.dev(),
-        ino: meta.ino(),
-        uid: meta.uid(),
+        handle: std::sync::Arc::new(handle),
+        uid,
     };
     created.record_staging(&staging);
     Ok(staging)
+}
+
+/// Open what is at `path` if it is of the wanted type, without following a symlink there; also returns its owner.
+fn open_unfollowed(
+    path: &std::path::Path,
+    wanted: impl Fn(&std::fs::FileType) -> bool,
+) -> Result<(std::fs::File, u32)> {
+    use std::os::unix::fs::MetadataExt as _;
+    // Looked at before it is opened: opening a FIFO would wait for a writer.
+    if !wanted(&std::fs::symlink_metadata(path)?.file_type()) {
+        anyhow::bail!("it is not of the expected type");
+    }
+    let file = std::fs::File::open(path)?;
+    if !names_this_file(path, &file)? {
+        anyhow::bail!("it was replaced while it was being opened");
+    }
+    let uid = file.metadata()?.uid();
+    Ok((file, uid))
 }
 
 /// Flush a file or directory to stable storage (a read-only descriptor is enough for `fsync` on Linux).
@@ -641,28 +634,27 @@ fn sync_path(path: &std::path::Path) -> std::io::Result<()> {
 
 /// After the link: confirm `canonical` is the very file that was linked, and only then register it for rollback.
 ///
-/// If the object at `canonical` is not the source's inode (someone replaced the name between the link and this look)
+/// If the object at `canonical` is not the open source file (someone replaced the name between the link and this look)
 /// it is NOT this run's file: the error is returned, it is left exactly as found and it is never registered, so the
 /// rollback cannot delete it. The same holds if it cannot be inspected: unknown objects are never removed.
 fn adopt_published(
-    src: &std::fs::Metadata,
+    src: std::fs::File,
     canonical: &std::path::Path,
     created: &mut InitCreated,
 ) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let dst = std::fs::symlink_metadata(canonical).with_context(|| {
+    let ours = names_this_file(canonical, &src).with_context(|| {
         format!(
             "Cannot inspect the published keystore {}; it is left in place and not registered for removal",
             canonical.display()
         )
     })?;
-    if dst.dev() != src.dev() || dst.ino() != src.ino() {
+    if !ours {
         anyhow::bail!(
             "{} is not the keystore file this run linked there (it was replaced); it is left untouched",
             canonical.display()
         );
     }
-    created.record_identified(canonical, &dst);
+    created.record(canonical, src);
     Ok(())
 }
 
@@ -672,7 +664,7 @@ fn adopt_published(
 /// symlink) owned by the account that created that directory, with no group/world permission bits; its data and the
 /// directory entries are flushed to disk. `hard_link` is atomic and fails with `AlreadyExists` if `canonical` is
 /// present, so a foreign file that appeared after the preflight is left untouched and the error propagates. After the
-/// link `canonical` must be the same inode as the source ([`adopt_published`]) and is registered with the rollback
+/// link `canonical` must be the same file as the open source ([`adopt_published`]) and is registered with the rollback
 /// guard only then.
 ///
 /// This protects against process death (kill, signal, error) and against the staging NAME being re-pointed while the
@@ -683,31 +675,39 @@ fn publish_keystore_no_replace(
     canonical: &std::path::Path,
     created: &mut InitCreated,
 ) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
     staging.require_ours()?;
     let source = staging.file();
-    let src = std::fs::symlink_metadata(&source)
+    let there = std::fs::symlink_metadata(&source)
         .with_context(|| format!("Cannot inspect the new keystore at {}", source.display()))?;
-    if !src.file_type().is_file() {
+    if !there.file_type().is_file() {
         anyhow::bail!(
             "Refusing to publish: {} is not a regular file",
             source.display()
         );
     }
-    if src.uid() != staging.uid {
+    // From here on the open file is what is checked, flushed and compared, not whatever the name refers to.
+    let (src, uid) = open_unfollowed(&source, std::fs::FileType::is_file)
+        .with_context(|| format!("Cannot open the new keystore at {}", source.display()))?;
+    let mode = src
+        .metadata()
+        .with_context(|| format!("Cannot inspect the new keystore at {}", source.display()))?
+        .permissions()
+        .mode();
+    if uid != staging.uid {
         anyhow::bail!(
             "Refusing to publish: {} is not owned by the account that created its directory",
             source.display()
         );
     }
-    if src.permissions().mode() & 0o077 != 0 {
+    if mode & 0o077 != 0 {
         anyhow::bail!(
             "Refusing to publish: {} is accessible to group or others (mode {:o})",
             source.display(),
-            src.permissions().mode() & 0o7777
+            mode & 0o7777
         );
     }
-    sync_path(&source)
+    src.sync_all()
         .with_context(|| format!("Cannot flush the new keystore {}", source.display()))?;
     sync_path(&staging.path).with_context(|| format!("Cannot flush {}", staging.path.display()))?;
     // The checks above took time (an fsync can be slow): look at the directory name once more right before linking.
@@ -726,7 +726,7 @@ fn publish_keystore_no_replace(
             )
         }
     })?;
-    adopt_published(&src, canonical, created)?;
+    adopt_published(src, canonical, created)?;
     if let Some(dir) = canonical.parent() {
         sync_path(dir).with_context(|| format!("Cannot flush {}", dir.display()))?;
     }
@@ -824,10 +824,10 @@ fn handle_init(args: &Args) -> Result<()> {
     config.network.bootstrap_peers = args.bootstrap_peer.clone();
 
     // Write config
-    config
+    let config_file = config
         .to_file_new(&config_path)
         .with_context(|| format!("Failed to write config to {}", config_path.display()))?;
-    created.record(&config_path);
+    created.record(&config_path, config_file);
 
     println!("  Config:   {}", config_path.display());
 
@@ -838,10 +838,10 @@ fn handle_init(args: &Args) -> Result<()> {
     let mut bundle = GenesisBundle::new_single_node(&args.node_name, did.to_string());
     bundle.seed_peers = args.bootstrap_peer.clone();
     let bundle = bundle.seal().context("Failed to seal genesis bundle")?;
-    bundle
+    let genesis_file = bundle
         .to_file_new(&genesis_path)
         .context("Failed to write genesis bundle")?;
-    created.record(&genesis_path);
+    created.record(&genesis_path, genesis_file);
     // All three exist. The staging directory has done its job; the keystore lives on at `identity.age`.
     created.commit();
     let staging_cleanup = if staging.is_still_ours() {
@@ -1599,7 +1599,7 @@ mod init_protection_unit_tests {
         std::fs::write(&theirs, b"t").unwrap();
         {
             let mut g = InitCreated::default();
-            g.record(&ours);
+            g.record(&ours, std::fs::File::open(&ours).unwrap());
         }
         assert!(!ours.exists(), "a recorded, uncommitted file is removed");
         assert!(theirs.exists(), "an unrecorded file is never touched");
@@ -1615,22 +1615,42 @@ mod init_protection_unit_tests {
         std::fs::write(&theirs, b"theirs").unwrap();
         {
             let mut g = InitCreated::default();
-            g.record(&ours);
+            g.record(&ours, std::fs::File::open(&ours).unwrap());
             std::fs::rename(&theirs, &ours).unwrap();
         }
         assert_eq!(std::fs::read(&ours).unwrap(), b"theirs");
     }
 
     #[test]
-    fn the_guard_registers_nothing_it_cannot_identify() {
+    fn the_guard_leaves_a_file_written_anew_after_ours_was_deleted() {
+        // Many filesystems give the new file the inode number of the deleted one, so numbers alone cannot tell them apart.
         let d = tempfile::TempDir::new().unwrap();
         let path = d.path().join("icn.toml");
         {
             let mut g = InitCreated::default();
-            g.record(&path);
-            std::fs::write(&path, b"appeared later").unwrap();
+            g.record(
+                &path,
+                icn_core::config::write_new_file(&path, b"ours").unwrap(),
+            );
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"theirs").unwrap();
         }
-        assert_eq!(std::fs::read(&path).unwrap(), b"appeared later");
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn the_guard_leaves_a_directory_made_anew_after_the_staging_directory_was_deleted() {
+        let d = tempfile::TempDir::new().unwrap();
+        let dir = d.path().join("staging");
+        {
+            let mut g = InitCreated::default();
+            let staging = begin_keystore_staging(&dir, &mut g).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            private_file(&staging.file(), b"THEIRS");
+            assert!(staging.require_ours().is_err());
+        }
+        assert_eq!(std::fs::read(dir.join("identity.age")).unwrap(), b"THEIRS");
     }
 
     #[test]
@@ -1640,7 +1660,7 @@ mod init_protection_unit_tests {
         std::fs::write(&ours, b"o").unwrap();
         {
             let mut g = InitCreated::default();
-            g.record(&ours);
+            g.record(&ours, std::fs::File::open(&ours).unwrap());
             g.commit();
         }
         assert!(ours.exists());
@@ -1809,10 +1829,10 @@ mod init_protection_unit_tests {
         let canonical = d.path().join("canonical");
         private_file(&src_path, b"SRC");
         std::fs::write(&canonical, b"SOMEONE-ELSES").unwrap();
-        let src = std::fs::symlink_metadata(&src_path).unwrap();
+        let src = || std::fs::File::open(&src_path).unwrap();
         {
             let mut g = InitCreated::default();
-            let err = adopt_published(&src, &canonical, &mut g).unwrap_err();
+            let err = adopt_published(src(), &canonical, &mut g).unwrap_err();
             assert!(format!("{err:#}").contains("left untouched"), "{err:#}");
             assert!(
                 g.entries.is_empty(),
@@ -1824,12 +1844,12 @@ mod init_protection_unit_tests {
         // A missing object cannot be adopted either, and nothing is registered.
         let missing = d.path().join("missing");
         let mut g = InitCreated::default();
-        assert!(adopt_published(&src, &missing, &mut g).is_err());
+        assert!(adopt_published(src(), &missing, &mut g).is_err());
         assert!(g.entries.is_empty());
         // The matching file IS adopted.
         let same = d.path().join("same");
         std::fs::hard_link(&src_path, &same).unwrap();
-        adopt_published(&src, &same, &mut g).unwrap();
+        adopt_published(src(), &same, &mut g).unwrap();
         assert_eq!(g.entries.len(), 1);
     }
 
@@ -1929,7 +1949,7 @@ mod init_protection_unit_tests {
     fn the_guard_runs_on_an_early_error_return() {
         fn fails_after_recording(p: &std::path::Path) -> Result<()> {
             let mut g = InitCreated::default();
-            g.record(p);
+            g.record(p, std::fs::File::open(p)?);
             anyhow::bail!("simulated later-step failure")
         }
         let d = tempfile::TempDir::new().unwrap();
