@@ -321,12 +321,14 @@ def derive_flags(command: list[str], log: str, tests: dict, exit_status: int, ma
     """Every flag that follows from the command line, its log and the two tree fingerprints. `record run` uses it to
     decide; `record check` recomputes it, so a record whose flags disagree with its own evidence is detectable."""
     flags = []
+    # A summary in the log proves this was a test run, whatever the command is called: a wrapper script or a test binary
+    # run directly has no "test" in it. The command's words matter only when there is no summary to read.
     if looks_like_tests(command) and tests["suites"] == 0:
         flags.append("vacuous: no test summary was recognised (libtest, nextest and pytest are understood), so it is "
                      "not shown that any test ran")
-    elif looks_like_tests(command) and tests["passed"] + tests["failed"] == 0:
-        flags.append("vacuous: a test command executed no tests (ignored, xfailed and filtered tests do not count)")
-    if looks_like_tests(command) and tests["passed"] == 0 and tests["filtered_out"] > 0:
+    elif tests["suites"] > 0 and tests["passed"] + tests["failed"] == 0:
+        flags.append("vacuous: a test run executed no tests (ignored, xfailed and filtered tests do not count)")
+    if tests["passed"] == 0 and tests["filtered_out"] > 0:
         flags.append("filtered: every test was filtered out")
     if tests["any_suite_failed"] and exit_status == 0:
         flags.append("inconsistent: a suite reported FAILED but the command exited 0")

@@ -170,6 +170,29 @@ def run_record(r: Path, out: Path, *cmd: str) -> tuple[int, str, dict | None]:
     return rc, o, (json.loads(recs[-1].read_text()) if recs else None)
 
 
+# The words of the command say nothing here: a wrapper script, or a test binary started directly.
+LIBTEST = "test result: ok. {} passed; 0 failed; {} ignored; 0 measured; {} filtered out; finished in 0.00s"
+for what, summary, good in (
+        ("every libtest test ignored", LIBTEST.format(0, 1, 0), False),
+        ("every libtest test filtered out", LIBTEST.format(0, 0, 7), False),
+        ("an empty libtest suite", LIBTEST.format(0, 0, 0), False),
+        ("every pytest test skipped", "===== 2 skipped in 0.01s =====", False),
+        ("no nextest test run", "     Summary [   0.001s] 0 tests run: 0 passed, 4 skipped", False),
+        ("one libtest test that passed", LIBTEST.format(1, 1, 0), True),
+        ("no test summary at all", "built 3 crates", True)):
+    with tempfile.TemporaryDirectory() as td:
+        r, out = repo(td), Path(td) / "ev"
+        suite = Path(td) / "suite"
+        suite.write_text(f"#!/bin/sh\necho '{summary}'\n")
+        suite.chmod(0o755)
+        for how, cmd in (("directly", [str(suite)]), ("through sh -c", ["sh", "-c", str(suite)])):
+            rc, o, rec = run_record(r, out, *cmd)
+            vac = any(x.startswith("vacuous") for x in rec["flags"])
+            check(f"{what}, run {how}: {'accepted' if good else 'rejected as vacuous (rc 5)'}",
+                  (rc == 0 and rec["accepted"]) if good else (rc == 5 and vac and not rec["accepted"]), o)
+            rc, o = tool("record", "check", str(sorted(out.glob("t1.*.json"))[-1]))
+            check(f"{what}, run {how}: record check {'agrees' if good else 'does not call it valid'}", (rc == 0) == good, o)
+
 with tempfile.TemporaryDirectory() as td:
     r = repo(td)
     out = Path(td) / "ev"
