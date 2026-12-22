@@ -139,6 +139,46 @@ with tempfile.TemporaryDirectory() as tmp:
           any(l.strip().startswith("[sync-from-icn.sh]") for l in out.splitlines()))
 
 print()
+print("--- a skill link naming ANOTHER checkout is a note, not drift; a broken link still is ---")
+# PROJECT_SKILLS is shared by every worktree, so its links can name only one checkout. Drift mode
+# used to fail in all the others. Both halves are asserted: relaxing the wrong-target rule must not
+# also let a genuinely wrong link through.
+with tempfile.TemporaryDirectory() as tmp:
+    root = make_fixture(tmp)
+    sibling = Path(tmp) / "other-checkout"
+    shutil.copytree(root / "ops" / "automation" / "skills", sibling / "ops" / "automation" / "skills",
+                    symlinks=True)
+    skills = Path(tmp) / ".claude/skills"
+    skills.mkdir(parents=True)
+    for name in ("status", "sync-and-build", "worktree"):
+        (skills / name).symlink_to(sibling / "ops" / "automation" / "skills" / name)
+    rc0, out0 = run_drift(root)
+    check("links to another checkout's real skills: drift exits 0 (rc=%d)" % rc0, rc0 == 0)
+    check("...and says so rather than staying silent",
+          any(l.strip().startswith("NOTE:") for l in out0.splitlines()))
+    check("...and does not call it WRONG TARGET", "WRONG TARGET" not in out0)
+
+    (skills / "status").unlink()
+    (skills / "status").symlink_to(Path(tmp) / "does-not-exist")
+    rc1, out1 = run_drift(root)
+    check("a link to a path that does not exist is still drift (rc=%d)" % rc1, rc1 != 0)
+    check("...reported as WRONG TARGET", "WRONG TARGET" in out1)
+
+    (skills / "status").unlink()
+    (skills / "status").symlink_to(Path(tmp))   # exists, but is not a skill directory
+    rc2, out2 = run_drift(root)
+    check("a link to a directory that is not a skill is still drift (rc=%d)" % rc2, rc2 != 0)
+
+    # The right path suffix is not enough: an emptied checkout has the directory and no SKILL.md.
+    hollow = Path(tmp) / "hollow-checkout" / "ops" / "automation" / "skills" / "status"
+    hollow.mkdir(parents=True)
+    (skills / "status").unlink()
+    (skills / "status").symlink_to(hollow)
+    rc3, out3 = run_drift(root)
+    check("a matching directory without SKILL.md is still drift (rc=%d)" % rc3, rc3 != 0)
+    check("...reported as WRONG TARGET", "WRONG TARGET" in out3)
+
+print()
 print("--- no counter in this script can abort under `set -e` ---")
 script = (REPO_ROOT / SCRIPT_REL).read_text()
 
