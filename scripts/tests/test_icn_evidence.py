@@ -1978,9 +1978,21 @@ def sw(flag):
 def md(flag):
     def e(r): sh(r, "update-index", flag, "a.txt"); (r / "a.txt").chmod(0o755)
     return e
+def same_time(r):       # git keeps the change time it saw in the index, so the timestamps below are the only thing put back
+    sh(r, "config", "core.trustctime", "false"); sh(r, "config", "core.checkStat", "minimal"); os.utime(r / "a.txt", (1_600_000_000,) * 2); sh(r, "status")
+def watcher(r):
+    h = r.parent / "watcher"; h.write_text("#!/bin/sh\nprintf 'tok\\0'\n"); h.chmod(0o755); sh(r, "config", "core.fsmonitor", str(h)); sh(r, "config", "core.fsmonitorHookVersion", "2"); sh(r, "status"); sh(r, "status")
+def quiet(r): time.sleep(1.1); (r / "a.txt").write_text("two\n"); os.utime(r / "a.txt", (1_600_000_000,) * 2); check("the edit is one git itself does not show", sh(r, "status", "--porcelain") == "", sh(r, "status", "--porcelain"))
+edits("same size and time, change time not trusted", same_time, quiet)
+edits("a file watcher that reports nothing", watcher, quiet)
+
 for flag in ("--skip-worktree", "--assume-unchanged"):
     edits(flag, lambda r: None, sw(flag))
     edits(f"{flag}, executable bit only", lambda r: None, md(flag))
+    edits(f"{flag}, deleted", lambda r: None, lambda r, flag=flag: (sh(r, "update-index", flag, "a.txt"), (r / "a.txt").unlink()))
+    edits(f"{flag}, replaced by a directory", lambda r: None, lambda r, flag=flag: (sh(r, "update-index", flag, "a.txt"), (r / "a.txt").unlink(), (r / "a.txt").mkdir()))
+    edits(f"{flag}, replaced by a link", lambda r: None, lambda r, flag=flag: (sh(r, "update-index", flag, "a.txt"), (r / "a.txt").unlink(), (r / "a.txt").symlink_to("one\n")))
+    edits(f"{flag}, submodule at another commit", sub, lambda r, flag=flag: (sh(r, "update-index", flag, "m"), mv(r)))
 
 with T() as td:
     r = repo(td); v = Path(td) / "v.json"
@@ -2022,8 +2034,11 @@ with T() as td:
 with T() as td:
     r = repo(td); f = Path(td) / "f.json"; (r / "b.txt").write_text("b\n"); sh(r, "add", "b.txt"); sh(r, "commit", "-qm", "b")
     w2(r); snapshot(r, f); sh(r, "add", "a.txt"); rc, o = tool("frame", "check", str(f)); check("staging an edit as it stands is not a change of the tree", rc == 0, o)
-    sh(r, "update-index", "--skip-worktree", "b.txt"); (r / "b.txt").unlink(); rc, o = tool("frame", "check", str(f)); check("a file left out by a sparse checkout is not an edit", rc == 0, o)
-    (r / "b.txt").write_text("hidden\n"); rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("the advice for a hidden edit does not offer an empty diff", rc == 7 and "copy" in o and "git diff" not in o, o)
+    snapshot(r, f); sh(r, "sparse-checkout", "set", "--no-cone", "/a.txt"); rc, o = tool("frame", "check", str(f)); check("a file left out by a sparse checkout is not an edit", not (r / "b.txt").exists() and rc == 0, o)
+    sh(r, "sparse-checkout", "set", "--no-cone", "/a.txt", "/b.txt"); sh(r, "update-index", "--skip-worktree", "b.txt"); (r / "b.txt").unlink()
+    rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("...but a deleted file that the sparse rules include is one, and the advice brings it back", rc == 7 and "git show :b.txt" in o and sh(r, "show", ":b.txt") == "b\n", o)
+    (r / "b.txt").write_text("hidden\n"); sh(r, "sparse-checkout", "disable"); sh(r, "update-index", "--skip-worktree", "b.txt")       # with sparse rules on, git drops the flag of a file that exists
+    rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("the advice for a hidden edit does not offer an empty diff", rc == 7 and "copy" in o and "git diff" not in o, o)
     c = Path(td) / "ci.json"; row = lambda n, b: {"name": n, "bucket": b, "head_sha": "a" * 40}
     rc, o = tool("ci-classify", j(c, {"required": ["T"], "pr_head_sha": "a" * 40, "checks": [row("T", "pass"), row("Audit", "fail"), row("Docs", "skipping")]}))
     check("a failing check that is not required is named, without changing the verdict", rc == 0 and "not passing: Audit" in o, o)

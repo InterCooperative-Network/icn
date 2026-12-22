@@ -94,6 +94,10 @@ def now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Repository settings that let git pass over an edit: a file watcher's word that nothing changed, and not looking at a file's change time.
+GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.trustctime=true", "-c", "core.checkStat=default"]
+
+
 def git_env() -> dict:
     """Without the variables that point git at a repository other than the directory it runs in (set inside git hooks)."""
     drop = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_NAMESPACE")
@@ -103,7 +107,7 @@ def git_env() -> dict:
 def git(cwd: Path, *args: str, check: bool = True, unlisted: list | None = None) -> str:
     """git passes over a directory it cannot list with a warning and exit 0. That is an error here, unless the caller
     takes the warnings in `unlisted` and reports them itself."""
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=git_env())
+    p = subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, text=True, env=git_env())
     if check and p.returncode != 0:
         raise SystemExit(f"git {' '.join(args)} failed in {cwd}: {p.stderr.strip()[:200]}")
     missed = [ln for ln in p.stderr.splitlines() if "could not open directory" in ln]
@@ -144,40 +148,57 @@ def toplevel(cwd: Path) -> Path:
     return Path(git(cwd, "rev-parse", "--show-toplevel").strip())
 
 
+GONE = "gone"
+
+
 def hidden_edits(root: Path) -> list[tuple[str, str]]:
-    """(path, object id of its content and whether it is executable) for each file that differs from the index although `git diff` and `git status` are told to
-    pass over it (`update-index --skip-worktree` or `--assume-unchanged`). Absent ones are left out: a sparse checkout is full of them."""
+    """(path, what is there now) for each tracked file that differs from the index although git is told to pass over it
+    (`update-index --assume-unchanged` or `--skip-worktree`). What is there: content id, executable bit and link or not, or GONE.
+    A sparse checkout leaves files out on purpose: those its rules exclude are not reported."""
     modes = git(root, "config", "--bool", "core.fileMode", check=False).strip() != "false"
-    out = []
+    sparse = git(root, "config", "--bool", "core.sparseCheckout", check=False).strip() == "true"
+    out, left_out = [], []
     for e in git(root, "ls-files", "-v", "-s", "-z").split("\0"):
         tag, _, rest = e.partition(" ")
         if not (tag == "S" or tag.islower()):
             continue
         meta, _, rel = rest.partition("\t")
-        f = root / rel
-        if f.is_symlink():
-            now_id = subprocess.run(["git", "hash-object", "--stdin"], cwd=root, input=os.readlink(f).encode(), capture_output=True, env=git_env()).stdout.decode().strip()
-        elif is_kind(f, stat.S_ISREG):
-            now_id = git(root, "hash-object", "--", rel).strip()
-        else:
-            continue
         mode, was_id = meta.split()[:2]
-        runs = bool(os.lstat(f).st_mode & 0o100) and not f.is_symlink()
-        if now_id != was_id or (modes and runs != (mode == "100755")) or f.is_symlink() != (mode == "120000"):
-            out.append((rel, f"{now_id} {'x' if runs else '-'}{'l' if f.is_symlink() else '-'}"))
-    return out
+        f = root / rel
+        if mode == "160000":            # a submodule: its commit, when it is checked out at all
+            now_is = git(f, "rev-parse", "HEAD").strip() if os.path.lexists(f / ".git") else was_id
+            if now_is != was_id:
+                out.append((rel, now_is))
+        elif f.is_symlink() or is_kind(f, stat.S_ISREG):
+            link = f.is_symlink()
+            p = subprocess.run(["git", "hash-object", "--stdin"] if link else ["git", "hash-object", "--", rel], cwd=root,
+                               input=os.readlink(f).encode() if link else b"", capture_output=True, env=git_env())
+            if p.returncode != 0:
+                raise SystemExit(f"unreadable file in {root}, so its content is unknown: {rel}")
+            now_id, runs = p.stdout.decode().strip(), not link and bool(os.lstat(f).st_mode & 0o100)
+            if now_id != was_id or (modes and runs != (mode == "100755")) or link != (mode == "120000"):
+                out.append((rel, f"{now_id} {'x' if runs else '-'}{'l' if link else '-'}"))
+        elif sparse and tag in "Ss":
+            left_out.append(rel)
+        else:
+            out.append((rel, GONE))     # deleted, or a directory stands in its place
+    if left_out:                        # of these, the ones the sparse rules do include were deleted (needs git 2.41 or later)
+        p = subprocess.run(["git", "sparse-checkout", "check-rules", "-z"], cwd=root, input="\0".join(left_out).encode() + b"\0", capture_output=True, env=git_env())
+        out += [(n, GONE) for n in p.stdout.decode().split("\0") if n] if p.returncode == 0 else []
+    return sorted(out)
 
 
 def fingerprint(root: Path) -> dict:
     """A hash of HEAD, tracked edits and the full content and executable bit of untracked, non-ignored files. A file whose
     staged content is neither HEAD's nor the working tree's counts with both.
-    Known blind spots (by design, stated): git-ignored files, the inside of nested repositories/submodules, and edits
-    that git itself undoes when it stores the file (line endings, filters). 'clean' when there is nothing beyond HEAD."""
+    Known blind spots (by design, stated): git-ignored files, the inside of nested repositories/submodules, edits
+    that git itself undoes when it stores the file (line endings, filters), and an edit of the same length whose file time is
+    put back within the second in which git last looked at the file. 'clean' when there is nothing beyond HEAD."""
     head = git(root, "rev-parse", "HEAD").strip()
     # Without these options the repository's own configuration can make an edit look like nothing.
     plain = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
     staged, unstaged = (set(git(root, "diff", *plain, "--no-renames", "--name-only", "-z", *w).split("\0")) - {""} for w in (("--cached", "HEAD"), ()))
-    dp = subprocess.run(["git", "diff", *plain, "--binary", "HEAD"], cwd=root, capture_output=True, env=git_env())
+    dp = subprocess.run([*GIT, "diff", *plain, "--binary", "HEAD"], cwd=root, capture_output=True, env=git_env())
     if dp.returncode != 0:
         raise SystemExit(f"git diff failed in {root}: refusing to fingerprint a tree it cannot read")
     diff = dp.stdout
@@ -846,13 +867,13 @@ def glob_re(pattern: str, wide: bool = False) -> re.Pattern:
     return re.compile("^" + out + "$")
 
 
-HIDDEN = "hidden"              # stands where git gives a two-letter status
+HIDDEN, HIDDEN_GONE = "hidden", "hidden deletion"      # stand where git gives a two-letter status
 
 
 def changed_paths(root: Path) -> list[tuple[str, str]]:
     """(status, path) of everything that differs from HEAD. A rename counts as a deletion and an addition."""
     raw = git(root, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none")
-    return [(e[:2], e[3:]) for e in raw.split("\0") if len(e) > 3] + [(HIDDEN, n) for n, _ in hidden_edits(root)]
+    return [(e[:2], e[3:]) for e in raw.split("\0") if len(e) > 3] + [(HIDDEN_GONE if now_is == GONE else HIDDEN, n) for n, now_is in hidden_edits(root)]
 
 
 def recovery(status: str, path: str) -> str:
@@ -861,6 +882,9 @@ def recovery(status: str, path: str) -> str:
     q = shlex.quote(path)
     if status == "??":
         return f"untracked: inspect before removing; it may be another session's file ({q})"
+    if status == HIDDEN_GONE:
+        return (f"the file is missing, and git is told not to show it (skip-worktree or assume-unchanged): {q}. "
+                f"Only if the deletion is yours and unwanted: git show :{q} gives the content back")
     if status == HIDDEN:
         return (f"git is told to pass over edits to this file (skip-worktree or assume-unchanged), so no diff shows them: copy {q} "
                 "to a safe place before anything else; another session's edits must be left alone")
