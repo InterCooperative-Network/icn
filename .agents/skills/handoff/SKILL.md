@@ -46,7 +46,10 @@ git rev-parse HEAD
 git status --short
 git rev-parse origin/main 2>/dev/null || true
 date --iso-8601=seconds
+python3 scripts/icn-evidence.py frame snapshot --out <file outside the checkout> --authorization "<what was allowed>"
 ```
+
+The frame lets the next session test in one step whether the checkout is still the one described here.
 
 If a specific PR/issue is relevant, query **that item** live. Do not dump the whole repository's PR list into the handoff.
 
@@ -80,6 +83,7 @@ At minimum include:
 
 - Session scope and boundary
 - Observed checkout at handoff time
+- Authorization at handoff time, quoted
 - Durable truth consulted
 - Evidence produced/inspected
 - Work completed / not completed
