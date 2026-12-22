@@ -41,7 +41,9 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      docs_only: ${{ steps.filter.outputs.docs_only }}
+      # Both halves are needed: some file is a doc, and no file is anything else. `== 'false'` rather than
+      # `!= 'true'` so that a missing answer runs the checks.
+      docs_only: ${{ steps.filter.outputs.touches_docs == 'true' && steps.outside.outputs.outside_docs == 'false' }}
       has_rust: ${{ steps.filter.outputs.has_rust }}
       member_shell_relevant: ${{ steps.filter.outputs.member_shell_relevant }}
     steps:
@@ -50,30 +52,19 @@ jobs:
         id: filter
         with:
           filters: |
-            # Renamed in spirit but not in name: this is "changes that cannot
-            # affect the Rust workspace", and `website/**` qualifies. A
-            # website-only pull request was previously paying for a full
-            # Clippy + Test + Build Release cycle it could not possibly break.
-            # Website changes have their own gate in website-ci.yml.
+            # Paths that cannot affect the Rust workspace. `website/**` qualifies: a website-only
+            # pull request was paying for a full Clippy + Test + Build Release cycle it could not
+            # break, and it has its own gate in website-ci.yml.
             #
-            # Safe because of the `has_rust` counter-signal below: paths-filter
-            # uses a some-quantifier, so a mixed website+Rust PR sets both, and
-            # every required check requires `docs_only && !has_rust` before
-            # skipping.
-            #
-            # One consumer is deliberately not dual-signal: `coverage` (Test
-            # Coverage) gates on `docs_only` alone, so a mixed website+Rust PR
-            # skips it. That job is observational — `continue-on-error: true`,
-            # not a required check — and the single-signal gate predates the
-            # `website/**` entry here. Widening it would change behaviour for
-            # non-website PRs, so it is left alone rather than quietly altered
-            # by a website change.
-            docs_only:
+            # This filter alone says only that SOME changed file is a doc. The `outside` step below
+            # says whether any file is not; keep the two lists the same (test_ci_change_scope.py
+            # checks that they are).
+            touches_docs:
               - 'docs/**'
               - 'website/**'
               - '*.md'
               - '.github/**/*.md'
-            # Counter-signal: if any Rust sources changed, never skip required checks
+            # Second guard: if any Rust sources changed, never skip required checks
             # even if docs_only misclassifies. Guards against paths-filter edge cases
             # on push events (e.g., sprint-28 squash-merge incident).
             has_rust:
@@ -81,10 +72,7 @@ jobs:
               - 'icn/**/Cargo.toml'
               - 'icn/Cargo.lock'
             # Member Shell relevance is a POSITIVE filter, deliberately not derived
-            # from docs_only: with paths-filter's default some-quantifier, docs_only
-            # is true whenever ANY changed file matches a docs pattern, so a mixed
-            # docs+frontend PR would read as "docs only" and skip the shell gate
-            # (this very workflow's own first PR skipped itself that way). Covers
+            # from docs_only, which answers a different question. Covers
             # the surface, its drivers/fixtures, the borrowed pilot-ui organizer
             # pack + the dependency tree the drivers borrow, both validators, and
             # this workflow file.
@@ -97,6 +85,20 @@ jobs:
               - 'docs/scripts/validate-rehearsal-shell-fixtures.py'
               - 'docs/scripts/check-member-shell-fixture-binding.py'
               - '.github/workflows/ci.yml'
+      # `every`: a file counts only if it matches all the patterns, so this is true when some changed
+      # file lies outside the docs list. With the default quantifier a pull request that mixed docs
+      # with a workflow or script change was called docs-only, and Test passed with every step skipped.
+      - uses: dorny/paths-filter@v4
+        id: outside
+        with:
+          predicate-quantifier: every
+          filters: |
+            outside_docs:
+              - '**'
+              - '!docs/**'
+              - '!website/**'
+              - '!*.md'
+              - '!.github/**/*.md'
 
   secrets-check:
     name: Secrets Placeholder Check
@@ -455,6 +457,13 @@ jobs:
       - name: Run unit tests (parallel)
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
         run: cargo test --workspace --lib
+        working-directory: ./icn
+
+      # `--lib` and `--test '*'` both leave out unit tests that live inside a binary, and icnd and icnctl have no
+      # library target, so theirs never ran in a check that could fail.
+      - name: Run binary unit tests
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+        run: cargo test --workspace --bins
         working-directory: ./icn
 
       - name: Run integration tests (serial to avoid port conflicts)
@@ -887,9 +896,7 @@ jobs:
       # No-op fast path — the job itself always runs (so it can satisfy branch
       # protection if/when it joins the required set) but only skips substance
       # when NO member-shell-relevant path changed. Deliberately NOT keyed on
-      # docs_only: that filter is some-quantified and misreads mixed
-      # docs+frontend PRs as docs-only (this job's own first PR skipped itself
-      # that way — run 29291254970).
+      # docs_only, which answers a different question.
       - name: No-op fast path (no member-shell-relevant changes)
         if: needs.changes.outputs.member_shell_relevant != 'true'
         run: echo "No member-shell-relevant paths changed; passing as a no-op."
