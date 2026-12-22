@@ -454,10 +454,9 @@ fn audit_one(root: &Path) -> Result<SledStoreAudit, GateRefusal> {
         reason,
     };
 
-    // Scoped so the handle — and sled's exclusive lock — is released before the
-    // caller opens the same database for real. A handle that outlived this
-    // block would make the daemon's own open fail on a store the gate had just
-    // cleared.
+    // Scoped so the handle is gone before the caller opens the same database for
+    // real. sled's exclusive lock can outlive it by a moment, which is why the
+    // daemon opens its stores with `sled_open::open`.
     let store = SledStore::open(root).map_err(|e| unverifiable(format!("open failed: {e:#}")))?;
     let audit = audit_sled_store(&store).map_err(|e| unverifiable(format!("audit failed: {e:#}")));
     drop(store);

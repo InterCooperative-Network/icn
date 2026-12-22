@@ -640,7 +640,7 @@ async fn test_listing_persists_across_manager_instances() {
 
     // Open new manager instance and verify listing exists
     {
-        let db = sled::open(db_path.path()).unwrap();
+        let db = icn_store::sled_open::open(db_path.path()).unwrap();
         let mgr = ListingsManager::with_sled(Arc::new(db));
 
         let listing = mgr.get_listing(&listing_id).unwrap();
@@ -660,7 +660,7 @@ async fn test_interest_persists_across_manager_instances() {
 
     // Create listing and interest with first manager instance
     {
-        let db = Arc::new(sled::open(db_path.path()).unwrap());
+        let db = Arc::new(icn_store::sled_open::open(db_path.path()).unwrap());
         let mgr = ListingsManager::with_sled(db.clone());
 
         let listing = mgr

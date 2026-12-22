@@ -72,6 +72,7 @@ PROJECT_SKILLS="${REPO_ROOT}/../.claude/skills"
 SYMLINK_SKILLS=("status" "sync-and-build" "worktree")
 SYMLINKS_OK=true
 SYMLINK_WARNINGS=""
+SYMLINK_NOTES=""
 
 if [[ -d "${PROJECT_SKILLS}" ]]; then
   for skill in "${SYMLINK_SKILLS[@]}"; do
@@ -79,7 +80,16 @@ if [[ -d "${PROJECT_SKILLS}" ]]; then
     if [[ -L "${link}" ]]; then
       resolved="$(readlink -f "${link}" 2>/dev/null || echo "BROKEN")"
       canonical="${REPO_ROOT}/ops/automation/skills/${skill}"
-      if [[ "${resolved}" != "${canonical}" ]]; then
+      if [[ "${resolved}" == "${canonical}" ]]; then
+        :
+      elif [[ -f "${resolved}/SKILL.md" && "${resolved}" == */ops/automation/skills/"${skill}" ]]; then
+        # PROJECT_SKILLS is the parent directory shared by every worktree of this repository, so
+        # its links can name only one checkout. A link to another checkout's real skill is machine
+        # state, not drift in THIS tree (drift-check.sh reports the same condition as a warning).
+        # Without this, drift mode failed in every worktree except the one the links name, and a
+        # gate that always fails is a gate agents learn to discard with `|| true`.
+        SYMLINK_NOTES+="  NOTE: .claude/skills/${skill} → ${resolved} (another checkout of this repository)"$'\n'
+      else
         SYMLINKS_OK=false
         SYMLINK_WARNINGS+="  WRONG TARGET: .claude/skills/${skill} → ${resolved}"$'\n'
         DRIFT_ERRORS=$(( DRIFT_ERRORS + 1 ))
@@ -285,6 +295,7 @@ if [[ "${MODE}" == "--drift" ]]; then
     [[ -n "${STALE_HITS}" ]] && printf 'Stale paths:\n%s' "${STALE_HITS}"
     exit 1
   fi
+  [[ -n "${SYMLINK_NOTES}" ]] && printf '%s' "${SYMLINK_NOTES}"
   echo "OK: no drift detected"
   exit 0
 fi
