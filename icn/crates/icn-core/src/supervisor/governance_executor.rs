@@ -3351,6 +3351,7 @@ mod tests {
             reinstate: Option<ReinstateStewardResult>,
             suspend: Option<SuspendStewardResult>,
             sanction: Option<SanctionStewardResult>,
+            sanction_calls: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         impl StubSdisService {
@@ -3362,6 +3363,7 @@ mod tests {
                     reinstate: None,
                     suspend: None,
                     sanction: None,
+                    sanction_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 }
             }
         }
@@ -3416,6 +3418,8 @@ mod tests {
                 &self,
                 _: SanctionStewardRequest,
             ) -> std::result::Result<SanctionStewardResult, anyhow::Error> {
+                self.sanction_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(self
                     .sanction
                     .clone()
@@ -3707,6 +3711,85 @@ mod tests {
             assert_eq!(r.outcome, Some(EffectOutcome::Failed));
             assert!(r.receipt_ref.is_none());
             assert!(r.state_change_hash.is_none());
+        }
+
+        /// A zero-amount `SanctionSteward` effect (a direct constructor
+        /// or a persisted historical record) is structurally non-executable.
+        /// The executor classifies it `not_executed` without consulting the
+        /// service, so the decision terminates as `NotExecuted` instead of
+        /// reporting `Applied` (false success) or `Failed` (endless retry).
+        /// The stub is seeded with a success result to stand in for a service
+        /// that would accept the request.
+        #[test]
+        fn sanction_zero_amount_classifies_as_not_executed() {
+            for suspend_reason in ["", "implicit suspension"] {
+                let mut stub = StubSdisService::empty();
+                stub.sanction = Some(SanctionStewardResult {
+                    success: true,
+                    remaining_bond: 1_000,
+                    suspended: !suspend_reason.is_empty(),
+                    state_change_hash: "hash".into(),
+                    error: None,
+                    receipt_ref: Some("handle".into()),
+                });
+                let calls = stub.sanction_calls.clone();
+                let r = exec_with(
+                    stub,
+                    SdisEffect::SanctionSteward {
+                        steward_did: "did:icn:s".into(),
+                        bond_slash_amount: 0,
+                        suspend_reason: suspend_reason.into(),
+                        reason: "zero".into(),
+                        proposal_id: "p".into(),
+                    },
+                );
+                assert!(
+                    !r.success && r.not_executed,
+                    "zero-amount sanction must be not_executed (suspend_reason={suspend_reason:?}), got {r:?}"
+                );
+                assert_eq!(r.outcome, None, "not-executed rows carry no applied class");
+                assert!(r.state_change_hash.is_none());
+                assert!(r.receipt_ref.is_none());
+                assert!(
+                    r.message.contains("invalid_sdis_sanction"),
+                    "row must name the refusal class, got {:?}",
+                    r.message
+                );
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "the service must not be consulted for a zero-amount sanction"
+                );
+                r.debug_assert_semantic_invariants();
+            }
+        }
+
+        /// Control: a positive amount is still forwarded to the service.
+        #[test]
+        fn sanction_positive_amount_reaches_service() {
+            let mut stub = StubSdisService::empty();
+            stub.sanction = Some(SanctionStewardResult {
+                success: true,
+                remaining_bond: 999,
+                suspended: false,
+                state_change_hash: "hash".into(),
+                error: None,
+                receipt_ref: Some("handle".into()),
+            });
+            let calls = stub.sanction_calls.clone();
+            let r = exec_with(
+                stub,
+                SdisEffect::SanctionSteward {
+                    steward_did: "did:icn:s".into(),
+                    bond_slash_amount: 1,
+                    suspend_reason: String::new(),
+                    reason: "one".into(),
+                    proposal_id: "p".into(),
+                },
+            );
+            assert!(r.success && !r.not_executed);
+            assert_eq!(r.outcome, Some(EffectOutcome::Applied));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
 
         #[test]

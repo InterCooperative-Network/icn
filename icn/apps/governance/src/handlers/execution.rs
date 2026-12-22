@@ -1289,4 +1289,111 @@ mod tests {
             other => panic!("expected EstablishClearing effect, got {other:?}"),
         }
     }
+
+    fn sanction_payload(
+        penalty: icn_governance::sdis::StewardPenalty,
+    ) -> icn_governance::ProposalPayload {
+        let steward: Did = "did:icn:zAKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9"
+            .parse()
+            .expect("valid did");
+        icn_governance::ProposalPayload::Sdis {
+            proposal: icn_governance::sdis::SdisProposal::SanctionSteward {
+                steward,
+                penalty,
+                reason: "misconduct".to_string(),
+                evidence: vec![],
+            },
+        }
+    }
+
+    fn translate_sanction(
+        penalty: icn_governance::sdis::StewardPenalty,
+    ) -> Result<Vec<KernelEffect>, TranslationError> {
+        translate_payload_to_effects(
+            &sanction_payload(penalty),
+            "gov:domain-sanction:prop-1:receipt",
+            "decision-hash-sanction",
+            "domain-sanction",
+            1_700_000_000,
+        )
+    }
+
+    /// A zero or negative `BondSlash` is not a monetary sanction. Translation
+    /// must refuse it with a classified error (which the effect subscription
+    /// turns into a non-executable NoOp row) instead of clamping it into a
+    /// `SanctionSteward { bond_slash_amount: 0 }` that writes a marker and
+    /// reports `Applied`.
+    #[test]
+    fn test_translate_non_positive_bond_slash_is_classified_refusal() {
+        use icn_governance::sdis::StewardPenalty;
+        for amount in [0_i64, -5, i64::MIN] {
+            let result = translate_sanction(StewardPenalty::BondSlash { amount });
+            assert!(
+                matches!(&result, Err(e) if e.kind == "invalid_sdis_sanction"),
+                "BondSlash {{ amount: {amount} }} must translate to \
+                 Err(TranslationError {{ kind: \"invalid_sdis_sanction\" }}), got {result:?}"
+            );
+        }
+    }
+
+    /// Control: a positive `BondSlash` still translates to a monetary
+    /// `SanctionSteward` carrying the exact amount and no suspension.
+    #[test]
+    fn test_translate_positive_bond_slash_still_slashes() {
+        use icn_governance::sdis::StewardPenalty;
+        for amount in [1_i64, 250, i64::MAX] {
+            let effects = translate_sanction(StewardPenalty::BondSlash { amount })
+                .expect("positive BondSlash must translate");
+            assert_eq!(effects.len(), 1);
+            match &effects[0] {
+                KernelEffect::Sdis(SdisEffect::SanctionSteward {
+                    bond_slash_amount,
+                    suspend_reason,
+                    proposal_id,
+                    ..
+                }) => {
+                    assert_eq!(*bond_slash_amount, amount as u64);
+                    assert!(
+                        suspend_reason.is_empty(),
+                        "a governed BondSlash never carries a suspension"
+                    );
+                    assert_eq!(proposal_id, "gov:domain-sanction:prop-1:receipt");
+                }
+                other => panic!("expected SanctionSteward, got {other:?}"),
+            }
+        }
+    }
+
+    /// Control: the typed non-monetary penalties keep translating to
+    /// `SuspendSteward` (no amount, no marker).
+    #[test]
+    fn test_translate_suspension_and_probation_still_suspend() {
+        use icn_governance::sdis::StewardPenalty;
+        let cases = [
+            (StewardPenalty::Suspension { duration: 3_600 }, 3_600_u64),
+            (
+                StewardPenalty::Probation {
+                    duration: 7_200,
+                    conditions: vec!["weekly report".to_string()],
+                },
+                7_200_u64,
+            ),
+        ];
+        for (penalty, expected_duration) in cases {
+            let effects = translate_sanction(penalty.clone())
+                .unwrap_or_else(|e| panic!("{penalty:?} must translate, got {e:?}"));
+            assert_eq!(effects.len(), 1);
+            match &effects[0] {
+                KernelEffect::Sdis(SdisEffect::SuspendSteward {
+                    duration_seconds,
+                    proposal_id,
+                    ..
+                }) => {
+                    assert_eq!(*duration_seconds, expected_duration);
+                    assert_eq!(proposal_id, "gov:domain-sanction:prop-1:receipt");
+                }
+                other => panic!("expected SuspendSteward for {penalty:?}, got {other:?}"),
+            }
+        }
+    }
 }

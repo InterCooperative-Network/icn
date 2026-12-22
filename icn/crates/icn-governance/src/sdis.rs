@@ -388,6 +388,11 @@ pub struct SdisVotingRequirements {
 }
 
 impl SdisProposal {
+    /// Validate proposal-intrinsic preconditions.
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Get voting requirements for this proposal type
     pub fn voting_requirements(&self) -> SdisVotingRequirements {
         match self {
@@ -670,5 +675,58 @@ mod tests {
             serde_json::to_string(&steward_target).is_ok(),
             "StewardStatus variant should serialize"
         );
+    }
+
+    fn sanction(penalty: StewardPenalty) -> SdisProposal {
+        SdisProposal::SanctionSteward {
+            steward: test_did(),
+            penalty,
+            reason: "misconduct".to_string(),
+            evidence: vec![],
+        }
+    }
+
+    /// A monetary sanction must move a positive amount. Zero and negative
+    /// `BondSlash` amounts are refused at the proposal boundary instead of
+    /// being clamped into a vacuous sanction.
+    #[test]
+    fn validate_rejects_non_positive_bond_slash() {
+        for amount in [0_i64, -1, -5, i64::MIN] {
+            let result = sanction(StewardPenalty::BondSlash { amount }).validate();
+            assert!(
+                result.is_err(),
+                "BondSlash {{ amount: {amount} }} must be refused by SdisProposal::validate, got {result:?}"
+            );
+        }
+    }
+
+    /// Control: positive monetary sanctions and every non-monetary penalty
+    /// (including suspension, the typed non-monetary path) stay valid, as do
+    /// non-sanction SDIS proposals.
+    #[test]
+    fn validate_accepts_positive_slash_and_non_monetary_penalties() {
+        let valid = [
+            sanction(StewardPenalty::BondSlash { amount: 1 }),
+            sanction(StewardPenalty::BondSlash { amount: i64::MAX }),
+            sanction(StewardPenalty::Warning),
+            sanction(StewardPenalty::Suspension { duration: 0 }),
+            sanction(StewardPenalty::Suspension { duration: 86_400 }),
+            sanction(StewardPenalty::TierDemotion {
+                new_tier: JurisdictionTier::Tier2,
+            }),
+            sanction(StewardPenalty::Removal { return_bond: true }),
+            sanction(StewardPenalty::Probation {
+                duration: 86_400,
+                conditions: vec!["weekly report".to_string()],
+            }),
+            SdisProposal::SuspendSteward {
+                steward: test_did(),
+                reason: "pending review".to_string(),
+                duration: 3_600,
+            },
+        ];
+        for proposal in valid {
+            assert!(proposal.validate().is_ok(), "{proposal:?} must be valid");
+        }
     }
 }

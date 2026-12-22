@@ -1574,4 +1574,409 @@ mod tests {
         );
         assert!(partial.error.is_some());
     }
+
+    // ------------------------------------------------------------------
+    // Monetary sanction amount contract: a monetary sanction
+    // must move a positive amount. A zero-value request is refused from the
+    // request alone, before any commons read or write, and never stands in
+    // for a suspension.
+    // ------------------------------------------------------------------
+
+    /// Appoint `holder` as a global steward with `bond`.
+    async fn appoint_with_bond(
+        svc: &SdisServiceImpl,
+        holder_seed: u8,
+        sponsor_seed: u8,
+        bond: i64,
+    ) -> icn_identity::Did {
+        let holder = test_did(holder_seed);
+        let sponsor = test_did(sponsor_seed);
+        create_strong_holder(&svc.commons, &holder, &sponsor).await;
+        let appointed = svc
+            .appoint_steward(AppointStewardRequest {
+                steward_did: holder.to_string(),
+                jurisdiction_id: String::new(),
+                term_length_seconds: 86_400 * 365,
+                bond_amount: bond,
+                region: None,
+                proposal_id: format!("gov:coop:appoint-{holder_seed}:receipt"),
+            })
+            .expect("appoint must not error");
+        assert!(appointed.success, "appointment must succeed");
+        holder
+    }
+
+    fn zero_sanction(steward_did: &str, suspend_reason: &str) -> SanctionStewardRequest {
+        SanctionStewardRequest {
+            steward_did: steward_did.to_string(),
+            bond_slash_amount: 0,
+            suspend_reason: suspend_reason.to_string(),
+            reason: "zero-value sanction".to_string(),
+            proposal_id: "gov:coop:sanction-zero:receipt".to_string(),
+        }
+    }
+
+    fn assert_refused_without_attribution(result: &SanctionStewardResult, steward_did: &str) {
+        assert!(
+            !result.success,
+            "a zero-amount sanction must be refused, got {result:?}"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("invalid_sdis_sanction")),
+            "refusal must carry the invalid_sdis_sanction error class, got {:?}",
+            result.error
+        );
+        assert!(
+            !result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(steward_did)),
+            "refusal error class must not embed the steward DID"
+        );
+        assert!(
+            result.state_change_hash.is_empty(),
+            "refusal must not report a state change"
+        );
+        assert_eq!(
+            result.receipt_ref, None,
+            "refusal must not publish a handle"
+        );
+        assert_eq!(result.remaining_bond, 0);
+        assert!(!result.suspended);
+    }
+
+    /// Amount 0 against a positive bond
+    /// used to write a marker-only record and report success. It must now be
+    /// refused with the primary record byte-identical and no marker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sanction_steward_refuses_zero_amount_without_mutation() {
+        let (svc, commons) = make_service_with_commons();
+        let holder = appoint_with_bond(&svc, 60, 61, 1_000).await;
+        let before = commons
+            .get_steward_by_did(&holder)
+            .await
+            .expect("lookup")
+            .expect("record");
+        let before_bytes = serde_json::to_vec(&before).expect("serialize");
+
+        let result = svc
+            .sanction_steward(zero_sanction(&holder.to_string(), ""))
+            .expect("refusal is a result, not an error");
+        assert_refused_without_attribution(&result, &holder.to_string());
+
+        let after = commons
+            .get_steward_by_did(&holder)
+            .await
+            .expect("lookup")
+            .expect("record");
+        assert!(
+            after.applied_sanctions.is_empty(),
+            "a refused zero-amount sanction must not record a decision marker, got {:?}",
+            after.applied_sanctions
+        );
+        assert_eq!(after.bond_amount, 1_000, "bond must be unchanged");
+        assert_eq!(
+            serde_json::to_vec(&after).expect("serialize"),
+            before_bytes,
+            "primary steward record must be byte-identical after a refused sanction"
+        );
+    }
+
+    /// Amount 0 with a `suspend_reason` used to suspend
+    /// the steward through a zero-value monetary effect. It must be refused
+    /// as a whole: no marker and no suspension.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sanction_steward_zero_amount_does_not_suspend() {
+        let (svc, commons) = make_service_with_commons();
+        let holder = appoint_with_bond(&svc, 62, 63, 1_000).await;
+
+        let result = svc
+            .sanction_steward(zero_sanction(&holder.to_string(), "implicit suspension"))
+            .expect("refusal is a result, not an error");
+        assert_refused_without_attribution(&result, &holder.to_string());
+
+        let after = commons
+            .get_steward_by_did(&holder)
+            .await
+            .expect("lookup")
+            .expect("record");
+        assert!(
+            !after.is_suspended(),
+            "a zero-value monetary sanction must not suspend the steward"
+        );
+        assert!(
+            commons.is_active_steward(&holder).await.expect("is_active"),
+            "steward must remain active"
+        );
+        assert!(
+            after.applied_sanctions.is_empty(),
+            "no decision marker may be written, got {:?}",
+            after.applied_sanctions
+        );
+        assert_eq!(after.bond_amount, 1_000);
+    }
+
+    /// The zero-amount refusal is decided from the request alone, before any
+    /// commons access: an unknown steward and an unparseable DID both get the
+    /// validation refusal, not a lookup or parse failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sanction_steward_zero_amount_refused_before_commons_access() {
+        let (svc, _commons) = make_service_with_commons();
+
+        let unknown = test_did(64).to_string();
+        let result = svc
+            .sanction_steward(zero_sanction(&unknown, ""))
+            .expect("refusal is a result, not an error");
+        assert_refused_without_attribution(&result, &unknown);
+
+        let unparseable = svc.sanction_steward(zero_sanction("not-a-did", ""));
+        assert!(
+            matches!(
+                &unparseable,
+                Ok(r) if !r.success
+                    && r.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("invalid_sdis_sanction"))
+            ),
+            "zero amount must be refused before the steward DID is parsed, got {unparseable:?}"
+        );
+    }
+
+    /// Control: a positive amount against an exhausted bond is
+    /// still a real sanction. It succeeds, records its decision marker and
+    /// leaves the bond at zero. The zero-bond case is about the bond, not
+    /// the amount, and must keep working.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sanction_steward_positive_amount_on_exhausted_bond_still_applies() {
+        let (svc, commons) = make_service_with_commons();
+        let holder = appoint_with_bond(&svc, 65, 66, 1_000).await;
+
+        let exhaust = svc
+            .sanction_steward(SanctionStewardRequest {
+                steward_did: holder.to_string(),
+                bond_slash_amount: 1_000,
+                suspend_reason: String::new(),
+                reason: "exhaust".to_string(),
+                proposal_id: "gov:coop:sanction-exhaust:receipt".to_string(),
+            })
+            .expect("sanction must not error");
+        assert!(exhaust.success);
+        assert_eq!(exhaust.remaining_bond, 0);
+
+        let result = svc
+            .sanction_steward(SanctionStewardRequest {
+                steward_did: holder.to_string(),
+                bond_slash_amount: 100,
+                suspend_reason: String::new(),
+                reason: "second decision".to_string(),
+                proposal_id: "gov:coop:sanction-second:receipt".to_string(),
+            })
+            .expect("sanction must not error");
+        assert!(
+            result.success,
+            "positive sanction on exhausted bond must apply"
+        );
+        assert_eq!(result.remaining_bond, 0);
+        assert!(!result.state_change_hash.is_empty());
+
+        let after = commons
+            .get_steward_by_did(&holder)
+            .await
+            .expect("lookup")
+            .expect("record");
+        assert_eq!(after.bond_amount, 0);
+        assert!(
+            after
+                .applied_sanctions
+                .contains("gov:coop:sanction-second:receipt"),
+            "the second decision must be recorded, got {:?}",
+            after.applied_sanctions
+        );
+    }
+
+    /// Control: the typed non-monetary path suspends without touching the
+    /// bond and without writing a sanction marker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_typed_suspend_writes_no_marker_and_keeps_bond() {
+        let (svc, commons) = make_service_with_commons();
+        let holder = appoint_with_bond(&svc, 67, 68, 1_000).await;
+
+        let result = svc
+            .suspend_steward(SuspendStewardRequest {
+                steward_did: holder.to_string(),
+                reason: "investigation".to_string(),
+                duration_seconds: 86_400,
+                proposal_id: "gov:coop:suspend-typed:receipt".to_string(),
+            })
+            .expect("suspend must not error");
+        assert!(result.success);
+
+        let after = commons
+            .get_steward_by_did(&holder)
+            .await
+            .expect("lookup")
+            .expect("record");
+        assert!(after.is_suspended());
+        assert!(after.applied_sanctions.is_empty());
+        assert_eq!(after.bond_amount, 1_000);
+    }
+
+    /// An execution record persisted before this change that carries a
+    /// zero-amount `SanctionSteward` effect (left non-terminal by a crash or a
+    /// prior failed attempt) must reach a terminal, not-executed outcome on
+    /// recovery: no false success, no retry consumed, no further recovery,
+    /// and no commons mutation. The stored effect is left as persisted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_historical_zero_amount_sanction_record_recovers_to_terminal_not_executed() {
+        use crate::supervisor::decision_executor::DecisionExecutor;
+        use crate::supervisor::effect_dispatcher::EffectDispatcher;
+        use crate::supervisor::execution_store::SledExecutionStore;
+        use crate::supervisor::governance_executor::KernelGovernanceExecutor;
+        use icn_kernel_api::effects::{KernelEffect, SdisEffect};
+        use icn_kernel_api::execution::{ExecutionRecord, ExecutionStatus, ExecutionStore};
+        use icn_kernel_api::protocol_params::StubParamStore;
+
+        let (svc, commons) = make_service_with_commons();
+        let holder = appoint_with_bond(&svc, 70, 71, 1_000).await;
+        let before = commons
+            .get_steward_by_did(&holder)
+            .await
+            .expect("lookup")
+            .expect("record");
+        let before_bytes = serde_json::to_vec(&before).expect("serialize");
+
+        let sdis: Arc<dyn icn_kernel_api::SdisService> = Arc::new(svc);
+        let kernel = Arc::new(
+            KernelGovernanceExecutor::new(Arc::new(StubParamStore)).with_sdis_service(sdis),
+        );
+        let dispatcher = Arc::new(EffectDispatcher::new(kernel));
+        let exec_store = Arc::new(SledExecutionStore::new(Arc::new(
+            icn_store::SledStore::temporary().expect("temporary store"),
+        )));
+        let executor = DecisionExecutor::new(dispatcher, exec_store.clone());
+
+        let zero_effects = |receipt: &str, suspend_reason: &str| {
+            vec![KernelEffect::Sdis(SdisEffect::SanctionSteward {
+                steward_did: holder.to_string(),
+                bond_slash_amount: 0,
+                suspend_reason: suspend_reason.to_string(),
+                reason: "historical zero-value sanction".to_string(),
+                proposal_id: receipt.to_string(),
+            })]
+        };
+
+        // (a) Crash mid-dispatch: the record was left Executing.
+        let mut executing = ExecutionRecord::new_pending(
+            "hist-zero-executing",
+            "prop-hist-1",
+            "gov:coop:hist-1:receipt",
+            zero_effects("gov:coop:hist-1:receipt", ""),
+        );
+        executing.mark_executing();
+        exec_store.put(&executing).expect("persist");
+
+        // (b) A prior attempt failed once; this one also carries the
+        // "slash 0 + suspend" shape.
+        let mut failed = ExecutionRecord::new_pending(
+            "hist-zero-failed",
+            "prop-hist-2",
+            "gov:coop:hist-2:receipt",
+            zero_effects("gov:coop:hist-2:receipt", "historical suspend"),
+        );
+        failed.mark_failed("prior attempt failed");
+        exec_store.put(&failed).expect("persist");
+
+        let report = executor.recover_in_flight().await.expect("recovery");
+        assert_eq!(
+            (
+                report.recovered_not_executed,
+                report.recovered_confirmed,
+                report.recovered_failed
+            ),
+            (2, 0, 0),
+            "both historical zero-amount records must recover as NotExecuted, got {report:?}"
+        );
+
+        for (hash, receipt, suspend_reason, retries) in [
+            ("hist-zero-executing", "gov:coop:hist-1:receipt", "", 0_u32),
+            (
+                "hist-zero-failed",
+                "gov:coop:hist-2:receipt",
+                "historical suspend",
+                1_u32,
+            ),
+        ] {
+            let rec = exec_store
+                .get(hash)
+                .expect("read persisted record")
+                .expect("record present");
+            assert_eq!(
+                rec.status,
+                ExecutionStatus::NotExecuted,
+                "{hash}: must be terminal NotExecuted, not {:?}",
+                rec.status
+            );
+            assert_eq!(
+                rec.retries, retries,
+                "{hash}: a deterministic refusal must not consume a retry"
+            );
+            assert!(
+                rec.state_change_hashes.is_empty(),
+                "{hash}: no state change"
+            );
+            assert_eq!(
+                rec.effects,
+                zero_effects(receipt, suspend_reason),
+                "{hash}: the persisted effect must be kept as stored, not reinterpreted"
+            );
+            assert_eq!(rec.results.len(), 1, "{hash}: one result row");
+            let row = &rec.results[0];
+            assert!(
+                !row.success && row.not_executed,
+                "{hash}: row must be not_executed, got {row:?}"
+            );
+            assert!(row.state_change_hash.is_none() && row.receipt_ref.is_none());
+            assert!(
+                row.message.contains("invalid_sdis_sanction"),
+                "{hash}: row must name the refusal class, got {:?}",
+                row.message
+            );
+        }
+
+        // Terminal: nothing left to recover, and a replayed dispatch is skipped.
+        let again = executor.recover_in_flight().await.expect("second recovery");
+        assert_eq!(
+            again.total(),
+            0,
+            "terminal records are not re-run: {again:?}"
+        );
+        let replay = executor
+            .execute(
+                zero_effects("gov:coop:hist-1:receipt", ""),
+                "gov:coop:hist-1:receipt",
+                "hist-zero-executing",
+                "prop-hist-1",
+            )
+            .await
+            .expect("replay");
+        assert!(
+            replay.is_empty(),
+            "replay of a terminal decision is skipped"
+        );
+
+        let after = commons
+            .get_steward_by_did(&holder)
+            .await
+            .expect("lookup")
+            .expect("record");
+        assert_eq!(
+            serde_json::to_vec(&after).expect("serialize"),
+            before_bytes,
+            "historical zero-amount sanctions must leave the steward record untouched \
+             (no marker, no suspension, bond unchanged)"
+        );
+    }
 }
