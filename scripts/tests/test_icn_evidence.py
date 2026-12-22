@@ -2433,6 +2433,8 @@ with tempfile.TemporaryDirectory() as td:
             ("in an import under a scoped name", both(put("CLAUDE.md", "@node_modules/@x/y.md, and @docs/a.md\n"), put("node_modules/@x/y.md"), put("docs/a.md")), put("node_modules/@x/y.md", "two")),
             ("in a submodule that is not initialised but holds files", both(clone("vendor"), lambda r: (sh(r, "add", "vendor"), sh(r, "commit", "-qm", "sub"), (r / "vendor/.git").rename(r.parent / "kept"))), put("vendor/CLAUDE.md")),
             ("in a skill below a linked pkg/.claude", both(put("shared/skills/s/SKILL.md"), put("pkg/x"), lambda r: (r / "pkg/.claude").symlink_to("../shared")), put("shared/skills/s/SKILL.md", "two")),
+            ("in a skill below a linked directory outside the checkout", both(lambda r: (r.parent / "ext/.claude/skills/s").mkdir(parents=True), put("../ext/.claude/skills/s/SKILL.md"), lambda r: (r / "pkg").symlink_to("../ext")), put("../ext/.claude/skills/s/SKILL.md", "two")),
+            ("in a hook behind two links outside the checkout", both(lambda r: (r.parent / "e1").mkdir(), lambda r: (r.parent / "e2/hooks").mkdir(parents=True), put("../e2/hooks/h.sh"), lambda r: (r.parent / "e1/.claude").symlink_to("../e2"), lambda r: (r / "pkg").symlink_to("../e1")), put("../e2/hooks/h.sh", "two")),
             ("a skill further down", put("pkg/.claude/skills/x/SKILL.md"), put("pkg/.claude/skills/x/SKILL.md", "two")), ("a rule added further down", nothing, put("pkg/.claude/rules/x.md")),
             ("an import with a space in its name", both(put("CLAUDE.md", "see @docs/my\\ rules.md now\n"), put("docs/my rules.md")), put("docs/my rules.md", "two")),
             ("an import named c++.md", both(put("CLAUDE.md", "see @docs/c++.md.\n"), put("docs/c++.md")), put("docs/c++.md", "two")),
@@ -2440,6 +2442,8 @@ with tempfile.TemporaryDirectory() as td:
             ("an import inside a rule", both(put(".claude/rules/r.md", "@../../docs/a.md\n"), put("docs/a.md")), put("docs/a.md", "two")),
             ("an import next to what a linked CLAUDE.md leads to", both(put("shared/c.md", "@extra.md\n"), put("shared/extra.md"), lambda r: ((r / "CLAUDE.md").unlink(), (r / "CLAUDE.md").symlink_to("shared/c.md"))), put("shared/extra.md", "two"))):
         rc, o = cfg(ready, change); check(f"config: a change is seen {desc}", rc == 3, (rc, o)); rc, o = cfg(ready, nothing); check(f"config: ...and none is reported without one ({desc})", rc == 0, (rc, o))
+    behind = both(lambda r: (r.parent / "ext2/rules").mkdir(parents=True), put("../ext2/rules/r.md", "@../a.md\n"), put("../ext2/a.md"), lambda r: (r / ".claude").symlink_to("../ext2"))
+    rc, o = cfg(behind, nothing, require=("imports",)); check("config: an import outside the checkout, in a rule behind a linked .claude, is not called covered", rc == 6 and "imports" in o, (rc, o))
     broken = both(clone("vendor"), put("vendor/.git/index", "not an index"))
     rc, o = cfg(broken, nothing); check("config: a nested repository that git cannot read makes sameness unknown", rc == 6, (rc, o))
     top = Path(td) / "hollow"; top.mkdir(); r = repo(str(top)); clone("vendor")(r); sh(r, "add", "vendor"); (r / "vendor/.git").rename(top / "kept"); (r / "vendor/.git").mkdir(); (r / "vendor/CLAUDE.md").write_text("x")

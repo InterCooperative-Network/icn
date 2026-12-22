@@ -2077,8 +2077,9 @@ UNLISTED_KEY = "(a directory that cannot be listed)"
 LINKED_LIMIT = 20000        # entries looked at in linked directories outside the checkout; beyond it the surface is partial
 
 
-def _linked_instruction_files(root: Path, links: list[str], direct: dict) -> dict:
-    """Instruction files below linked directories, each under the path that goes through the link: git lists the link only."""
+def _linked_instruction_files(root: Path, links: list[str], direct: dict, trees: set) -> dict:
+    """Instruction files below linked directories, each under the path that goes through the link: git lists the link only.
+    The prompt trees met outside the checkout are added to `trees`; one inside it is known under its own name."""
     found, left, rroot = {}, LINKED_LIMIT, Path(os.path.realpath(root))
     queue = [(rel, ()) for rel in links]
     for rel, chain in queue:
@@ -2101,6 +2102,7 @@ def _linked_instruction_files(root: Path, links: list[str], direct: dict) -> dic
                     return found
                 here = f"{rel}/{Path(d).relative_to(real).as_posix()}".removesuffix("/.")
                 queue += [(f"{here}/{n}", (*chain, real)) for n in dirs if os.path.islink(os.path.join(d, n))]
+                trees.update(m.group(1) for n in dirs if (m := NESTED_TREE.fullmatch(f"{here}/{n}/")))
                 found.update({f"{here}/{n}": h for n in files if n in INSTR_NAMES and (h := _hash_if_file(Path(d) / n))})
         except OSError:
             found[f"{rel} (a linked directory that cannot be listed)"] = UNREADABLE
@@ -2141,7 +2143,7 @@ def _every_name(root: Path, unlisted: list) -> tuple[list[str], list[str]]:
     return sorted(names), sorted(nested)
 
 
-def _instruction_files(root: Path, listed: list[str]) -> dict:
+def _instruction_files(root: Path, listed: list[str], trees: set) -> dict:
     """Every instruction file (INSTR_NAMES) a session started here could load: nested ones in the checkout (tracked, untracked or
     git-ignored), those below linked directories and in nested repositories, and those in each ancestor directory. `listed` is every name git has."""
     found = {}
@@ -2149,7 +2151,7 @@ def _instruction_files(root: Path, listed: list[str]) -> dict:
         if Path(rel).name in INSTR_NAMES and (d := _hash_if_file(root / rel)):
             found[rel] = d
     links = [r for r in listed if os.path.islink(root / r)]
-    found.update(_linked_instruction_files(root, links, dict(found)))
+    found.update(_linked_instruction_files(root, links, dict(found), trees))
     for anc in root.parents:
         for n in (*INSTR_NAMES, ".claude/CLAUDE.md"):
             f = anc / n
@@ -2261,17 +2263,22 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
         ufiles[str(f)] = _hash_if_file(f)
     unlisted: list = []
     listed, nested = _every_name(root, unlisted)
-    instr = _instruction_files(root, listed)
+    beyond: set = set()               # prompt trees below linked directories
+    instr = _instruction_files(root, listed, beyond)
     if unlisted:
         instr[UNLISTED_KEY] = UNREADABLE
     known = any(p in provider.lower() for p in PROVIDERS)
     skipped: list = []
     linked: list = []                 # linked directories whose content was not read
-    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in (NESTED_TREE.match(r + "/") for r in listed) if m} | _trees_through_links(root, listed)))}
+    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in (NESTED_TREE.match(r + "/") for r in listed) if m} | _trees_through_links(root, listed) | beyond))}
     readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
     # A relative import is looked for next to the file as named and, if that is a link, next to what it leads to.
-    rules = [r for r in listed if re.search(r"(^|/)\.claude/(rules|commands)/.*\.md$", r) and is_kind(root / r, stat.S_ISREG) and not _sensitive(root / r)]
-    start = [p for f in (*(root / k for k, v in instr.items() if readable(v)), *(Path(k) for k, v in ufiles.items() if readable(v)), *(root / r for r in rules))
+    try:
+        rules = [p for k, v in trees.items() if v and re.search(r"(^|/)\.claude/(rules|commands)$", k) for p in walk(root / k)
+                 if p.suffix == ".md" and is_kind(p, stat.S_ISREG) and not _sensitive(p)]
+    except OSError:                 # then the tree itself is UNREADABLE
+        rules = []
+    start = [p for f in (*(root / k for k, v in instr.items() if readable(v)), *(Path(k) for k, v in ufiles.items() if readable(v)), *rules)
              for p in dict.fromkeys((f, f.resolve()))]
     imports = _imports(root, start)
     stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
@@ -2279,8 +2286,8 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     memory = [v for k, v in ufiles.items() if Path(k).name == "MEMORY.md"]
     hooks = lambda p: bool(re.search(r"(^|/)\.claude/hooks(/|$)", p))
     surfaces = {"instruction-files": "partial" if unobs(instr.values()) or not known else "covered",
-                "prompt-trees": "partial" if not known or any(not hooks(s) for s in skipped + linked) else "covered",
-                "hook-scripts": "partial" if any(hooks(s) for s in skipped + linked) else "covered",
+                "prompt-trees": "partial" if not known or "count-limit" in instr.values() or any(not hooks(s) for s in skipped + linked) else "covered",
+                "hook-scripts": "partial" if "count-limit" in instr.values() or any(hooks(s) for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
                 "user-files": ("partial" if unobs(ufiles.values()) or None in ufiles.values() else "covered") if ufiles else "not-observed",
                 "imports": "partial" if unobs(imports.values()) else "covered",
