@@ -2326,7 +2326,8 @@ pub struct ReinstateStewardResult {
 pub struct SanctionStewardRequest {
     /// DID of the steward to sanction
     pub steward_did: String,
-    /// Amount to deduct from the steward's bond
+    /// Amount to deduct from the steward's bond. Must be > 0: a zero-value
+    /// request is refused without touching steward state.
     pub bond_slash_amount: u64,
     /// If non-empty, also suspend with this reason after slashing
     pub suspend_reason: String,
