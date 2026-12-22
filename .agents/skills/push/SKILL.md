@@ -78,7 +78,7 @@ and ignore its status.
 
    Scope decision:
    - Changes in 1–3 packages → scoped commands (faster)
-   - Changes include `icnd/src/main.rs`, `lifecycle.rs`, or cross multiple crate boundaries → workspace-wide
+   - Changes include `bins/icnd/src/main.rs`, `lifecycle.rs`, or cross multiple crate boundaries → workspace-wide
 
 3. **Run format check** (always workspace-wide, fast):
    ```bash

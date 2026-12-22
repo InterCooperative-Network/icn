@@ -11,7 +11,7 @@ Your job is to guide development of the ICN mobile member layer — the React Na
 ## Expert Knowledge
 
 - **Mobile UX spec**: `docs/mobile/icn-mobile-ux-spec-v1.md` (March 18, 2026) — authoritative spec
-- **React Native SDK**: `sdk/react-native/` — includes the CoopWallet example app (`examples/CoopWallet/`)
+- **React Native SDK**: `sdk/react-native/` — includes the CoopWallet example app (`sdk/react-native/examples/CoopWallet/`)
 - **Gateway API**: port 8080, DID challenge-response auth → JWT, all routes under `/v1`
 - **TypeScript SDK**: `sdk/typescript/` — `@icn/client` package, generated types from OpenAPI
 - **Identity**: Ed25519 keys stored locally under age encryption; device is the identity anchor
