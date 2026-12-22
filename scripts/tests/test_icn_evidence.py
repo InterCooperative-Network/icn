@@ -1683,6 +1683,34 @@ with tempfile.TemporaryDirectory() as td:
     rc, o = tool("seal", "verify", str(d), "--manifest", "S.sha")
     check("the plain file name still verifies", rc == 0 and "SEAL OK" in o, o)
 
+print("--- record: runs that overlap never share a log or a record ---")
+with tempfile.TemporaryDirectory() as td:
+    r, ev, go = repo(td), Path(td) / "ev", Path(td) / "go"
+
+    def start(*cmd: str) -> subprocess.Popen:
+        return subprocess.Popen([sys.executable, "-I", str(TOOL), "record", "run", "--task", "t", "--out", str(ev), "--cwd", str(r), "--", *cmd],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    slow = start("sh", "-c", f"echo slow-output; until [ -e '{go}' ]; do sleep 0.05; done")
+    limit = time.time() + 30
+    while time.time() < limit and not any(p.stat().st_size for p in ev.glob("t.*.log")):
+        time.sleep(0.05)
+    fast = start("echo", "fast-output").wait(timeout=60)
+    go.touch()
+    rcs = [slow.wait(timeout=60), fast]
+    many = [start("echo", f"many-{i}-output") for i in range(8)]
+    rcs += [p.wait(timeout=60) for p in many]
+    recs = [json.loads(p.read_text()) for p in sorted(ev.glob("t.*.json"))]
+    check("each of ten overlapping runs leaves its own record", rcs == [0] * 10 and len(recs) == 10, (rcs, len(recs)))
+    check("...with its own log, holding only its own command's output", len({x["log"]["path"] for x in recs}) == 10 and all(
+        Path(x["log"]["path"]).read_text().split() == [w for w in " ".join(x["command"]).replace(";", " ").split() if w.endswith("-output")]
+        for x in recs), [(x["command"], Path(x["log"]["path"]).read_text()) for x in recs])
+    check("...and every one of them checks as valid", all(tool("record", "check", str(p))[0] == 0 for p in ev.glob("t.*.json")))
+    (ev / "u.1.log").write_text("left by an interrupted run\n")
+    tool("record", "run", "--task", "u", "--out", str(ev), "--cwd", str(r), "--", "true")
+    check("a log left by an interrupted run is kept, and the next run takes the next number",
+          (ev / "u.1.log").read_text().startswith("left") and (ev / "u.2.json").exists() and not (ev / "u.1.json").exists())
+
 print()
 print(f"{'FAILED: ' + str(len(FAIL)) if FAIL else 'all checks passed'}")
 sys.exit(1 if FAIL else 0)

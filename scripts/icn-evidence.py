@@ -331,13 +331,22 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     root = toplevel(cwd)
     out = Path(a.out).resolve()        # the record stores the log's path: it must not depend on the checker's cwd
     out.mkdir(parents=True, exist_ok=True)
-    n = 1
-    while (out / f"{a.task}.{n}.json").exists():
-        n += 1
-    log_path = out / f"{a.task}.{n}.log"
     pre = fingerprint(root)
+    # Creating the log reserves its number: a run that overlaps this one takes the next, and a log left by an interrupted
+    # run is never written over.
+    n = 0
+    while True:
+        n += 1
+        log_path = out / f"{a.task}.{n}.log"
+        if (out / f"{a.task}.{n}.json").exists():
+            continue
+        try:
+            lf = open(log_path, "xb")
+            break
+        except FileExistsError:
+            continue
     started = now()
-    with open(log_path, "wb") as lf:
+    with lf:
         # The command's own status is taken from the process, never from a pipeline.
         p = subprocess.run(a.command, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT)
     finished = now()
