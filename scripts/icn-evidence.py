@@ -585,11 +585,16 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
     return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or SHELL_INSIDE.search(" ".join([script, *args])))
 
 
-# Inside a script, `test` is a test run only where the program takes its subcommand: not in `--features test`, `make -C test all` or `test -f x`.
-TEST_IN_SCRIPT = re.compile(r"""\b(?:cargo\S*(?:[ \t]+(?:\+\S+|--(?:locked|offline|frozen|quiet|verbose)|-[qv]+|-Z\S+|(?:--(?:config|manifest-path|color)|-[ZC])[ =]\S+))*
+# Inside a script, `test` is a test run only where the program takes its subcommand or target: not in `--features test`, `npm install test`,
+# `make -C test all`, `make all > test` or `test -f x`. `just` and `make` are English words too, so they count only where a command starts.
+TEST_IN_SCRIPT = re.compile(r"""\b(?:cargo\S*(?:[ \t]+(?:\+\S+|--(?:locked|offline|frozen|quiet|verbose)|-[qv]+|-Z[^\s=]\S*|(?:--(?:config|manifest-path|color)|-[ZC])[ =]\S+))*
         [ \t]+(?:(?:llvm-cov|miri|hack|careful)(?:[ \t]+-\S+)*[ \t]+)?(?:t|test|nextest)
-    |(?:just|npm|pnpm|yarn|make)(?:[ \t]+(?:(?:-[CdfFjw]|--(?:prefix|filter|workspace|directory|file|justfile|working-directory))[ \t]+[^\s;&|]+
-                                   |(?!(?:-[CdfFjw]|--(?:prefix|filter|workspace|directory|file|justfile|working-directory))[ \t])[^\s;&|]+))*[ \t]+test)(?![\w./-])|\bpytest\b|\bunittest\b""", re.X)
+    |(?:npm|pnpm|yarn)(?:[ \t]+(?:run|(?:workspace|-[CFw]|--(?:prefix|filter|dir|cwd|workspace))[ \t]+[^\s;&|]+|-w|-(?![CFw][ \t]|-(?:prefix|filter|dir|cwd|workspace)[ \t])[^\s;&|]+))*[ \t]+test
+    )(?![\w./-])
+    |(?:^|[;&|(\n])[ \t]*(?:(?:time|sudo|env|nice|exec|then|do|else|if|!|timeout[ \t]+\S+|[A-Za-z_]\w*=[^\s;&|]*)[ \t]+){0,8}(?:[\w./-]*/)?(?:just|make)
+        (?:[ \t]+(?:(?:-[CdfFjIo]|--(?:directory|file|makefile|jobs|justfile|working-directory))[ \t]+[^\s;&|]+
+                   |(?!(?:-[CdfFjIo]|--(?:directory|file|makefile|jobs|justfile|working-directory))[ \t])[\w.:=/%@+,-]+))*[ \t]+test(?![\w./=-])
+    |\bpytest\b|\bunittest\b""", re.X)
 
 
 def looks_like_tests(cmd: list[str]) -> bool:
@@ -647,6 +652,9 @@ def self_digest(rec: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+MARKER_MAX = 400        # characters of one --expect-marker, when it is recorded and when it is checked
+
+
 def cmd_record_run(a: argparse.Namespace) -> int:
     if not a.command:
         print("record run: give the command after `--`", file=sys.stderr)
@@ -654,6 +662,8 @@ def cmd_record_run(a: argparse.Namespace) -> int:
     if "/" in a.task or a.task in ("", ".", ".."):
         raise SystemExit(f"record run: --task names the record's file, so it cannot be {a.task!r}")
     for m in a.expect_marker or []:         # before the command runs: afterwards its result would be lost
+        if len(m) > MARKER_MAX:
+            raise SystemExit(f"record run: an --expect-marker of {len(m)} characters; {MARKER_MAX} is the most `record check` accepts")
         try:
             re.compile(m)
         except re.error as exc:
@@ -765,7 +775,7 @@ def record_consistency_problems(r: dict, log: str) -> list[str]:
     if isinstance(r["tree_before"].get("head"), str) and r["commit"] != r["tree_before"]["head"]:
         out.append("commit differs from tree_before.head")
     markers = r.get("expect_markers") or []
-    if not isinstance(markers, list) or not all(isinstance(m, str) and len(m) <= 400 for m in markers):
+    if not isinstance(markers, list) or not all(isinstance(m, str) and len(m) <= MARKER_MAX for m in markers):
         raise ValueError("expect_markers must be a list of short strings")
     derived = derive_flags(r["command"], log, tests, r["exit_status"], markers, r["tree_before"], after)
     missing = [f for f in derived if f not in r["flags"]]
@@ -1989,7 +1999,7 @@ SENSITIVE_NAME = re.compile(
     r"|(^|/)(\.ssh|\.aws|\.gnupg|\.icn|\.kube|\.docker|\.azure|\.config/gh|\.config/gcloud)(/|$)|/var/lib/icn", re.I)
 SKIPPED = "skipped-sensitive"
 IMPORT_RE = re.compile(r"(?<![\w`@/])@((?:\\ |[^\s\\])+)")
-IMPORT_PLAIN = re.compile(r"[\w.~/-]*[\w-]")      # the part before any punctuation of the sentence around it
+IMPORT_PLAIN = re.compile(r"[\w.~/@-]*[\w-]")      # the part before any punctuation of the sentence around it
 
 
 def _sensitive(f) -> bool:
@@ -2079,12 +2089,15 @@ LINKED_LIMIT = 20000        # entries looked at in linked directories outside th
 
 def _linked_instruction_files(root: Path, links: list[str], direct: dict, trees: set) -> dict:
     """Instruction files below linked directories, each under the path that goes through the link: git lists the link only.
-    The prompt trees met outside the checkout are added to `trees`; one inside it is known under its own name."""
+    The prompt trees met on the way are added to `trees`, also `pkg/.claude/skills` when `pkg/.claude` itself is the link."""
     found, left, rroot = {}, LINKED_LIMIT, Path(os.path.realpath(root))
     queue = [(rel, ()) for rel in links]
     for rel, chain in queue:
         real = Path(os.path.realpath(root / rel))
         try:
+            for head, _, rest in (k.partition("/") for k in CFG_TREES):
+                if rel.endswith("/" + head) and is_kind(root / rel / rest, stat.S_ISDIR):
+                    trees.add(f"{rel}/{rest}")
             if real == rroot or real in chain or not is_kind(real, stat.S_ISDIR):
                 continue
             if real.is_relative_to(rroot):      # known already under its own name
@@ -2131,7 +2144,7 @@ def _every_name(root: Path, unlisted: list) -> tuple[list[str], list[str]]:
             r = (at + r).rstrip("/")
             try:
                 inside = stat.S_ISDIR(os.lstat(root / r).st_mode)       # git names a directory only when it does not look inside
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):     # deleted, or its directory is a file now
                 inside = False
             except OSError as exc:
                 unlisted.append(str(exc))
@@ -2186,6 +2199,8 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
         try:
             with open(f, "rb") as fh:
                 text = fh.read(1 << 20).decode("utf-8", "replace")    # at most 1 MiB is scanned for imports
+                if fh.read(1):
+                    found[TRUNCATED_KEY] = "count-limit"
         except (OSError, ValueError):
             continue
         def at(n: str) -> Path:
@@ -2197,14 +2212,18 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 64) -> 
                 return False
         def names(token: str):
             """The file names in what follows an `@`: the longest reading that is a file (`my rules.md`, `c++.md` and `node_modules/@x/y.md` whole,
-            `x.md),` without what follows it), or else each part, as in `a.md|@b.md|`."""
-            try:
-                whole = next((n for n in (token, token.rstrip(".,;:!?)]}'\"*_>")) if is_file(n)), None)
-            except PermissionError:
-                whole = token
-            if whole or "@" not in token:
-                return [whole or (p.group(0) if (p := IMPORT_PLAIN.match(token)) else "")]
-            return [n for part in token.split("@") for n in names(part)]
+            `x.md),` without what follows it), or else each part, as in `a.md|@b.md|`. An `@` after a letter or `/` splits only as a last resort."""
+            for part in dict.fromkeys(re.split(r"(?<![\w/])@", token)):
+                plain = p.group(0) if (p := IMPORT_PLAIN.match(part)) else ""
+                try:
+                    whole = next((n for n in (part, part.rstrip(".,;:!?)]}'\"*_>"), plain) if is_file(n)), None)
+                except PermissionError:
+                    whole = part
+                if whole or "@" not in part:
+                    yield whole or plain
+                else:
+                    for piece in dict.fromkeys(part.split("@")):
+                        yield from names(piece)
         for name in (n for m in IMPORT_RE.finditer(text) for n in names(m.group(1).replace("\\ ", " ")) if n):     # none in `@{x}`, `@$1`, `"@/*"`
             if len(found) >= limit:
                 found[TRUNCATED_KEY] = "count-limit"
@@ -2244,17 +2263,6 @@ def _stat_meta(path: str) -> dict:
     return {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "mode": oct(st.st_mode & 0o7777)}
 
 
-def _trees_through_links(root: Path, listed: list[str]) -> set:
-    """`pkg/.claude/skills` when `pkg/.claude` is a link: git lists the link and nothing below it."""
-    out = set()
-    for r in listed:
-        for k in CFG_TREES:
-            head, _, rest = k.partition("/")
-            if r.endswith("/" + head) and os.path.islink(root / r) and is_kind(root / r / rest, stat.S_ISDIR):
-                out.add(f"{r}/{rest}")
-    return out
-
-
 def config_identity(root: Path, provider: str, user_files: list[str], stat_surfaces: dict | None = None) -> dict:
     files = {rel: _hash_if_file(root / rel) for rel in CFG_FILES}
     ufiles = {}
@@ -2270,12 +2278,12 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     known = any(p in provider.lower() for p in PROVIDERS)
     skipped: list = []
     linked: list = []                 # linked directories whose content was not read
-    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in (NESTED_TREE.match(r + "/") for r in listed) if m} | _trees_through_links(root, listed) | beyond))}
+    trees = {k: _tree_digest(root, k, skipped, linked) for k in (*CFG_TREES, *sorted({m.group(1) for m in (NESTED_TREE.match(r + "/") for r in listed) if m} | beyond))}
     readable = lambda v: bool(v) and v not in (SKIPPED, UNREADABLE)
     # A relative import is looked for next to the file as named and, if that is a link, next to what it leads to.
     try:
         rules = [p for k, v in trees.items() if v and re.search(r"(^|/)\.claude/(rules|commands)$", k) for p in walk(root / k)
-                 if p.suffix == ".md" and is_kind(p, stat.S_ISREG) and not _sensitive(p)]
+                 if p.suffix == ".md" and not _sensitive(p) and is_kind(p, stat.S_ISREG)]     # in the digest's order
     except OSError:                 # then the tree itself is UNREADABLE
         rules = []
     start = [p for f in (*(root / k for k, v in instr.items() if readable(v)), *(Path(k) for k, v in ufiles.items() if readable(v)), *rules)
@@ -2290,7 +2298,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
                 "hook-scripts": "partial" if "count-limit" in instr.values() or any(hooks(s) for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
                 "user-files": ("partial" if unobs(ufiles.values()) or None in ufiles.values() else "covered") if ufiles else "not-observed",
-                "imports": "partial" if unobs(imports.values()) else "covered",
+                "imports": "partial" if "count-limit" in instr.values() or unobs(imports.values()) else "covered",
                 "memory-index": ("partial" if unobs(memory) or None in memory else "covered") if memory else "not-observed",
                 "user-prompt-trees": "not-observed"}
     for s in ALWAYS_UNOBSERVED:
@@ -2366,12 +2374,15 @@ def cmd_config_check(a: argparse.Namespace) -> int:
     cur = config_identity(root, rec.get("provider", "?"), list(rec["user_files"]), stat_paths)
     unreadable = []
     changed = []
+    # a prompt tree below a link is found on the walk that looks for instruction files there: if that was cut short, a missing tree shows nothing
+    short_n, short_w = (any(v in LIMITS or k.endswith("cannot be listed)") for k, v in d["instruction_files"].items()) for d in (cur, rec))
     def cmp(label, now_d, was_d):
         cut_n, cut_w = (any(v in LIMITS for v in d.values()) for d in (now_d, was_d))
         for k in sorted(set(now_d) | set(was_d)):
             n, w = now_d.get(k), was_d.get(k)
             # with a directory unlisted on one side, a file missing there may only be out of sight
             if UNREADABLE in (n, w) or (n is None and UNLISTED_KEY in now_d) or (w is None and UNLISTED_KEY in was_d) \
+                    or (label == "tree" and k not in CFG_TREES and n != w and ((n is None and short_n) or (w is None and short_w))) \
                     or (n != w and (n in LIMITS or w in LIMITS or (n is None and cut_n) or (w is None and cut_w))):
                 unreadable.append(f"{label} {k}")
             elif n != w:
