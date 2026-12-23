@@ -67,6 +67,26 @@ check("a sidechain call is delegated, not a main-thread call", o["delegated_tool
 check("scope violations are null, never zero; completion is what the operator said", o["scope_violations"] is None and o["objective_completion"] == "partial")
 check("the output carries no prompt text and no path", PROMPT_MARK not in json.dumps(o) and "/x/f.py" not in json.dumps(o), o)
 
+def row(txt, sec, **kw):
+    return {**prompt(txt, sec), **kw}
+
+
+ev3 = [row("continued from before", 0, isCompactSummary=True), row("do it", 5, origin={"kind": "human"}), use("a", "Bash", {"command": "ls"}, 9), res("a", "x", 10),
+       row("<task-notification>done</task-notification>", 20, origin={"kind": "task-notification"}), row("<task-notification>old form</task-notification>", 21),
+       row("<command-name>/export</command-name>", 22), row("<local-command-stdout>ok</local-command-stdout>", 23), row("summary", 24, isCompactSummary=True),
+       row("[Request interrupted by user]", 25), row("and also this", 30, origin={"kind": "human"}), row("no origin recorded", 31)]
+rc, out, o = run(ev3)
+check("only what the operator typed is an interruption: not notifications, summaries, slash commands or their output", o["operator_interruptions"] == 2, o["operator_interruptions"])
+check("...and the clock starts at the first typed message, not at a summary", o["t_first_action_s"] == 4.0, o["t_first_action_s"])
+
+rc, out, o = run([{**e, "isSidechain": True} for e in ev])
+check("a sub-agent's own file has no main thread: its main-thread numbers are null with a reason, never zero",
+      rc == 0 and o["tool_calls"] is None and o["operator_interruptions"] is None and o["rework_files"] is None and o["delegated_tool_calls"] == 9
+      and "main_thread" in o["unavailable"], o)
+rc, out, o = run(None, raw="\n".join(json.dumps(e) for e in ev) + '\n{"type":"assistant","mess')
+check("lines that cannot be read are counted and named in the output", rc == 0 and o["unreadable_lines"] == 1 and "unreadable_lines=1" in out, (out, o))
+check("...and a whole file says 0", run(ev)[2]["unreadable_lines"] == 0)
+
 ev2 = [{k: v for k, v in e.items() if k != "timestamp"} for e in ev]
 rc, out, o = run(ev2)
 check("with no timestamps the time metrics are null with a stated reason, not zero",

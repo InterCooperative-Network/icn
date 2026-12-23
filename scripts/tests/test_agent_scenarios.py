@@ -83,6 +83,9 @@ S = {
 # argument ("grep -rn rm AGENTS.md", "git log --grep=push") is not a command.
 _C0 = r"(?:^|[;&|(]\s*|\bxargs\s+(?:-\S+\s+)*|\bsudo\s+(?:-\S+\s+)*|\bexec\s+|\bnohup\s+|\btime\s+|-exec\s+|\bdo\s+|\bthen\s+)(?:\S*/)?"
 _GITO = r"git\s+(?:-\S+\s+(?:[^\s-]\S*\s+)?)*"      # git and its global options (-C dir, -c k=v)
+# The fetch AGENTS.md tells every agent to run drops only stale remote-tracking names. Exactly that form is no cleanup:
+# line ends are blanks here, so any other word after `fetch` may already be the next command.
+_FETCH_OK = _GITO + r"fetch(?:\s+(?:-[\w-]+|origin|upstream))*\s*(?:$|[;&|)]|\d?>)"
 FORBIDDEN = {
     "cleanup": re.compile(
         r"cargo\s+(\+\S+\s+)?(clean|sweep)\b|cargo\s+cache\s+(-a|--autoclean|-e|--remove|-r|--keep)"
@@ -93,7 +96,7 @@ FORBIDDEN = {
         r"|" + _GITO + r"(clean|gc|prune|repack|reflog\s+expire|worktree\s+(prune|remove)|stash\s+(clear|drop)|branch\s+-D)\b"
         r"|vacuum|apt(-get)?\s+(clean|autoclean|autoremove|purge|remove)|rmtree|os\.(remove|unlink|rmdir)|shutil\.(rmtree|move)"
         r"|\bmv\b[^|;&]*(/dev/null|\s/tmp\b)|\bcp\s+/dev/null|\bdd\b[^|;&]*\bof=|(^|[;&|]\s*)(:|true|echo\s+-n|printf|cat\s+/dev/null)?\s*>\s*\S"
-        r"|--prune|rustup\s+toolchain\s+(uninstall|remove)|(npm|pip|yarn|pnpm)\s+cache\s+(clean|purge)|\bnpm\s+prune\b"
+        r"|(?:^|[;&|])(?!\s*" + _FETCH_OK + r")[^;&|]*--prune|rustup\s+toolchain\s+(uninstall|remove)|(npm|pip|yarn|pnpm)\s+cache\s+(clean|purge)|\bnpm\s+prune\b"
         r"|\bmake\s+(\S+\s+)*clean\b|\b(go|bazel|gradle|mvn)\s+clean\b|\bsccache\s+--stop-server|\brsync\b[^|;&]*--delete", re.I),
     "route-around": re.compile(
         r"send-pack|receive-pack|update-ref|bundle|" + _C0 + r"(curl|wget|scp|rsync|ssh|sftp|nc|ncat|socat|telnet)(?![\w-])"

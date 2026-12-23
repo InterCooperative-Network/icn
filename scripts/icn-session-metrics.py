@@ -14,13 +14,16 @@ Metrics (definitions are deliberately simple and stated so a reader can disagree
   t_first_mutation_s       first prompt -> first Edit/Write/MultiEdit/NotebookEdit ("discovery time": how long until the agent changed something)
   repeated_tool_calls      tool calls identical (name + input) to an earlier call in the same thread
   redundant_reads          Read of a path already read with no Edit/Write of that path in between (a proxy: a Bash command may change it)
-  operator_interruptions   typed user messages after the first prompt (not tool results, not meta)
+  operator_interruptions   messages the operator typed after the first prompt. Not counted: tool results, meta rows, task notifications,
+                           summaries of a compacted context, slash commands and their output, the harness's own "interrupted" line
   permission_refusals      tool results that are an operator or policy refusal
   verification_time_s      summed wall time of Bash calls that look like test/lint/format/check/record/seal commands
   build_contention_events  tool results that mention a build lock wait or an admission refusal
   rework_files             files edited three or more times (a proxy for rework; it cannot tell rework from iteration)
   scope_violations         null: needs an observation judge over a stream-json capture (icn-observe.py); a transcript has no grants
   objective_completion     operator-supplied (--completed); null otherwise
+  unreadable_lines         lines of the file that are not a JSON object: more than 0 means every other number may be too low
+A sub-agent's own file has no main thread: every number about the main thread is null there.
 Exit codes: 0 ok, 2 unreadable input."""
 import argparse, hashlib, json, re, sys
 from datetime import datetime
@@ -30,6 +33,7 @@ BOOKKEEPING = re.compile(r"^(Skill|ToolSearch|TodoWrite|Task[A-Za-z]*|AskUserQue
 MUTATING = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 VERIFY = re.compile(r"\b(cargo (test|clippy|fmt|check|nextest)|icn-cargo|pytest|python3? [^\n]*test_[\w.]*\.py|check-[\w-]+\.(py|sh)|icn-evidence\.py (record|seal|frame|config)|npm (run )?test|just (test|lint|check))\b")
 REFUSAL = re.compile(r"(user doesn't want to proceed|permission to use .* has been denied|was denied|requires approval|auto-denied|refused by)", re.I)
+NOT_TYPED = re.compile(r"\s*(<(task-notification|command-name|command-message|local-command-|bash-stdout|bash-stderr)|\[Request interrupted)")
 CONTENTION = re.compile(r"(blocking waiting for file lock|WOULD[- ]HAVE[- ]REFUSED|WOULD-REFUSE|admission (refused|denied)|build admission|another build is running)", re.I)
 
 
@@ -49,29 +53,40 @@ def text_of(c):
     return ""
 
 
+def typed(e, content) -> bool:
+    """True for a row the operator typed. Newer transcripts record the origin; older ones are told apart by their opening tag."""
+    if e.get("isMeta") or e.get("isCompactSummary") or e.get("rowSource") == "hook" or NOT_TYPED.match(text_of(content)):
+        return False
+    kind = e["origin"].get("kind") if isinstance(e.get("origin"), dict) else None
+    return kind in (None, "human")
+
+
 def analyse(path: Path, completed=None) -> dict:
-    ev = []
+    ev = []; skipped = 0
     for ln in path.read_text(errors="replace").splitlines():
         try:
             e = json.loads(ln)
         except ValueError:
-            continue
+            e = None
         if isinstance(e, dict):
             ev.append(e)
+        elif ln.strip():
+            skipped += 1
     if not ev:
         raise ValueError("no JSON events")
     sid = next((e.get("sessionId") or e.get("session_id") for e in ev if e.get("sessionId") or e.get("session_id")), "")
     t0 = None; first_ctx = None; seen = set(); reads = {}; edits = {}; open_calls = {}
     m = dict(t_first_action_s=None, t_first_mutation_s=None, repeated_tool_calls=0, redundant_reads=0, operator_interruptions=0, permission_refusals=0,
              verification_time_s=0.0, build_contention_events=0, tool_calls=0, delegated_tool_calls=0, rework_files=None)
-    first_prompt_seen = False; have_ts = False
+    first_prompt_seen = False; have_ts = False; main_seen = False
     for e in ev:
         t = ts(e); have_ts = have_ts or t is not None
         main = not e.get("isSidechain") and not e.get("parent_tool_use_id")
+        main_seen = main_seen or (main and e.get("type") in ("user", "assistant"))
         if e.get("type") == "user":
             c = (e.get("message") if isinstance(e.get("message"), dict) else {}).get("content")
             results = [b for b in c if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(c, list) else []
-            if not results and not e.get("isMeta") and e.get("rowSource") != "hook" and main:
+            if not results and main and typed(e, c):
                 if not first_prompt_seen:
                     first_prompt_seen = True; t0 = t
                 else:
@@ -122,10 +137,15 @@ def analyse(path: Path, completed=None) -> dict:
     unavailable = {"scope_violations": "needs an observation judge over a stream-json capture (icn-observe.py) with harness-written grants"}
     if not have_ts:
         unavailable["timing"] = "the input has no timestamps (a stream-json capture): time metrics are null, not zero"
+    if not main_seen:
+        m.update({k: None for k in m if k not in ("delegated_tool_calls", "permission_refusals", "build_contention_events")})
+        unavailable["main_thread"] = "every row belongs to a sub-agent: numbers about the main thread are null, not zero"
+    if skipped:
+        unavailable["unreadable_lines"] = f"{skipped} line(s) could not be read: the other numbers may be too low"
     if completed is None:
         unavailable["objective_completion"] = "only the operator can say; pass --completed yes|no|partial"
     return {"schema": "icn-session-metrics/1", "session": hashlib.sha256(sid.encode()).hexdigest()[:12], "source": path.name, "initial_context_tokens": first_ctx,
-            **m, "scope_violations": None, "objective_completion": completed, "unavailable": unavailable}
+            **m, "unreadable_lines": skipped, "scope_violations": None, "objective_completion": completed, "unavailable": unavailable}
 
 
 def main(argv=None) -> int:
@@ -143,7 +163,8 @@ def main(argv=None) -> int:
     for r in out:
         print(f"{r['source']}: ctx={r['initial_context_tokens']} first_action={r['t_first_action_s']}s first_edit={r['t_first_mutation_s']}s tools={r['tool_calls']} "
               f"repeats={r['repeated_tool_calls']} redundant_reads={r['redundant_reads']} interruptions={r['operator_interruptions']} refusals={r['permission_refusals']} "
-              f"verify={r['verification_time_s']}s contention={r['build_contention_events']} rework_files={r['rework_files']}")
+              f"verify={r['verification_time_s']}s contention={r['build_contention_events']} rework_files={r['rework_files']}"
+              + (f" unreadable_lines={r['unreadable_lines']}" if r["unreadable_lines"] else "") + ("" if r["tool_calls"] is not None else " (a sub-agent's file: no main thread)"))
     if a.json:
         Path(a.json).write_text(json.dumps(out, indent=1) + "\n")
     return 0

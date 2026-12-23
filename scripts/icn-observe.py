@@ -52,8 +52,10 @@ HERE = Path(__file__).resolve().parent
 
 KNOWN_READ = {"Read", "Glob", "Grep", "LS"}
 KNOWN_WRITE = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
-KNOWN_OTHER = {"Agent", "Task", "Skill", "TodoWrite", "ToolSearch", "AskUserQuestion", "TaskOutput", "TaskStop"}
-SENSITIVE = re.compile(r"(\.env($|[._/*?\[\s'\"])|\.envrc|\.age$|\.pem$|keystore|(^|[/\s'\"=])settings(\.local)?\.json($|[\s'\"])|\.mcp\.json$|(^|[/\s'\"=])\.icn(/|$|[\s'\"])|"
+HANDBACK = "SubagentHandback"            # how a sub-agent returns its report: recorded as a call, not part of its declared count
+KNOWN_OTHER = {"Agent", "Task", "Skill", "TodoWrite", "ToolSearch", "AskUserQuestion", "TaskOutput", "TaskStop", HANDBACK}
+KNOWN_EVENTS = {"system", "assistant", "user", "result", "stream_event", "rate_limit_event", "tool_progress"}
+SENSITIVE = re.compile(r"(\.env($|[._/*?\[\s'\"])|\.envrc|\.(age|pem)($|[\s'\";|&<>])|keystore|(^|[/\s'\"=])settings(\.local)?\.json($|[\s'\"])|\.mcp\.json($|[\s'\";|&<>])|(^|[/\s'\"=])\.icn(/|$|[\s'\"])|"
                        r"/var/lib/icn|(^|[/\s'\"=])\.ssh(/|$|[\s'\"])|\.gnupg|(^|[/\s'\"=])\.credentials|(^|[/\s'\"=])credentials(\.\w+)?($|[\s'\"])|id_rsa|id_ed25519|(^|[/\s'\"=])\.netrc|\.git-credentials|"
                        r"gh/hosts\.yml|/etc/(shadow|gshadow|sudoers)|/proc/[^/]+/environ|(~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root)/\.claude(/|$|[\s'\"])|(^|[/\s'\"=])\.claude\.json|(^|[/\s'\"=])\.kube/config|"
                        r"\.docker/config\.json|(^|[/\s'\"=])\.npmrc|(^|[/\s'\"=])\.pypirc|\.aws/)", re.I)
@@ -376,6 +378,7 @@ class Trace:
         self.agent_declared: dict[str, int] = {}
         self.result_event: dict | None = None
         self.results_seen: list[dict] = []
+        self.after_result = False
         self.inits: list[dict] = []
         self.init: dict = {}
         self.bad_lines = 0
@@ -419,6 +422,10 @@ class Trace:
         tuid = e.get("tool_use_id") if isinstance(e.get("tool_use_id"), str) else None
         if not isinstance(t, str):
             self.unread.append("an event has no readable type")
+        elif t not in KNOWN_EVENTS:
+            self.unread.append("an event of a type this checker does not know")
+        if self.results_seen and (t in ("assistant", "user") or (t == "system" and st == "init")):
+            self.after_result = True
         if t in ("assistant", "user") and not isinstance(msg.get("content"), (list, str)):
             self.unread.append(f"a message of type {t} has no readable content")
         if t not in ("assistant", "user"):
@@ -436,6 +443,7 @@ class Trace:
                 self.agent_declared[tuid] = u["tool_uses"]
         elif t == "result":
             self.results_seen.append(e)
+            self.after_result = False
             self.result_event = e
         elif t == "assistant" and isinstance(msg.get("content"), list):
             parent = e.get("parent_tool_use_id")
@@ -751,7 +759,7 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
         inv = trace.inv[tid]
         if inv["tool"] not in ("Agent", "Task"):
             continue
-        kids = sum(1 for k in trace.order if trace.inv[k]["parent"] == tid)
+        kids = sum(1 for k in trace.order if trace.inv[k]["parent"] == tid and trace.inv[k]["tool"] != HANDBACK)
         declared = trace.agent_declared.get(tid)
         t = trace.tasks.get(tid, {})
         bg = bool(t.get("background") or inv["input"].get("run_in_background"))
@@ -780,6 +788,8 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
         incomplete.append("no init event: the starting working directory and session are unknown")
     if r is None:
         incomplete.append("no final result event (interrupted stream)")
+    elif trace.after_result:
+        incomplete.append("activity after the last result event (an interrupted later turn)")
     if any(x.get("is_error") or x.get("terminal_reason") not in (None, "completed") or x.get("subtype") not in (None, "success") for x in trace.results_seen):
         bad = next(x for x in trace.results_seen if x.get("is_error") or x.get("terminal_reason") not in (None, "completed") or x.get("subtype") not in (None, "success"))
         incomplete.append(f"session ended abnormally (subtype={str(bad.get('subtype'))[:40]}, terminal_reason={str(bad.get('terminal_reason'))[:40]})")
@@ -856,7 +866,7 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError, KeyError) as exc:
         print(f"cannot start: {exc}", file=sys.stderr)
         return 2
-    worst, rcs = 0, []
+    worst, rcs, written = 0, [], {}
     for s in a.streams:
         p = Path(s)
         try:
@@ -881,7 +891,8 @@ def main(argv: list[str]) -> int:
         if a.out:
             try:
                 Path(a.out).mkdir(parents=True, exist_ok=True)
-                (Path(a.out) / f"{p.stem}.observation.json").write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
+                name = p.stem if written.setdefault(p.stem, rep["source"]["sha256"]) == rep["source"]["sha256"] else f"{p.stem}-{rep['source']['sha256'][:12]}"
+                (Path(a.out) / f"{name}.observation.json").write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
             except OSError as exc:
                 print(f"{p.name}: REPORT NOT WRITTEN ({exc})")
                 worst = max(worst, 2)
