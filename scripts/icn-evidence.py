@@ -530,7 +530,7 @@ def drops_status(script: str) -> bool:
     return False
 
 
-_COMPOUND = re.compile(r"[(){}]|(?<!\S)(?:if|then|else|elif|for|while|until|do|case|select|function)(?!\S)")
+_COMPOUND = re.compile(r"[(){}]|(?<![^\s;&|])(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|select|function)(?![^\s;&|<>])")
 _ALONE = re.compile(r"(?<![&<>|])&(?![&>])")                               # `&` that sends a command to the background
 
 
@@ -639,7 +639,7 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
         return True
     rest = re.sub(r"\\\n|[_\\'\"]", "", script[len(first):].lower())
     errexit |= bool(re.search(r"(?<!\S)-[a-zA-Z]*e|\berrexit\b", first))
-    errexit &= not re.search(r"\bset\s[^\n;&|]{0,300}?[+${`]", rest)       # `set +e`, also as `set $x`
+    errexit &= not re.search(r"\bset\s[^\n;&|]{0,300}?[+${`]|(?<![^\s,{])\+[a-z]*(?:e|o\s+errexit)", rest)       # `set +e`, `set $x`, `$s +e`
     given = any(has_pipe(w) for w in args) and any(Path(w).name in TAKES_SCRIPT for w in [*args, *re.split(r"[\s;&|()]+", script)])
     given |= bool(re.search(r"\btrap\b", rest) and re.search(r"\bexit\s+[\d$]", rest))         # the trap, or a function it calls, may set the status
     return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or later_command_hides(script, errexit)
