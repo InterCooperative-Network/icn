@@ -34,7 +34,8 @@
       "Web UI",
       "Save Benchmark Baseline",
       "Pilot Provenance Invariant",
-      "Check API Types Drift"
+      "Check API Types Drift",
+      "Kernel API Docs"
     ],
     "required_checks_live_source": "github_branch_protection",
     "required_checks_live_source_note": "A SYMBOLIC source, not a command. The consumer's code knows how to read branch protection for the branch it is actually merging into; it must not be handed a command string from data, and must not assume `main` \u2014 this field previously baked `branches/main/protection`, which is wrong for any non-primary base.",

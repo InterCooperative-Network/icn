@@ -55,7 +55,7 @@ pub async fn init_entity_services(
     // Both registries share the same underlying Sled Db via Arc, ensuring
     // consistent reads across the codebase while the actor manages all writes.
     let entity_store_path = config.store_path().join("entities");
-    let db = Arc::new(sled::open(&entity_store_path)?);
+    let db = Arc::new(icn_store::sled_open::open(&entity_store_path)?);
 
     let registry = SledEntityRegistry::new(db.clone())?;
     let entity_registry = Arc::new(registry);
@@ -103,7 +103,7 @@ pub fn init_entity_services_standalone(config: &Config) -> Result<EntityServices
 
     // Create shared database
     let entity_store_path = config.store_path().join("entities");
-    let db = Arc::new(sled::open(&entity_store_path)?);
+    let db = Arc::new(icn_store::sled_open::open(&entity_store_path)?);
 
     let registry = SledEntityRegistry::new(db.clone())?;
     let entity_registry = Arc::new(registry);

@@ -208,7 +208,7 @@ pub struct SledCommonsStore {
 impl SledCommonsStore {
     /// Open a persistent Sled database at the given path
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let db = sled::open(path).context("Failed to open Sled database")?;
+        let db = icn_store::sled_open::open(path).context("Failed to open Sled database")?;
         Ok(SledCommonsStore { db })
     }
 

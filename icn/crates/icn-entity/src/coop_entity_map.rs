@@ -1044,7 +1044,7 @@ mod tests {
 
         // Session 2: reopen and verify both directions survived.
         {
-            let db = sled::open(&db_path).unwrap();
+            let db = icn_store::sled_open::open(&db_path).unwrap();
             let map = SledCoopEntityMap::new(Arc::new(db));
             assert_eq!(
                 map.entity_for_coop("legacy-coop").unwrap(),
@@ -1406,7 +1406,7 @@ mod tests {
         }
         // Session 2: reopen and verify both directions survived.
         {
-            let db = sled::open(&db_path).unwrap();
+            let db = icn_store::sled_open::open(&db_path).unwrap();
             let map = SledCoopEntityMap::new(Arc::new(db));
             assert_eq!(
                 map.entity_for_coop(UUID_COOP).unwrap(),
@@ -1772,7 +1772,7 @@ mod tests {
         }
         // Session 2: reopen and verify the binding AND its provenance survived.
         {
-            let db = sled::open(&db_path).unwrap();
+            let db = icn_store::sled_open::open(&db_path).unwrap();
             let map = SledCoopEntityMap::new(Arc::new(db));
             let b = map.binding_for_coop(UUID_COOP).unwrap().unwrap();
             assert_eq!(b.coop_id, UUID_COOP);

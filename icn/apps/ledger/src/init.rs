@@ -39,11 +39,11 @@ pub fn create_stores(store_path: &Path) -> Result<LedgerStores> {
     let escrow_store: Arc<dyn EscrowStore> = Arc::new(SledEscrowStore::new(escrow_sled_store));
 
     let budget_store_path = store_path.join("budget");
-    let budget_sled_db = sled::open(&budget_store_path)?;
+    let budget_sled_db = icn_store::sled_open::open(&budget_store_path)?;
     let budget_store: Arc<dyn BudgetStore> = Arc::new(SledBudgetStore::new(&budget_sled_db)?);
 
     let resource_access_path = store_path.join("resource_access");
-    let resource_access_db = sled::open(&resource_access_path)?;
+    let resource_access_db = icn_store::sled_open::open(&resource_access_path)?;
     let resource_access_store: Arc<dyn ResourceAccessStore> =
         Arc::new(SledResourceAccessStore::new(&resource_access_db)?);
 
