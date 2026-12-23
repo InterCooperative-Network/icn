@@ -369,6 +369,15 @@ pub struct ReceiptStore {
     fail_mandate_grants_after_grants: std::sync::atomic::AtomicBool,
 }
 
+/// What an index scan does with an entry whose record is missing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingPrimary {
+    /// Reports: the entry is the only statement that the record exists, so the list is not complete.
+    Refuse,
+    /// Writers looking for a row they can use.
+    Skip,
+}
+
 impl ReceiptStore {
     /// Create a new receipt store backed by the given sled database.
     ///
@@ -955,6 +964,14 @@ impl ReceiptStore {
         &self,
         effect_record_id: &str,
     ) -> Result<Vec<EffectDispatchEvidence>, String> {
+        self.scan_dispatch_evidence(effect_record_id, MissingPrimary::Refuse)
+    }
+
+    fn scan_dispatch_evidence(
+        &self,
+        effect_record_id: &str,
+        missing: MissingPrimary,
+    ) -> Result<Vec<EffectDispatchEvidence>, String> {
         let mut prefix = DISPATCH_EVIDENCE_BY_RECORD_PREFIX.to_vec();
         prefix.extend_from_slice(effect_record_id.as_bytes());
         prefix.push(b':');
@@ -980,6 +997,9 @@ impl ReceiptStore {
                     evidence_id = %evidence_id,
                     "dispatch evidence index skew: primary record missing"
                 );
+                if missing == MissingPrimary::Skip {
+                    continue;
+                }
                 return Err(format!(
                     "dispatch evidence index skew for record '{effect_record_id}': \
                      evidence {evidence_id} is indexed but its primary record is missing"
@@ -1007,6 +1027,14 @@ impl ReceiptStore {
         &self,
         proposal_id: &str,
     ) -> Result<Vec<InstitutionalEffectRecord>, String> {
+        self.scan_institutional_effects(proposal_id, MissingPrimary::Refuse)
+    }
+
+    fn scan_institutional_effects(
+        &self,
+        proposal_id: &str,
+        missing: MissingPrimary,
+    ) -> Result<Vec<InstitutionalEffectRecord>, String> {
         let prefix = Self::ier_by_proposal_scan_prefix(proposal_id);
 
         let mut out = Vec::new();
@@ -1026,6 +1054,9 @@ impl ReceiptStore {
                     record_id = %record_id,
                     "institutional effect index skew: primary record missing"
                 );
+                if missing == MissingPrimary::Skip {
+                    continue;
+                }
                 return Err(format!(
                     "institutional effect index skew for proposal '{proposal_id}': \
                      record {record_id} is indexed but its primary record is missing"
@@ -2927,6 +2958,13 @@ impl GovernanceReceiptBackend for ReceiptStore {
         self.list_institutional_effects_by_proposal(proposal_id)
     }
 
+    fn list_findable_institutional_effects(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<InstitutionalEffectRecord>, String> {
+        self.scan_institutional_effects(proposal_id, MissingPrimary::Skip)
+    }
+
     fn put_effect_dispatch_evidence(
         &self,
         evidence: &EffectDispatchEvidence,
@@ -2939,6 +2977,13 @@ impl GovernanceReceiptBackend for ReceiptStore {
         effect_record_id: &str,
     ) -> Result<Vec<EffectDispatchEvidence>, String> {
         self.list_effect_dispatch_evidence_by_record(effect_record_id)
+    }
+
+    fn list_findable_dispatch_evidence(
+        &self,
+        effect_record_id: &str,
+    ) -> Result<Vec<EffectDispatchEvidence>, String> {
+        self.scan_dispatch_evidence(effect_record_id, MissingPrimary::Skip)
     }
 
     fn put_mandate(&self, mandate: &Mandate) -> Result<(), String> {
@@ -3352,7 +3397,7 @@ mod tests {
         // An upgrade-era encoding of the same decision (an extra field) is the
         // same decision: the re-put is a no-op and the stored bytes are kept.
         {
-            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
             let key = ReceiptStore::make_key(GOVERNANCE_PREFIX, &receipt.decision_hash);
             let mut v = serde_json::to_value(&receipt).unwrap();
             v["future_field"] = serde_json::json!(1);
@@ -3366,7 +3411,7 @@ mod tests {
             store.db.flush().unwrap();
         }
         // Restart: the record and both indexes are still there, unchanged.
-        let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+        let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
         let listed = store.list_governance_by_proposal("prop-atomic").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].domain_id, receipt.domain_id);
@@ -3953,7 +3998,7 @@ mod tests {
             store.put_institutional_effect(&first).unwrap();
             store.db.flush().unwrap();
         }
-        let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+        let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
         let err = store
             .put_institutional_effect(&ier("prop-1", "freeze_member", 2))
             .unwrap_err();
@@ -5276,7 +5321,7 @@ mod tests {
             store.db.flush().unwrap();
         }
 
-        let store = ReceiptStore::new(sled::open(path.path()).unwrap());
+        let store = ReceiptStore::new(icn_store::sled_open::open(path.path()).unwrap());
         assert_eq!(
             store.get_authority_grant(&grant.id).unwrap(),
             Some(expected)
@@ -7345,7 +7390,7 @@ mod tests {
                 store.put_mandate(&first).unwrap();
                 store.db.flush().unwrap();
             }
-            let store = ReceiptStore::new(sled::open(dir.path()).unwrap());
+            let store = ReceiptStore::new(icn_store::sled_open::open(dir.path()).unwrap());
             let err = store
                 .put_mandate(&mandate("p-reopen", [1u8; 32], [7u8; 32], 11))
                 .unwrap_err();

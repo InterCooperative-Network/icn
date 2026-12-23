@@ -583,6 +583,18 @@ pub trait GovernanceReceiptBackend: Send + Sync {
         Ok(vec![])
     }
 
+    /// The effect records of a proposal that can be found, for a WRITER that attaches evidence to one of them.
+    ///
+    /// An index entry whose record is missing is skipped here, so that one damaged entry does not keep
+    /// evidence from being written for the healthy ones. Never use it to report what was recorded.
+    /// Default: the strict read.
+    fn list_findable_institutional_effects(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<InstitutionalEffectRecord>, String> {
+        self.list_institutional_effects_by_proposal(proposal_id)
+    }
+
     /// Persist downstream dispatch evidence for a previously emitted
     /// institutional effect record. Append-only; implementations treat a
     /// same-`evidence_id` re-write as idempotent.
@@ -605,6 +617,18 @@ pub trait GovernanceReceiptBackend: Send + Sync {
         _effect_record_id: &str,
     ) -> Result<Vec<EffectDispatchEvidence>, String> {
         Ok(vec![])
+    }
+
+    /// The dispatch evidence that can be found, for a WRITER that asks whether its row is already there.
+    ///
+    /// An index entry whose evidence is missing is skipped here. Refusing instead would make the backfill
+    /// write the same evidence again at every start. Never use it to report what was recorded.
+    /// Default: the strict read.
+    fn list_findable_dispatch_evidence(
+        &self,
+        effect_record_id: &str,
+    ) -> Result<Vec<EffectDispatchEvidence>, String> {
+        self.list_effect_dispatch_evidence_by_record(effect_record_id)
     }
 
     /// Persist a [`Mandate`] minted at proposal acceptance time.

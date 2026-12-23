@@ -86,6 +86,64 @@ mod tests {
         (receipt_store, ier)
     }
 
+    /// One index entry without its record must not make the backfill write again at every start, nor keep
+    /// evidence from a healthy effect of the same proposal. The report still refuses the damaged list.
+    #[test]
+    fn backfill_with_damaged_index_entries_writes_once_and_still_serves_healthy_effects() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let receipt_store = Arc::new(ReceiptStore::new(db.clone()));
+        let (_, ier) = receipt_store_with_ier("prop-skew");
+        receipt_store.put_institutional_effect(&ier).unwrap();
+        let mut lost_effect = ier.clone();
+        lost_effect.record_id = "lost-effect".into();
+        lost_effect.effect_kind = "revoke_steward".into();
+        receipt_store
+            .put_institutional_effect(&lost_effect)
+            .unwrap();
+        let lost_row = icn_governance_actor::dispatch_evidence::EffectDispatchEvidence::new(
+            &ier.record_id,
+            "prop-skew",
+            "sdis",
+            None,
+            true,
+            None,
+            None,
+            1,
+        );
+        receipt_store
+            .put_effect_dispatch_evidence(&lost_row)
+            .unwrap();
+        for primary in [
+            format!("effect:institutional:{}", lost_effect.record_id),
+            format!("effect:dispatch_evidence:{}", lost_row.evidence_id),
+        ] {
+            assert!(
+                db.remove(primary.as_bytes()).unwrap().is_some(),
+                "{primary}"
+            );
+        }
+
+        let sink = DeferredDispatchEvidenceSink::new();
+        sink.install_backend(receipt_store.clone() as Arc<dyn GovernanceReceiptBackend>);
+        let exec: Arc<dyn Store> = Arc::new(SledStore::temporary().unwrap());
+        seed_terminal_record(&exec, "hash-skew", "gov:dom:prop-skew:receipt", "prop-skew");
+        for start in 1..=3 {
+            backfill_pending_dispatch_evidence(&exec, &sink).unwrap();
+            let backend: &dyn GovernanceReceiptBackend = receipt_store.as_ref();
+            let rows = backend
+                .list_findable_dispatch_evidence(&ier.record_id)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "start {start}");
+        }
+        assert!(receipt_store
+            .list_effect_dispatch_evidence_by_record(&ier.record_id)
+            .unwrap_err()
+            .contains("index skew"));
+        assert!(receipt_store
+            .list_institutional_effects_by_proposal("prop-skew")
+            .is_err());
+    }
+
     /// The #1987 acceptance test: a terminal execution record whose evidence
     /// was lost (IER present, no `EffectDispatchEvidence`) is healed by the
     /// backfill, and re-running the backfill writes no duplicate.

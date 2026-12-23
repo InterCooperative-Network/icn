@@ -157,8 +157,36 @@ pub fn create_effect_subscription<F>(
 where
     F: Fn(Vec<KernelEffect>, String) + Send + Sync + 'static,
 {
+    let acknowledged = create_acknowledged_effect_subscription(move |effects, receipt_id| {
+        effect_callback(effects, receipt_id);
+        icn_kernel_api::events::SubscriberAck::NotApplicable
+    });
+    std::sync::Arc::new(move |event| {
+        acknowledged(event);
+    })
+}
+
+/// Acknowledging variant of [`create_effect_subscription`] (F1).
+///
+/// `effect_callback` returns whether it durably recorded the decision's
+/// execution obligation, and the subscription reports that to the emitter:
+/// - events other than `ProposalAccepted` → `NotApplicable`;
+/// - an accepted payload that cannot be deserialized → `Failed` (never a
+///   silent no-op: the close keeps its journal entry and is replayed);
+/// - otherwise the callback's own acknowledgement. A payload that translates
+///   to a classified non-executable `NoOp` is still handed to the callback, so
+///   that classification is durably recorded like any other obligation.
+pub fn create_acknowledged_effect_subscription<F>(
+    effect_callback: F,
+) -> icn_kernel_api::events::AckEventCallback
+where
+    F: Fn(Vec<KernelEffect>, String) -> icn_kernel_api::events::SubscriberAck
+        + Send
+        + Sync
+        + 'static,
+{
     use icn_governance::ProposalPayload;
-    use icn_kernel_api::events::SystemEvent;
+    use icn_kernel_api::events::{SubscriberAck, SystemEvent};
     use tracing::{debug, error, info};
 
     std::sync::Arc::new(move |event| {
@@ -210,7 +238,7 @@ where
                                     "Routing proposal through effect path"
                                 );
                             }
-                            effect_callback(effects, decision_receipt_id);
+                            effect_callback(effects, decision_receipt_id)
                         }
                         Err(e) => {
                             // Explicit non-executable classification: keep terminal outcome
@@ -228,7 +256,7 @@ where
                             effect_callback(
                                 vec![KernelEffect::NoOp { reason }],
                                 decision_receipt_id,
-                            );
+                            )
                         }
                     }
                 }
@@ -238,8 +266,13 @@ where
                         error = %e,
                         "Failed to deserialize ProposalPayload for effect routing"
                     );
+                    SubscriberAck::Failed(format!(
+                        "accepted proposal {proposal_id}: payload could not be deserialized: {e}"
+                    ))
                 }
             }
+        } else {
+            SubscriberAck::NotApplicable
         }
     })
 }
@@ -362,6 +395,62 @@ mod tests {
                 );
             }
             other => panic!("expected classified NoOp fallback, got {other:?}"),
+        }
+    }
+
+    /// An accepted (or replayed historical) sanction whose `BondSlash` amount
+    /// is zero must reach the effect path as the existing classified
+    /// non-executable NoOp row, never as a `SanctionSteward` effect.
+    #[test]
+    fn test_accepted_zero_bond_slash_emits_classified_noop() {
+        use icn_governance::sdis::{SdisProposal, StewardPenalty};
+
+        let captured: CapturedEffects = Arc::new(Mutex::new(vec![]));
+        let sink = captured.clone();
+        let subscription = create_effect_subscription(move |effects, decision_receipt_id| {
+            sink.lock()
+                .expect("capture lock")
+                .push((effects, decision_receipt_id));
+        });
+
+        let payload = ProposalPayload::Sdis {
+            proposal: SdisProposal::SanctionSteward {
+                steward: "did:icn:zAKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9"
+                    .parse::<Did>()
+                    .expect("valid did"),
+                penalty: StewardPenalty::BondSlash { amount: 0 },
+                reason: "misconduct".to_string(),
+                evidence: vec![],
+            },
+        };
+
+        subscription(SystemEvent::ProposalAccepted {
+            proposal_id: "pr-zero-slash-1".to_string(),
+            domain_id: "domain-pilot".to_string(),
+            payload: serde_json::to_value(payload).expect("serialize payload"),
+            decided_at: 1_700_000_002,
+            canonical_payload_hash: None,
+            governance_decision_hash: None,
+        });
+
+        let got = captured.lock().expect("capture lock");
+        assert_eq!(got.len(), 1, "effect callback should fire exactly once");
+        assert_eq!(got[0].0.len(), 1, "classified refusal is a single row");
+        match &got[0].0[0] {
+            KernelEffect::NoOp { reason } => {
+                assert!(
+                    reason.starts_with(NON_EXECUTABLE_ACCEPTED_PREFIX),
+                    "NoOp reason must be classified, got: {reason}"
+                );
+                assert!(
+                    reason.contains("[invalid_sdis_sanction]"),
+                    "NoOp reason must carry the invalid_sdis_sanction kind, got: {reason}"
+                );
+            }
+            other => panic!(
+                "a zero-amount BondSlash must become a classified NoOp, not an executable \
+                 effect; got {other:?}"
+            ),
         }
     }
 

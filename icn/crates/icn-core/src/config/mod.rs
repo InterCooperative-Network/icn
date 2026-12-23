@@ -264,6 +264,65 @@ pub fn config_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("icn.toml")
 }
 
+/// Create `path` with `contents`, failing if ANYTHING is already there.
+///
+/// `create_new` is `O_CREAT | O_EXCL`: the kernel refuses an existing regular file, a directory, and any symlink
+/// (including a dangling one, which a plain create would follow and populate at its target). Two racing callers
+/// cannot both succeed. If the write itself fails after the file was created, the partial file is removed again, but only
+/// while `path` still names it: a file that replaced it in the meantime is left alone. Nothing else is touched.
+///
+/// Returns the open file, so a caller that may have to take it back later can check it with [`names_this_file`].
+pub fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    create_new_then(path, |file| {
+        file.write_all(contents)?;
+        file.sync_all()
+    })
+}
+
+fn create_new_then(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<std::fs::File> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(e) = write(&mut file) {
+        match names_this_file(path, &file) {
+            Ok(true) => {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {}
+            _ => tracing::warn!(
+                path = %path.display(),
+                "a failed write left this path alone: it is no longer the file that was being written"
+            ),
+        }
+        return Err(e);
+    }
+    Ok(file)
+}
+
+/// Does `path` itself (not a symlink's target) still name the very file or directory that `file` has open?
+///
+/// Keep `file` open for as long as the answer matters. Once a deleted file is closed its inode number can be given to
+/// the next file created, so comparing remembered numbers would take a replacement for the original.
+pub fn names_this_file(path: &Path, file: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (there, open) = (std::fs::symlink_metadata(path)?, file.metadata()?);
+        Ok(there.dev() == open.dev() && there.ino() == open.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        // Unknown is an error, so a caller that would remove the file leaves it alone.
+        let _ = (path, file);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 impl Config {
     /// Load configuration from a TOML file
     pub fn from_file(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
@@ -277,6 +336,15 @@ impl Config {
         let contents = toml::to_string_pretty(self)?;
         std::fs::write(path, contents)?;
         Ok(())
+    }
+
+    /// Save configuration to a TOML file that must NOT already exist.
+    ///
+    /// Unlike [`Self::to_file`], this never replaces and never writes through a symlink (see [`write_new_file`]):
+    /// it is for first-time creation, where an existing file is somebody else's state.
+    pub fn to_file_new(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<std::fs::File> {
+        let contents = toml::to_string_pretty(self)?;
+        Ok(write_new_file(path.as_ref(), contents.as_bytes())?)
     }
 
     /// Get the keystore path
@@ -1577,5 +1645,102 @@ enabled = false
         config_federated.replication.min_replica_trust = 0.8;
         let manager_federated = config_federated.replication.to_manager_config();
         assert_eq!(manager_federated.min_trust_score, 0.8);
+    }
+
+    #[test]
+    fn write_new_file_creates_exactly_once_and_never_replaces() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("f");
+        write_new_file(&p, b"first").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
+        let err = write_new_file(&p, b"second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&p).unwrap(), b"first", "must not replace");
+    }
+
+    #[test]
+    fn a_failed_write_removes_its_own_partial_file_and_nothing_else() {
+        let fail = || Err(std::io::Error::other("simulated write failure"));
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("icn.toml");
+        create_new_then(&p, |_| fail()).unwrap_err();
+        assert!(!p.exists(), "the partial file must be removed");
+
+        // Deleted and written anew by someone else: the case where a filesystem may reuse the inode number.
+        create_new_then(&p, |_| {
+            std::fs::remove_file(&p)?;
+            std::fs::write(&p, b"THEIRS")?;
+            fail()
+        })
+        .unwrap_err();
+        assert_eq!(std::fs::read(&p).unwrap(), b"THEIRS");
+        std::fs::remove_file(&p).unwrap();
+
+        let theirs = d.path().join("theirs");
+        create_new_then(&p, |_| {
+            std::fs::write(&theirs, b"THEIRS")?;
+            std::fs::rename(&theirs, &p)?;
+            fail()
+        })
+        .unwrap_err();
+        assert_eq!(std::fs::read(&p).unwrap(), b"THEIRS");
+        std::fs::remove_file(&p).unwrap();
+
+        create_new_then(&p, |_| {
+            std::fs::remove_file(&p)?;
+            fail()
+        })
+        .unwrap_err();
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn write_new_file_refuses_symlinks_and_directories_and_never_writes_through() {
+        let d = tempfile::TempDir::new().unwrap();
+        let target = d.path().join("target");
+        let dangling = d.path().join("dangling");
+        std::os::unix::fs::symlink(&target, &dangling).unwrap();
+        assert!(write_new_file(&dangling, b"x").is_err());
+        assert!(
+            std::fs::symlink_metadata(&target).is_err(),
+            "wrote through a dangling symlink"
+        );
+        std::fs::write(&target, b"keep").unwrap();
+        let live = d.path().join("live");
+        std::os::unix::fs::symlink(&target, &live).unwrap();
+        assert!(write_new_file(&live, b"x").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let dir = d.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(write_new_file(&dir, b"x").is_err());
+    }
+
+    #[test]
+    fn genesis_to_file_new_does_not_replace_and_round_trips_when_fresh() {
+        let d = tempfile::TempDir::new().unwrap();
+        let existing = d.path().join("genesis.json");
+        std::fs::write(&existing, b"{}").unwrap();
+        let bundle = GenesisBundle::new_single_node("n", "did:icn:zTest".to_string())
+            .seal()
+            .unwrap();
+        assert!(bundle.to_file_new(&existing).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"{}");
+        let fresh = d.path().join("fresh.json");
+        bundle.to_file_new(&fresh).unwrap();
+        GenesisBundle::from_file(&fresh).unwrap();
+    }
+
+    #[test]
+    fn to_file_new_does_not_replace_an_existing_configuration() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("icn.toml");
+        std::fs::write(&p, b"# existing\n").unwrap();
+        assert!(Config::default().to_file_new(&p).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"# existing\n");
+        let fresh = d.path().join("fresh.toml");
+        Config::default().to_file_new(&fresh).unwrap();
+        assert!(std::fs::read_to_string(&fresh)
+            .unwrap()
+            .contains("[rate_limiting]"));
     }
 }
