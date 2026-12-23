@@ -7971,17 +7971,25 @@ mod tests {
     }
 
     /// H1: the deletion tombstone is written only by an authorized delete. A
-    /// refused DELETE changes nothing (the item survives, so a replayed close
-    /// still finds it); an authorized member's DELETE removes it (the store
-    /// writes the tombstone in the same transaction; covered by store tests).
+    /// refused DELETE changes nothing: the item survives, so a replayed close
+    /// still finds it. After an authorized member's DELETE the store refuses to
+    /// create the same item again.
     #[tokio::test]
     async fn h1_refused_delete_leaves_item_and_authorized_delete_tombstones_it() {
+        use crate::manager::SledActionItemStore;
+        use icn_governance::action_item::{ActionItemStoreBackend as _, DerivedItemCreate};
         use icn_identity::KeyPair;
         let member = KeyPair::generate().unwrap().did().clone();
         let outsider = KeyPair::generate().unwrap().did().clone();
         let domain = GovernanceDomainId("h1-auth".to_string());
 
-        let mgr = trust_threshold_domain("h1-auth").await;
+        let db = Arc::new(sled::Config::new().temporary(true).open().unwrap());
+        let mut mgr = trust_threshold_domain("h1-auth").await;
+        Arc::get_mut(&mut mgr)
+            .unwrap()
+            .set_action_item_store(Box::new(SledActionItemStore::new(db.clone())));
+        // What a replayed close asks of the same database.
+        let replay = SledActionItemStore::new(db);
         let item = mgr
             .create_action_item(
                 domain.clone(),
@@ -8014,6 +8022,10 @@ mod tests {
             mgr.get_action_item(&domain, &item.id).unwrap().is_some(),
             "a refused delete changes nothing"
         );
+        assert_eq!(
+            replay.create_derived_if_absent(&item).unwrap(),
+            DerivedItemCreate::AlreadyExists
+        );
 
         let resolver: Arc<dyn MembershipResolver> = Arc::new(FakeMembershipResolver {
             outcome: Ok(vec![member.clone()]),
@@ -8032,6 +8044,10 @@ mod tests {
             resp.status()
         );
         assert!(mgr.get_action_item(&domain, &item.id).unwrap().is_none());
+        assert_eq!(
+            replay.create_derived_if_absent(&item).unwrap(),
+            DerivedItemCreate::Deleted
+        );
     }
 
     /// A TrustThreshold caller the resolver positively excludes is rejected.

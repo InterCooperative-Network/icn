@@ -1306,6 +1306,37 @@ async fn recovered_execution_lacking_evidence_is_healed_by_the_backfill() {
     node.release().await;
 }
 
+/// A close that was replayed and completed at this startup: its execution was only
+/// spawned, so cleanup must not prune the record it is about to look up. The next
+/// startup finds an empty journal and cleans up.
+#[tokio::test]
+async fn cleanup_waits_for_the_startup_after_a_completed_replay() {
+    let d = dirs();
+    journaled_text_close(&d).await;
+    for (scanned, cleaned) in [(1, false), (0, true)] {
+        let node = spawn_node(&d.state, None).await;
+        let shared = SharedGatewayStore::open(&d.data).unwrap();
+        let exec: Arc<dyn Store> = Arc::new(SledStore::temporary().unwrap());
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_flag = ran.clone();
+        let (init, _) = establish_governance_evidence(inputs(
+            &node,
+            Some(Ok(evidence_view(&shared))),
+            Some(Arc::new(DeferredDispatchEvidenceSink::new())),
+            Some(exec),
+            Some(Box::new(move || ran_flag.store(true, Ordering::SeqCst))),
+        ))
+        .await;
+        let e = established(&init);
+        assert_eq!(e.close_recovery.scanned, scanned);
+        assert_eq!(e.close_recovery.completed, scanned);
+        assert!(e.close_recovery.residual.is_empty());
+        assert_eq!(e.retention_cleanup_ran, cleaned, "scanned {scanned}");
+        assert_eq!(ran.load(Ordering::SeqCst), cleaned, "scanned {scanned}");
+        shut_down(node, shared).await;
+    }
+}
+
 /// F1 / D-F1b (H2): a replayed accepted close whose execution obligation is not
 /// acknowledged (the bus has no acknowledging subscriber) keeps its journal
 /// entry and is reported as a residual; while it is unresolved, retention
