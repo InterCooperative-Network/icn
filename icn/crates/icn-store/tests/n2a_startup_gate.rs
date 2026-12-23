@@ -2253,3 +2253,155 @@ fn the_steward_by_did_descriptor_claims_only_the_index_prefix() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// What one booked decision leaves behind: an account's join date in the ledger store, and a
+// notification index row in the gateway store. Both used to be uncovered, so the node could not
+// start again.
+// ---------------------------------------------------------------------------
+
+fn member_since_key(spelling: &str) -> String {
+    format!("membership:since:{spelling}")
+}
+
+fn notification_key(spelling: &str, created_at: u64, id: &str) -> String {
+    format!("idx_notif_recipient:{spelling}:{created_at}:{id}")
+}
+
+#[test]
+fn one_join_date_per_account_is_covered_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    make_store(
+        &store_root(dir.path(), "ledger"),
+        &[
+            (member_since_key(&canonical(90)), b"1797993797"),
+            (member_since_key(&canonical(91)), b"1797993803"),
+        ],
+    );
+
+    let receipt = enforce(dir.path(), now()).unwrap();
+
+    assert_eq!(receipt.verdict, Verdict::Clear);
+    let since = receipt.stores[0]
+        .keyspaces
+        .iter()
+        .find(|k| k.keyspace == "icn-ledger/member_since")
+        .expect("the rows are covered by name");
+    assert_eq!(since.distinct_principals, 2, "read, not skipped");
+}
+
+#[test]
+fn two_join_dates_for_one_principal_refuse_and_stay_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = store_root(dir.path(), "ledger");
+    let (a, b) = two_spellings(92);
+    make_store(
+        &root,
+        &[
+            (member_since_key(&a), b"1700000000"),
+            (member_since_key(&b), b"1797993803"),
+        ],
+    );
+    let before = rows_of(&root);
+
+    let receipt = expect_blocked(enforce(dir.path(), now()));
+
+    let blockers = blockers_for(&receipt, "ledger");
+    assert!(
+        matches!(
+            blockers.as_slice(),
+            [Blocker::Keyspace { keyspace, collision_groups: 1, rows_in_collisions: 2, .. }]
+                if keyspace == "icn-ledger/member_since"
+        ),
+        "{blockers:?}"
+    );
+    assert_eq!(rows_of(&root), before, "neither join date was chosen");
+}
+
+#[test]
+fn a_join_date_whose_account_names_no_principal_or_is_followed_by_bytes_refuses() {
+    for key in [
+        "membership:since:did:icn:not-a-principal".to_string(),
+        format!("{}/extra", member_since_key(&canonical(93))),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        make_store(&store_root(dir.path(), "ledger"), &[(key, b"1")]);
+        let receipt = expect_blocked(enforce(dir.path(), now()));
+        let blockers = blockers_for(&receipt, "ledger");
+        assert!(
+            matches!(
+                blockers.as_slice(),
+                [Blocker::Keyspace { keyspace, rows_unreadable: 1, .. }]
+                    if keyspace == "icn-ledger/member_since"
+            ),
+            "{blockers:?}"
+        );
+    }
+}
+
+#[test]
+fn a_notification_index_row_is_deferred_and_does_not_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    make_store(
+        &dir.path().join("gateway_store"),
+        &[(notification_key(&canonical(94), 1_797_993_810, "n-1"), b"")],
+    );
+
+    let receipt = enforce(dir.path(), now()).unwrap();
+
+    assert_eq!(receipt.verdict, Verdict::Clear);
+    let index = receipt.stores[0]
+        .deferred
+        .iter()
+        .find(|d| d.namespace == "gateway/notification_by_recipient")
+        .expect("deferred by name");
+    assert_eq!(index.posture, "report-only");
+    assert_eq!(index.collision_groups, 0);
+}
+
+#[test]
+fn an_alias_pair_for_one_notification_is_reported_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("gateway_store");
+    let (a, b) = two_spellings(95);
+    make_store(
+        &root,
+        &[
+            (notification_key(&a, 7, "n-1"), b""),
+            (notification_key(&b, 7, "n-1"), b""),
+        ],
+    );
+    let before = rows_of(&root);
+
+    let receipt = enforce(dir.path(), now()).unwrap();
+
+    let index = receipt.stores[0]
+        .deferred
+        .iter()
+        .find(|d| d.namespace == "gateway/notification_by_recipient")
+        .unwrap();
+    assert_eq!(index.collision_groups, 1, "visible on the receipt");
+    assert!(!index.blocks);
+    assert_eq!(rows_of(&root), before);
+}
+
+/// The two entries name their exact prefixes. The rows next to them in the same stores were not
+/// argued here and still refuse.
+#[test]
+fn neighbours_of_the_two_prefixes_are_still_uncovered() {
+    for (store, key) in [
+        ("ledger", format!("membership:until:{}", canonical(96))),
+        ("ledger", format!("membership:{}", canonical(96))),
+        ("gateway", format!("idx_device_owner:{}:t", canonical(96))),
+        ("gateway", format!("idx_notif_sender:{}:7:n", canonical(96))),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        make_store(&store_root(dir.path(), store), &[(key.clone(), b"1")]);
+        let receipt = expect_blocked(enforce(dir.path(), now()));
+        let blockers = blockers_for(&receipt, store);
+        assert!(
+            matches!(blockers.as_slice(), [Blocker::Uncovered { rows: 1, .. }]),
+            "{key}: {blockers:?}"
+        );
+    }
+}
