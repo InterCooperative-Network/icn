@@ -566,7 +566,7 @@ commit and the fix is a later event.</p>
 <td><code>from_str</code></td>
 <td>none</td>
 <td>live</td>
-<td><strong>SILENT-MERGE RISK</strong></td>
+<td><strong>SILENT-MERGE RISK</strong> — <strong>2026-12-23: registered <code>FailClosed</code>/<code>Established</code></strong> in <code>n2a_keyspaces</code> as <code>icn-ledger/member_since</code>, prefix <code>membership:since:</code>, <code>PrincipalRegion::WholeKey</code> with <code>did_ends_key</code> (migration gate §11.11). Before registration the first ledger entry on a node made the startup gate refuse its next start as uncovered. One row per principal is clear; two spellings of one principal are refused, since they are two join dates and which one holds is a credit-policy decision</td>
 </tr>
 <tr>
 <td>17</td>
@@ -1041,7 +1041,7 @@ commit and the fix is a later event.</p>
 <td><code>InAppNotification.recipient: String</code> from event payloads (<code>notification_processor.rs:604</code>); read side <code>did.to_string()</code> of the JWT principal</td>
 <td>none</td>
 <td>live</td>
-<td><strong>SILENT-MERGE RISK</strong></td>
+<td><strong>SILENT-MERGE RISK</strong> — <strong>2026-12-23: named <code>ReportOnly</code> deferral</strong> <code>gateway/notification_by_recipient</code> (migration gate §11.11), so that one stored notification no longer stops the next start. The projection itself is not dispositioned: a recipient who asks under a second spelling still finds nothing</td>
 </tr>
 <tr>
 <td>77</td>
