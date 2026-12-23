@@ -1,0 +1,160 @@
+<!DOCTYPE html><html lang="en"> <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="description" content="Status, reason and emptiness semantics of the proposal effects and deliberation read routes"><meta name="theme-color" content="#06090f"><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Organization","@id":"https://intercooperative.network/#organization","name":"InterCooperative Network","url":"https://intercooperative.network","logo":"https://intercooperative.network/favicon.svg","sameAs":["https://github.com/InterCooperative-Network"]},{"@type":"WebSite","@id":"https://intercooperative.network/#website","url":"https://intercooperative.network","name":"InterCooperative Network","description":"Institutional infrastructure for cooperative and federated organizations. Identity, governance, accounting, and coordination as auditable, member-owned infrastructure.","publisher":{"@id":"https://intercooperative.network/#organization"}}]}</script><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Outfit:wght@600;700;800&display=swap" rel="stylesheet"><title>Governance evidence read routes: contract | InterCooperative Network</title><script>
+    const theme = (() => {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem('theme')) return localStorage.getItem('theme');
+      return 'dark';
+    })();
+    if (theme === 'light') document.documentElement.setAttribute('data-theme', 'light');
+    else document.documentElement.removeAttribute('data-theme');
+  </script><link rel="stylesheet" href="/_astro/about.BSTokPqO.css">
+<style>.doc-banner[data-astro-cid-w3hnbhco]{margin-top:0;margin-bottom:var(--space-xl)}.doc-banner-meta[data-astro-cid-w3hnbhco]{display:flex;flex-wrap:wrap;gap:var(--space-lg);margin:var(--space-md) 0}.doc-banner-meta[data-astro-cid-w3hnbhco] dt[data-astro-cid-w3hnbhco]{font-family:var(--font-mono);font-size:var(--text-xs);text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted)}.doc-banner-meta[data-astro-cid-w3hnbhco] dd[data-astro-cid-w3hnbhco]{font-size:var(--text-sm);color:var(--text-secondary);overflow-wrap:anywhere}.doc-banner-actions[data-astro-cid-w3hnbhco]{margin-bottom:0}.doc-status[data-astro-cid-w3hnbhco]{display:flex;flex-wrap:wrap;gap:var(--space-lg);padding-bottom:var(--space-md);margin-bottom:var(--space-xl);border-bottom:1px solid var(--border-subtle)}.doc-status-item[data-astro-cid-w3hnbhco]{display:flex;gap:var(--space-xs);align-items:baseline;min-width:0;font-size:var(--text-xs);font-family:var(--font-mono)}.doc-status-key[data-astro-cid-w3hnbhco]{color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em}.doc-status-value[data-astro-cid-w3hnbhco]{color:var(--text-secondary)}.docs-page[data-astro-cid-uadgga6g]{padding-top:calc(64px + var(--space-2xl))}.breadcrumb[data-astro-cid-uadgga6g]{display:flex;align-items:center;gap:var(--space-xs);font-size:var(--text-xs);margin-bottom:var(--space-lg);flex-wrap:wrap}.breadcrumb[data-astro-cid-uadgga6g] a[data-astro-cid-uadgga6g]{color:var(--accent-teal)}.breadcrumb-sep[data-astro-cid-uadgga6g]{color:var(--text-muted)}.breadcrumb-dir[data-astro-cid-uadgga6g]{color:var(--text-secondary);text-transform:capitalize}.breadcrumb-current[data-astro-cid-uadgga6g]{color:var(--text-primary);text-transform:capitalize}.doc-footer[data-astro-cid-uadgga6g]{margin-top:var(--space-3xl);padding-top:var(--space-xl);border-top:1px solid var(--border-subtle);display:flex;flex-wrap:wrap;gap:var(--space-lg);align-items:center;justify-content:space-between}.source-link[data-astro-cid-uadgga6g]{font-size:var(--text-xs);color:var(--text-muted);font-family:var(--font-mono);min-height:var(--target-min);display:inline-flex;align-items:center}.source-link[data-astro-cid-uadgga6g]:hover{color:var(--accent-teal)}
+</style></head> <body> <a href="#main-content" class="skip-link">Skip to main content</a> <nav class="nav" id="main-nav" aria-label="Primary"> <div class="nav-inner"> <a href="/" class="nav-logo" aria-label="InterCooperative Network — home"> <span>ICN</span> </a> <ul class="nav-links" id="nav-links"> <li> <a href="/what-is-icn">What is ICN</a> </li><li> <a href="/how-it-works">How it works</a> </li><li> <a href="/see-it-work">See it work</a> </li><li> <a href="/whats-real-now">What&#39;s real now</a> </li><li> <a href="/get-involved">Get involved</a> </li><li> <a href="/docs" class="active" aria-current="page">Docs</a> </li> <li class="nav-mobile-only"><a href="https://github.com/sponsors/InterCooperative-Network" target="_blank" rel="noopener">Support ICN</a></li> </ul> <div class="nav-cta"> <button id="theme-toggle" class="theme-toggle" aria-label="Toggle theme" data-astro-cid-x3pjskd3> <svg class="sun-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" focusable="false" data-astro-cid-x3pjskd3><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" data-astro-cid-x3pjskd3></path></svg> <svg class="moon-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" focusable="false" data-astro-cid-x3pjskd3><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" data-astro-cid-x3pjskd3></path></svg> </button>  <script>
+  const theme = (() => {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('theme')) {
+      return localStorage.getItem('theme');
+    }
+    return 'dark';
+  })();
+
+  if (theme === 'light') {
+    document.documentElement.setAttribute('data-theme', 'light');
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+  }
+
+  window.localStorage.setItem('theme', theme);
+
+  const handleToggleClick = () => {
+    const element = document.documentElement;
+    if (element.getAttribute('data-theme') === 'light') {
+      element.removeAttribute('data-theme');
+      localStorage.setItem('theme', 'dark');
+    } else {
+      element.setAttribute('data-theme', 'light');
+      localStorage.setItem('theme', 'light');
+    }
+  };
+
+  document.getElementById('theme-toggle')?.addEventListener('click', handleToggleClick);
+</script> <a href="https://github.com/sponsors/InterCooperative-Network" target="_blank" rel="noopener" class="nav-support">Support ICN</a> <a href="https://github.com/InterCooperative-Network/icn" target="_blank" rel="noopener" class="nav-github" aria-label="InterCooperative Network on GitHub"> <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"></path></svg> </a> </div> <button class="nav-toggle" id="nav-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="nav-links"> <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M3 12h18M3 6h18M3 18h18"></path></svg> </button> </div> </nav> <main id="main-content" tabindex="-1">  <section class="section docs-page" data-astro-cid-uadgga6g> <div class="container-narrow" data-astro-cid-uadgga6g> <nav class="breadcrumb" aria-label="Breadcrumb" data-astro-cid-uadgga6g> <a href="/docs" data-astro-cid-uadgga6g>Docs</a>   <span class="breadcrumb-sep" aria-hidden="true" data-astro-cid-uadgga6g>/</span> <span class="breadcrumb-dir" data-astro-cid-uadgga6g>api</span>  <span class="breadcrumb-sep" aria-hidden="true" data-astro-cid-uadgga6g>/</span> <span class="breadcrumb-current" data-astro-cid-uadgga6g>GOVERNANCE EVIDENCE READ ROUTES</span> </nav>  <div class="doc-status" role="note" data-astro-cid-w3hnbhco><span class="doc-status-item" data-astro-cid-w3hnbhco><span class="doc-status-key" data-astro-cid-w3hnbhco>Section</span><span class="doc-status-value" data-astro-cid-w3hnbhco>Current reference</span></span><span class="doc-status-item" data-astro-cid-w3hnbhco><span class="doc-status-key" data-astro-cid-w3hnbhco>Status</span><span class="doc-status-value" data-astro-cid-w3hnbhco>living</span></span><span class="doc-status-item" data-astro-cid-w3hnbhco><span class="doc-status-key" data-astro-cid-w3hnbhco>Last reviewed</span><span class="doc-status-value" data-astro-cid-w3hnbhco>2026-12-15</span></span></div> <article class="prose" data-astro-cid-uadgga6g><h1 id="governance-evidence-read-routes-contract">Governance evidence read routes: contract</h1>
+<p>Status: living reference for two read routes that are not described in <code>openapi.yaml</code> or <code>openapi.generated.yaml</code>. This document states current behavior; it does not change it.</p>
+<h2 id="routes">Routes</h2>
+<table>
+<thead>
+<tr>
+<th>Route</th>
+<th>Scope</th>
+<th>Returns</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>GET /gov/proposals/{proposal_id}/effects</code></td>
+<td><code>governance:read</code></td>
+<td>the institutional effect records emitted for the proposal, each with its dispatch evidence and a derived <code>reconciliation_status</code></td>
+</tr>
+<tr>
+<td><code>GET /gov/proposals/{proposal_id}/deliberation</code></td>
+<td><code>governance:read</code></td>
+<td>the proposal&#39;s deliberation trail: meetings, notes, action items, the decision receipt when the proposal is closed, and the emitted effects as above</td>
+</tr>
+</tbody></table>
+<h2 id="success-and-the-meaning-of-empty">Success and the meaning of &quot;empty&quot;</h2>
+<ul>
+<li><code>200</code> with an empty <code>effects</code> list means the effect index was read and holds no record for the proposal. A proposal with no receipt store wired also returns an empty list.</li>
+<li><code>reconciliation_status: &quot;emitted_only&quot;</code> means an effect record exists and its dispatch evidence was read and is empty. It is never produced because a read failed.</li>
+<li>On the deliberation route, the <code>deliberations</code> list holds every meeting in the proposal&#39;s domain whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none of the meetings that could be listed links the proposal, not that some could not be read; a meeting can still be invisible with a <code>200</code> (a meeting id containing <code>:</code>, or an index entry that was never written — see the gaps below).</li>
+<li>On the deliberation route, an absent <code>governance_decision</code> field means the receipt index was read and holds no receipt for the proposal; the field is also omitted when the proposal has no recorded <code>decided_at</code>, so absence there is not evidence of a missing receipt either.</li>
+</ul>
+<h2 id="unavailable-evidence">Unavailable evidence</h2>
+<p>If any evidence required to answer the request cannot be read — on the deliberation route a meeting record in the proposal&#39;s domain (linked or not), the decision receipt, the effect index or dispatch evidence; on the effects route the effect index or dispatch evidence — the route returns no partial result:</p>
+<pre><code>HTTP 503
+{&quot;error&quot;: &quot;&lt;fixed message&gt;&quot;, &quot;reason&quot;: &quot;evidence_read_failed&quot;}
+</code></pre>
+<ul>
+<li>Unreadable means any of: a storage read error, an undecodable stored row (including a meeting record), an index entry whose primary record is missing (a dangling reference, including a meeting domain-index entry whose meeting is gone), or a decision-receipt index value that is not a 32-byte hash. Damage is refused wherever it sits in index order.</li>
+<li><code>reason</code> is the stable, machine-readable value <code>evidence_read_failed</code>. Clients may branch on it. The <code>error</code> text is fixed per route and may be shown to a person; it never contains backend error text, record identifiers or paths.</li>
+<li>Meetings are found by reading every meeting in the proposal&#39;s domain, because an unreadable meeting&#39;s agenda cannot be checked for a link to the proposal. So the deliberation route refuses on ANY unreadable meeting in the domain, linked to the proposal or not. One damaged meeting therefore refuses the deliberation trail of EVERY proposal in that domain until the record or its index entry is repaired. Clients and operators must not read this 503 as a fault of the one proposal they asked about.</li>
+<li>The first unreadable item refuses the whole request. The service does not say which record failed; the cause is in the server log only.</li>
+<li><code>Retry-After</code> is not sent. Nothing in the service can give a defensible retry expectation for storage damage; a transient fault and a persistent corruption look the same to the caller.</li>
+<li>A client must treat this 503 as &quot;evidence could not be established&quot;, never as &quot;no evidence&quot;, and must not render it as an empty or <code>emitted_only</code> result.</li>
+</ul>
+<p>Other statuses: <code>401</code>/<code>403</code> for missing authentication or scope, <code>404</code> when the proposal is unknown.</p>
+<h2 id="remaining-gaps-not-changed-by-this-contract">Remaining gaps (not changed by this contract)</h2>
+<ul>
+<li><code>GET /gov/proposals/{proposal_id}/chain</code> does not follow this contract yet. If the receipt or its allocations cannot be read, it still answers <code>200</code> without them and with <code>chain_complete: false</code>, which looks the same as &quot;not recorded&quot;. Use <code>/deliberation</code> to tell the two apart.</li>
+<li>Writers do not follow it either, on purpose. When the service attaches dispatch evidence to an effect, it skips index entries whose record is missing, so that one damaged entry neither blocks evidence for the healthy effects nor makes the start-up backfill write the same evidence again each time. The two routes above still refuse the damaged list.</li>
+<li>Reading the proposal itself: if the proposal record cannot be read, both routes still return <code>500</code>, and the body can carry backend text. This is the general proposal-read error path, not an evidence read.</li>
+<li>A meeting record that decodes but does not match its index entry (a different meeting id or domain) is not refused; it is used as read. A meeting whose domain was changed keeps its old domain-index row, so it still appears in the old domain&#39;s listing. No HTTP path that changes a meeting&#39;s domain was found, but this was not checked exhaustively.</li>
+<li>A meeting id containing <code>:</code> hides the meeting from the domain listing, so the deliberation trail also omits it, with no refusal and a <code>200</code>, because the index key is split at its last <code>:</code>. This is an existing hazard of the key spelling and is not changed here.</li>
+<li>The meeting-list route keeps its lenient listing: it skips a dangling meeting index entry. Only the deliberation trail reads meetings strictly.</li>
+<li>Several decision receipts for one proposal: the trail shows one of them (the first in receipt-hash order) and does not report that there are several. Decision-commitment verification is what detects contradictory receipts.</li>
+<li>A receipt with no recorded <code>decided_at</code> on the proposal: <code>governance_decision</code> is omitted (see above). The receipt was read; the trail does not show it.</li>
+<li>The receipt-backend trait still has default bodies for effect storage: writing an effect record or dispatch evidence does nothing, and listing returns an empty list. A backend that keeps both defaults holds nothing, so its empty result is accurate. A backend that implemented the writes but kept the listing default would answer &quot;empty&quot; for records it holds; nothing in the trait prevents that. The production receipt store implements both.</li>
+<li>A record whose index entry was never written is invisible to these routes, which find records through their indexes. For example, the sled meeting store writes a meeting record and its domain-index entry as two separate writes; a save interrupted between them leaves a meeting the trail cannot see, and the route returns <code>200</code> without it. A missing index entry cannot be told apart from a record that never existed.</li>
+</ul>
+<h2 id="related-unchanged-behavior">Related, unchanged behavior</h2>
+<p>The write-path evidence refusal (<code>pending</code> or <code>failed</code> reasons for a terminal transition when the evidence path is not ready) is a separate contract and keeps its own reasons.</p>
+<h2 id="not-covered-here">Not covered here</h2>
+<p>These routes are not in the generated OpenAPI file, so no drift gate checks this document against the handlers. The generated file is a curated member-shell subset (seven paths are listed explicitly in the gateway&#39;s OpenAPI definition). Adding these two routes would mean adding schemas for their response models and regenerating the TypeScript SDK types. Doing that, and deciding whether <code>Retry-After</code> or a different status is wanted for storage damage, are API-owner decisions. The <code>evidence_read_failed</code> reason is not part of the typed OpenAPI reason enum (<code>pending</code>, <code>failed</code>) used by the close route.</p>
+</article> <div class="doc-footer" data-astro-cid-uadgga6g> <a href="https://github.com/InterCooperative-Network/icn/blob/main/docs/api/GOVERNANCE_EVIDENCE_READ_ROUTES.md" target="_blank" rel="noopener" class="source-link" data-astro-cid-uadgga6g>
+View source on GitHub ↗
+</a> <a href="/docs" class="btn btn-ghost" data-astro-cid-uadgga6g>
+← Back to docs </a> </div> </div> </section>  </main> <footer class="footer"> <div class="container"> <div class="footer-inner"> <div class="footer-brand"> <a href="/" class="nav-logo" aria-label="InterCooperative Network — home"> <span>InterCooperative Network</span> </a> <p>Institutional infrastructure for cooperative and federated organizations. Identity, governance, accounting, and coordination — auditable and member-owned.</p> <p><a href="https://github.com/sponsors/InterCooperative-Network" target="_blank" rel="noopener">Support the work on GitHub Sponsors</a>.</p> </div> <nav class="footer-col" aria-labelledby="footer-understand"> <h2 id="footer-understand">Understand ICN</h2> <ul> <li><a href="/what-is-icn">What is ICN</a></li> <li><a href="/why-icn">Why ICN</a></li> <li><a href="/how-it-works">How it works</a></li> <li><a href="/see-it-work">See it work</a></li> <li><a href="/cooperative-economy">The cooperative economy</a></li> <li><a href="/docs/glossary">Glossary</a></li> </ul> </nav> <nav class="footer-col" aria-labelledby="footer-state"> <h2 id="footer-state">Project state</h2> <ul> <li><a href="/whats-real-now">What's real now</a></li> <li><a href="/docs">Documentation</a></li> <li><a href="/docs/archive">Documentation archive</a></li> <li><a href="/architecture">Architecture</a></li> <li><a href="/about">About the project</a></li> <li><a href="/blog">Blog</a></li> </ul> </nav> <nav class="footer-col" aria-labelledby="footer-take-part"> <h2 id="footer-take-part">Take part</h2> <ul> <li><a href="/get-involved">Get involved</a></li> <li><a href="/for-cooperatives">For cooperatives and institutions</a></li> <li><a href="/for-developers">For developers</a></li> <li><a href="https://github.com/InterCooperative-Network/icn/discussions" target="_blank" rel="noopener">Discussions</a></li> <li><a href="https://discord.gg/sAEFCnEahn" target="_blank" rel="noopener">Discord</a></li> <li><a href="https://github.com/InterCooperative-Network/icn" target="_blank" rel="noopener">GitHub</a></li> </ul> </nav> </div> <div class="footer-bottom"> <span>AGPL-3.0 · InterCooperative Network · open infrastructure for cooperative institutions</span> <span>Open source. Open governance.</span> </div> </div> </footer> <script>
+    const navToggle = document.getElementById('nav-toggle');
+    const navLinks = document.getElementById('nav-links');
+
+    function setMenuState(open) {
+      if (!navLinks || !navToggle) return;
+      navLinks.classList.toggle('open', open);
+      navToggle.setAttribute('aria-expanded', String(open));
+      navToggle.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+    }
+
+    navToggle?.addEventListener('click', () => {
+      const isOpen = navLinks?.classList.contains('open') ?? false;
+      setMenuState(!isOpen);
+    });
+
+    // Close mobile nav when a link is tapped
+    document.querySelectorAll('#nav-links a').forEach(link => {
+      link.addEventListener('click', () => setMenuState(false));
+    });
+
+    // Close mobile nav on Escape
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && navLinks?.classList.contains('open')) {
+        setMenuState(false);
+        navToggle?.focus();
+      }
+    });
+
+    // Respect reduced-motion preferences: if the user has asked for less
+    // motion, skip the reveal animation entirely and mark everything
+    // revealed immediately so no content is hidden behind a transition.
+    const prefersReducedMotion =
+      window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const revealTargets = document.querySelectorAll(
+      '.card, .inst-card, .section-header, .arch-box, .stage-item, .docs-section-card, .primitive, .use-case-card, .demo-step'
+    );
+
+    if (prefersReducedMotion) {
+      revealTargets.forEach(el => {
+        el.classList.add('reveal', 'revealed');
+      });
+    } else {
+      const revealObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('revealed');
+            revealObserver.unobserve(entry.target);
+          }
+        });
+      }, { threshold: 0.1, rootMargin: '0px 0px -40px 0px' });
+
+      revealTargets.forEach(el => {
+        el.classList.add('reveal');
+        revealObserver.observe(el);
+      });
+    }
+  </script> </body> </html> 
