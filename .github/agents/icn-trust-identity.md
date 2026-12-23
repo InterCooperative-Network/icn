@@ -35,12 +35,10 @@ You have deep expertise in:
 - **No silent escalation**: Trust levels cannot increase without verification
 - **Deterministic evaluation**: Trust scores are reproducible
 
-## DID Format
+## Identity semantics
 
-```
-did:icn:<base58-pubkey>
-did:icn:coop-name:<base58-pubkey>  # Cooperative-scoped
-```
+Do not take the identity model from this prompt or from the shape of a DID. Read the owner of `identity_semantics` in `ops/state/truth/sources.json` first. A key-derived
+`did:icn:<key>` is a legacy bridge there, not a person or an institution.
 
 ## Trust Score Properties
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 CI = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
@@ -70,11 +71,15 @@ def problems(text: str) -> list[str]:
     return out
 
 
-def summary(text: str, **env: str) -> str:
-    """What the last step prints for these outcomes: the step's own script, run."""
+def summary(text: str, lcov: str | None = "LF:8\nLH:6\nend_of_record\nLF:2\nLH:1\n", **env: str) -> str:
+    """What the last step prints for these outcomes and this report file: the step's own script, run."""
     script = re.search(r"Say what this run shows\n.*?        run: \|\n((?:          .*\n)+)", job(text, "coverage"), re.S).group(1)
-    return subprocess.run(["bash", "-e", "-c", re.sub(r"(?m)^ {10}", "", script)], capture_output=True, text=True,
-                          env={"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": "/dev/null", **env}).stdout
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "icn").mkdir()
+        if lcov is not None:
+            (Path(td) / "icn/lcov.info").write_text(lcov)
+        return subprocess.run(["bash", "-e", "-c", re.sub(r"(?m)^ {10}", "", script)], capture_output=True, text=True, cwd=td,
+                              env={"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": "/dev/null", **env}).stdout
 
 
 def main() -> int:
@@ -84,7 +89,10 @@ def main() -> int:
     s = summary(text, OUTCOME="success", REPORT="success", UNREADABLE="2", TOTAL="1105")
     check("a report without some profiles is called partial, with the numbers", "PASSED" in s and "PARTIAL: 2 of 1105" in s, s)
     s = summary(text, OUTCOME="success", REPORT="success", UNREADABLE="0", TOTAL="1105")
-    check("a complete one is not", "report written." in s and "PARTIAL" not in s, s)
+    check("a complete one is not, and the share of lines is over all files", "report written: 70.0% of 10 lines ran." in s and "PARTIAL" not in s, s)
+    for name, lcov, words in (("an empty", "", "it names no lines"), ("a missing", None, "could not be counted")):
+        s = summary(text, lcov, OUTCOME="success", REPORT="success", UNREADABLE="0", TOTAL="1105")
+        check(f"{name} report file still gets a result, without a share", "PASSED" in s and words in s and "%" not in s, s)
     s = summary(text, OUTCOME="failure", REPORT="skipped", UNREADABLE="", TOTAL="")
     check("a failed test run has no report and says so", "FAILED" in s and "NOT WRITTEN" in s and "PARTIAL" not in s, s)
 

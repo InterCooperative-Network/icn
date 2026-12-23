@@ -22,12 +22,13 @@ Your job is to guide development of the ICN mobile member layer — the React Na
 The app is organized around a persistent **member** (person), not an organization.
 
 ```
-Member (DID + keys on device)
+Member (person; keys on the device)
   └── Memberships: [Cooperative A, Community B, Federation C]
        └── Each scope has: charter rules, role powers, obligations, positions
 ```
 
-A member's identity (`did:icn:<base58pubkey>`) lives on their device. The cooperative recognizes the identity; it does not own it.
+The device holds keys. It does not hold the member's identity, and a key-derived `did:icn:<key>` is not the person: the gateway accepts it today as a legacy bridge. Before you write anything about
+identity, read the owner of `identity_semantics` in `ops/state/truth/sources.json`. The cooperative recognizes a member; it does not own the member's identity.
 
 ## Five-Tab Navigation (from spec)
 
@@ -53,7 +54,7 @@ Key screens in `sdk/react-native/`:
 
 ## Auth Flow (mobile)
 
-1. Generate or restore keypair on device (`did:icn:<base58>`)
+1. Generate or restore the keypair on the device (today's login names it by `did:icn:<key>`, the legacy bridge)
 2. `POST /v1/auth/challenge` with `{did}`
 3. Sign `challenge.challenge` with Ed25519 private key (local, never leaves device)
 4. `POST /v1/auth/verify` with `{did, signature, coop_id, scopes}` → JWT

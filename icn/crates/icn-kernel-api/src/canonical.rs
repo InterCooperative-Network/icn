@@ -61,11 +61,12 @@
 //!   prefix of another (check with [`tags_are_prefix_free`]). With a prefix
 //!   pair, `tag || fields` and `tag' || fields'` can share bytes.
 //! - A tag differs from every other domain string hashed in the same
-//!   deployment, and neither is a proper prefix of the other. That covers a `typed_hash`
-//!   domain, a NUL-separated domain, and the fixed prefix of a domain built at
-//!   runtime, such as `icn:treasury:` in `icn:treasury:{coop_id}`. The one safe
-//!   exception: a string that is always followed by 0x00 may be a proper
-//!   prefix of a tag, because tags hold no 0x00 byte.
+//!   deployment, and neither is a proper prefix of the other. That covers a
+//!   `typed_hash` domain, a NUL-separated domain, and the fixed prefix of a
+//!   domain built at runtime, such as `icn:treasury:` in
+//!   `icn:treasury:{coop_id}`. The one safe exception: a string that is always
+//!   followed by 0x00 may be a proper prefix of a tag, because tags hold no
+//!   0x00 byte.
 
 use std::collections::BTreeMap;
 
@@ -73,6 +74,9 @@ use crate::types::Hash;
 
 /// A domain-separation tag: non-empty printable ASCII (0x21..=0x7E), with no
 /// spaces or control bytes.
+///
+/// It checks only the byte alphabet; the caller's other obligations are in the
+/// module's [*Domain separation*](crate::canonical#domain-separation) section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DomainTag(&'static [u8]);
 
@@ -620,8 +624,9 @@ mod tests {
     }
 
     /// The module docs' warning, as an executable fact: a recipe tag that is a
-    /// proper prefix of a `typed_hash` domain (`domain || 0x00 || data`,
-    /// CANONICAL_ENCODING.md 4.1.2) can produce the same preimage (review M1).
+    /// proper prefix of a domain hashed as `domain || 0x00 || data` (`typed_hash`
+    /// framing per CANONICAL_ENCODING.md 4.1.2, or any NUL-separated domain) can
+    /// produce the same preimage (review M1).
     #[test]
     fn a_recipe_tag_prefixing_a_typed_hash_domain_collides() {
         let typed_hash = |domain: &[u8], data: &[u8]| {

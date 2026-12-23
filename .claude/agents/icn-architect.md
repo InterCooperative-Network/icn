@@ -1,6 +1,6 @@
 ---
 name: icn-architect
-description: ICN protocol architect — use for crate boundary decisions, cross-crate refactors, public API surface changes, kernel/app separation, and threat modeling. NOT for economics/ledger (use icn-economist), NOT for deployment/ops (use icn-ops).
+description: ICN protocol architect — use for crate boundary decisions, cross-crate refactors, public API surface changes, kernel/app separation, and threat modeling. NOT for economics/ledger (use icn-economist for CCL, treasury and terminology; icn-economics-advisor for icn-ledger code), NOT for deployment/ops (use icn-ops).
 color: purple
 model: opus
 ---

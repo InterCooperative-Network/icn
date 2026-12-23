@@ -61,7 +61,7 @@ The architectural requirement is that institutional evidence persistence and rec
    4. install the dispatch-evidence backend;
    5. close recovery;
    6. dispatch-evidence backfill;
-   7. retention cleanup, only if that backfill succeeded.
+   7. retention cleanup, only if that backfill succeeded and close recovery found an empty journal. A close that stays in the journal therefore also postpones the cleanup; the log warns at every such startup.
 
    The by-grantee backfill precedes recovery, because recovered lifecycle acceptances read that index.
 3. **Readiness.**

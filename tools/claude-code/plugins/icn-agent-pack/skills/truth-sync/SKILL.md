@@ -18,8 +18,9 @@ The claims to check come from the user: a doc, a website section, a README, a ma
 
 Read whichever exist; absence is itself a signal. See `reference.md` for what each one governs.
 
-- `docs/STATE.md` — declared project state (canonical)
-- `docs/PHASE_PROGRESS.md` — phase tracking (canonical)
+- `ops/state/truth/sources.json` — names the owner of each registered fact; the owner decides over every file below
+- `docs/STATE.md` — dated description of project state
+- `docs/PHASE_PROGRESS.md` — dated phase log
 - `docs/reference/project-index/source-of-truth-map.md`
 - `docs/reference/project-index/show-readiness-map.md`
 - `docs/reference/project-index/website-truth-map.md`

@@ -205,7 +205,7 @@ export const WALKTHROUGH_STEPS: WalkthroughStep[] = [
         {
           key: "required_authority_scope",
           value: '["safety.action_item.complete"]',
-          note: "Compared against the standing record from step 01. If it does not match, the action is not offered.",
+          note: "The permission this action needs. The card is offered because the steward was assigned the job; marking it done is refused (HTTP 403) unless the caller holds a matching permission and is the assignee, or created the job and holds a broader one.",
         },
         { key: "domain_id", value: "demo.coop.brightworks/workplace-safety" },
       ],
@@ -218,10 +218,10 @@ export const WALKTHROUGH_STEPS: WalkthroughStep[] = [
     title: "Before anything happens, you can see what would happen",
     conceptId: "execution",
     plain:
-      "The system shows what record would be created, whether it can be undone, and what proof it would leave — before anyone confirms.",
+      "The system shows what would authorize it, what record would be created, and what proof it would leave — before anyone confirms.",
     narrative: [
       "Reading this screen changes nothing. That is the point: an institution should be able to look at a consequential action in full detail without the act of looking being the act of doing.",
-      "The three things shown before any confirmation are always the same three: what authorizes this, whether it can be reversed, and what record it will leave behind.",
+      "The three things shown before any confirmation are always the same three: what authorizes this, what it would create, and what receipt it will leave behind.",
     ],
     technical: {
       recordName: "pending-publish-summary → mutation_preview",
@@ -244,7 +244,7 @@ export const WALKTHROUGH_STEPS: WalkthroughStep[] = [
           note: "Deferring and asking for more information are first-class outcomes, not failures to decide.",
         },
       ],
-      note: "This walkthrough is read-only. There is no confirm step here, and no record is created anywhere by visiting this page.",
+      note: "This walkthrough is read-only. There is no confirm step here, and no record is created anywhere by visiting this page. Whether a change can be undone is not part of this preview contract yet; so far only the project’s rehearsal screens state it.",
     },
   },
   {
@@ -285,9 +285,9 @@ export const WALKTHROUGH_STEPS: WalkthroughStep[] = [
     title: "The record joins the institution’s memory",
     conceptId: "accounting",
     plain:
-      "Each record points back at the one that led to it, so a year later the cooperative can reconstruct not just what it did but why it was allowed to.",
+      "Each record points back at the one that led to it, so a year later the cooperative can trace what it did back to the decision that allowed it.",
     narrative: [
-      "Every record in the chain carries the previous record’s hash. Follow them backwards and you arrive at the decision that authorized the work, and then at the rule that made the decision binding.",
+      "Every record in the chain carries the previous record’s hash. Follow them backwards and you arrive at the record of the decision that authorized the work. The design goes one link further, to the rule that made the decision binding; that link is not recorded yet.",
       'This is what an institution loses when its history lives across a chat archive, a spreadsheet, and a shared drive: not the individual facts, but the links between them. Reconstructing "why were we allowed to do this" becomes an archaeology project instead of a query.',
     ],
     technical: {
@@ -317,7 +317,7 @@ export const WALKTHROUGH_STEPS: WalkthroughStep[] = [
           value: "2e6470…",
         },
       ],
-      note: "Not every step of this chain is implemented to the same depth today. The maturity page states which parts carry real evidence and which do not.",
+      note: "Not every step of this chain is implemented to the same depth today. The completion receipt from step 05 is a separate record: it names its job but carries no hash from this chain. The maturity page states which parts carry real evidence and which do not.",
     },
   },
 ];

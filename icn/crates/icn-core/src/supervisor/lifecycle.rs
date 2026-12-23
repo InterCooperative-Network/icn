@@ -1055,18 +1055,22 @@ async fn spawn_actors_with_identity(
         // When a dispatch-evidence sink is wired, route through it so that
         // actor-originated acceptances produce the same durable dispatch
         // evidence as the gateway-close path.
-        let effect_callback = super::decision_executor::create_decision_executor_callback_with_sink(
-            decision_executor,
-            dispatch_evidence_sink.clone(),
-        );
+        let effect_callback =
+            super::decision_executor::create_decision_executor_ack_callback_with_sink(
+                decision_executor,
+                dispatch_evidence_sink.clone(),
+            );
 
         // Create effect-based subscription via factory from BootstrapHandles
         // (avoids direct icn_governance_actor reference from lifecycle.rs)
         let effect_callback_arc: Arc<
-            dyn Fn(Vec<icn_kernel_api::effects::KernelEffect>, String) + Send + Sync,
-        > = Arc::new(move |effects, receipt_id| {
-            effect_callback(effects, receipt_id);
-        });
+            dyn Fn(
+                    Vec<icn_kernel_api::effects::KernelEffect>,
+                    String,
+                ) -> icn_kernel_api::events::SubscriberAck
+                + Send
+                + Sync,
+        > = Arc::new(move |effects, receipt_id| effect_callback(effects, receipt_id));
         let factory = effect_subscription_factory.ok_or_else(|| {
             anyhow::anyhow!(
                 "BootstrapHandles must provide effect_subscription_factory for governance effect routing"
@@ -1075,7 +1079,7 @@ async fn spawn_actors_with_identity(
         let effect_subscription = factory(effect_callback_arc);
 
         // Subscribe and return handle for lifecycle tracking
-        let effect_handle = event_bus.subscribe(effect_subscription).await;
+        let effect_handle = event_bus.subscribe_acknowledged(effect_subscription).await;
         info!("✓ Effect-based governance path active");
         effect_handle
     });
@@ -2534,7 +2538,10 @@ mod governance_evidence_ordering_tests {
     fn evidence_init_runs_after_the_effect_subscription_and_before_rpc_and_gateway() {
         let src = production_source();
         let identity_fn = position(src, "async fn spawn_actors_with_identity(");
-        let subscription = position(src, "event_bus.subscribe(effect_subscription).await");
+        let subscription = position(
+            src,
+            "event_bus.subscribe_acknowledged(effect_subscription).await",
+        );
         let evidence = position(src, "establish_governance_evidence(");
         let recover_in_flight = position(src, ".recover_in_flight_with(");
         let rpc = position(src, "init_rpc::spawn_rpc_server(");
