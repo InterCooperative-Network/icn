@@ -1184,12 +1184,15 @@ def recovery(status: str, path: str, root: Path) -> str:
         return (f"git is told to pass over edits to this file (skip-worktree or assume-unchanged), so no diff shows them: copy {q} "
                 "to a safe place before anything else; another session's edits must be left alone")
     name = path.replace("%", "%25").replace("/", "%2F") + ".patch"      # one name per path, or a second file overwrites the first
-    save = [f"git diff {c}--no-color --binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(kind + name)}"
+    same = " ".join((*GIT, "--literal-pathspecs diff"))      # as strict as this tool's own look, or a patch could be empty where it saw an edit
+    save = [f"{same} {c}--no-color --binary --no-ext-diff --no-textconv --ignore-submodules=none HEAD -- {q} > <evidence-dir>/{shlex.quote(kind + name)}"
             for c, kind in (("", "worktree."), ("--cached ", "staged."))]
-    if status == "AD":
-        return f"the file was added and is gone again from the working tree: only the index still has it. Preserve it, from the top of the worktree: {save[1]}"
     new = stands_in(root, path) if "D" in status else None
-    return ((f"git records a deletion, but {shlex.quote(new)} is on disk and no patch holds its content: copy that by hand first. " if new else "")
+    where = f"git records a deletion, but {shlex.quote(new)} is on disk and the patches may not hold its content: copy that by hand first. " if new else ""
+    if status == "AD":
+        return (f"{where}the file was added and is gone again from the working tree: only the index still has it. "
+                f"Preserve it, into a new evidence directory and from the top of the worktree: {save[1]}")
+    return (where
             + f"Preserve, into a new evidence directory and from the top of the worktree: {save[0]} && {save[1]} ; "
             "the patches do not hold nested repositories, submodule content, edits git is told to pass over, or what a filter removes, so look at "
             "what is on disk before you undo anything. Another session's edits must be left alone.")
@@ -2360,12 +2363,14 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
     memory = [v for k, v in ufiles.items() if Path(k).name == "MEMORY.md"]
     hooks = lambda p: bool(re.search(r"(^|/)\.claude/hooks(/|$)", p))
+    rule = re.compile(r"(^|/)\.claude/(rules|commands)/")
+    unread = SKIPPED in ufiles.values() or any(rule.search(p) for p in skipped + linked)      # what these import is not known
     surfaces = {"instruction-files": "partial" if unobs(instr.values()) or not known else "covered",
                 "prompt-trees": "partial" if not known or "count-limit" in instr.values() or any(not hooks(s) for s in skipped + linked) else "covered",
                 "hook-scripts": "partial" if "count-limit" in instr.values() or any(hooks(s) for s in skipped + linked) else "covered",
                 "registries": "partial" if unobs(files.values()) else "covered",
                 "user-files": ("partial" if unobs(ufiles.values()) or None in ufiles.values() else "covered") if ufiles else "not-observed",
-                "imports": "partial" if "count-limit" in instr.values() or unobs(imports.values()) else "covered",
+                "imports": "partial" if unread or "count-limit" in instr.values() or unobs(imports.values()) else "covered",
                 "memory-index": ("partial" if unobs(memory) or None in memory else "covered") if memory else "not-observed",
                 "user-prompt-trees": "not-observed"}
     for s in ALWAYS_UNOBSERVED:

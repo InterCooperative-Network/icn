@@ -464,7 +464,11 @@ with tempfile.TemporaryDirectory() as td:
 
 # A path git calls deleted while something else stands there: no diff shows that content, so the advice has to name it. And no advice
 # may contain a command that discards anything, whatever the status.
-DISCARDS = re.compile(r"\b(checkout|restore|reset|clean|stash|rm|mv)\b")
+SAVES = re.compile(r"git(?: -c [\w.]+=\w+)* --literal-pathspecs diff (?:--cached )?(?:--[\w=-]+ )*HEAD -- \S+ > <evidence-dir>/\S+|git show :\S+")
+RUNS = re.compile(r"\b(git [-a-z]\S*|cp|mv|rm|dd|tee|install|rsync|ln|unlink|checkout|restore|reset|clean|stash)\b(?! is told)|[>|`]|\$\(")
+def other_commands(advice):
+    """What looks like a command in the advice, apart from the ones that only save."""
+    return [m.group(0) for m in RUNS.finditer(SAVES.sub("", advice)) if m.group(0) not in ("git is", "git records")]
 def on_disk(r, kind):
     """Put new content where HEAD has t/f.txt; return the path the advice must name."""
     f = r / "t/f.txt"
@@ -484,7 +488,7 @@ for kind in ("kept", "ignored", "a directory now", "its directory is a file now"
         r = repo(td); (r / "t").mkdir(); (r / "t/f.txt").write_text("one\n"); sh(r, "add", "-A"); sh(r, "commit", "-q", "-m", "t")
         new = on_disk(r, kind)
         text = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "none")[1])["out_of_scope"] if (x["path"], x["status"]) == ("t/f.txt", "D")][0]
-        check(f"a deletion with other content on disk ({kind}): the advice names it and says no patch holds it", f"but {new} is on disk and no patch holds" in text, text)
+        check(f"a deletion with other content on disk ({kind}): the advice names it and says the patches may not hold it", f"but {new} is on disk and the patches may not hold" in text, text)
 with tempfile.TemporaryDirectory() as td:
     r = repo(td); names = ("mod", "gone", "staged", "both", "uncached", "type", "nested", "hid")
     for n in names:
@@ -499,8 +503,26 @@ with tempfile.TemporaryDirectory() as td:
     (r / "new").write_text("n\n"); (r / "lost").write_text("n\n"); sh(r, "add", "new", "lost"); (r / "lost").unlink(); (r / "loose").write_text("n\n")
     got = [(x["status"], x["path"], x["recovery"]) for x in json.loads(tool("scope", "--repo", str(r), "--allow", "none")[1])["out_of_scope"]]
     check("scope: every kind of change is listed in this test", {p for _, p, _ in got} == {*names, "new", "lost", "loose"} and len({s for s, _, _ in got}) >= 8, [g[:2] for g in got])
-    check("scope: no advice contains a command that discards anything", not [g for g in got if DISCARDS.search(g[2])], [g for g in got if DISCARDS.search(g[2])])
+    check("scope: no advice contains a command other than the ones that save", not [g for g in got if other_commands(g[2])], [(g, other_commands(g[2])) for g in got if other_commands(g[2])])
+    check("that check itself sees other commands", all(other_commands(x) for x in ("cp -a -- f <evidence-dir>/f", "git show HEAD:f > f", "git checkout HEAD -- f", "git -c a.b=c restore f", "x > f")))
 
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td); (r / "c").write_text("one\n"); (r / ":x").write_text("one\n"); sh(r, "add", "-A"); sh(r, "commit", "-q", "-m", "c"); sh(r, "checkout", "-q", "-b", "o")
+    (r / "c").write_text("two\n"); sh(r, "commit", "-qam", "o"); sh(r, "checkout", "-q", "-"); (r / "c").write_text("three\n"); sh(r, "commit", "-qam", "m")
+    subprocess.run(["git", "merge", "-q", "o"], cwd=r, capture_output=True, env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+    (r / ":x").write_text("two\n"); (r / "a").write_text("staged\n"); sh(r, "add", "a"); (r / "a").unlink(); (r / "a").mkdir(); (r / "a/in").write_text("only copy\n")
+    how = {x["path"]: (x["status"], x["recovery"]) for x in json.loads(tool("scope", "--repo", str(r), "--allow", "none")[1])["out_of_scope"]}
+    check("scope: an unmerged file gets advice that only saves", how["c"][0] == "UU" and not other_commands(how["c"][1]), how)
+    check("scope: a directory where an added file was is named", how["a"][0] == "AD" and "but a is on disk" in how["a"][1], how)
+    ev = Path(td) / "ev"; ev.mkdir()
+    subprocess.run(["sh", "-c", how[":x"][1].split("worktree: ")[1].split(" ; ")[0].replace("<evidence-dir>", str(ev))], cwd=r, check=True)
+    check("scope: a name that git could read as a pattern is saved as a name", "+two" in (ev / "worktree.:x.patch").read_text())
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td); f = r / "a.txt"; f.write_text("one\n"); sh(r, "config", "core.trustctime", "false"); sh(r, "config", "core.checkStat", "minimal")
+    os.utime(f, (1_700_000_000, 1_700_000_000)); sh(r, "update-index", "--refresh"); time.sleep(1.1); f.write_text("two\n"); os.utime(f, (1_700_000_000, 1_700_000_000))
+    text = json.loads(tool("scope", "--repo", str(r), "--allow", "none")[1])["out_of_scope"][0]["recovery"]; ev = Path(td) / "ev"; ev.mkdir()
+    subprocess.run(["sh", "-c", text.split("worktree: ")[1].split(" ; ")[0].replace("<evidence-dir>", str(ev))], cwd=r, check=True)
+    check("scope: an edit the repository's settings hide from git is in the patch", "+two" in (ev / "worktree.a.txt.patch").read_text(), text)
 print()
 print("--- ownership: overlapping writers are found before they collide ---")
 def own(tasks):
@@ -849,6 +871,21 @@ with tempfile.TemporaryDirectory() as td:
 
 print()
 print("--- config identity: which configuration would a fresh session load? ---")
+# What an unread rule, command or user file imports is not known, so `imports` must not be called covered.
+for kind in ("an ordinary rule", "a linked directory of rules", "a linked directory of commands", "a rule with a secret-looking name", "a user file with a secret-looking name"):
+    with tempfile.TemporaryDirectory() as td:
+        r = repo(td); tree = r / (".claude/commands" if "commands" in kind else ".claude/rules"); tree.mkdir(parents=True); (r / "docs").mkdir()
+        (r / "CLAUDE.md").write_text("# C\n"); (r / "extra.md").write_text("one\n"); (r / "docs/rule.md").write_text("@../extra.md\n"); more = ()
+        if "linked" in kind:
+            (tree / "linked").symlink_to("../../docs")
+        elif "user file" in kind:
+            (Path(td) / "my-secret-token.md").write_text(f"@{r}/extra.md\n"); more = ("--user-file", str(Path(td) / "my-secret-token.md"))
+        else:
+            (tree / ("my-secret-token.md" if "secret" in kind else "rule.md")).write_text("@../../extra.md\n")
+        rec = Path(td) / "cfg.json"; tool("config", "snapshot", "--repo", str(r), "--provider", "claude", *more, "--out", str(rec))
+        ask = lambda: tool("config", "check", str(rec), "--require", "imports", "--declared-scope-covered-only")
+        same = ask(); (r / "extra.md").write_text("two\n"); changed = ask(); want = [0, 3] if kind == "an ordinary rule" else [6, 6]
+        check(f"imports of {kind}: {'followed' if want[0] == 0 else 'not claimed as covered'}", [same[0], changed[0]] == want, (same, changed))
 with tempfile.TemporaryDirectory() as td:
     r = repo(td)
     for rel, body in (("CLAUDE.md", "rules v1\n"), ("AGENTS.md", "agents\n"), (".claude/agents/a.md", "agent a\n"),
@@ -2318,7 +2355,7 @@ with T() as td:
     sh(r, "sparse-checkout", "set", "--no-cone", "/a.txt", "/b.txt"); sh(r, "update-index", "--skip-worktree", "b.txt"); (r / "b.txt").unlink()
     rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("...but a deleted file that the sparse rules include is one, and the advice brings it back", rc == 7 and "git show :b.txt" in o and sh(r, "show", ":b.txt") == "b\n", o)
     (r / "b.txt").write_text("hidden\n"); sh(r, "sparse-checkout", "disable"); sh(r, "update-index", "--skip-worktree", "b.txt")       # with sparse rules on, git drops the flag of a file that exists
-    rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("the advice for a hidden edit does not offer an empty diff", rc == 7 and "copy" in o and "git diff" not in o, o)
+    rc, o = tool("scope", "--repo", str(r), "--allow", "a.txt"); check("the advice for a hidden edit does not offer an empty diff", rc == 7 and "copy" in o and " diff " not in o.replace("no diff ", ""), o)
     print("--- a wrong shape is an error, never an empty answer")
     H = "a" * 40; ok_ci = {"required": ["T"], "pr_head_sha": H, "claim_requires": ["T"], "checks": [{"name": "T", "bucket": "pass", "head_sha": H}]}
     two = [{"id": str(n), "worktree": str(r), "paths": [f"p{n}/**"], "agent": f"g{n}", "cargo_target": f"/t/{n}"} for n in (1, 2)]
@@ -2420,7 +2457,7 @@ with tempfile.TemporaryDirectory() as td:
     (r / "in/d.md").write_text("two\n"); got = {p: tool("scope", "--repo", str(r), "--allow", p)[0] for p in ("in/", "./in/**", "./in/d.md", "in", "./x", "x/")}
     check("scope: `dir/` and a leading `./` mean what they say", got == {"in/": 0, "./in/**": 0, "./in/d.md": 0, "in": 7, "./x": 7, "x/": 7}, got)
     (r / "new.txt").write_text("n\n"); sh(r, "add", "new.txt"); how = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "in/")[1])["out_of_scope"]][0]
-    check("scope: the advice for a newly added file is to preserve it", "git diff" in how and "--cached" in how, how)
+    check("scope: the advice for a newly added file is to preserve it", " diff " in how and "--cached" in how, how)
     (r / "new.txt").unlink(); how = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "in/")[1])["out_of_scope"]][0]
     check("scope: added and gone again: the advice is to save what the index still has", "--cached" in how and "untracked" not in how, how)
     g = Path(td) / "gone"; sh(r, "worktree", "add", "-q", str(g), "-b", "g"); tool("record", "run", "--task", "g", "--out", str(ev), "--cwd", str(g), "--", "true")
