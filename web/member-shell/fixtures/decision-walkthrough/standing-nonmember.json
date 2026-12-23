@@ -1,0 +1,15 @@
+{
+  "did": "did:icn:example-blake-other-coop-not-live",
+  "display_label": "Blake (fictional)",
+  "domains": [
+    {
+      "domain_id": "coop.cedar-lane-bike-cooperative-example-not-live",
+      "domain_name": "Cedar Lane Bike Cooperative (fictional)",
+      "membership_source": "static_list",
+      "status": "member"
+    }
+  ],
+  "roles": [],
+  "authority_scopes": [],
+  "generated_at": 1766966400
+}
