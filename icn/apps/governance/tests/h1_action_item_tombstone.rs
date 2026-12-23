@@ -63,6 +63,13 @@ impl GovernanceReceiptBackend for MemoryReceiptBackend {
     ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
         Ok(None)
     }
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(proposal_id)
+    }
     // Stores no governance receipts, so it holds none for any proposal.
     fn list_governance_by_proposal(
         &self,
