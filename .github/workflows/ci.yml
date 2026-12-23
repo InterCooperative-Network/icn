@@ -671,12 +671,15 @@ jobs:
           path: icn/unreadable-coverage-profiles/
           retention-days: 7
 
-      - name: Upload coverage to Codecov
+      # Kept with the run instead of sent to an outside service: that needs a token this repository does not have.
+      - name: Keep the coverage report
         if: steps.report.outcome == 'success'
-        uses: codecov/codecov-action@v6
+        uses: actions/upload-artifact@v7
         with:
-          files: ./icn/lcov.info
-          fail_ci_if_error: false
+          name: coverage-lcov
+          path: icn/lcov.info
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Say what this run shows
         if: always()
@@ -692,7 +695,12 @@ jobs:
             cancelled) m="NOT FINISHED: the run was cancelled or timed out. It says nothing about the tests." ;;
             *) m="NOT EXECUTED: a setup step failed before the tests. It says nothing about the tests." ;;
           esac
-          [ "$REPORT" = success ] && r="written." || r="NOT WRITTEN."
+          if [ "$REPORT" = success ]; then
+            lines=$(awk -F: '/^LF:/ {f += $2} /^LH:/ {h += $2} END {if (f) printf "%.1f%% of %d lines ran", 100 * h / f, f; else printf "it names no lines"}' icn/lcov.info 2>/dev/null) || lines="its lines could not be counted"
+            r="written: $lines."
+          else
+            r="NOT WRITTEN."
+          fi
           [ "${UNREADABLE:-0}" = 0 ] || r="$r PARTIAL: $UNREADABLE of $TOTAL profiles were unreadable and are left out."
           printf 'Coverage tests %s\n\nCoverage report %s\n' "$m" "$r" | tee -a "$GITHUB_STEP_SUMMARY"
 
