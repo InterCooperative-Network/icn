@@ -2652,7 +2652,12 @@ with tempfile.TemporaryDirectory() as td:
     for shell, script, want in ((B, "a | b; c", True), (B, "a | b\nc", True), (B, "a | b || true", True), (B, "a | b & wait", True), (B, "for x in 1; do a | b; done", True), (B, "x=$(a | b); c", True), (B, 'x="$(a | b)"; c "d"', True), (E, 'x="$(a | b)"; c "d"', False),
                                 (B, "a |\n b", False), (B, "a \\\n | b", False), (B, "a |& b", False), (B, "a 2>&1 | b", False), (B, "a | b 2>&1", False), (B, "a | b;\n", False), (B, "c; a | b", False),
                                 (B, "(a | b)", False), (B, "a | b && c", False), (B, "a | awk '{print; next}'", False), (B, "a | b # don't\nc # can't", True), (B, "a | b \\'; c; d \\'", True),
-                                (E, "a | b; c", False), (E, "a | b\nc", False), (E, "a | b || true", True), (E, "a | b & wait", True), (E, "set +e; a | b; c", True), (E, "set +o errexit; a | b; c", True),
+                                (E, "a | b; c", False), (E, "a | b\nc", False), (E, "a | b || true", True), (E, "a | b & wait", True),
+                                (E, "a | b && c; d", True), (E, "a | b && c\nd", True), (E, "a | b && c", False), (E, "a && b | c; d", False), (E, "(a | b; c) && d", True), (E, "f() { a | b; c; }; f && d", True),
+                                (E, "f() { a | b; c; }; x=$(f); echo $x", True), (E, "a | b; c || true", False), (E, "a | b; c && d; e", False), (E, "a | b; c | d || true", True), (E, "a | b; echo 'x || z'", False),
+                                (E, "set $'+e'; a | b; c", True), (E, "set +{e,u}; a | b; c", True), (E, "a | b; echo ${x}; c || d", False), (E, 'echo "$(case a in a) x=1;; esac; a | b)"', True),
+                                (B, "trap 'exit 0' EXIT; a | b", True), (B, "trap 'rm x' EXIT; a | b", False), (E, "f() { c; exit 0; }\ntrap f EXIT\na | b\nd", True), (B, "trap 'c\nexit 0' EXIT\na | b", True), (B, "coproc a | b", True), (B, "cat <<E\nit's\nE\na | b; echo 'x'", True), (B, "echo $((a | b); c)", True), (E, "cat <<E\nx=$(a | b)\nE", True), (E, "x=$(a | b)\ncat <<< y", False),
+                                (B, "if c; then a | b; fi", False), (B, "{ a | b; }", False), (B, "a | b; echo fi", True), (E, "set +e; a | b; c", True), (E, "set +o errexit; a | b; c", True),
                                 (["bash", "-c"], "set -euo pipefail; a | b; c", False), (["bash", "-c"], "set -o pipefail; a | b; c", True), (["bash", "-c"], "set -o errexit -o pipefail\na | b\nc", False),
                                 (["bash", "-o", "errexit", "-o", "pipefail", "-c"], "a | b; c", False), (["bash", "-e", "+e", "-o", "pipefail", "-c"], "a | b; c", True)):
         check(f"record: {' '.join(shell)} {script!r}: a later command may hide the pipeline's failure: {want}", _m.masked_pipeline([*shell, script]) is want)
@@ -2679,7 +2684,8 @@ with tempfile.TemporaryDirectory() as td:
 
 print("--- absurdly long command lines ---")
 long = {"pipes": ["bash", "-o", "pipefail", "-c", "x=$(" + "a |" * 33000 + ")"], "assignments": ["env", *(f"A{i}=a|b" for i in range(8500)), "bash"], "flock": ["flock"] * 16000 + ["a|b"],
-        "env": ["env", "-u"] * 12000 + ["a|b"], "shells": ["bash", "s"] * 14000 + ["a|b"], "open": ["bash", "-o", "pipefail", "-c", "$(" * 190 + "a|b;" * 24000]}
+        "env": ["env", "-u"] * 12000 + ["a|b"], "shells": ["bash", "s"] * 14000 + ["a|b"], "open": ["bash", "-o", "pipefail", "-c", "$(" * 190 + "a|b;" * 24000], "lines": ["bash", "-o", "pipefail", "-c", "a|b" + "\n" * 100000],
+        "semicolons": ["bash", "-eo", "pipefail", "-c", "a|b" + ";" * 100000], "sets": ["bash", "-eo", "pipefail", "-c", "a|b;" + "set " * 25000], "traps": ["bash", "-eo", "pipefail", "-c", "a|b;" + "trap " * 20000]}
 for name, c in long.items():
     t0 = time.process_time(); _m.masked_pipeline(c); took = time.process_time() - t0; check(f"record: 100 kB of {name} are judged in a moment", took < 3, took)
 

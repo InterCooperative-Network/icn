@@ -489,7 +489,7 @@ _ONE_PIPE = r"(?<!\|)\|(?!\|)"
 SHELL_INSIDE = re.compile(rf"(?<![\w.-]){_SHELL}(?:(?=\s)(?:\\\n|[^\n;&|]){{0,300}}?\s['\"]?-[a-zA-Z]{{0,30}}c[a-zA-Z]{{0,30}}(?!\w)|\s*<<)"
                           rf"|(?<![\w.-])(?:{'|'.join(TAKES_SCRIPT)})(?=\s)(?:[^\n;&|'\"\\]|\\.|\\\n|'[^']*'|\"(?:[^\"\\]|\\.|\\\n)*\"){{0,300}}?"
                           rf"(?:'[^'|]*(?:\|\|[^'|]*)*{_ONE_PIPE}|\"(?:[^\"\\|]|\\.|\\\n|\|\|)*{_ONE_PIPE})")
-UNDOES_PIPEFAIL = re.compile(r"pipefail|setopt|\bemulate\b|\beval\b|(?<!\S)\+[a-z]*o\b|\bshopt\s+(?:-\w+\s+)*-\w*u")
+UNDOES_PIPEFAIL = re.compile(r"pipefail|setopt|\bcoproc\b|\bemulate\b|\beval\b|(?<!\S)\+[a-z]*o\b|\bshopt\s+(?:-\w+\s+)*-\w*u")
 
 
 def has_pipe(text: str) -> bool:
@@ -502,8 +502,8 @@ def drops_status(script: str) -> bool:
     command after the pipeline hides it too."""
     if not has_pipe(script):
         return False
-    found = list(re.finditer(r"[<>]\(|\$\((?!\()", script))
-    if "`" in script or len(found) > 200:
+    found = list(re.finditer(r"[<>]\(|\$\(", script))
+    if "`" in script or len(found) > 200 or found and re.search(r"(?<![\w-])case(?![\w-])|(?<!<)<<(?!<)", script):       # `a)` in a case closes nothing; a here-document is no command
         return True
     outer, closed, is_open = 0, {}, []
     for m in re.finditer(r"[()]", script):
@@ -513,6 +513,8 @@ def drops_status(script: str) -> bool:
             closed[is_open.pop()] = m.end()
     for m in found:
         end = closed.get(m.end(), len(script))
+        if script[m.end():m.end() + 1] == "(" and closed.get(m.end() + 1) == end - 1:
+            continue            # `$((1|2))` is arithmetic; `$((a | b); c)` is not
         body = script[m.end():end - 1]
         if not has_pipe(body):
             continue
@@ -528,20 +530,35 @@ def drops_status(script: str) -> bool:
     return False
 
 
+_COMPOUND = re.compile(r"[(){}]|(?<!\S)(?:if|then|else|elif|for|while|until|do|case|select|function)(?!\S)")
+_ALONE = re.compile(r"(?<![&<>|])&(?![&>])")                               # `&` that sends a command to the background
+
+
 def later_command_hides(script: str, errexit: bool) -> bool:
-    """May what follows the first pipeline replace its status? `||` and `&` always may, any other command unless `set -e` is in force.
-    `a | b || exit 1` counts too: what the right side does is not looked into."""
+    """May what stands after a pipeline replace its status? Without `set -e` any later command may. With it, bash stops at a failed
+    pipeline, except left of `&&` and `||`, in the background, and within a group or function that stands there. A flat script is judged
+    statement by statement, any other as a whole, and what is harmless there is refused too (`a | b || exit 1`)."""
     text = re.sub(r"\\\n", " ", script)
-    if not re.search(r"#|\$['(]", text):        # else a quote may be part of a comment, not end where it seems to, or hold a pipeline
-        text = re.sub(r"\\.|'[^']*'|\"(?:[^\"\\]|\\.)*\"", "q", text, flags=re.S)
-    text = re.sub(r"\|&?[ \t]*\n\s*", "| ", text.replace("|&", "|"))
+    plain = not re.search(r"#|\$['(]|<<", text)        # else a quote may be part of a comment or a text, or hold a pipeline
+    if plain:
+        text = re.sub(r"\\.|'[^']*'|\"(?:[^\"\\]|\\.)*\"|\$\{\w+\}", "q", text, flags=re.S)
+    text = re.sub(r"\|(?<!\|\|)[ \t]*\n[ \t\n]*", "| ", text.replace("|&", "|"))
+    if errexit and plain and not _COMPOUND.search(text):
+        parts = [x for x in re.split(r"[;\n]", text) if x.strip()]
+        for n, part in enumerate(parts):
+            pipe = re.search(_ONE_PIPE, part)
+            if pipe and ("||" in part[pipe.end():] or _ALONE.search(part, pipe.end()) or "&&" in part[pipe.end():] and n < len(parts) - 1):
+                return True
+        return False
     pipe = re.search(_ONE_PIPE, text)
     if not pipe:
         return False
     rest = text[pipe.end():]
-    if re.search(r"\|\||(?<![&<>|])&(?![&>])", rest):
+    if "||" in rest or _ALONE.search(rest):
         return True
-    return not errexit and bool(re.search(r"[;\n][\s;)]*[^\s;)]", rest))
+    if errexit:
+        return "&&" in rest or "$(" in rest and bool(re.search(r"\(\s*\)|\bfunction\b", text))        # `$(f)` runs f without `set -e`
+    return any(set(x.replace(")", " ").split()) - {"}", "fi"} for x in re.split(r"[;\n]", rest)[1:])
 
 
 def _dash_c(w: str) -> bool:
@@ -567,7 +584,7 @@ def _env_splits(words: list[str]) -> bool:
 def masked_pipeline(cmd: list[str]) -> bool:
     """Might a pipeline in this command hide a failure? A shell is cleared only when it is understood completely: plain options that leave
     pipefail on (or a script that begins by setting it), and nothing later that could turn it off or start another shell. Not looked into:
-    a failing command that is not a pipeline and that a later command hides (`false; echo done`), a pipeline that is negated or a condition,
+    a failing command that is not a pipeline and that a later command hides (`false; echo done`), a pipeline that is negated or a condition (also within a function called there),
     what a script file, a sourced file or text piped into a shell does, and a pipeline that a program not named above hands to a shell itself."""
     last = max((i for i, w in enumerate(cmd) if has_pipe(w)), default=None)
     if last is None:
@@ -622,8 +639,9 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
         return True
     rest = re.sub(r"\\\n|[_\\'\"]", "", script[len(first):].lower())
     errexit |= bool(re.search(r"(?<!\S)-[a-zA-Z]*e|\berrexit\b", first))
-    errexit &= not re.search(r"(?<!\S)\+[a-z]*e|(?<!\S)\+[a-z]*o\s+errexit", rest)
+    errexit &= not re.search(r"\bset\s[^\n;&|]{0,300}?[+${`]", rest)       # `set +e`, also as `set $x`
     given = any(has_pipe(w) for w in args) and any(Path(w).name in TAKES_SCRIPT for w in [*args, *re.split(r"[\s;&|()]+", script)])
+    given |= bool(re.search(r"\btrap\b", rest) and re.search(r"\bexit\s+[\d$]", rest))         # the trap, or a function it calls, may set the status
     return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or later_command_hides(script, errexit)
                          or SHELL_INSIDE.search(" ".join([script, *args])))
 
