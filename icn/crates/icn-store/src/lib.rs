@@ -20,6 +20,7 @@ pub mod peer_cache;
 /// Proof-of-storage challenge system
 pub mod pos;
 pub mod recovery;
+pub mod sled_open;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -942,9 +943,9 @@ pub struct SledStore {
 }
 
 impl SledStore {
-    /// Open a Sled database at the given path
+    /// Open a Sled database at the given path (see [`sled_open::open`])
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let db = sled::open(path)?;
+        let db = sled_open::open(path)?;
         Ok(SledStore::from_db(db))
     }
 

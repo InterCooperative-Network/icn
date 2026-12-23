@@ -572,7 +572,7 @@ async fn spawn_actors_with_identity(
             Ok(mut mgr) => {
                 if config.gateway.service_discovery_persist {
                     let sd_path = config.store_path().join("service-discovery");
-                    match sled::open(&sd_path) {
+                    match icn_store::sled_open::open(&sd_path) {
                         Ok(db) => {
                             if let Err(e) = mgr.with_persistence(&db).await {
                                 warn!(
