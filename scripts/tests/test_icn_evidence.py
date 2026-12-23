@@ -670,6 +670,20 @@ with tempfile.TemporaryDirectory() as td:
             check(f"ownership: hard links: {p} and {q} {'hold one file' if clash else 'do not meet'}", rc == (8 if clash else 0), (rc, o))
     rc, o = own([{"id": "1", "worktree": str(hard), "paths": ["src/a.rs", "a2.rs"]}, {"id": "2", "worktree": str(hard), "paths": ["src/b.rs"]}])
     check("ownership: one task may own both names of a file", rc == 0, (rc, o))
+    (top / "c1").mkdir()
+    c1, c2 = repo(str(top / "c1")), top / "c2"
+    sh(top, "clone", "-q", str(c1), str(c2))
+    check("ownership: a local clone shares hard-linked objects", any(f.stat().st_nlink > 1 for f in (c2 / ".git/objects").rglob("*") if f.is_file()))
+    rc, o = own([{"id": "1", "worktree": str(c1), "paths": ["."]}, {"id": "2", "worktree": str(c2), "paths": ["."]}])
+    check("ownership: ... which is no overlap", rc == 0, (rc, o))
+    names, t0 = top / "names", time.time()
+    for d in ("src", "gen"):
+        (names / d).mkdir(parents=True)
+    for i in range(2000):
+        (names / f"src/{i}.o").write_text("")
+        os.link(names / f"src/{i}.o", names / f"gen/{i}.o")
+    rc, o = own([{"id": d, "worktree": str(names), "paths": [f"{d}/*.{d[0]}{i}" for i in range(10)]} for d in ("src", "gen")])
+    check("ownership: two thousand hard links and ten patterns each, no overlap, in reasonable time", rc == 0 and time.time() - t0 < 30, (rc, time.time() - t0))
     many, t0 = top / "many", time.time()
     for side in "ab":
         (many / side).mkdir(parents=True)
@@ -2679,6 +2693,7 @@ with tempfile.TemporaryDirectory() as td:
                                 (E, "f() { a | b; c; }; cat <(f)", True), (E, "[[ x ]] && a | b", True), (E, "# note\na | b", True), (E, "echo '# x' | b; c", False), (E, 'n=$(grep -c "ok" f); a | b; echo "$n"', False),
                                 (E, "grep 'ok$' f | b; c", False), (E, "echo $'it\\'s' | b; c", True), (E, 'echo "$(date) | x" | b; c', False), (E, "diff <(sort a) <(sort b) | c; d", False), (E, "a |\n b &&\n c", False),
                                 (E, """v="${v#'"'}"; a | b && c; v="${v%'"'}\"""", True), (E, "a | b |\\\n| c", True), (E, "copr\\\noc a | b", True), (E, "!</dev/null a | b", True), (E, "coproc</dev/null a | b", True), (E, "x='$(a | b)'; echo \"${x@P}\"", True),
+                                (["zsh", "-eo", "pipefail", "-c"], "x='$(a | b)'; echo ${(e)x}", True), (B, "shopt -s expand_aliases\nalias f='a | b; true'\nf", True),
                                 (E, "$SHELL -c 'a | b'", True), (E, "shopt -s lastpipe; a | exec b", True), (["zsh", "-eo", "pipefail", "-c"], "a | exit 0", True), (E, 'x="${x:-y}"; a | b; c', False), (E, "a |\\\n b; c", False), (B, "coproc a | b", True), (B, "cat <<E\nit's\nE\na | b; echo 'x'", True), (B, "echo $((a | b); c)", True), (E, "cat <<E\nx=$(a | b)\nE", True), (E, "x=$(a | b)\ncat <<< y", True), (E, "a | b\ncat <<< y", False),
                                 (B, "if c; then a | b; fi", True), (B, "{ a | b; }", True), (B, "a | b; echo fi", True), (E, "set +e; a | b; c", True), (E, "set +o errexit; a | b; c", True),
                                 (["bash", "-c"], "set -euo pipefail; a | b; c", False), (["bash", "-c"], "set -o pipefail; a | b; c", True), (["bash", "-c"], "set -o errexit -o pipefail\na | b\nc", False),

@@ -489,7 +489,7 @@ _ONE_PIPE = r"(?<!\|)\|(?!\|)"
 SHELL_INSIDE = re.compile(rf"(?<![\w.-]){_SHELL}(?:(?=\s)(?:\\\n|[^\n;&|]){{0,300}}?\s['\"]?-[a-zA-Z]{{0,30}}c[a-zA-Z]{{0,30}}(?!\w)|\s*<<)"
                           rf"|(?<![\w.-])(?:{'|'.join(TAKES_SCRIPT)})(?=\s)(?:[^\n;&|'\"\\]|\\.|\\\n|'[^']*'|\"(?:[^\"\\]|\\.|\\\n)*\"){{0,300}}?"
                           rf"(?:'[^'|]*(?:\|\|[^'|]*)*{_ONE_PIPE}|\"(?:[^\"\\|]|\\.|\\\n|\|\|)*{_ONE_PIPE})")
-UNDOES_PIPEFAIL = re.compile(r"pipefail|setopt|\btrap\b|lastpipe|@p\}|(?<!\|)\|&?\s*(?:exec|exit)\b|(?<!\S)\$\{?\w+\}?\s+-[a-z]*c\b|\bemulate\b|\beval\b|(?<!\S)\+[a-z]*o\b|\bshopt\s+(?:-\w+\s+)*-\w*u")
+UNDOES_PIPEFAIL = re.compile(r"pipefail|setopt|\btrap\b|expandaliases|\$\{\(|lastpipe|@p\}|(?<!\|)\|&?\s*(?:exec|exit)\b|(?<!\S)\$\{?\w+\}?\s+-[a-z]*c\b|\bemulate\b|\beval\b|(?<!\S)\+[a-z]*o\b|\bshopt\s+(?:-\w+\s+)*-\w*u")
 
 
 def has_pipe(text: str) -> bool:
@@ -1312,23 +1312,29 @@ class Links:
     def __init__(self) -> None:
         self.to: dict[str, str] = {}
         self.names: dict[tuple[int, int], set[str]] = {}
+        self.at: dict[str, set[tuple[int, int]]] = {}
         self.seen: set[str] = set()
         self.too_large: list[str] = []
 
     def note(self, st: os.stat_result, place: str) -> None:
-        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and "/.git/objects/" not in place:      # git never changes an object; local clones share them
             self.names.setdefault((st.st_dev, st.st_ino), set()).add(place)
 
-    def in_reach(self, ps: list[str]) -> set[tuple[int, int]]:
-        """Of the files with two or more known names, all that these places may own, and some more: a quick first look."""
-        plain = {posixpath.normpath(p) for p in ps if literal_prefix(p) == p}
-        starts = [literal_prefix(posixpath.normpath(p)).translate(_LITERAL) for p in ps if literal_prefix(p) != p]
-        return {i for i, names in self.names.items() if len(names) > 1 and any(
-            not plain.isdisjoint([n, *map(str, Path(n).parents)]) or any(n.startswith(s) or s.startswith(n) for s in starts) for n in names)}
+    def index(self) -> None:
+        """Once every name is known: what lies at or below each place, of the files with two or more names."""
+        self.names = {i: names for i, names in self.names.items() if len(names) > 1}
+        for i, names in self.names.items():
+            for n in names:
+                self.at.setdefault(n, set()).add(i)
+                while n != "/":
+                    n = posixpath.dirname(n)
+                    self.at.setdefault(n, set()).add(i)
 
-    def one_file(self, xs: list[str], ys: list[str], files: set[tuple[int, int]]) -> bool:
-        """Do both own one of these files, each under some name?"""
-        return any(meet(xs, names) and meet(ys, names) for names in (list(self.names[i]) for i in files))
+    def shared(self, ps: list[str]) -> set[tuple[int, int]]:
+        """The files with two or more known names that these places own under at least one of them."""
+        found = set().union(*(self.at.get(posixpath.normpath(p), ()) for p in ps if literal_prefix(p) == p))
+        globs = [glob_re(posixpath.normpath(with_below(q)), wide=True) for p in ps if literal_prefix(p) != p for q in spellings(p)]
+        return found | {i for i, names in self.names.items() if globs and any(g.match(n) for g in globs for n in names)}
 
     def look_below(self, place: str) -> None:
         if place == "/" or not self.seen.isdisjoint([place, *map(str, Path(place).parents)]):
@@ -1453,7 +1459,8 @@ def cmd_ownership(a: argparse.Namespace) -> int:
     if links.too_large:
         print(f"ownership cannot be judged: {', '.join(links.too_large)}: too many files to look through for links", file=sys.stderr)
         return EXIT_ERROR
-    owned = [[(p, at, links.in_reach(at)) for p, at in one] for one in owned]      # only now is every name known
+    links.index()
+    owned = [[(p, at, links.shared(at)) for p, at in one] for one in owned]
     def target(t: dict) -> str:         # a relative one is below its own worktree
         return os.path.join(t["worktree"], t["cargo_target"])
     for i in range(len(tasks)):
@@ -1465,7 +1472,7 @@ def cmd_ownership(a: argparse.Namespace) -> int:
                                   "resolve": "serialize the builds, or give each its own target directory"})
             same = same_place(x.get("worktree"), y.get("worktree"))
             for pa, pb in [(pa, pb) for pa, at, ha in owned[i] for pb, bt, hb in owned[j]      # whichever worktrees they are named in
-                           if meet(at, bt) or links.one_file(at, bt, ha & hb)]:
+                           if meet(at, bt) or not ha.isdisjoint(hb)]:
                 at = f"in {x.get('worktree')}" if same else f"({x.get('worktree')} and {y.get('worktree')} lead to one place)"
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers", "detail": f"{pa} vs {pb} {at}",
                                   "resolve": "name one owner, or order the tasks; the coordinator integrates"})
