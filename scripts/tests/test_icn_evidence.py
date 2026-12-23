@@ -2245,7 +2245,7 @@ with T() as td:
                 ["bash", "-o", "pipefail", "-c", 'ssh host "cargo test" | tee log'], ["bash", "-o", "pipefail", "-c", "flock l cargo test 'x' | tee log"], ["bash", "-o", "pipefail", "-c", "ssh h 'a || b' | tee log"],
                 ["env", "R=x", "cargo", "nextest", "run", "--status-level", "fail", "-E", "test(a) | test(b)"], ["env", "A=b", "cargo", "test", "--", "--skip", "a|b"], ["env", "A=b", "rg", "-S", "a|b"],
                 ["env", "-u", "X", "-C", "d", "rg", "-S", "a|b"], ["env", "-i", "--unset=X", "A=a|b", "cargo", "test"],
-                *(["bash", "-euo", "pipefail", "-c", x] for x in (f"x=$({P}); echo $x", f'x="$({P})"', "diff <(sort a) <(sort b) | cat", "echo $((1|2)) | cat", 'echo "$(pwd)" | cat')), ["bash", "-o", "pipefail", "-c", 'ssh host "echo \\"x\\"" | tee log'],
+                *(["bash", "-euo", "pipefail", "-c", x] for x in ("diff <(sort a) <(sort b) | cat", "echo $((1|2)) | cat", 'echo "$(pwd)" | cat')), ["bash", "-o", "pipefail", "-c", 'ssh host "echo \\"x\\"" | tee log'],
                 ["env", "FILTER=a|b", "bash", "-c", "cargo test"], ["bash", "-o", "pipefail", "-c", "echo 1+foo | cat"], ["docker", "exec", "c", "bash", "-o", "pipefail", "-c", P], ["bash", "scripts/w.sh", "bash", "-o", "pipefail", "-c", P],
                 ["grep", "-rE", "a|b", "d/script"], ["env", "SHELL=/bin/bash", "grep", "-E", "a|b", "f"], ["bash", "-lc", "set -euo pipefail; bash scripts/x.sh | tee log"]):
         check(f"not a pipeline that may hide a failure: {cmd}", not _m.masked_pipeline(cmd))
@@ -2645,24 +2645,35 @@ with tempfile.TemporaryDirectory() as td:
         f.write_text(json.dumps({**d, "provider": v})); rc, o = tool("config", "check", str(f)); check(f"config check: provider {v!r} is an error, not a crash", rc == 2 and "Traceback" not in o, (rc, o))
 
     B = ["bash", "-o", "pipefail", "-c"]
-    for script, want in (("x=$(a | b)", False), ("x=$(a | b; c)", True), ("x=$(a | b;  )", False), ("x=$(a | b\nc)", True), ("x=$(c; a | b)", False), ("x=$(a || b; c)", False), ("x=$( (a | b); c)", True),
-                         ("x=$(a | b)$(c | d)", True), ("echo $(a | b)", True), ("x=$(a; (b); c | d)", False), ("x=$(a | (b; c) )", True)):
+    for script, want in (("x=$(a | b)", True), ("x=$(a | b; c)", True), ("x=$(a | b;  )", True), ("x=$(a | b\nc)", True), ("x=$(c; a | b)", True), ("x=$(a || b; c)", False), ("x=$( (a | b); c)", True),
+                         ("x=$(a | b)$(c | d)", True), ("echo $(a | b)", True), ("x=$(a; (b); c | d)", True), ("x=$(a | (b; c) )", True)):
         check(f"record: {script!r} hides a failure: {want}", _m.masked_pipeline([*B, script]) is want)
     E = ["bash", "-eo", "pipefail", "-c"]
-    for shell, script, want in ((B, "a | b; c", True), (B, "a | b\nc", True), (B, "a | b || true", True), (B, "a | b & wait", True), (B, "for x in 1; do a | b; done", True), (B, "x=$(a | b); c", True), (B, 'x="$(a | b)"; c "d"', True), (E, 'x="$(a | b)"; c "d"', False),
+    for shell, script, want in ((B, "a | b; c", True), (B, "a | b\nc", True), (B, "a | b || true", True), (B, "a | b & wait", True), (B, "for x in 1; do a | b; done", True), (B, "x=$(a | b); c", True), (B, 'x="$(a | b)"; c "d"', True), (E, 'x="$(a | b)"; c "d"', True),
                                 (B, "a |\n b", False), (B, "a \\\n | b", False), (B, "a |& b", False), (B, "a 2>&1 | b", False), (B, "a | b 2>&1", False), (B, "a | b;\n", False), (B, "c; a | b", False),
-                                (B, "(a | b)", False), (B, "a | b && c", False), (B, "a | awk '{print; next}'", False), (B, "a | b # don't\nc # can't", True), (B, "a | b \\'; c; d \\'", True),
+                                (B, "(a | b)", True), (B, "a | b && c", False), (B, "a | awk '{print; next}'", False), (B, "a | b # don't\nc # can't", True), (B, "a | b \\'; c; d \\'", True),
                                 (E, "a | b; c", False), (E, "a | b\nc", False), (E, "a | b || true", True), (E, "a | b & wait", True),
                                 (E, "a | b && c; d", True), (E, "a | b && c\nd", True), (E, "a | b && c", False), (E, "a && b | c; d", False), (E, "(a | b; c) && d", True), (E, "f() { a | b; c; }; f && d", True),
                                 (E, "f() { a | b; c; }; x=$(f); echo $x", True), (E, "a | b; c || true", False), (E, "a | b; c && d; e", False), (E, "a | b; c | d || true", True), (E, "a | b; echo 'x || z'", False),
                                 (E, "set $'+e'; a | b; c", True), (E, "set +{e,u}; a | b; c", True), (E, "a | b; echo ${x}; c || d", False), (E, 'echo "$(case a in a) x=1;; esac; a | b)"', True),
-                                (B, "trap 'exit 0' EXIT; a | b", True), (B, "trap 'rm x' EXIT; a | b", False), (E, "f() { c; exit 0; }\ntrap f EXIT\na | b\nd", True), (B, "trap 'c\nexit 0' EXIT\na | b", True),
-                                (E, "x;for y in 1;do a | b;c;done || true", True), (E, "x;if y;then a | b;c;fi || true", True), (E, "s=set; $s +e; a | b; c", True), (E, "{set,+e}; a | b; c", True), (E, "date +%F; a | b; c", False), (B, "coproc a | b", True), (B, "cat <<E\nit's\nE\na | b; echo 'x'", True), (B, "echo $((a | b); c)", True), (E, "cat <<E\nx=$(a | b)\nE", True), (E, "x=$(a | b)\ncat <<< y", False),
-                                (B, "if c; then a | b; fi", False), (B, "{ a | b; }", False), (B, "a | b; echo fi", True), (E, "set +e; a | b; c", True), (E, "set +o errexit; a | b; c", True),
+                                (B, "trap 'exit 0' EXIT; a | b", True), (B, "trap 'rm x' EXIT; a | b", True), (E, "f() { c; exit 0; }\ntrap f EXIT\na | b\nd", True), (B, "trap 'c\nexit 0' EXIT\na | b", True),
+                                (E, "x;for y in 1;do a | b;c;done || true", True), (E, "x;if y;then a | b;c;fi || true", True), (E, "s=set; $s +e; a | b; c", True), (E, "{set,+e}; a | b; c", True), (E, "date +%F; a | b; c", False),
+                                # a pipeline is judged in a flat list of commands only, so harmless groups and substitutions are refused above as well
+                                (E, "if a | b; then c; fi", True), (E, "while a | b; do c; done", True), (E, "! a | b", True), (E, "c; ! a | b; d", True), (E, "trap 'true; exit' ERR; a | b", True), (E, "trap f ERR\na | b", True),
+                                (E, "f() { a | b; c; }; cat <(f)", True), (E, "[[ x ]] && a | b", True), (E, "# note\na | b", True), (E, "echo '# x' | b; c", False), (E, 'n=$(grep -c "ok" f); a | b; echo "$n"', False),
+                                (E, "grep 'ok$' f | b; c", False), (E, "echo $'it\\'s' | b; c", True), (E, 'echo "$(date) | x" | b; c', False), (E, "diff <(sort a) <(sort b) | c; d", False), (E, "a |\n b &&\n c", False),
+                                (E, """v="${v#'"'}"; a | b && c; v="${v%'"'}\"""", True), (E, "a | b |\\\n| c", True), (E, "copr\\\noc a | b", True), (E, "!</dev/null a | b", True), (E, "coproc</dev/null a | b", True), (E, "x='$(a | b)'; echo \"${x@P}\"", True),
+                                (E, "$SHELL -c 'a | b'", True), (E, "shopt -s lastpipe; a | exec b", True), (["zsh", "-eo", "pipefail", "-c"], "a | exit 0", True), (E, 'x="${x:-y}"; a | b; c', False), (E, "a |\\\n b; c", False), (B, "coproc a | b", True), (B, "cat <<E\nit's\nE\na | b; echo 'x'", True), (B, "echo $((a | b); c)", True), (E, "cat <<E\nx=$(a | b)\nE", True), (E, "x=$(a | b)\ncat <<< y", True), (E, "a | b\ncat <<< y", False),
+                                (B, "if c; then a | b; fi", True), (B, "{ a | b; }", True), (B, "a | b; echo fi", True), (E, "set +e; a | b; c", True), (E, "set +o errexit; a | b; c", True),
                                 (["bash", "-c"], "set -euo pipefail; a | b; c", False), (["bash", "-c"], "set -o pipefail; a | b; c", True), (["bash", "-c"], "set -o errexit -o pipefail\na | b\nc", False),
                                 (["bash", "-o", "errexit", "-o", "pipefail", "-c"], "a | b; c", False), (["bash", "-e", "+e", "-o", "pipefail", "-c"], "a | b; c", True)):
         check(f"record: {' '.join(shell)} {script!r}: a later command may hide the pipeline's failure: {want}", _m.masked_pipeline([*shell, script]) is want)
-    for script, want in (("false | cat; echo done", 5), ("true | cat", 0)):
+    (r / ".git/info/exclude").write_text("ev2/first.1.*\n"); (r / "ev2").mkdir(); (r / "ev2/first.1.log").write_text("x")
+    rc, o = tool("record", "run", "--task", "first", "--out", str(r / "ev2"), "--cwd", str(r), "--", "true")
+    check("record run: a number that the ignore rule does not cover is refused before anything is written", rc == 2 and "first.2" in o, (rc, o))
+    check("record run: ... and nothing was written", sorted(x.name for x in (r / "ev2").iterdir()) == ["first.1.log"], list((r / "ev2").iterdir()))
+    (r / "ev2/first.1.log").unlink(); (r / "ev2").rmdir(); (r / ".git/info/exclude").write_text("")
+    for script, want in (("false | cat; echo done", 5), ("true | cat", 0), ("set -e; if false | cat; then echo x; fi", 5), ("set -e; trap 'true; exit' ERR; false | cat", 5)):
         rc, o = tool("record", "run", "--task", "later", "--out", str(Path(td) / "ev"), "--cwd", str(r), "--runs-no-tests", "--", *B, script); check(f"record run: {script!r} gives {want}", rc == want, (rc, o))
     (Path(td) / "other").mkdir()
     for a, b, want in (("target", "target", 0), ("target", "../whole/repo/target", 8), (f"{td}/shared", f"{td}/shared/", 8), ("../shared", f"{td}/shared", 0), (".", None, 0)):
