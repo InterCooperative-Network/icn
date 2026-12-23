@@ -157,6 +157,24 @@ pub struct ProposalDeliberation {
     pub emitted_effects: Vec<ReconciledEffectEntry>,
 }
 
+/// A meeting, receipt, effect-index or dispatch-evidence read that
+/// [`GovernanceManager::get_deliberation`] needs could not be read.
+///
+/// Unavailable evidence is not absence of evidence: the trail is refused
+/// rather than assembled without the unreadable part. The error carries no
+/// backend detail (the cause is logged where it is observed), so its text is
+/// safe to map to a client-facing response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliberationEvidenceUnavailable;
+
+impl std::fmt::Display for DeliberationEvidenceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("deliberation evidence could not be read")
+    }
+}
+
+impl std::error::Error for DeliberationEvidenceUnavailable {}
+
 /// An emitted institutional effect record paired with its dispatch evidence
 /// and derived reconciliation status.
 #[derive(Debug, Clone)]
@@ -2364,6 +2382,64 @@ impl SledMeetingStore {
     fn activity_index_prefix(activity_id: &ActivityId) -> String {
         format!("meeting_by_activity:{}:", activity_id.0)
     }
+
+    /// Every meeting indexed under `domain_id`, newest first.
+    ///
+    /// An index entry whose meeting record is missing is skipped when
+    /// `strict` is false (the meeting-list read) and is an `Err` when
+    /// `strict` is true (the deliberation trail, which must not present a
+    /// partial trail as complete). An undecodable record is an `Err` either way.
+    fn scan_domain(
+        &self,
+        domain_id: &str,
+        strict: bool,
+    ) -> std::result::Result<Vec<Meeting>, GovernanceError> {
+        let prefix = Self::domain_index_prefix(domain_id);
+        // The exact prefix the key's "domain portion" must match — i.e., the
+        // prefix minus its trailing ':'. This is necessary because sled's
+        // `scan_prefix` matches any byte-prefix, so `meeting_by_domain:coop:`
+        // also matches `meeting_by_domain:coop:nycn:{id}` (a different domain).
+        // We must reject index rows whose domain is not exactly `domain_id`.
+        let expected_domain_prefix = format!("meeting_by_domain:{}", domain_id);
+        let mut out = Vec::new();
+        for result in self.db.scan_prefix(prefix.as_bytes()) {
+            let (key, _) =
+                result.map_err(|e| GovernanceError::Internal(format!("Sled scan failed: {e}")))?;
+            let key_str = std::str::from_utf8(&key)
+                .map_err(|e| GovernanceError::Internal(format!("Invalid UTF-8 key: {e}")))?;
+            // Split at the last ':' to recover (domain-portion, meeting-id).
+            let Some((domain_portion, meeting_id_str)) = key_str.rsplit_once(':') else {
+                continue;
+            };
+            // Reject keys whose domain portion doesn't exactly match. This
+            // filters out keys from domains whose name happens to start with
+            // `{domain_id}` (e.g., scanning `coop:` must not pick up `coop:nycn`).
+            if domain_portion != expected_domain_prefix {
+                continue;
+            }
+            let primary_key = format!("meeting:{}", meeting_id_str);
+            let Some(value) = self
+                .db
+                .get(primary_key.as_bytes())
+                .map_err(|e| GovernanceError::Internal(format!("Sled get failed: {e}")))?
+            else {
+                // Index entry without primary — dangling. The lenient listing
+                // skips it; the strict listing refuses, because the meeting it
+                // names exists in the index but cannot be read.
+                if strict {
+                    return Err(GovernanceError::Internal(format!(
+                        "meeting domain index skew: indexed meeting {meeting_id_str} has no record"
+                    )));
+                }
+                continue;
+            };
+            let m: Meeting = icn_encoding::decode_versioned(&value)
+                .map_err(|e| GovernanceError::Internal(format!("Failed to decode meeting: {e}")))?;
+            out.push(m);
+        }
+        out.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+        Ok(out)
+    }
 }
 
 impl MeetingStoreBackend for SledMeetingStore {
@@ -2452,44 +2528,14 @@ impl MeetingStoreBackend for SledMeetingStore {
         &self,
         domain_id: &str,
     ) -> std::result::Result<Vec<Meeting>, GovernanceError> {
-        let prefix = Self::domain_index_prefix(domain_id);
-        // The exact prefix the key's "domain portion" must match — i.e., the
-        // prefix minus its trailing ':'. This is necessary because sled's
-        // `scan_prefix` matches any byte-prefix, so `meeting_by_domain:coop:`
-        // also matches `meeting_by_domain:coop:nycn:{id}` (a different domain).
-        // We must reject index rows whose domain is not exactly `domain_id`.
-        let expected_domain_prefix = format!("meeting_by_domain:{}", domain_id);
-        let mut out = Vec::new();
-        for result in self.db.scan_prefix(prefix.as_bytes()) {
-            let (key, _) =
-                result.map_err(|e| GovernanceError::Internal(format!("Sled scan failed: {e}")))?;
-            let key_str = std::str::from_utf8(&key)
-                .map_err(|e| GovernanceError::Internal(format!("Invalid UTF-8 key: {e}")))?;
-            // Split at the last ':' to recover (domain-portion, meeting-id).
-            let Some((domain_portion, meeting_id_str)) = key_str.rsplit_once(':') else {
-                continue;
-            };
-            // Reject keys whose domain portion doesn't exactly match. This
-            // filters out keys from domains whose name happens to start with
-            // `{domain_id}` (e.g., scanning `coop:` must not pick up `coop:nycn`).
-            if domain_portion != expected_domain_prefix {
-                continue;
-            }
-            let primary_key = format!("meeting:{}", meeting_id_str);
-            let Some(value) = self
-                .db
-                .get(primary_key.as_bytes())
-                .map_err(|e| GovernanceError::Internal(format!("Sled get failed: {e}")))?
-            else {
-                // Index entry without primary — treat as dangling and skip.
-                continue;
-            };
-            let m: Meeting = icn_encoding::decode_versioned(&value)
-                .map_err(|e| GovernanceError::Internal(format!("Failed to decode meeting: {e}")))?;
-            out.push(m);
-        }
-        out.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-        Ok(out)
+        self.scan_domain(domain_id, false)
+    }
+
+    fn list_by_domain_strict(
+        &self,
+        domain_id: &str,
+    ) -> std::result::Result<Vec<Meeting>, GovernanceError> {
+        self.scan_domain(domain_id, true)
     }
 
     fn delete(&self, id: &MeetingId) -> std::result::Result<bool, GovernanceError> {
@@ -2700,6 +2746,80 @@ mod sled_meeting_store_tests {
         assert_eq!(plain_listing.len(), 1);
         assert_eq!(colon_listing[0].title, "colon-domain");
         assert_eq!(plain_listing[0].title, "plain-domain");
+    }
+
+    #[test]
+    fn strict_domain_listing_refuses_a_dangling_index_entry_lenient_skips_it() {
+        let (db, _dir) = open_temp_db();
+        let store = SledMeetingStore::new(db.clone());
+        // Empty control: no index entries is a verified empty listing.
+        assert!(store.list_by_domain_strict("dom-a").unwrap().is_empty());
+        let kept = mk_meeting("dom-a", "kept");
+        let lost = mk_meeting("dom-a", "lost");
+        store.save(&kept).unwrap();
+        store.save(&lost).unwrap();
+        assert_eq!(store.list_by_domain_strict("dom-a").unwrap().len(), 2);
+
+        db.remove(format!("meeting:{}", lost.id.0).as_bytes())
+            .unwrap();
+
+        let err = store.list_by_domain_strict("dom-a").unwrap_err();
+        assert!(err.to_string().contains("index skew"), "{err}");
+        // The lenient listing (meeting-list route) keeps its behaviour.
+        let lenient = store.list_by_domain("dom-a").unwrap();
+        assert_eq!(lenient.len(), 1);
+        assert_eq!(lenient[0].title, "kept");
+    }
+
+    /// Fixed ids, so the damaged entry's position in the index scan is
+    /// explicit: `meeting:a` sorts before `meeting:b`, `meeting:c` after it.
+    #[test]
+    fn strict_domain_listing_refuses_dangling_entry_before_or_after_a_readable_one() {
+        for lost_id in ["a-lost", "c-lost"] {
+            let (db, _dir) = open_temp_db();
+            let store = SledMeetingStore::new(db.clone());
+            let mut kept = mk_meeting("dom-a", "kept");
+            kept.id = MeetingId::from_raw("b-kept");
+            let mut lost = mk_meeting("dom-a", "lost");
+            lost.id = MeetingId::from_raw(lost_id);
+            store.save(&kept).unwrap();
+            store.save(&lost).unwrap();
+            assert_eq!(store.list_by_domain_strict("dom-a").unwrap().len(), 2);
+            db.remove(format!("meeting:{lost_id}").as_bytes()).unwrap();
+            let err = store.list_by_domain_strict("dom-a").unwrap_err();
+            assert!(err.to_string().contains("index skew"), "{lost_id}: {err}");
+            assert_eq!(store.list_by_domain("dom-a").unwrap().len(), 1, "{lost_id}");
+        }
+    }
+
+    #[test]
+    fn strict_domain_listing_still_filters_colon_sibling_domains() {
+        // `coop:` is a byte-prefix of `coop:nycn:`; the sibling domain's rows
+        // are filtered, not treated as damage.
+        let (db, _dir) = open_temp_db();
+        let store = SledMeetingStore::new(db);
+        store
+            .save(&mk_meeting("coop:nycn", "colon-domain"))
+            .unwrap();
+        store.save(&mk_meeting("coop", "plain-domain")).unwrap();
+        let plain = store.list_by_domain_strict("coop").unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].title, "plain-domain");
+        assert_eq!(store.list_by_domain_strict("coop:nycn").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn strict_domain_listing_refuses_an_undecodable_record() {
+        let (db, _dir) = open_temp_db();
+        let store = SledMeetingStore::new(db.clone());
+        let m = mk_meeting("dom-a", "garbled");
+        store.save(&m).unwrap();
+        db.insert(
+            format!("meeting:{}", m.id.0).as_bytes(),
+            &b"\xFFnot-a-meeting"[..],
+        )
+        .unwrap();
+        assert!(store.list_by_domain_strict("dom-a").is_err());
     }
 
     #[test]
@@ -4964,6 +5084,20 @@ impl GovernanceManager {
             .map_err(|e| anyhow::anyhow!("Failed to list institutional effect records: {e}"))
     }
 
+    /// As [`Self::list_institutional_effects`], without the entries whose record is missing. For the
+    /// close handler, which attaches evidence to a record it has just written; not for reporting.
+    pub(crate) fn list_findable_institutional_effects(
+        &self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<InstitutionalEffectRecord>, anyhow::Error> {
+        let Some(ref store) = self.receipt_store else {
+            return Ok(vec![]);
+        };
+        store
+            .list_findable_institutional_effects(&proposal_id.0)
+            .map_err(|e| anyhow::anyhow!("Failed to list institutional effect records: {e}"))
+    }
+
     /// Persist downstream dispatch evidence attached to a previously
     /// emitted institutional effect record.
     ///
@@ -5010,6 +5144,14 @@ impl GovernanceManager {
     /// acceptance (matching the mapping in `http::handlers::close_proposal`).
     /// It reports shape only — not whether the effect was actually dispatched.
     ///
+    /// A failed read of any meeting record in the domain (including a domain-index
+    /// entry whose record is missing), the decision receipt, the effect index
+    /// or a record's dispatch evidence fails the call with
+    /// [`DeliberationEvidenceUnavailable`]:
+    /// unavailable evidence is never rendered as absence. A manager with no
+    /// receipt store wired is a different case (not available by
+    /// construction) and still yields an empty effect list and no receipt.
+    ///
     /// This is a reverse read-model (proposal → meetings); no new state is
     /// written. Implementation scans `list_meetings(domain_id)` and filters
     /// matching agenda items — acceptable at per-domain meeting scale.
@@ -5021,10 +5163,24 @@ impl GovernanceManager {
             return Ok(None);
         };
 
-        let meetings = self
+        // Meeting records are deliberation evidence too: read them strictly
+        // (a dangling index entry is an error, not a skipped meeting) and
+        // refuse the trail on any failure instead of serving it partially or
+        // passing backend text to the caller.
+        let meetings = match self
             .meeting_store
-            .list_by_domain(&proposal.domain_id.0)
-            .map_err(|e| anyhow::anyhow!("Failed to list meetings: {e}"))?;
+            .list_by_domain_strict(&proposal.domain_id.0)
+        {
+            Ok(meetings) => meetings,
+            Err(e) => {
+                tracing::warn!(
+                    proposal_id = %proposal_id.0,
+                    error = %e,
+                    "get_deliberation: meeting read failed; refusing",
+                );
+                return Err(anyhow::Error::new(DeliberationEvidenceUnavailable));
+            }
+        };
 
         let mut entries: Vec<DeliberationMeetingEntry> = Vec::new();
         for m in &meetings {
@@ -5071,15 +5227,15 @@ impl GovernanceManager {
         });
 
         let governance_receipt = if let Some(ref store) = self.receipt_store {
-            match store.get_governance_by_proposal(&proposal_id.0) {
+            match store.get_governance_by_proposal_strict(&proposal_id.0) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!(
                         proposal_id = %proposal_id.0,
                         error = %e,
-                        "Receipt store error in get_deliberation",
+                        "get_deliberation: decision receipt read failed; refusing",
                     );
-                    None
+                    return Err(anyhow::Error::new(DeliberationEvidenceUnavailable));
                 }
             }
         } else {
@@ -5089,42 +5245,43 @@ impl GovernanceManager {
         let effect_kind = payload_effect_kind(&proposal.payload);
         let decided_at = proposal_decided_at(&proposal.state);
 
-        // Include any emitted institutional effect records. Store errors are
-        // downgraded to empty rather than failing the read — the deliberation
-        // trail remains useful even if the effect index is unavailable.
-        let records = self
-            .list_institutional_effects(proposal_id)
-            .unwrap_or_else(|e| {
+        // Include any emitted institutional effect records. A failed read of
+        // the effect index or of a record's dispatch evidence is unavailable
+        // evidence, not absence of evidence: the whole trail is refused (the
+        // first unreadable read wins) rather than rendering the effects as
+        // empty or as `emitted_only`.
+        let records = match self.list_institutional_effects(proposal_id) {
+            Ok(records) => records,
+            Err(e) => {
                 tracing::warn!(
                     proposal_id = %proposal_id.0,
                     error = %e,
-                    "get_deliberation: effect index read failed; returning empty list",
+                    "get_deliberation: effect index read failed; refusing",
                 );
-                vec![]
-            });
+                return Err(anyhow::Error::new(DeliberationEvidenceUnavailable));
+            }
+        };
 
-        let emitted_effects: Vec<ReconciledEffectEntry> = records
-            .into_iter()
-            .map(|record| {
-                let dispatch_evidence = self
-                    .list_dispatch_evidence(&record.record_id)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(
-                            record_id = %record.record_id,
-                            error = %e,
-                            "get_deliberation: evidence read failed; treating as empty",
-                        );
-                        vec![]
-                    });
-                let reconciliation_status =
-                    derive_reconciliation_status(&record, &dispatch_evidence);
-                ReconciledEffectEntry {
-                    record,
-                    dispatch_evidence,
-                    reconciliation_status,
+        let mut emitted_effects: Vec<ReconciledEffectEntry> = Vec::with_capacity(records.len());
+        for record in records {
+            let dispatch_evidence = match self.list_dispatch_evidence(&record.record_id) {
+                Ok(evidence) => evidence,
+                Err(e) => {
+                    tracing::warn!(
+                        record_id = %record.record_id,
+                        error = %e,
+                        "get_deliberation: evidence read failed; refusing",
+                    );
+                    return Err(anyhow::Error::new(DeliberationEvidenceUnavailable));
                 }
-            })
-            .collect();
+            };
+            let reconciliation_status = derive_reconciliation_status(&record, &dispatch_evidence);
+            emitted_effects.push(ReconciledEffectEntry {
+                record,
+                dispatch_evidence,
+                reconciliation_status,
+            });
+        }
 
         Ok(Some(ProposalDeliberation {
             proposal_id: proposal.id.clone(),
@@ -9613,6 +9770,14 @@ mod tests {
                 .iter()
                 .find(|r| r.proposal_id == proposal_id)
                 .cloned())
+        }
+
+        fn get_governance_by_proposal_strict(
+            &self,
+            proposal_id: &str,
+        ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
+            // No persistent index to damage: the strict read is the lenient read.
+            self.get_governance_by_proposal(proposal_id)
         }
         fn put_allocation(
             &self,
