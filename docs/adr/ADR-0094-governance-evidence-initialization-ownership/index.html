@@ -76,7 +76,7 @@
 <li>install the dispatch-evidence backend;</li>
 <li>close recovery;</li>
 <li>dispatch-evidence backfill;</li>
-<li>retention cleanup, only if that backfill succeeded.</li>
+<li>retention cleanup, only if that backfill succeeded and close recovery found an empty journal. A close that stays in the journal therefore also postpones the cleanup; the log warns at every such startup.</li>
 </ol>
 <p>The by-grantee backfill precedes recovery, because recovered lifecycle acceptances read that index.</p>
 </li>
