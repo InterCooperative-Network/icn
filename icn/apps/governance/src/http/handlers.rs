@@ -65,6 +65,20 @@ fn err_standing_unavailable(did: &Did, domain_id: &str) -> ApiError {
     ))
 }
 
+/// Client-facing refusal when dispatch evidence for an effect record could
+/// not be read. A fixed message: the backend error is logged, never returned.
+fn err_evidence_read_unavailable() -> ApiError {
+    ApiError::ServiceUnavailableWithReason {
+        message: "dispatch evidence could not be read; the request was not carried out".to_string(),
+        reason: EVIDENCE_READ_FAILED_REASON,
+    }
+}
+
+/// Stable machine-readable `reason` carried by every 503 that refuses a read
+/// because required evidence (receipt, effect index, dispatch evidence) could
+/// not be read. Distinct from the write-path `pending` / `failed` reasons.
+const EVIDENCE_READ_FAILED_REASON: &str = "evidence_read_failed";
+
 /// The HTTP refusal for a write refused by the shared suspension rule
 /// (`icn_governance::suspension`): 403 when `role` is suspended, 503 when a
 /// standing or a member set could not be established.
@@ -103,6 +117,11 @@ fn err_internal(msg: impl Into<String>) -> ApiError {
 const EVIDENCE_UNAVAILABLE_MESSAGE: &str =
     "governance decision evidence is unavailable on this node; the transition was not carried out";
 
+/// Client-facing refusal when a deliberation trail cannot be assembled
+/// because a meeting, receipt, effect-index or dispatch-evidence read failed.
+const DELIBERATION_EVIDENCE_UNAVAILABLE_MESSAGE: &str =
+    "deliberation evidence could not be read; the request was not carried out";
+
 /// Map anyhow error to ApiError.
 ///
 /// The governance actor's typed vote refusals are client errors: an unknown
@@ -110,6 +129,16 @@ const EVIDENCE_UNAVAILABLE_MESSAGE: &str =
 /// not an eligible voter is 403. Every other error stays 500 Internal.
 fn anyhow_to_api(e: anyhow::Error) -> ApiError {
     use icn_governance::GovernanceError as G;
+    // A deliberation trail whose meeting, receipt, effect-index or evidence read failed
+    // is refused with a fixed message; the backend cause is only logged.
+    if e.downcast_ref::<crate::manager::DeliberationEvidenceUnavailable>()
+        .is_some()
+    {
+        return ApiError::ServiceUnavailableWithReason {
+            message: DELIBERATION_EVIDENCE_UNAVAILABLE_MESSAGE.to_string(),
+            reason: EVIDENCE_READ_FAILED_REASON,
+        };
+    }
     match e.downcast_ref::<G>() {
         Some(G::ProposalNotFound(_)) => ApiError::NotFound(e.to_string()),
         Some(G::UnrepresentableDeadline(_)) => ApiError::BadRequest(e.to_string()),
@@ -1660,7 +1689,7 @@ pub async fn close_proposal<E: GovernanceEventEmitter + Clone + 'static>(
                 let target_record_id: Option<String> = match effect_kind_needed {
                     Some(kind) => ctx
                         .manager
-                        .list_institutional_effects(&proposal_id)
+                        .list_findable_institutional_effects(&proposal_id)
                         .ok()
                         .and_then(|records| {
                             records
@@ -2066,6 +2095,12 @@ async fn record_hook_dispatch_evidence<E: GovernanceEventEmitter + Clone + 'stat
 /// `"unhandled"`). It is a shape label only — dispatch evidence lives in
 /// `.../chain`, and cryptographic evidence in `.../proof`.
 ///
+/// If any meeting record of the domain (linked or not: an unreadable agenda
+/// cannot be checked for a link), the decision receipt, the effect index or any
+/// record's dispatch evidence cannot be read, the whole request is refused
+/// with 503: an unreadable read is never rendered as a shorter meeting list,
+/// an undecided proposal, an empty effect list or `emitted_only`.
+///
 /// This endpoint is NOT an activity/progress tracker. It answers:
 /// "what deliberation produced the institutional decision on this proposal?"
 pub async fn get_proposal_deliberation<E: GovernanceEventEmitter + Clone + 'static>(
@@ -2200,6 +2235,10 @@ fn reconciled_effect_to_response(
 /// payload translated to `Unhandled`, or when no receipt store is wired.
 /// Records are oldest-first.
 ///
+/// If the dispatch evidence of any record cannot be read, the whole request
+/// is refused with 503: an unreadable evidence list is never rendered as an
+/// empty one (`emitted_only`).
+///
 /// Durable counterpart to the `effect_kind` shape label on `/deliberation`:
 /// this endpoint answers "what governance artifact was actually created?"
 /// rather than "what shape would this imply?"
@@ -2221,35 +2260,47 @@ pub async fn list_proposal_effects<E: GovernanceEventEmitter + Clone + 'static>(
         .map_err(anyhow_to_api)?
         .ok_or_else(|| err_not_found(format!("Proposal not found: {}", id.0)))?;
 
-    let records = ctx
-        .manager
-        .list_institutional_effects(&id)
-        .map_err(anyhow_to_api)?;
+    // A failed effect-index read is unavailable evidence, exactly like a failed
+    // evidence read below: the same 503, the same fixed message, no backend text.
+    let records = match ctx.manager.list_institutional_effects(&id) {
+        Ok(records) => records,
+        Err(e) => {
+            tracing::warn!(
+                proposal_id = %id.0,
+                error = %e,
+                "list_proposal_effects: effect index read failed; refusing request",
+            );
+            return Err(err_evidence_read_unavailable());
+        }
+    };
 
-    let effects = records
-        .iter()
-        .map(|record| {
-            let evidence = ctx
-                .manager
-                .list_dispatch_evidence(&record.record_id)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        record_id = %record.record_id,
-                        error = %e,
-                        "list_proposal_effects: evidence read failed; treating as empty",
-                    );
-                    vec![]
-                });
-            let reconciliation_status =
-                crate::dispatch_evidence::derive_reconciliation_status(record, &evidence);
-            crate::manager::ReconciledEffectEntry {
+    // An evidence read that fails is unavailable evidence, not absence of
+    // evidence: the whole request is refused (fail-fast on the first
+    // unreadable record) rather than rendering the record as `emitted_only`.
+    // The backend error stays in the log; the client sees a fixed message.
+    let mut effects = Vec::with_capacity(records.len());
+    for record in &records {
+        let evidence = match ctx.manager.list_dispatch_evidence(&record.record_id) {
+            Ok(evidence) => evidence,
+            Err(e) => {
+                tracing::warn!(
+                    record_id = %record.record_id,
+                    error = %e,
+                    "list_proposal_effects: evidence read failed; refusing request",
+                );
+                return Err(err_evidence_read_unavailable());
+            }
+        };
+        let reconciliation_status =
+            crate::dispatch_evidence::derive_reconciliation_status(record, &evidence);
+        effects.push(reconciled_effect_to_response(
+            &crate::manager::ReconciledEffectEntry {
                 record: record.clone(),
                 dispatch_evidence: evidence,
                 reconciliation_status,
-            }
-        })
-        .map(|entry| reconciled_effect_to_response(&entry))
-        .collect();
+            },
+        ));
+    }
 
     Ok(HttpResponse::Ok().json(ProposalEffectsResponse {
         proposal_id: id.0,
@@ -6537,6 +6588,10 @@ mod tests {
         Did::from_anchor_id(&[seed; 32])
     }
 
+    /// Unique text embedded in every injected backend error so a test can
+    /// prove it never reaches a client-facing body.
+    const LEAK_MARKER: &str = "LEAKMARKER-7f3a9c41";
+
     /// In-memory receipt backend usable from HTTP handler tests.
     ///
     /// Covers the minimum backend surface the HTTP close path touches:
@@ -6544,9 +6599,25 @@ mod tests {
     /// receipts and allocation receipts are no-ops here — these tests
     /// prove the canonical emission and evidence-hook behavior, not
     /// the economic chain.
+    ///
+    /// The evidence read can be poisoned to model the real store's failure
+    /// modes: `failing_records` makes the read for that
+    /// effect record fail outright (a scan/get error), and `corrupt_rows`
+    /// marks individual stored rows undeserializable, which fails the WHOLE
+    /// list for the owning record exactly as the production store does (one
+    /// bad row hides the rows stored next to it). `fail_effect_index` fails
+    /// the per-proposal effect-index read, `fail_decision_receipt` the decision
+    /// receipt read.
     struct HandlerTestReceiptBackend {
         effects: Mutex<Vec<crate::institutional_effect::InstitutionalEffectRecord>>,
         evidence: Mutex<Vec<crate::dispatch_evidence::EffectDispatchEvidence>>,
+        failing_records: Mutex<std::collections::HashSet<String>>,
+        corrupt_rows: Mutex<std::collections::HashSet<String>>,
+        fail_effect_index: std::sync::atomic::AtomicBool,
+        fail_decision_receipt: std::sync::atomic::AtomicBool,
+        /// Fails only the STRICT receipt read, modelling a damaged receipt
+        /// index that the lenient lookup silently skips.
+        fail_strict_receipt: std::sync::atomic::AtomicBool,
     }
 
     impl HandlerTestReceiptBackend {
@@ -6554,6 +6625,11 @@ mod tests {
             Self {
                 effects: Mutex::new(vec![]),
                 evidence: Mutex::new(vec![]),
+                failing_records: Mutex::new(std::collections::HashSet::new()),
+                corrupt_rows: Mutex::new(std::collections::HashSet::new()),
+                fail_effect_index: std::sync::atomic::AtomicBool::new(false),
+                fail_decision_receipt: std::sync::atomic::AtomicBool::new(false),
+                fail_strict_receipt: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -6569,7 +6645,28 @@ mod tests {
             &self,
             _proposal_id: &str,
         ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
+            if self
+                .fail_decision_receipt
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(format!(
+                    "injected decision-receipt read failure {}",
+                    LEAK_MARKER
+                ));
+            }
             Ok(None)
+        }
+        fn get_governance_by_proposal_strict(
+            &self,
+            proposal_id: &str,
+        ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
+            if self
+                .fail_strict_receipt
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(format!("injected damaged receipt index {}", LEAK_MARKER));
+            }
+            self.get_governance_by_proposal(proposal_id)
         }
         fn put_allocation(
             &self,
@@ -6616,6 +6713,15 @@ mod tests {
             &self,
             proposal_id: &str,
         ) -> Result<Vec<crate::institutional_effect::InstitutionalEffectRecord>, String> {
+            if self
+                .fail_effect_index
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(format!(
+                    "injected effect-index read failure {}",
+                    LEAK_MARKER
+                ));
+            }
             let mut items: Vec<_> = self
                 .effects
                 .lock()
@@ -6638,6 +6744,14 @@ mod tests {
             &self,
             effect_record_id: &str,
         ) -> Result<Vec<crate::dispatch_evidence::EffectDispatchEvidence>, String> {
+            if self
+                .failing_records
+                .lock()
+                .unwrap()
+                .contains(effect_record_id)
+            {
+                return Err(format!("injected evidence read failure {}", LEAK_MARKER));
+            }
             let mut items: Vec<_> = self
                 .evidence
                 .lock()
@@ -6646,6 +6760,13 @@ mod tests {
                 .filter(|e| e.effect_record_id == effect_record_id)
                 .cloned()
                 .collect();
+            let corrupt = self.corrupt_rows.lock().unwrap();
+            if items.iter().any(|e| corrupt.contains(&e.evidence_id)) {
+                return Err(format!(
+                    "deserialize EffectDispatchEvidence: {}",
+                    LEAK_MARKER
+                ));
+            }
             items.sort_by_key(|e| e.recorded_at);
             Ok(items)
         }
@@ -6670,6 +6791,61 @@ mod tests {
                     .route(
                         "/proposals/{proposal_id}/close",
                         web::post().to(close_proposal::<NoopEventEmitter>),
+                    ),
+            )
+            .await
+        }};
+    }
+
+    /// Build a test app for the read route
+    /// `GET /proposals/{proposal_id}/effects`, injecting claims that carry
+    /// exactly `$scope`. The write-scoped [`test_app`] cannot reach this
+    /// route: `list_proposal_effects` requires `governance:read`.
+    macro_rules! effects_test_app {
+        ($ctx:expr, $caller_did:expr, $scope:expr) => {{
+            let ctx_data = web::Data::new($ctx);
+            let caller_did_str = $caller_did.to_string();
+            let scope_str = $scope.to_string();
+            test::init_service(
+                App::new()
+                    .app_data(ctx_data)
+                    .wrap_fn(move |req, srv| {
+                        req.extensions_mut().insert(BasicClaims {
+                            sub: caller_did_str.clone(),
+                            scope: Some(scope_str.clone()),
+                        });
+                        srv.call(req)
+                    })
+                    .route(
+                        "/proposals/{proposal_id}/effects",
+                        web::get().to(list_proposal_effects::<NoopEventEmitter>),
+                    ),
+            )
+            .await
+        }};
+    }
+
+    /// Build a test app for the read route
+    /// `GET /proposals/{proposal_id}/deliberation`, injecting claims that
+    /// carry exactly `$scope`.
+    macro_rules! deliberation_test_app {
+        ($ctx:expr, $caller_did:expr, $scope:expr) => {{
+            let ctx_data = web::Data::new($ctx);
+            let caller_did_str = $caller_did.to_string();
+            let scope_str = $scope.to_string();
+            test::init_service(
+                App::new()
+                    .app_data(ctx_data)
+                    .wrap_fn(move |req, srv| {
+                        req.extensions_mut().insert(BasicClaims {
+                            sub: caller_did_str.clone(),
+                            scope: Some(scope_str.clone()),
+                        });
+                        srv.call(req)
+                    })
+                    .route(
+                        "/proposals/{proposal_id}/deliberation",
+                        web::get().to(get_proposal_deliberation::<NoopEventEmitter>),
                     ),
             )
             .await
@@ -11155,6 +11331,1098 @@ mod tests {
                 proposal_delegate_with(SuspensionStanding::Suspended, false, false).await,
                 (201, 1)
             );
+        }
+    }
+
+    /// `GET /gov/proposals/{id}/effects` when the dispatch-evidence read
+    /// fails.
+    ///
+    /// An evidence read that returns `Err` is unavailable evidence, not
+    /// absence of evidence. The endpoint must refuse the whole request
+    /// (503, fixed message) and never render the failure as `emitted_only`.
+    mod effects_read_failure {
+        use super::*;
+        use crate::dispatch_evidence::EffectDispatchEvidence;
+        use icn_kernel_api::EffectOutcome;
+
+        const FIXED_MESSAGE: &str = "service unavailable: dispatch evidence could not be read; \
+                                     the request was not carried out";
+
+        /// Manager over a handle-keeping backend, one proposal in a domain
+        /// where the returned member is the only member.
+        async fn fixture(
+            backend: &Arc<HandlerTestReceiptBackend>,
+        ) -> (Arc<GovernanceManager>, ProposalId, Did) {
+            let mgr = Arc::new(GovernanceManager::new().with_receipt_store(backend.clone()));
+            seeded_proposal(mgr).await
+        }
+
+        async fn seeded_proposal(
+            mgr: Arc<GovernanceManager>,
+        ) -> (Arc<GovernanceManager>, ProposalId, Did) {
+            let member = test_did(41);
+            let domain_id = GovernanceDomainId("effects-coop".to_string());
+            mgr.create_domain(
+                domain_id.clone(),
+                "effects coop".to_string(),
+                "cooperative_default".to_string(),
+                GovernanceParams::new(0, 0, 86_400),
+                MembershipConfig {
+                    source: MembershipSource::StaticList(vec![member.clone()]),
+                },
+            )
+            .await
+            .unwrap();
+            let proposal_id = ProposalId("effects-proposal-1".to_string());
+            mgr.create_proposal(
+                proposal_id.clone(),
+                domain_id,
+                member.clone(),
+                "Freeze".to_string(),
+                "audit".to_string(),
+                ProposalPayload::FreezeMember {
+                    member: test_did(42),
+                    reason: "audit".to_string(),
+                    duration_seconds: None,
+                },
+                ProposalScope::Local,
+            )
+            .await
+            .unwrap();
+            (mgr, proposal_id, member)
+        }
+
+        /// Seed one effect record for the fixture proposal; returns its id.
+        fn seed_record(mgr: &GovernanceManager, at: u64) -> String {
+            let rec = crate::institutional_effect::record_from_accepted_payload(
+                "effects-proposal-1",
+                "effects-coop",
+                None,
+                &ProposalPayload::FreezeMember {
+                    member: test_did(42),
+                    reason: "audit".to_string(),
+                    duration_seconds: None,
+                },
+                at,
+            )
+            .expect("FreezeMember translates to a record");
+            mgr.record_institutional_effect(&rec).unwrap();
+            rec.record_id
+        }
+
+        /// Seed one evidence row for `record_id`; returns its evidence id.
+        fn seed_evidence(
+            mgr: &GovernanceManager,
+            record_id: &str,
+            success: bool,
+            outcome: Option<EffectOutcome>,
+            at: u64,
+        ) -> String {
+            let ev = EffectDispatchEvidence::new(
+                record_id,
+                "effects-proposal-1",
+                "commons",
+                None,
+                success,
+                (!success).then(|| "downstream refused".to_string()),
+                outcome,
+                at,
+            );
+            mgr.record_dispatch_evidence(&ev).unwrap();
+            ev.evidence_id
+        }
+
+        /// GET the effects route as a caller holding exactly `scope`;
+        /// returns `(status, body)`.
+        async fn get_effects(
+            mgr: &Arc<GovernanceManager>,
+            member: &Did,
+            scope: &str,
+            proposal_id: &str,
+        ) -> (u16, String) {
+            let ctx = GovernanceContext {
+                manager: mgr.clone(),
+                emitter: NoopEventEmitter,
+                on_charter_accepted: None,
+                on_proposal_accepted: None,
+                on_proposal_accepted_with_evidence: None,
+                member_checker: None,
+                steward_checker: None,
+                suspension_checker: None,
+                membership_resolver: None,
+                sdis_service: None,
+                mandate_gate: None,
+                build_mode: GovernanceContextBuildMode::Test,
+            };
+            let app = effects_test_app!(ctx, member, scope);
+            let req = test::TestRequest::get()
+                .uri(&format!("/proposals/{proposal_id}/effects"))
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            let status = resp.status().as_u16();
+            let body = test::read_body(resp).await;
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        fn fail_reads(backend: &HandlerTestReceiptBackend, record_id: &str) {
+            backend
+                .failing_records
+                .lock()
+                .unwrap()
+                .insert(record_id.to_string());
+        }
+
+        fn corrupt_row(backend: &HandlerTestReceiptBackend, evidence_id: String) {
+            backend.corrupt_rows.lock().unwrap().insert(evidence_id);
+        }
+
+        fn effects_json(body: &str) -> Vec<serde_json::Value> {
+            let v: serde_json::Value = serde_json::from_str(body).expect("200 body is JSON");
+            v["effects"].as_array().expect("effects array").clone()
+        }
+
+        // ---- RED at base: an evidence read failure must refuse the request ----
+
+        #[tokio::test]
+        async fn effects_evidence_read_failure_is_not_emitted_only() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let rec = seed_record(&mgr, 10);
+            fail_reads(&backend, &rec);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(
+                status, 503,
+                "an unreadable evidence list must refuse the request, not render as absence; body={body}"
+            );
+            assert!(
+                !body.contains("emitted_only") && !body.contains("execution_"),
+                "refusal must assert no status for the unreadable record: {body}"
+            );
+            assert!(
+                !body.contains(&rec),
+                "refusal body must not list the record: {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn effects_corrupt_row_does_not_mask_recorded_failure() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let rec = seed_record(&mgr, 10);
+            // A genuine recorded failure sits next to an undeserializable
+            // row: the store fails the whole list, so the failure is hidden.
+            seed_evidence(&mgr, &rec, false, Some(EffectOutcome::Failed), 20);
+            let bad = seed_evidence(&mgr, &rec, true, Some(EffectOutcome::Applied), 30);
+            corrupt_row(&backend, bad);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(
+                status, 503,
+                "a corrupt row must refuse the request; body={body}"
+            );
+            assert!(
+                !body.contains("emitted_only") && !body.contains("execution_failed"),
+                "a failure may not be asserted from a list that could not be read: {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn effects_failure_on_second_record_refuses_whole_request() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let first = seed_record(&mgr, 10);
+            let second = seed_record(&mgr, 20);
+            seed_evidence(&mgr, &first, true, Some(EffectOutcome::Applied), 15);
+            fail_reads(&backend, &second);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(
+                status, 503,
+                "a failure on the second record must refuse the whole request; body={body}"
+            );
+            assert!(
+                !body.contains(&first) && !body.contains(&second),
+                "refusal lists neither record: {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn effects_failure_on_first_record_refuses_whole_request() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let first = seed_record(&mgr, 10);
+            let second = seed_record(&mgr, 20);
+            seed_evidence(&mgr, &second, true, Some(EffectOutcome::Applied), 25);
+            fail_reads(&backend, &first);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(
+                status, 503,
+                "a failure on the first record must refuse the whole request; body={body}"
+            );
+            assert!(
+                !body.contains(&first) && !body.contains(&second),
+                "refusal lists neither record: {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn effects_read_failure_status_is_503() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let rec = seed_record(&mgr, 10);
+            fail_reads(&backend, &rec);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 503, "exact status; body={body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            assert_eq!(
+                v["error"].as_str(),
+                Some(FIXED_MESSAGE),
+                "the refusal carries the fixed message; body={body}"
+            );
+            assert_eq!(
+                v["reason"].as_str(),
+                Some("evidence_read_failed"),
+                "the refusal carries the stable reason; body={body}"
+            );
+        }
+
+        /// Property over the failure fixtures: whatever is stored next to
+        /// the failing read, a 200 response never contains `emitted_only`.
+        #[tokio::test]
+        async fn effects_read_failure_never_yields_emitted_only() {
+            // (name, stored rows as (success, outcome), corrupt the last row?, fail the read outright?)
+            type Row = (bool, Option<EffectOutcome>);
+            let scenarios: Vec<(&str, Vec<Row>, bool, bool)> = vec![
+                ("none stored, read fails", vec![], false, true),
+                (
+                    "success stored, read fails",
+                    vec![(true, Some(EffectOutcome::Applied))],
+                    false,
+                    true,
+                ),
+                (
+                    "failure stored, read fails",
+                    vec![(false, Some(EffectOutcome::Failed))],
+                    false,
+                    true,
+                ),
+                (
+                    "corrupt success row",
+                    vec![(true, Some(EffectOutcome::Applied))],
+                    true,
+                    false,
+                ),
+                (
+                    "failure plus corrupt row",
+                    vec![
+                        (false, Some(EffectOutcome::Failed)),
+                        (true, Some(EffectOutcome::NoOp)),
+                    ],
+                    true,
+                    false,
+                ),
+            ];
+            for (name, rows, corrupt_last, fail_read) in scenarios {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let rec = seed_record(&mgr, 10);
+                let mut last = None;
+                for (i, (success, outcome)) in rows.into_iter().enumerate() {
+                    last = Some(seed_evidence(&mgr, &rec, success, outcome, 20 + i as u64));
+                }
+                if corrupt_last {
+                    corrupt_row(&backend, last.unwrap());
+                }
+                if fail_read {
+                    fail_reads(&backend, &rec);
+                }
+                let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+                assert!(
+                    !(status == 200 && body.contains("emitted_only")),
+                    "{name}: unavailable evidence rendered as emitted_only (status {status}): {body}"
+                );
+            }
+        }
+
+        // ---- GUARD (labelled): vacuous at base, a lasting non-leak guard ----
+
+        #[tokio::test]
+        async fn effects_read_failure_body_does_not_leak_store_error() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let rec = seed_record(&mgr, 10);
+            fail_reads(&backend, &rec);
+            // A corrupt-row failure on a second record as well.
+            let rec2 = seed_record(&mgr, 20);
+            let bad = seed_evidence(&mgr, &rec2, true, Some(EffectOutcome::Applied), 25);
+            corrupt_row(&backend, bad);
+
+            let (_status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert!(
+                !body.contains(LEAK_MARKER)
+                    && !body.contains("deserialize")
+                    && !body.contains("injected")
+                    && !body.contains("Failed to list"),
+                "backend error text must never reach the client: {body}"
+            );
+        }
+
+        // ---- Negative controls / characterizations (GREEN at base) ----
+
+        #[tokio::test]
+        async fn effects_genuinely_empty_evidence_is_emitted_only() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            seed_record(&mgr, 10);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 200, "{body}");
+            let effects = effects_json(&body);
+            assert_eq!(effects.len(), 1);
+            assert_eq!(effects[0]["reconciliation_status"], "emitted_only");
+            assert_eq!(effects[0]["dispatch_evidence"], serde_json::json!([]));
+        }
+
+        #[tokio::test]
+        async fn effects_success_failure_and_stickiness_through_route() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let ok = seed_record(&mgr, 10);
+            let bad = seed_record(&mgr, 20);
+            seed_evidence(&mgr, &ok, true, Some(EffectOutcome::Applied), 15);
+            seed_evidence(&mgr, &bad, false, Some(EffectOutcome::Failed), 25);
+            // A later success does not erase the earlier failure.
+            seed_evidence(&mgr, &bad, true, Some(EffectOutcome::Applied), 35);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 200, "{body}");
+            let effects = effects_json(&body);
+            assert_eq!(effects.len(), 2);
+            assert_eq!(effects[0]["record_id"], ok.as_str());
+            assert_eq!(effects[0]["reconciliation_status"], "execution_evidenced");
+            assert_eq!(effects[1]["record_id"], bad.as_str());
+            assert_eq!(effects[1]["reconciliation_status"], "execution_failed");
+            assert_eq!(effects[1]["reconciliation_error"], "downstream refused");
+        }
+
+        #[tokio::test]
+        async fn effects_outcome_semantics_unchanged_through_route() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let noop = seed_record(&mgr, 10);
+            let partial = seed_record(&mgr, 20);
+            seed_evidence(&mgr, &noop, true, Some(EffectOutcome::NoOp), 15);
+            seed_evidence(&mgr, &partial, false, Some(EffectOutcome::Partial), 25);
+
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 200, "{body}");
+            let effects = effects_json(&body);
+            // Disclosed limits, pinned as they are today (not endorsed): a
+            // no-op counts as executed, a partial is shown as failed, and
+            // `outcome` is not exposed.
+            assert_eq!(effects[0]["reconciliation_status"], "execution_evidenced");
+            assert_eq!(effects[1]["reconciliation_status"], "execution_failed");
+            for e in &effects {
+                for row in e["dispatch_evidence"].as_array().unwrap() {
+                    assert!(
+                        row.get("outcome").is_none(),
+                        "outcome is not exposed: {row}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn effects_unknown_unaccepted_and_no_store_keep_their_meaning() {
+            // Unknown proposal -> 404.
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let (status, _) = get_effects(&mgr, &member, "governance:read", "no-such").await;
+            assert_eq!(status, 404);
+
+            // Known proposal with no emitted records -> 200 empty list.
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 200, "{body}");
+            assert!(effects_json(&body).is_empty());
+
+            // No receipt store wired -> 200 empty list (not a refusal).
+            let (bare, bare_pid, member) =
+                seeded_proposal(Arc::new(GovernanceManager::new())).await;
+            let (status, body) = get_effects(&bare, &member, "governance:read", &bare_pid.0).await;
+            assert_eq!(status, 200, "{body}");
+            assert!(effects_json(&body).is_empty());
+        }
+
+        #[tokio::test]
+        async fn effects_effect_index_read_failure_is_503_with_the_same_stable_reason() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            seed_record(&mgr, 10);
+            backend
+                .fail_effect_index
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+
+            // A failed effect-index read is the same unavailable-evidence
+            // refusal as a failed evidence read: 503, the fixed message, the
+            // stable machine-readable reason, and no backend text.
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 503, "body={body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            assert_eq!(v["error"].as_str(), Some(FIXED_MESSAGE), "body={body}");
+            assert_eq!(
+                v["reason"].as_str(),
+                Some("evidence_read_failed"),
+                "body={body}"
+            );
+            assert!(
+                !body.contains("injected") && !body.contains("Failed to list"),
+                "backend error text must never reach the client: {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn effects_recovery_after_fault_cleared_returns_true_status() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            let rec = seed_record(&mgr, 10);
+            seed_evidence(&mgr, &rec, true, Some(EffectOutcome::Applied), 15);
+            fail_reads(&backend, &rec);
+
+            let (status, _) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            // At base the fault is swallowed (200); the refusal itself is
+            // asserted by the RED tests. Here only the recovery matters.
+            assert!(status == 503 || status == 200);
+
+            backend.failing_records.lock().unwrap().clear();
+            let (status, body) = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+            assert_eq!(status, 200, "no sticky unavailable state: {body}");
+            assert_eq!(
+                effects_json(&body)[0]["reconciliation_status"],
+                "execution_evidenced"
+            );
+        }
+
+        #[tokio::test]
+        async fn effects_write_scope_alone_is_forbidden() {
+            let backend = Arc::new(HandlerTestReceiptBackend::new());
+            let (mgr, pid, member) = fixture(&backend).await;
+            seed_record(&mgr, 10);
+            let (status, _) = get_effects(&mgr, &member, "governance:write", &pid.0).await;
+            assert_eq!(status, 403, "the read route requires governance:read");
+        }
+
+        /// `GET /gov/proposals/{id}/deliberation` and
+        /// `GovernanceManager::get_deliberation` when a receipt, effect-index
+        /// or dispatch-evidence read fails.
+        ///
+        /// Each of the three reads used to be downgraded (receipt Err to
+        /// "no decision", effect-index Err to "no effects", evidence Err to
+        /// "no evidence"), so unavailable evidence was rendered as absence.
+        /// The endpoint now refuses the whole request (503, fixed message).
+        mod deliberation_route {
+            use super::*;
+
+            /// GET the deliberation route as a caller holding exactly
+            /// `scope`; returns `(status, body)`.
+            async fn get_deliberation_route(
+                mgr: &Arc<GovernanceManager>,
+                member: &Did,
+                scope: &str,
+                proposal_id: &str,
+            ) -> (u16, String) {
+                let ctx = GovernanceContext {
+                    manager: mgr.clone(),
+                    emitter: NoopEventEmitter,
+                    on_charter_accepted: None,
+                    on_proposal_accepted: None,
+                    on_proposal_accepted_with_evidence: None,
+                    member_checker: None,
+                    steward_checker: None,
+                    suspension_checker: None,
+                    membership_resolver: None,
+                    sdis_service: None,
+                    mandate_gate: None,
+                    build_mode: GovernanceContextBuildMode::Test,
+                };
+                let app = deliberation_test_app!(ctx, member, scope);
+                let req = test::TestRequest::get()
+                    .uri(&format!("/proposals/{proposal_id}/deliberation"))
+                    .to_request();
+                let resp = test::call_service(&app, req).await;
+                let status = resp.status().as_u16();
+                let body = test::read_body(resp).await;
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+
+            fn trail_effects(body: &str) -> Vec<serde_json::Value> {
+                let v: serde_json::Value = serde_json::from_str(body).expect("200 body is JSON");
+                v["emitted_effects"]
+                    .as_array()
+                    .expect("emitted_effects array")
+                    .clone()
+            }
+
+            const DELIBERATION_FIXED_MESSAGE: &str = "service unavailable: deliberation evidence \
+                                                      could not be read; the request was not \
+                                                      carried out";
+
+            // ---- RED at base: an unreadable read must refuse the request ----
+
+            #[tokio::test]
+            async fn deliberation_evidence_read_failure_refuses_request() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let rec = seed_record(&mgr, 10);
+                fail_reads(&backend, &rec);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(
+                    status, 503,
+                    "an unreadable evidence list must refuse the deliberation trail; body={body}"
+                );
+                assert!(
+                    !body.contains("emitted_only") && !body.contains(&rec),
+                    "refusal asserts no status and lists no record: {body}"
+                );
+            }
+
+            #[tokio::test]
+            async fn deliberation_corrupt_evidence_row_does_not_mask_failure() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let rec = seed_record(&mgr, 10);
+                seed_evidence(&mgr, &rec, false, Some(EffectOutcome::Failed), 20);
+                let bad = seed_evidence(&mgr, &rec, true, Some(EffectOutcome::Applied), 30);
+                corrupt_row(&backend, bad);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(
+                    status, 503,
+                    "a corrupt row must refuse the deliberation trail; body={body}"
+                );
+                assert!(
+                    !body.contains("emitted_only") && !body.contains("execution_failed"),
+                    "no status may be asserted from an unreadable list: {body}"
+                );
+            }
+
+            #[tokio::test]
+            async fn deliberation_second_record_failure_refuses_whole_trail() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let first = seed_record(&mgr, 10);
+                let second = seed_record(&mgr, 20);
+                seed_evidence(&mgr, &first, true, Some(EffectOutcome::Applied), 15);
+                fail_reads(&backend, &second);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(
+                    status, 503,
+                    "a failure on the second record must refuse the whole trail; body={body}"
+                );
+                assert!(
+                    !body.contains(&first) && !body.contains(&second),
+                    "refusal lists neither record: {body}"
+                );
+            }
+
+            #[tokio::test]
+            async fn deliberation_first_record_failure_refuses_whole_trail() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let first = seed_record(&mgr, 10);
+                let second = seed_record(&mgr, 20);
+                seed_evidence(&mgr, &second, true, Some(EffectOutcome::Applied), 25);
+                fail_reads(&backend, &first);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(
+                    status, 503,
+                    "a failure on the first record must refuse the whole trail; body={body}"
+                );
+                assert!(
+                    !body.contains(&first) && !body.contains(&second),
+                    "refusal lists neither record: {body}"
+                );
+            }
+
+            #[tokio::test]
+            async fn deliberation_decision_receipt_read_failure_refuses_request() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                backend
+                    .fail_decision_receipt
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(
+                    status, 503,
+                    "an unreadable decision receipt must refuse, not read as undecided; body={body}"
+                );
+            }
+
+            #[tokio::test]
+            async fn deliberation_effect_index_read_failure_refuses_request() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                seed_record(&mgr, 10);
+                backend
+                    .fail_effect_index
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(
+                    status, 503,
+                    "an unreadable effect index must refuse, not read as no effects; body={body}"
+                );
+            }
+
+            #[tokio::test]
+            async fn deliberation_read_failure_status_is_503() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let rec = seed_record(&mgr, 10);
+                fail_reads(&backend, &rec);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 503, "exact status; body={body}");
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                assert_eq!(
+                    v["error"].as_str(),
+                    Some(DELIBERATION_FIXED_MESSAGE),
+                    "the refusal carries the fixed message; body={body}"
+                );
+            }
+
+            /// Property: whichever of the three reads fails, a 200 body never
+            /// presents the failure as absence.
+            #[tokio::test]
+            async fn deliberation_read_failure_never_yields_absence() {
+                // 0 = evidence read fails, 1 = corrupt row, 2 = receipt read
+                // fails, 3 = effect-index read fails.
+                for scenario in 0..4u8 {
+                    let backend = Arc::new(HandlerTestReceiptBackend::new());
+                    let (mgr, pid, member) = fixture(&backend).await;
+                    let rec = seed_record(&mgr, 10);
+                    match scenario {
+                        0 => fail_reads(&backend, &rec),
+                        1 => {
+                            let bad =
+                                seed_evidence(&mgr, &rec, true, Some(EffectOutcome::Applied), 20);
+                            corrupt_row(&backend, bad);
+                        }
+                        2 => backend
+                            .fail_decision_receipt
+                            .store(true, std::sync::atomic::Ordering::SeqCst),
+                        _ => backend
+                            .fail_effect_index
+                            .store(true, std::sync::atomic::Ordering::SeqCst),
+                    }
+                    let (status, body) =
+                        get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                    assert_ne!(
+                        status, 200,
+                        "scenario {scenario}: an unreadable read was answered 200: {body}"
+                    );
+                }
+            }
+
+            /// Manager level: the same three reads make `get_deliberation`
+            /// itself fail rather than return a trail.
+            #[tokio::test]
+            async fn manager_get_deliberation_refuses_each_unreadable_read() {
+                for scenario in 0..3u8 {
+                    let backend = Arc::new(HandlerTestReceiptBackend::new());
+                    let (mgr, pid, _member) = fixture(&backend).await;
+                    let rec = seed_record(&mgr, 10);
+                    match scenario {
+                        0 => fail_reads(&backend, &rec),
+                        1 => backend
+                            .fail_decision_receipt
+                            .store(true, std::sync::atomic::Ordering::SeqCst),
+                        _ => backend
+                            .fail_effect_index
+                            .store(true, std::sync::atomic::Ordering::SeqCst),
+                    }
+                    let got = mgr.get_deliberation(&pid).await;
+                    assert!(
+                        got.is_err(),
+                        "scenario {scenario}: get_deliberation returned a trail from an unreadable read"
+                    );
+                }
+            }
+
+            // ---- GUARD (labelled): vacuous at base, a lasting non-leak guard ----
+
+            #[tokio::test]
+            async fn deliberation_read_failure_body_does_not_leak_store_error() {
+                for scenario in 0..3u8 {
+                    let backend = Arc::new(HandlerTestReceiptBackend::new());
+                    let (mgr, pid, member) = fixture(&backend).await;
+                    let rec = seed_record(&mgr, 10);
+                    match scenario {
+                        0 => fail_reads(&backend, &rec),
+                        1 => backend
+                            .fail_decision_receipt
+                            .store(true, std::sync::atomic::Ordering::SeqCst),
+                        _ => backend
+                            .fail_effect_index
+                            .store(true, std::sync::atomic::Ordering::SeqCst),
+                    }
+                    let (_status, body) =
+                        get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                    assert!(
+                        !body.contains(LEAK_MARKER)
+                            && !body.contains("injected")
+                            && !body.contains("Failed to list")
+                            && !body.contains("deserialize"),
+                        "scenario {scenario}: backend error text must never reach the client: {body}"
+                    );
+                }
+            }
+
+            // ---- Negative / positive controls (GREEN at base) ----
+
+            #[tokio::test]
+            async fn deliberation_genuinely_empty_evidence_is_emitted_only() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                seed_record(&mgr, 10);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "{body}");
+                let effects = trail_effects(&body);
+                assert_eq!(effects.len(), 1);
+                assert_eq!(effects[0]["reconciliation_status"], "emitted_only");
+                assert_eq!(effects[0]["dispatch_evidence"], serde_json::json!([]));
+            }
+
+            #[tokio::test]
+            async fn deliberation_success_failure_and_limits_through_route() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let ok = seed_record(&mgr, 10);
+                let bad = seed_record(&mgr, 20);
+                let noop = seed_record(&mgr, 30);
+                let partial = seed_record(&mgr, 40);
+                seed_evidence(&mgr, &ok, true, Some(EffectOutcome::Applied), 15);
+                seed_evidence(&mgr, &bad, false, Some(EffectOutcome::Failed), 25);
+                seed_evidence(&mgr, &bad, true, Some(EffectOutcome::Applied), 26);
+                seed_evidence(&mgr, &noop, true, Some(EffectOutcome::NoOp), 35);
+                seed_evidence(&mgr, &partial, false, Some(EffectOutcome::Partial), 45);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "{body}");
+                let effects = trail_effects(&body);
+                assert_eq!(effects.len(), 4);
+                assert_eq!(effects[0]["reconciliation_status"], "execution_evidenced");
+                // A later success does not erase the earlier failure.
+                assert_eq!(effects[1]["reconciliation_status"], "execution_failed");
+                // Disclosed limits, pinned as they are (not endorsed).
+                assert_eq!(effects[2]["reconciliation_status"], "execution_evidenced");
+                assert_eq!(effects[3]["reconciliation_status"], "execution_failed");
+                for e in &effects {
+                    for row in e["dispatch_evidence"].as_array().unwrap() {
+                        assert!(row.get("outcome").is_none(), "outcome not exposed: {row}");
+                    }
+                }
+            }
+
+            #[tokio::test]
+            async fn deliberation_unknown_and_no_store_keep_their_meaning() {
+                // Unknown proposal -> 404.
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let (status, _) =
+                    get_deliberation_route(&mgr, &member, "governance:read", "no-such").await;
+                assert_eq!(status, 404);
+
+                // Store wired, decision receipt legitimately absent (Ok(None)):
+                // 200 with no governance_decision, not a refusal.
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "{body}");
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert!(v.get("governance_decision").is_none_or(|d| d.is_null()));
+
+                // No receipt store wired: "not available by construction" is
+                // still a 200, never a 503.
+                let (bare, bare_pid, member) =
+                    seeded_proposal(Arc::new(GovernanceManager::new())).await;
+                let (status, body) =
+                    get_deliberation_route(&bare, &member, "governance:read", &bare_pid.0).await;
+                assert_eq!(status, 200, "{body}");
+                assert!(trail_effects(&body).is_empty());
+            }
+
+            #[tokio::test]
+            async fn deliberation_recovery_after_fault_cleared_returns_true_status() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let rec = seed_record(&mgr, 10);
+                seed_evidence(&mgr, &rec, true, Some(EffectOutcome::Applied), 15);
+                fail_reads(&backend, &rec);
+
+                let (status, _) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                // At base the fault is swallowed (200); the refusal itself is
+                // asserted by the RED tests. Only the recovery matters here.
+                assert!(status == 503 || status == 200);
+
+                backend.failing_records.lock().unwrap().clear();
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "no sticky unavailable state: {body}");
+                assert_eq!(
+                    trail_effects(&body)[0]["reconciliation_status"],
+                    "execution_evidenced"
+                );
+            }
+
+            #[tokio::test]
+            async fn deliberation_write_scope_alone_is_forbidden() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                seed_record(&mgr, 10);
+                let (status, _) =
+                    get_deliberation_route(&mgr, &member, "governance:write", &pid.0).await;
+                assert_eq!(status, 403, "the read route requires governance:read");
+            }
+
+            /// A damaged receipt index (malformed hash or dangling entry) is
+            /// invisible to the lenient lookup, which reports "no receipt". The
+            /// deliberation trail must read strictly and refuse instead.
+            #[tokio::test]
+            async fn deliberation_damaged_receipt_index_refuses_instead_of_no_decision() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                seed_record(&mgr, 10);
+                backend
+                    .fail_strict_receipt
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 503, "body={body}");
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                assert_eq!(v["reason"].as_str(), Some("evidence_read_failed"), "{body}");
+                assert!(!body.contains(LEAK_MARKER), "no backend text: {body}");
+
+                // Control: with the damage cleared the trail is served (no sticky refusal).
+                backend
+                    .fail_strict_receipt
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "{body}");
+            }
+
+            // ---- meeting records: real sled damage behind the route ----
+
+            /// The seeded proposal plus two meetings whose agendas link it,
+            /// stored in the production sled meeting store, so damage below is
+            /// a real removed or overwritten row, not an injected fault.
+            ///
+            /// Meeting ids are fixed so the damaged meeting's position in the
+            /// domain-index scan is explicit: before the kept meeting when
+            /// `damaged_sorts_first`, after it otherwise.
+            async fn sled_meeting_fixture(
+                damaged_sorts_first: bool,
+            ) -> (
+                Arc<GovernanceManager>,
+                ProposalId,
+                Did,
+                Arc<sled::Db>,
+                tempfile::TempDir,
+                [icn_governance::Meeting; 2],
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let db = Arc::new(
+                    sled::Config::new()
+                        .path(dir.path())
+                        .temporary(true)
+                        .open()
+                        .expect("sled open"),
+                );
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let mgr = GovernanceManager::new()
+                    .with_receipt_store(backend)
+                    .with_meeting_store(Arc::new(crate::manager::SledMeetingStore::new(
+                        db.clone(),
+                    )));
+                let (mgr, pid, member) = seeded_proposal(Arc::new(mgr)).await;
+                let domain = mgr.get_proposal(&pid).await.unwrap().unwrap().domain_id;
+                let damaged_id = if damaged_sorts_first {
+                    "meeting-a-damaged"
+                } else {
+                    "meeting-c-damaged"
+                };
+                let mut meetings = Vec::new();
+                for (id, title) in [
+                    ("meeting-b-kept", "MEETING-KEPT-TITLE"),
+                    (damaged_id, "MEETING-DAMAGED-TITLE"),
+                ] {
+                    let mut m = icn_governance::Meeting::new(
+                        icn_governance::MeetingId::from_raw(id),
+                        domain.0.clone(),
+                        title.to_string(),
+                        member.to_string(),
+                        1_700_000_000,
+                    );
+                    let mut item = icn_governance::AgendaItem::new(title);
+                    item.linked_proposal = Some(pid.clone());
+                    m.agenda.push(item);
+                    mgr.update_meeting(&m).unwrap();
+                    meetings.push(m);
+                }
+                let meetings: [icn_governance::Meeting; 2] = meetings.try_into().unwrap();
+                (mgr, pid, member, db, dir, meetings)
+            }
+
+            fn assert_meeting_refusal(status: u16, body: &str) {
+                assert_eq!(
+                    status, 503,
+                    "damaged meeting records must refuse the trail; body={body}"
+                );
+                let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                assert_eq!(
+                    v["error"].as_str(),
+                    Some(DELIBERATION_FIXED_MESSAGE),
+                    "{body}"
+                );
+                assert_eq!(v["reason"].as_str(), Some("evidence_read_failed"), "{body}");
+                assert!(
+                    !body.contains("MEETING-KEPT-TITLE"),
+                    "no partial trail may be served: {body}"
+                );
+                for leak in ["Sled", "sled", "decode", "Failed to list", "meeting:"] {
+                    assert!(!body.contains(leak), "backend text {leak:?} leaked: {body}");
+                }
+            }
+
+            /// A domain-index entry whose meeting record is missing used to be
+            /// skipped, serving a 200 trail with fewer meetings. Here the
+            /// damaged entry is scanned AFTER the kept one.
+            #[tokio::test]
+            async fn deliberation_dangling_meeting_index_refuses_instead_of_partial_trail() {
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) =
+                    sled_meeting_fixture(false).await;
+
+                // Control: both linked meetings are served while the store is intact.
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_eq!(status, 200, "{body}");
+                assert!(
+                    body.contains("MEETING-KEPT-TITLE") && body.contains("MEETING-DAMAGED-TITLE")
+                );
+
+                db.remove(format!("meeting:{}", damaged.id.0).as_bytes())
+                    .unwrap();
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_meeting_refusal(status, &body);
+                let err = mgr.get_deliberation(&pid).await.unwrap_err();
+                assert!(
+                    err.downcast_ref::<crate::manager::DeliberationEvidenceUnavailable>()
+                        .is_some(),
+                    "the manager refuses with the typed error: {err:#}"
+                );
+
+                // Unrelated route behaviour is unchanged: the meeting list still
+                // reads the domain leniently.
+                let domain = mgr.get_proposal(&pid).await.unwrap().unwrap().domain_id;
+                assert_eq!(mgr.list_meetings(&domain.0).unwrap().len(), 1);
+            }
+
+            /// An undecodable meeting record used to surface as a 500 whose body
+            /// carried the decode error.
+            #[tokio::test]
+            async fn deliberation_undecodable_meeting_record_is_503_not_500() {
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) =
+                    sled_meeting_fixture(false).await;
+                db.insert(
+                    format!("meeting:{}", damaged.id.0).as_bytes(),
+                    &b"\xFFnot-a-meeting"[..],
+                )
+                .unwrap();
+
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_meeting_refusal(status, &body);
+            }
+
+            /// The same dangling entry, scanned BEFORE the kept meeting: the
+            /// refusal does not depend on where the damage sits.
+            #[tokio::test]
+            async fn deliberation_dangling_meeting_sorted_first_refuses() {
+                let (mgr, pid, member, db, _dir, [_kept, damaged]) =
+                    sled_meeting_fixture(true).await;
+                db.remove(format!("meeting:{}", damaged.id.0).as_bytes())
+                    .unwrap();
+                let (status, body) =
+                    get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                assert_meeting_refusal(status, &body);
+            }
+
+            // ---- typed error and the one mapping arm (GREEN commit) ----
+
+            #[tokio::test]
+            async fn typed_error_display_carries_no_backend_text() {
+                let text = crate::manager::DeliberationEvidenceUnavailable.to_string();
+                assert_eq!(text, "deliberation evidence could not be read");
+                assert!(!text.contains(LEAK_MARKER) && !text.contains("Failed to list"));
+            }
+
+            #[tokio::test]
+            async fn anyhow_to_api_maps_only_the_typed_error_to_503() {
+                use actix_web::ResponseError;
+                // Even wrapped in context, the typed error maps to the fixed 503.
+                let typed = anyhow::Error::new(crate::manager::DeliberationEvidenceUnavailable)
+                    .context("while assembling the trail");
+                let api = anyhow_to_api(typed);
+                assert_eq!(api.status_code().as_u16(), 503);
+                assert!(
+                    matches!(
+                        &api,
+                        ApiError::ServiceUnavailableWithReason { reason, .. }
+                            if *reason == "evidence_read_failed"
+                    ),
+                    "the typed error carries the same stable reason as the effects route"
+                );
+                assert_eq!(
+                    api.to_string(),
+                    "service unavailable: deliberation evidence could not be read; \
+                     the request was not carried out"
+                );
+                // Unrelated errors keep their established mapping (no catch-all arm).
+                assert_eq!(
+                    anyhow_to_api(anyhow::anyhow!("some other failure"))
+                        .status_code()
+                        .as_u16(),
+                    500
+                );
+                assert_eq!(
+                    anyhow_to_api(anyhow::Error::new(
+                        icn_governance::GovernanceError::ProposalNotFound("p".to_string())
+                    ))
+                    .status_code()
+                    .as_u16(),
+                    404
+                );
+            }
         }
     }
 }

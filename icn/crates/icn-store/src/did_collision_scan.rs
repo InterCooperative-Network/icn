@@ -1098,6 +1098,25 @@ pub fn n2a_deferred_namespaces() -> Vec<DeferredNamespace> {
                                 that spells did:icn: adds a false principal or an unreadable \
                                 row.",
         },
+        DeferredNamespace {
+            name: "gateway/notification_by_recipient",
+            // `idx_notif_recipient:` ‖ recipient spelling ‖ `:` ‖ created_at ‖ `:` ‖ notification
+            // id (icn-gateway notification_store.rs `add_notification`); the value is empty. The
+            // first in-app notification a node stores writes one, so an ordinary settlement does.
+            prefix: b"idx_notif_recipient:",
+            gate: "#2627 registry: gateway P5 lookup projections (n2-a-migration-gate §11.4)",
+            inventory_rows: &[76],
+            posture: DeferredCollisionPosture::ReportOnly,
+            posture_rationale:
+                "A lookup projection over the canonical `notif:<id>` row, which holds \
+                                the recipient itself. Nothing reads it at startup, folds it by \
+                                principal or writes a survivor back: a lookup scans one recipient \
+                                spelling, and mark-read and delete refuse a recipient that \
+                                differs from the canonical row. Not a statement that the lookup \
+                                is principal-correct: a second spelling of a recipient finds \
+                                nothing. That needs the canonical-membership read of §11.3, and \
+                                only then may the rows be registered as Equivalent.",
+        },
     ]
 }
 
@@ -2036,6 +2055,26 @@ pub fn n2a_keyspaces() -> Vec<KeyspaceDescriptor> {
                         written before that guard. Already-split steward records are not \
                         dispositioned here.",
         },
+        KeyspaceDescriptor {
+            name: "icn-ledger/member_since",
+            // `membership:since:<spelling>` is the whole key: `SledMembershipStore::since_key`
+            // appends the account's `Display` and nothing else. The first entry that touches an
+            // account writes it, so one booked decision is enough.
+            prefix: b"membership:since:",
+            inventory_rows: &[16],
+            disposition: MergeDisposition::FailClosed,
+            basis: RuleBasis::Established,
+            slash_ends_did: false,
+            did_ends_key: true,
+            principal_region: PrincipalRegion::WholeKey,
+            rationale: "Authoritative join date of an account, written once and never updated; the \
+                        new-member credit ramp is computed from it. Two rows for one principal \
+                        are two join dates. Keeping the maximum would take tenure away, and \
+                        keeping the minimum is not a disposition this registry has. \
+                        RuleBasis::Established records only that refusal is the rule until the \
+                        ledger's credit policy decides (n2-a-migration-gate §11.4). One row per \
+                        principal is clear.",
+        },
     ]
 }
 
@@ -2053,7 +2092,7 @@ mod tests {
     /// third-to-last here — so this list is the order itself, pinned, and
     /// every addition appends to the tail of the registry rather than
     /// reordering what preceded it.
-    const WHOLE_KEY_NAMES: [&str; 17] = [
+    const WHOLE_KEY_NAMES: [&str; 18] = [
         "icn-net/replay_max_seq",
         "icn-net/replay_finalized",
         "icn-net/replay_sender_regime",
@@ -2071,6 +2110,7 @@ mod tests {
         "icn-ledger/treasury",
         "icn-gateway/listing_interest_uniqueness",
         "icn-commons/steward_by_did",
+        "icn-ledger/member_since",
     ];
 
     /// Build a `did:icn:` spelling of `bytes` in the given multibase base.
@@ -2869,6 +2909,7 @@ mod tests {
         assert!(names.contains(&"governance/votes"));
         assert!(names.contains(&"security/misbehavior"));
         assert!(names.contains(&"rpc/auth-challenges"));
+        assert!(names.contains(&"gateway/notification_by_recipient"));
 
         // Every deferral must name the gate that owns it, so the exclusion is
         // auditable rather than merely convenient — and must say what a
@@ -3566,7 +3607,8 @@ mod tests {
             "trust-app/sequences_issuer",
             "trust-app/sequences_receiver",
             "icn-coop/member",
-            "icn-ledger/treasury", // `ledger:treasury:<did>`, nothing after
+            "icn-ledger/treasury",     // `ledger:treasury:<did>`, nothing after
+            "icn-ledger/member_since", // `membership:since:<did>`, nothing after
         ] {
             assert_eq!(ends(n), Some(true), "{n} keys end with the DID");
         }
