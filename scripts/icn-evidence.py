@@ -1307,18 +1307,36 @@ LINKS_LIMIT = 500_000       # entries looked at below one directory
 
 class Links:
     """Every link below the directories that the tasks' patterns lead to, by the place it really is. Ignored ones count: a task can
-    write through them too. A directory is looked through when a pattern first reaches it, also outside the worktrees."""
+    write through them too. A directory is looked through when a pattern first reaches it, also outside the worktrees.
+    `names` holds the files that have several names (hard links), by what they are on disk."""
     def __init__(self) -> None:
         self.to: dict[str, str] = {}
+        self.names: dict[tuple[int, int], set[str]] = {}
         self.seen: set[str] = set()
         self.too_large: list[str] = []
+
+    def note(self, st: os.stat_result, place: str) -> None:
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            self.names.setdefault((st.st_dev, st.st_ino), set()).add(place)
+
+    def in_reach(self, ps: list[str]) -> set[tuple[int, int]]:
+        """Of the files with two or more known names, all that these places may own, and some more: a quick first look."""
+        plain = {posixpath.normpath(p) for p in ps if literal_prefix(p) == p}
+        starts = [literal_prefix(posixpath.normpath(p)).translate(_LITERAL) for p in ps if literal_prefix(p) != p]
+        return {i for i, names in self.names.items() if len(names) > 1 and any(
+            not plain.isdisjoint([n, *map(str, Path(n).parents)]) or any(n.startswith(s) or s.startswith(n) for s in starts) for n in names)}
+
+    def one_file(self, xs: list[str], ys: list[str], files: set[tuple[int, int]]) -> bool:
+        """Do both own one of these files, each under some name?"""
+        return any(meet(xs, names) and meet(ys, names) for names in (list(self.names[i]) for i in files))
 
     def look_below(self, place: str) -> None:
         if place == "/" or not self.seen.isdisjoint([place, *map(str, Path(place).parents)]):
             return
         top = place.translate(_BACK)
         try:
-            if not stat.S_ISDIR(os.stat(top).st_mode):
+            if not stat.S_ISDIR((st := os.stat(top)).st_mode):
+                self.note(st, place)
                 return
         except (FileNotFoundError, NotADirectoryError):
             return
@@ -1334,11 +1352,13 @@ class Links:
                 return
             for f in (os.path.join(d, n) for n in dirs + files):
                 try:
-                    is_link = stat.S_ISLNK(os.lstat(f).st_mode)
+                    st = os.lstat(f)
                 except FileNotFoundError:       # gone since it was listed
                     continue
-                if is_link:
+                if stat.S_ISLNK(st.st_mode):
                     self.to[f.translate(_LITERAL)] = _real(f)
+                else:
+                    self.note(st, f.translate(_LITERAL))
 
 
 def places(pattern: str, wt: Path, links: Links) -> list[str]:
@@ -1433,6 +1453,7 @@ def cmd_ownership(a: argparse.Namespace) -> int:
     if links.too_large:
         print(f"ownership cannot be judged: {', '.join(links.too_large)}: too many files to look through for links", file=sys.stderr)
         return EXIT_ERROR
+    owned = [[(p, at, links.in_reach(at)) for p, at in one] for one in owned]      # only now is every name known
     def target(t: dict) -> str:         # a relative one is below its own worktree
         return os.path.join(t["worktree"], t["cargo_target"])
     for i in range(len(tasks)):
@@ -1443,8 +1464,8 @@ def cmd_ownership(a: argparse.Namespace) -> int:
                                   "detail": x["cargo_target"],
                                   "resolve": "serialize the builds, or give each its own target directory"})
             same = same_place(x.get("worktree"), y.get("worktree"))
-            for pa, pb in [(pa, pb) for pa, at in owned[i] for pb, bt in owned[j]      # whichever worktrees they are named in
-                           if meet(at, bt)]:
+            for pa, pb in [(pa, pb) for pa, at, ha in owned[i] for pb, bt, hb in owned[j]      # whichever worktrees they are named in
+                           if meet(at, bt) or links.one_file(at, bt, ha & hb)]:
                 at = f"in {x.get('worktree')}" if same else f"({x.get('worktree')} and {y.get('worktree')} lead to one place)"
                 conflicts.append({"tasks": [x["id"], y["id"]], "kind": "overlapping writers", "detail": f"{pa} vs {pb} {at}",
                                   "resolve": "name one owner, or order the tasks; the coordinator integrates"})

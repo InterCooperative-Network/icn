@@ -654,6 +654,22 @@ with tempfile.TemporaryDirectory() as td:
         (b / link).symlink_to(to)
     rc, o = own([{"id": "1", "worktree": str(b / "wt"), "paths": ["l/../d"]}, {"id": "2", "worktree": str(b), "paths": ["third/x"]}])
     check("ownership: a path that climbs out of a link is followed where it really goes", rc == 8, (rc, o))
+    hard = top / "hard"
+    for d in ("src", "gen/deep", "other"):
+        (hard / d).mkdir(parents=True)
+    for f in ("src/a.rs", "src/b.rs", "other/x.rs"):
+        (hard / f).write_text("x\n")
+    for new in ("a2.rs", "gen/deep/a.rs", "gen/[a].rs"):
+        os.link(hard / "src/a.rs", hard / new)
+    os.link(hard / "other/x.rs", top / "elsewhere.rs")
+    (hard / "to").symlink_to("gen")
+    for x, y, clash in (("src/a.rs", "a2.rs", True), ("src/*.rs", "a2.rs", True), ("src", "gen", True), ("src/a.rs", "gen/**", True), ("src/**", "gen/*/a.rs", True), ("src/a.rs", "gen/[a].rs", True),
+                        ("src/a.rs", "to/deep/a.rs", True), ("src/b.rs", "a2.rs", False), ("src/b*", "gen/**", False), ("other", "src", False), ("other/x.rs", "a2.rs", False)):
+        for p, q in ((x, y), (y, x)):
+            rc, o = own([{"id": "1", "worktree": str(hard), "paths": [p]}, {"id": "2", "worktree": str(hard), "paths": [q]}])
+            check(f"ownership: hard links: {p} and {q} {'hold one file' if clash else 'do not meet'}", rc == (8 if clash else 0), (rc, o))
+    rc, o = own([{"id": "1", "worktree": str(hard), "paths": ["src/a.rs", "a2.rs"]}, {"id": "2", "worktree": str(hard), "paths": ["src/b.rs"]}])
+    check("ownership: one task may own both names of a file", rc == 0, (rc, o))
     many, t0 = top / "many", time.time()
     for side in "ab":
         (many / side).mkdir(parents=True)
