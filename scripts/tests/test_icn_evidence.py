@@ -2648,6 +2648,16 @@ with tempfile.TemporaryDirectory() as td:
     for script, want in (("x=$(a | b)", False), ("x=$(a | b; c)", True), ("x=$(a | b;  )", False), ("x=$(a | b\nc)", True), ("x=$(c; a | b)", False), ("x=$(a || b; c)", False), ("x=$( (a | b); c)", True),
                          ("x=$(a | b)$(c | d)", True), ("echo $(a | b)", True), ("x=$(a; (b); c | d)", False), ("x=$(a | (b; c) )", True)):
         check(f"record: {script!r} hides a failure: {want}", _m.masked_pipeline([*B, script]) is want)
+    E = ["bash", "-eo", "pipefail", "-c"]
+    for shell, script, want in ((B, "a | b; c", True), (B, "a | b\nc", True), (B, "a | b || true", True), (B, "a | b & wait", True), (B, "for x in 1; do a | b; done", True), (B, "x=$(a | b); c", True), (B, 'x="$(a | b)"; c "d"', True), (E, 'x="$(a | b)"; c "d"', False),
+                                (B, "a |\n b", False), (B, "a \\\n | b", False), (B, "a |& b", False), (B, "a 2>&1 | b", False), (B, "a | b 2>&1", False), (B, "a | b;\n", False), (B, "c; a | b", False),
+                                (B, "(a | b)", False), (B, "a | b && c", False), (B, "a | awk '{print; next}'", False), (B, "a | b # don't\nc # can't", True), (B, "a | b \\'; c; d \\'", True),
+                                (E, "a | b; c", False), (E, "a | b\nc", False), (E, "a | b || true", True), (E, "a | b & wait", True), (E, "set +e; a | b; c", True), (E, "set +o errexit; a | b; c", True),
+                                (["bash", "-c"], "set -euo pipefail; a | b; c", False), (["bash", "-c"], "set -o pipefail; a | b; c", True), (["bash", "-c"], "set -o errexit -o pipefail\na | b\nc", False),
+                                (["bash", "-o", "errexit", "-o", "pipefail", "-c"], "a | b; c", False), (["bash", "-e", "+e", "-o", "pipefail", "-c"], "a | b; c", True)):
+        check(f"record: {' '.join(shell)} {script!r}: a later command may hide the pipeline's failure: {want}", _m.masked_pipeline([*shell, script]) is want)
+    for script, want in (("false | cat; echo done", 5), ("true | cat", 0)):
+        rc, o = tool("record", "run", "--task", "later", "--out", str(Path(td) / "ev"), "--cwd", str(r), "--runs-no-tests", "--", *B, script); check(f"record run: {script!r} gives {want}", rc == want, (rc, o))
     (Path(td) / "other").mkdir()
     for a, b, want in (("target", "target", 0), ("target", "../whole/repo/target", 8), (f"{td}/shared", f"{td}/shared/", 8), ("../shared", f"{td}/shared", 0), (".", None, 0)):
         got = two({"cargo_target": a}, {"cargo_target": b, "worktree": str(Path(td) / "other")})

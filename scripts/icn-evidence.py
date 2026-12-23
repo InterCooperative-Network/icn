@@ -528,6 +528,22 @@ def drops_status(script: str) -> bool:
     return False
 
 
+def later_command_hides(script: str, errexit: bool) -> bool:
+    """May what follows the first pipeline replace its status? `||` and `&` always may, any other command unless `set -e` is in force.
+    `a | b || exit 1` counts too: what the right side does is not looked into."""
+    text = re.sub(r"\\\n", " ", script)
+    if not re.search(r"#|\$['(]", text):        # else a quote may be part of a comment, not end where it seems to, or hold a pipeline
+        text = re.sub(r"\\.|'[^']*'|\"(?:[^\"\\]|\\.)*\"", "q", text, flags=re.S)
+    text = re.sub(r"\|&?[ \t]*\n\s*", "| ", text.replace("|&", "|"))
+    pipe = re.search(_ONE_PIPE, text)
+    if not pipe:
+        return False
+    rest = text[pipe.end():]
+    if re.search(r"\|\||(?<![&<>|])&(?![&>])", rest):
+        return True
+    return not errexit and bool(re.search(r"[;\n][\s;)]*[^\s;)]", rest))
+
+
 def _dash_c(w: str) -> bool:
     return bool(DASH_C.fullmatch(w) or has_pipe(w) and re.match(r"-[a-zA-Z]*c", w))      # also `-c'a | b'` as one word
 
@@ -551,7 +567,7 @@ def _env_splits(words: list[str]) -> bool:
 def masked_pipeline(cmd: list[str]) -> bool:
     """Might a pipeline in this command hide a failure? A shell is cleared only when it is understood completely: plain options that leave
     pipefail on (or a script that begins by setting it), and nothing later that could turn it off or start another shell. Not looked into:
-    a failure that a later command of the script hides, as any failing command without `set -e` is;
+    a failing command that is not a pipeline and that a later command hides (`false; echo done`), a pipeline that is negated or a condition,
     what a script file, a sourced file or text piped into a shell does, and a pipeline that a program not named above hands to a shell itself."""
     last = max((i for i, w in enumerate(cmd) if has_pipe(w)), default=None)
     if last is None:
@@ -594,17 +610,22 @@ def _shell_masks(name: str, words: list[str]) -> bool | None:
         return None if script and script[0] not in "-+" and not has_pipe(script) else True
     if script[:1] in ("-", "+"):        # an option that is not understood, not the script
         return True
-    on = False
-    for o, value in zip(options, options[1:]):
+    on = errexit = False
+    for o, value in zip(options, [*options[1:], ""]):
         if value == "pipefail":
             on = o[0] == "-"
+        if value == "errexit" or re.match(r"[-+][a-zA-Z]*e", o):
+            errexit = o[0] == "-"
     first = lead.group(0) if (lead := LEADING_SETS.match(script)) else ""
     on |= bool(re.search(r"o[ \t]+pipefail\b", first))
     if not on or re.match(r"fi|t?c", name):         # fish and csh have no pipefail
         return True
     rest = re.sub(r"\\\n|[_\\'\"]", "", script[len(first):].lower())
+    errexit |= bool(re.search(r"(?<!\S)-[a-zA-Z]*e|\berrexit\b", first))
+    errexit &= not re.search(r"(?<!\S)\+[a-z]*e|(?<!\S)\+[a-z]*o\s+errexit", rest)
     given = any(has_pipe(w) for w in args) and any(Path(w).name in TAKES_SCRIPT for w in [*args, *re.split(r"[\s;&|()]+", script)])
-    return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or SHELL_INSIDE.search(" ".join([script, *args])))
+    return given or bool(UNDOES_PIPEFAIL.search(rest) or drops_status(script) or later_command_hides(script, errexit)
+                         or SHELL_INSIDE.search(" ".join([script, *args])))
 
 
 # Whether a command runs tests cannot be told from its text: programs wrap programs, and shells expand words. So the rule asks less and misses
