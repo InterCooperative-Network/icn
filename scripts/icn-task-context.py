@@ -10,7 +10,7 @@ Deterministic keyword rules, no model call. Two properties matter more than clev
     a task that matches none is treated as `repository investigation`, never as a trivial lookup.
   * THE SAFETY FLOOR IS CLASS-INDEPENDENT: every plan carries `floor`. A cheap class removes
     discovery work, never a safety rule. `mutation` classes also require preflight (reusable only via
-    `icn-evidence.py frame check` returning 0).
+    `icn-evidence.py frame check` returning 0 for the worktree you are in).
 Exit 0 always for a classification; 2 for a usage error.
 """
 from __future__ import annotations
@@ -24,7 +24,7 @@ FLOOR = ["CLAUDE.md invariants and AGENTS.md 'ICN invariants' still apply",
          "no weakening of validation, trust, signature or capability checks",
          "scope is the stated scope; ask before adjacent work",
          "no merge, deploy or live mutation without that action's authorization; AGENTS.md section 9 says what may be published"]
-PREFLIGHT = "icn-preflight (skip only if `icn-evidence.py frame check <frame>` exits 0)"
+PREFLIGHT = "icn-preflight (skip only if `icn-evidence.py frame check <frame>` exits 0 and the frame names this worktree)"
 
 # order = demand, least to most; ties go to the later entry
 CLASSES = {
