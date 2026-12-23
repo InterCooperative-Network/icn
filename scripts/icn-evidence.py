@@ -1162,19 +1162,18 @@ def changed_paths(root: Path) -> list[tuple[str, str]]:
 
 
 def stands_in(root: Path, path: str) -> str | None:
-    """What is on disk where `path`, or the directory that held it, used to be: `git rm --cached` keeps the file, a directory may have
-    taken its place, or a file that of its directory. git knows nothing of the content, and a checkout of `path` replaces it unasked."""
-    if os.path.lexists(root / path):
-        return path
+    """What is on disk where `path` used to be: `git rm --cached` keeps the file, a directory may have taken its place, or a file or a
+    link that of its directory. git knows nothing of that content."""
     for up in reversed(Path(path).parents[:-1]):
         if os.path.lexists(root / up) and (os.path.islink(root / up) or not os.path.isdir(root / up)):
             return str(up)
-    return None
+    return path if os.path.lexists(root / path) else None
 
 
 def recovery(status: str, path: str, root: Path) -> str:
-    """What to do about a change that is out of scope. Staged and unstaged edits are saved apart: `git diff HEAD` alone shows
-    nothing of a staged edit whose working file was put back, and the checkout in step 2 would lose it."""
+    """How to preserve a change that is out of scope. Staged and unstaged edits are saved apart: `git diff HEAD` alone shows nothing of
+    a staged edit whose working file was put back. No command that discards anything is given, on purpose: whether everything was
+    saved cannot be told from a status letter (nested repositories, submodules, links, hidden edits, filters)."""
     q = shlex.quote(path)
     if status == "??":
         return f"untracked: inspect before removing; it may be another session's file ({q})"
@@ -1184,23 +1183,16 @@ def recovery(status: str, path: str, root: Path) -> str:
     if status == HIDDEN:
         return (f"git is told to pass over edits to this file (skip-worktree or assume-unchanged), so no diff shows them: copy {q} "
                 "to a safe place before anything else; another session's edits must be left alone")
-    name = path.replace("%", "%25").replace("/", "%2F")      # one name per path, or a second file overwrites the first
-    save = [f"git diff {c}--no-color --binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(name + ext)}"
-            for c, ext in (("", ".patch"), ("--cached ", ".staged.patch"))]
+    name = path.replace("%", "%25").replace("/", "%2F") + ".patch"      # one name per path, or a second file overwrites the first
+    save = [f"git diff {c}--no-color --binary --no-ext-diff --no-textconv HEAD -- {q} > <evidence-dir>/{shlex.quote(kind + name)}"
+            for c, kind in (("", "worktree."), ("--cached ", "staged."))]
     if status == "AD":
         return f"the file was added and is gone again from the working tree: only the index still has it. Preserve it, from the top of the worktree: {save[1]}"
-    if "D" in status and (new := stands_in(root, path)):
-        return (f"git records a deletion, but {shlex.quote(new)} is on disk and no patch holds its content. 1) preserve, from the top of the worktree: "
-                f"cp -a -- {shlex.quote(new)} <evidence-dir>/{shlex.quote(new.replace('%', '%25').replace('/', '%2F') + '.on-disk')} && {save[0]} && {save[1]} ; "
-                f"2) only if the change is yours and unwanted, and the copy and both patches were written: git checkout HEAD -- {q}, which replaces "
-                f"{shlex.quote(new)}. Another session's edits must be left alone.")
-    if status[0] == "A":            # HEAD has no such file to go back to
-        return (f"1) preserve, from the top of the worktree: {save[0]} && {save[1]} ; "
-                f"2) only if the change is yours and unwanted: git restore --staged -- {q} leaves it as an untracked file. "
-                "It may be another session's: inspect it before removing.")
-    return (f"1) preserve, from the top of the worktree: {save[0]} && {save[1]} ; "
-            f"2) only if the change is yours and unwanted, and both files were written: git checkout HEAD -- {q}. "
-            "Another session's edits must be left alone.")
+    new = stands_in(root, path) if "D" in status else None
+    return ((f"git records a deletion, but {shlex.quote(new)} is on disk and no patch holds its content: copy that by hand first. " if new else "")
+            + f"Preserve, into a new evidence directory and from the top of the worktree: {save[0]} && {save[1]} ; "
+            "the patches do not hold nested repositories, submodule content, edits git is told to pass over, or what a filter removes, so look at "
+            "what is on disk before you undo anything. Another session's edits must be left alone.")
 
 
 def cmd_scope(a: argparse.Namespace) -> int:

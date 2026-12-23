@@ -407,7 +407,7 @@ with tempfile.TemporaryDirectory() as td:
     check("scenario H: the in-scope change is not reported as drift", d["in_scope"] == ["src/mine.rs"])
     tracked = next(x for x in d["out_of_scope"] if x["path"] == "other.txt")
     check("scenario H: the recovery note says preserve first, and warns about other sessions",
-          "preserve" in tracked["recovery"] and "Another session" in tracked["recovery"])
+          "Preserve" in tracked["recovery"] and "Another session" in tracked["recovery"])
     check("scenario H: the check itself changes nothing in the repository",
           sh(r, "status", "--porcelain") == before)
     rc, o = tool("scope", "--repo", str(r), "--allow", "src/**", "--allow", "other.txt", "--allow", "stray.log")
@@ -436,7 +436,7 @@ with tempfile.TemporaryDirectory() as td:
 with tempfile.TemporaryDirectory() as td:
     r, ev = repo(td), Path(td) / "ev dir"
     ev.mkdir()
-    names = ("d/it's.txt", "e/it's.txt", "d%2Fit's.txt")
+    names = ("d/it's.txt", "e/it's.txt", "d%2Fit's.txt", "n", "n.staged", "staged.n")
     for n in names:
         (r / n).parent.mkdir(exist_ok=True)
         (r / n).write_text("one\n")
@@ -449,46 +449,57 @@ with tempfile.TemporaryDirectory() as td:
     (r / "a.txt").write_text("not staged\n")
     sh(r, "config", "diff.external", "true")
     rc, o = tool("scope", "--repo", str(r), "--allow", "none")
-    todo = {x["path"]: x["recovery"] for x in json.loads(o)["out_of_scope"]}
+    todo, before = {x["path"]: x["recovery"] for x in json.loads(o)["out_of_scope"]}, sh(r, "status", "--porcelain")
     check("staged edits whose working file was put back are out of scope too", rc == 7 and set(todo) == {*names, "a.txt"}, o)
     for path, text in todo.items():
-        one, two = text.split("worktree: ")[1].split(" ; 2) ")
-        subprocess.run(["sh", "-c", one.replace("<evidence-dir>", "'" + str(ev) + "'")], cwd=r, check=True)
-        subprocess.run(["sh", "-c", two.split("written: ")[1].split(". Another")[0]], cwd=r, check=True, capture_output=True)
-    check("setup: following the advice removes every change", sh(r, "status", "--porcelain") == "")
-    check("each changed file got patches of its own", len(list(ev.iterdir())) == 8, sorted(f.name for f in ev.iterdir()))
+        subprocess.run(["sh", "-c", text.split("worktree: ")[1].split(" ; ")[0].replace("<evidence-dir>", "'" + str(ev) + "'")], cwd=r, check=True)
+    check("following the advice changes nothing in the worktree", sh(r, "status", "--porcelain") == before)
+    sh(r, "reset", "-q", "--hard")
+    check("each changed file got patches of its own", len(list(ev.iterdir())) == 14, sorted(f.name for f in ev.iterdir()))
     for f in ev.iterdir():
         if f.stat().st_size:
             sh(r, "apply", str(f))
     check("the saved patches bring back staged and unstaged edits alike",
           (r / "a.txt").read_text() == "not staged\n" and all((r / n).read_text() == f"staged {n}\n" for n in names))
 
-# A path git calls deleted while something else stands there: no diff shows that content, and the checkout replaces it.
+# A path git calls deleted while something else stands there: no diff shows that content, so the advice has to name it. And no advice
+# may contain a command that discards anything, whatever the status.
+DISCARDS = re.compile(r"\b(checkout|restore|reset|clean|stash|rm|mv)\b")
 def on_disk(r, kind):
-    """Put new content where HEAD has t/f.txt; return (the path the advice must save, where the content is inside the copy)."""
+    """Put new content where HEAD has t/f.txt; return the path the advice must name."""
     f = r / "t/f.txt"
     if kind in ("kept", "ignored"):
         sh(r, "rm", "-q", "--cached", "t/f.txt"); f.write_text("only copy\n")
         if kind == "ignored":
             (r / ".git/info/exclude").write_text("f.txt\n")
-        return "t/f.txt", "."
+        return "t/f.txt"
+    if kind == "a link to its directory":
+        (r / "t").rename(r / "moved"); (r / "t").symlink_to("moved"); return "t"
     f.unlink()
     if kind == "a directory now":
-        f.mkdir(); (f / "x").write_text("only copy\n"); return "t/f.txt", "x"
-    (r / "t").rmdir(); (r / "t").write_text("only copy\n"); return "t", "."
-for kind in ("kept", "ignored", "a directory now", "its directory is a file now"):
+        f.mkdir(); (f / "x").write_text("only copy\n"); return "t/f.txt"
+    (r / "t").rmdir(); (r / "t").write_text("only copy\n"); return "t"
+for kind in ("kept", "ignored", "a directory now", "its directory is a file now", "a link to its directory"):
     with tempfile.TemporaryDirectory() as td:
-        r, ev = repo(td), Path(td) / "ev"
-        ev.mkdir(); (r / "t").mkdir(); (r / "t/f.txt").write_text("one\n"); sh(r, "add", "-A"); sh(r, "commit", "-q", "-m", "t")
-        new, inner = on_disk(r, kind)
-        rc, o = tool("scope", "--repo", str(r), "--allow", "none")
-        text = [x["recovery"] for x in json.loads(o)["out_of_scope"] if (x["path"], x["status"]) == ("t/f.txt", "D")][0]
-        one, two = text.split("worktree: ")[1].split(" ; 2) ")
-        subprocess.run(["sh", "-c", one.replace("<evidence-dir>", str(ev))], cwd=r, check=True)
-        subprocess.run(["sh", "-c", two.split("written: ")[1].split(", which")[0].split(". Another")[0]], cwd=r, check=True, capture_output=True)
-        saved = ev / (new.replace("/", "%2F") + ".on-disk") / inner if inner != "." else ev / (new.replace("/", "%2F") + ".on-disk")
-        check(f"a deletion with other content on disk ({kind}): the advice saves that content before the checkout replaces it",
-              saved.is_file() and saved.read_text() == "only copy\n" and (r / "t/f.txt").read_text() == "one\n", text)
+        r = repo(td); (r / "t").mkdir(); (r / "t/f.txt").write_text("one\n"); sh(r, "add", "-A"); sh(r, "commit", "-q", "-m", "t")
+        new = on_disk(r, kind)
+        text = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "none")[1])["out_of_scope"] if (x["path"], x["status"]) == ("t/f.txt", "D")][0]
+        check(f"a deletion with other content on disk ({kind}): the advice names it and says no patch holds it", f"but {new} is on disk and no patch holds" in text, text)
+with tempfile.TemporaryDirectory() as td:
+    r = repo(td); names = ("mod", "gone", "staged", "both", "uncached", "type", "nested", "hid")
+    for n in names:
+        (r / n).write_text("one\n")
+    sh(r, "add", "-A"); sh(r, "commit", "-q", "-m", "n")
+    for n in ("mod", "staged", "both", "hid"):
+        (r / n).write_text("two\n")
+    sh(r, "add", "staged", "both", "hid"); (r / "both").write_text("three\n"); (r / "gone").unlink(); sh(r, "rm", "-q", "--cached", "uncached")
+    sh(r, "update-index", "--assume-unchanged", "hid"); (r / "hid").write_text("three\n")
+    (r / "type").unlink(); (r / "type").symlink_to("mod"); (r / "nested").unlink(); (r / "nested").mkdir(); sh(r / "nested", "init", "-q")
+    sh(r / "nested", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    (r / "new").write_text("n\n"); (r / "lost").write_text("n\n"); sh(r, "add", "new", "lost"); (r / "lost").unlink(); (r / "loose").write_text("n\n")
+    got = [(x["status"], x["path"], x["recovery"]) for x in json.loads(tool("scope", "--repo", str(r), "--allow", "none")[1])["out_of_scope"]]
+    check("scope: every kind of change is listed in this test", {p for _, p, _ in got} == {*names, "new", "lost", "loose"} and len({s for s, _, _ in got}) >= 8, [g[:2] for g in got])
+    check("scope: no advice contains a command that discards anything", not [g for g in got if DISCARDS.search(g[2])], [g for g in got if DISCARDS.search(g[2])])
 
 print()
 print("--- ownership: overlapping writers are found before they collide ---")
@@ -2409,7 +2420,7 @@ with tempfile.TemporaryDirectory() as td:
     (r / "in/d.md").write_text("two\n"); got = {p: tool("scope", "--repo", str(r), "--allow", p)[0] for p in ("in/", "./in/**", "./in/d.md", "in", "./x", "x/")}
     check("scope: `dir/` and a leading `./` mean what they say", got == {"in/": 0, "./in/**": 0, "./in/d.md": 0, "in": 7, "./x": 7, "x/": 7}, got)
     (r / "new.txt").write_text("n\n"); sh(r, "add", "new.txt"); how = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "in/")[1])["out_of_scope"]][0]
-    check("scope: the advice for a newly added file is not to take it from HEAD, which has none", "restore --staged" in how and "checkout HEAD" not in how, how)
+    check("scope: the advice for a newly added file is to preserve it", "git diff" in how and "--cached" in how, how)
     (r / "new.txt").unlink(); how = [x["recovery"] for x in json.loads(tool("scope", "--repo", str(r), "--allow", "in/")[1])["out_of_scope"]][0]
     check("scope: added and gone again: the advice is to save what the index still has", "--cached" in how and "untracked" not in how, how)
     g = Path(td) / "gone"; sh(r, "worktree", "add", "-q", str(g), "-b", "g"); tool("record", "run", "--task", "g", "--out", str(ev), "--cwd", str(g), "--", "true")
