@@ -22,7 +22,9 @@
 //! - E6 close-journal recovery, which sets the actor `Ready`;
 //! - E7 #1987 dispatch-evidence backfill over the execution-record store;
 //! - E8 execution-record retention cleanup, only if E7 succeeded, so pruning
-//!   cannot delete a terminal record whose evidence has not been healed.
+//!   cannot delete a terminal record whose evidence has not been healed, and
+//!   only if E6 found an empty journal: a replayed close may still be waiting to
+//!   look its execution record up. It then runs at a later startup.
 //!
 //! Readiness is keyed to this outcome alone: `Established` leaves governance
 //! `Ready` whatever later happens to the gateway or its HTTP bind; `Failed`
@@ -197,8 +199,27 @@ pub async fn init_governance_evidence(inputs: GovernanceEvidenceInputs) -> Gover
         _ => None,
     };
 
-    // E8: retention cleanup only after a successful backfill. Blocking pool.
+    // E8: retention cleanup only after a successful backfill, and never at a
+    // startup that found a close in the journal (or could not scan it). Pruning
+    // the terminal execution record a close refers to would make its replay
+    // record a fresh obligation and execute the decision again. That holds for a
+    // retained close, which is replayed later, and for one that was completed
+    // just now: its execution was only spawned and may not have looked yet.
+    // Blocking pool.
+    let close_obligations_unresolved =
+        close_recovery.scanned > 0 || close_recovery.scan_error.is_some();
     let retention_cleanup_ran = match (&dispatch_evidence_backfill, post_backfill_cleanup) {
+        (_, Some(_)) if close_obligations_unresolved => {
+            // A warning: a close that never completes keeps this from running at all.
+            warn!(
+                scanned = close_recovery.scanned,
+                residual = close_recovery.residual.len(),
+                scan_failed = close_recovery.scan_error.is_some(),
+                "Execution-record retention cleanup skipped at this startup: the close journal \
+                 was not empty"
+            );
+            false
+        }
         (Some(Ok(_)), Some(cleanup)) => match blocking_step("retention cleanup", cleanup).await {
             Ok(()) => true,
             Err(e) => {

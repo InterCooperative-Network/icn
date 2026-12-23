@@ -315,6 +315,19 @@ impl EventEmitter for AcceptedEvents {
                 .push((proposal_id, governance_decision_hash));
         }
     }
+
+    /// Stands in for the production execution layer, which acknowledges an
+    /// accepted decision once its execution obligation is durably recorded
+    /// (F1): without an acknowledgement the close keeps its journal entry.
+    async fn emit_acknowledged(&self, event: SystemEvent) -> icn_kernel_api::events::EmitAck {
+        let accepted = matches!(event, SystemEvent::ProposalAccepted { .. });
+        self.emit(event).await;
+        if accepted {
+            icn_kernel_api::events::EmitAck::Recorded
+        } else {
+            icn_kernel_api::events::EmitAck::NotApplicable
+        }
+    }
 }
 
 async fn gossip(did: icn_identity::Did) -> Arc<tokio::sync::RwLock<GossipActor>> {

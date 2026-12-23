@@ -1,10 +1,9 @@
 ---
-description: Update docs/STATE.md and docs/TODO.md with the latest decisions + next steps, then suggest /compact
+description: Save what this session knows that would be expensive to find again, then suggest /compact
 ---
 
-Summarize the current work into:
-1) docs/STATE.md: key decisions, constraints, current architecture, important commands.
-2) docs/TODO.md: ordered next actions with acceptance checks.
+Follow `.agents/skills/handoff/SKILL.md`. It says when a handoff is worth writing, where it goes, and what it must contain.
 
-Be terse and concrete. Prefer bullets. Avoid fluff.
-After updating the files, tell me to run /compact.
+Do not write session results into `docs/STATE.md` or `docs/TODO.md`. A fact that changed belongs with its owner in `ops/state/truth/sources.json`.
+
+Then tell me to run /compact.

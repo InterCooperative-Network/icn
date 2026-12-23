@@ -180,11 +180,11 @@ Owner: @frontend
 
 Coverage is a reporting signal, not a quality gate. Thresholds change as the codebase grows;
 enforcing a fixed threshold would create perverse incentives. Coverage stays OBSERVATIONAL
-permanently. Reports upload to Codecov for trend analysis only.
+permanently. Each run keeps its report for 90 days as the artifact `coverage-lcov`, and its summary
+states the share of lines that ran. Nothing is sent to an outside service.
 
-Note: runs on a self-hosted `zentith` runner (`nohup` process in WSL2) that must be restarted
-manually after Windows reboots. If coverage goes dark, restart the runner. See MEMORY.md for
-restart command.
+Note: runs on the GitHub-hosted image the Test job uses, one test at a time. The check is red when a
+test fails; that does not block a merge. Its last step says whether the tests passed, failed or did not run.
 
 ## Owners
 

@@ -61,7 +61,8 @@ async fn standalone_domain_survives_sled_restart() {
 
     // ── Phase 2: reopen and prove the domain is still there ─────────────────
     {
-        let db = Arc::new(sled::open(&db_path).expect("Phase2: sled::open after drop"));
+        let db =
+            Arc::new(icn_store::sled_open::open(&db_path).expect("Phase2: sled::open after drop"));
         let manager = GovernanceManager::new_with_sled(db.clone());
 
         let listed = manager.list_domains().await.expect("Phase2: list_domains");
@@ -114,7 +115,7 @@ async fn standalone_domain_survives_sled_restart() {
 
     // ── Phase 3: reopen once more and prove the membership update persisted ─
     {
-        let db = Arc::new(sled::open(&db_path).expect("Phase3: sled::open"));
+        let db = Arc::new(icn_store::sled_open::open(&db_path).expect("Phase3: sled::open"));
         let manager = GovernanceManager::new_with_sled(db);
 
         let loaded = manager

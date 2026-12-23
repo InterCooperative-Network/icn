@@ -418,6 +418,43 @@ jobs:
         run: cargo clippy --workspace --all-targets --features "hsm,post-quantum" -- -D warnings
         working-directory: ./icn
 
+  # icn-kernel-api is the kernel's public API surface. A rustdoc warning there is a broken intra-doc
+  # link, a public doc linking a private item, or prose swallowed as HTML (all three reached main and
+  # were fixed together after #2835). Advisory: listed in ops/state/truth/policy.json non_blocking_checks.
+  kernel-api-docs:
+    name: Kernel API Docs
+    needs: [changes]
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # Same dual-signal docs-only guard as Clippy.
+      - name: Docs-only fast path
+        if: needs.changes.outputs.docs_only == 'true' && needs.changes.outputs.has_rust != 'true'
+        run: echo "Confirmed docs-only (no Rust files); skipping kernel API rustdoc."
+
+      - name: Install build tools
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+        uses: ./.github/actions/install-build-tools
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+        with:
+          workspaces: "icn -> target"
+          cache-on-failure: true
+          prefix-key: "v1-rust-ci"
+
+      - name: Build icn-kernel-api rustdoc with warnings denied
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+        run: cargo doc -p icn-kernel-api --no-deps
+        working-directory: ./icn
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
   test:
     name: Test
     needs: [changes]
@@ -572,11 +609,15 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Gate is observational — job failure must never block CI or merges.
     # Previously ran on [self-hosted, linux, x64, homelab] (ci-runner, 6GB RAM),
-    # which OOMed on instrumented workspace compilation. Moved to ubuntu-latest
+    # which OOMed on instrumented workspace compilation. Moved to a GitHub-hosted runner
     # with rust-cache to remove homelab runner dependency for coverage entirely.
     continue-on-error: true
-    timeout-minutes: 60
-    runs-on: ubuntu-latest
+    # Tests run one at a time here, and instrumented, so allow longer than they take in parallel.
+    timeout-minutes: 90
+    # Same image and one test at a time, as in the Test job. On ubuntu-26 the icnctl systemd test sees an
+    # unrelated runner unit warning. In parallel, a test that starts a child process can keep another test's
+    # data-directory lock open for a moment, and that test then fails to reopen its store.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -604,16 +645,64 @@ jobs:
 
       # No step-level continue-on-error: it turned a failed test run into a green check. The job-level
       # setting above is what keeps this job from blocking the workflow.
-      - name: Generate coverage
-        run: cargo llvm-cov --workspace --lcov --output-path ./lcov.info
+      # --no-fail-fast: without it the first failing test binary left every later one unrun.
+      # --no-report: the report is a step of its own, so that a failure to write it is not taken for a failed test.
+      - name: Run the tests
+        id: tests
+        run: cargo llvm-cov --workspace --no-fail-fast --no-report -- --test-threads=1
         working-directory: ./icn
 
-      - name: Upload coverage to Codecov
-        if: hashFiles('./icn/lcov.info') != ''
-        uses: codecov/codecov-action@v6
+      - name: Set aside unreadable coverage profiles
+        id: profiles
+        run: python3 ../scripts/ci-coverage-profiles.py target/llvm-cov-target "$(rustc --print target-libdir)/../bin/llvm-profdata" unreadable-coverage-profiles
+        working-directory: ./icn
+
+      - name: Write the coverage report
+        id: report
+        run: cargo llvm-cov report --lcov --output-path ./lcov.info
+        working-directory: ./icn
+
+      - name: Keep unreadable coverage profiles
+        # Not hashFiles(): it failed in this job and turned a finished run red.
+        if: always() && steps.profiles.outputs.unreadable > 0
+        uses: actions/upload-artifact@v7
         with:
-          files: ./icn/lcov.info
-          fail_ci_if_error: false
+          name: unreadable-coverage-profiles
+          path: icn/unreadable-coverage-profiles/
+          retention-days: 7
+
+      # Kept with the run instead of sent to an outside service: that needs a token this repository does not have.
+      - name: Keep the coverage report
+        if: steps.report.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-lcov
+          path: icn/lcov.info
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Say what this run shows
+        if: always()
+        env:
+          OUTCOME: ${{ steps.tests.outcome }}
+          REPORT: ${{ steps.report.outcome }}
+          UNREADABLE: ${{ steps.profiles.outputs.unreadable }}
+          TOTAL: ${{ steps.profiles.outputs.total }}
+        run: |
+          case "$OUTCOME" in
+            success) m="PASSED: every test in this run passed." ;;
+            failure) m="FAILED: a test failed or the workspace did not build." ;;
+            cancelled) m="NOT FINISHED: the run was cancelled or timed out. It says nothing about the tests." ;;
+            *) m="NOT EXECUTED: a setup step failed before the tests. It says nothing about the tests." ;;
+          esac
+          if [ "$REPORT" = success ]; then
+            lines=$(awk -F: '/^LF:/ {f += $2} /^LH:/ {h += $2} END {if (f) printf "%.1f%% of %d lines ran", 100 * h / f, f; else printf "it names no lines"}' icn/lcov.info 2>/dev/null) || lines="its lines could not be counted"
+            r="written: $lines."
+          else
+            r="NOT WRITTEN."
+          fi
+          [ "${UNREADABLE:-0}" = 0 ] || r="$r PARTIAL: $UNREADABLE of $TOTAL profiles were unreadable and are left out."
+          printf 'Coverage tests %s\n\nCoverage report %s\n' "$m" "$r" | tee -a "$GITHUB_STEP_SUMMARY"
 
   security:
     name: Security Audit

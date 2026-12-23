@@ -97,9 +97,9 @@ A parameter at a lower scope overrides the parent, but only if the parent scope 
 
 ## Unresolved Design Areas
 
-*Flag these as needing design decisions, don't guess:*
-- Credit formula weights via CCL (#965) — currently hardcoded constants in `commons_credits.rs`
-- Storage policy governance (#1131) — CCL doesn't yet have storage semantics
+*Flag these as needing design decisions, don't guess. Check the live issues first: this list has no date.*
+- Credit formula weights via CCL — currently hardcoded constants in `commons_credits.rs`
+- Storage policy governance — CCL doesn't yet have storage semantics
 - CCL→ConstraintSet translation path — partially implemented, semantics still in flux
 - Federation treaty format — deferred, no canonical structure yet
 - CCL amendment process — how existing deployed CCL documents are updated

@@ -68,7 +68,7 @@ fn open_manager(data_dir: &Path) -> ListingsManager {
 }
 
 fn index_row_count(data_dir: &Path) -> usize {
-    let db = sled::open(gateway_store_path(data_dir)).unwrap();
+    let db = icn_store::sled_open::open(gateway_store_path(data_dir)).unwrap();
     let n = db.scan_prefix(b"v1:interest_idx:").count();
     drop(db);
     n
@@ -139,7 +139,7 @@ fn the_gate_and_the_express_interest_writer_forbid_the_same_alias_state() {
     // The runtime can no longer create this, so the fixture writes the raw row
     // the way a pre-M4b binary would have.
     {
-        let db = sled::open(gateway_store_path(dir.path())).unwrap();
+        let db = icn_store::sled_open::open(gateway_store_path(dir.path())).unwrap();
         db.insert(
             format!("v1:interest_idx:{listing}:{b}").as_bytes(),
             b"1".as_slice(),

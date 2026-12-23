@@ -12,7 +12,7 @@ Last Reviewed: 2026-07-26
 
 | Workflow file | What it does |
 |---|---|
-| `ci.yml` | The main Rust CI. Format check, Clippy, Test, Build Release, TypeScript SDK, Web UI, Accessibility Tests, Kernel Forbidden Dependencies, Firewall Contract Enforcement, Meaning Firewall Check, Regulatory Compliance Linter, Secrets Placeholder Check, Change Scope, Pilot Provenance Invariant, Backup Validation, Test Coverage, Security Audit. |
+| `ci.yml` | The main Rust CI. Format check, Clippy, Test, Build Release, TypeScript SDK, Web UI, Accessibility Tests, Kernel Forbidden Dependencies, Kernel API Docs (advisory rustdoc `-D warnings` on `icn-kernel-api`), Firewall Contract Enforcement, Meaning Firewall Check, Regulatory Compliance Linter, Secrets Placeholder Check, Change Scope, Pilot Provenance Invariant, Backup Validation, Test Coverage, Security Audit. |
 | `docs-freshness.yml` | "Documentation Maintenance" suite: Documentation Control Plane, Generate Documentation Index, Lint Architecture Doc, Check Documentation Freshness, Documentation CI Summary. |
 | `agent-drift-check.yml` | Verifies agent tooling and configuration are not drifting against expectations. |
 | `api-types.yml` | Checks TypeScript API types are regenerated when the gateway API changes. |

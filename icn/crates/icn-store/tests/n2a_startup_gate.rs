@@ -627,7 +627,7 @@ fn principal_rows_in_a_named_tree_refuse_as_unreachable() {
     let root = store_root(dir.path(), "gateway");
     std::fs::create_dir_all(&root).unwrap();
     {
-        let db = sled::open(&root).unwrap();
+        let db = icn_store::sled_open::open(&root).unwrap();
         let tree = db.open_tree(b"services").unwrap();
         let one = canonical(14);
         tree.insert(format!("svc:{one}").as_bytes(), b"v".as_slice())

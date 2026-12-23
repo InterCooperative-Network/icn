@@ -1024,7 +1024,7 @@ async fn test_two_node_federation_reload_durability() -> Result<()> {
     info!("Phase 2: Reopen stores and verify state survived...");
     {
         // Reopen Node A
-        let db_a = sled::open(&path_a)?;
+        let db_a = icn_store::sled_open::open(&path_a)?;
         let coop_store_a = Arc::new(CoopStore::new(Arc::new(db_a)));
         let membership_service_a = Arc::new(MembershipServiceImpl::new(coop_store_a.clone()));
 
@@ -1040,7 +1040,7 @@ async fn test_two_node_federation_reload_durability() -> Result<()> {
         info!(reloaded_hash_a = %reloaded_hash_a, "Node A reloaded state verified");
 
         // Reopen Node B
-        let db_b = sled::open(&path_b)?;
+        let db_b = icn_store::sled_open::open(&path_b)?;
         let coop_store_b = Arc::new(CoopStore::new(Arc::new(db_b)));
         let membership_service_b = Arc::new(MembershipServiceImpl::new(coop_store_b.clone()));
 

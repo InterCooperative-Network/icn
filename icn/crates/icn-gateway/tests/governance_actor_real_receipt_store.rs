@@ -170,7 +170,8 @@ fn dirs() -> Dirs {
 
 /// The real gateway receipt store over a sled `Db` opened from `path`.
 fn open_receipts(path: &Path) -> Arc<ReceiptStore> {
-    let db = sled::open(path).expect("open receipt sled Db (previous handles released?)");
+    let db = icn_store::sled_open::open(path)
+        .expect("open receipt sled Db (previous handles released?)");
     Arc::new(ReceiptStore::new(db))
 }
 

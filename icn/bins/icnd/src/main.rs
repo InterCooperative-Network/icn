@@ -192,7 +192,7 @@ async fn build_services(
             param_store_path.display()
         )
     })?;
-    let param_db = sled::open(&param_store_path).with_context(|| {
+    let param_db = icn_store::sled_open::open(&param_store_path).with_context(|| {
         format!(
             "Failed to open protocol params sled database: {}",
             param_store_path.display()
@@ -368,9 +368,9 @@ async fn build_services(
         protocol_parameter_store: parameter_store.clone()
             as Arc<dyn icn_kernel_api::protocol_params::ProtocolParameterStore>,
         effect_subscription_factory: Some(Box::new(|effect_callback| {
-            icn_governance_actor::create_effect_subscription(move |effects, receipt_id| {
-                effect_callback(effects, receipt_id);
-            })
+            icn_governance_actor::create_acknowledged_effect_subscription(
+                move |effects, receipt_id| effect_callback(effects, receipt_id),
+            )
         })),
         community_factory: Some(community_wiring::create_community_factory()),
         charter_accepted_hook: Some(charter_accepted_hook),
