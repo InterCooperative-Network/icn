@@ -1161,7 +1161,18 @@ def changed_paths(root: Path) -> list[tuple[str, str]]:
     return [(e[:2], e[3:]) for e in raw.split("\0") if len(e) > 3] + [(HIDDEN_GONE if now_is == GONE else HIDDEN, n) for n, now_is in hidden_edits(root)]
 
 
-def recovery(status: str, path: str) -> str:
+def stands_in(root: Path, path: str) -> str | None:
+    """What is on disk where `path`, or the directory that held it, used to be: `git rm --cached` keeps the file, a directory may have
+    taken its place, or a file that of its directory. git knows nothing of the content, and a checkout of `path` replaces it unasked."""
+    if os.path.lexists(root / path):
+        return path
+    for up in reversed(Path(path).parents[:-1]):
+        if os.path.lexists(root / up) and (os.path.islink(root / up) or not os.path.isdir(root / up)):
+            return str(up)
+    return None
+
+
+def recovery(status: str, path: str, root: Path) -> str:
     """What to do about a change that is out of scope. Staged and unstaged edits are saved apart: `git diff HEAD` alone shows
     nothing of a staged edit whose working file was put back, and the checkout in step 2 would lose it."""
     q = shlex.quote(path)
@@ -1178,6 +1189,11 @@ def recovery(status: str, path: str) -> str:
             for c, ext in (("", ".patch"), ("--cached ", ".staged.patch"))]
     if status == "AD":
         return f"the file was added and is gone again from the working tree: only the index still has it. Preserve it, from the top of the worktree: {save[1]}"
+    if "D" in status and (new := stands_in(root, path)):
+        return (f"git records a deletion, but {shlex.quote(new)} is on disk and no patch holds its content. 1) preserve, from the top of the worktree: "
+                f"cp -a -- {shlex.quote(new)} <evidence-dir>/{shlex.quote(new.replace('%', '%25').replace('/', '%2F') + '.on-disk')} && {save[0]} && {save[1]} ; "
+                f"2) only if the change is yours and unwanted, and the copy and both patches were written: git checkout HEAD -- {q}, which replaces "
+                f"{shlex.quote(new)}. Another session's edits must be left alone.")
     if status[0] == "A":            # HEAD has no such file to go back to
         return (f"1) preserve, from the top of the worktree: {save[0]} && {save[1]} ; "
                 f"2) only if the change is yours and unwanted: git restore --staged -- {q} leaves it as an untracked file. "
@@ -1195,7 +1211,7 @@ def cmd_scope(a: argparse.Namespace) -> int:
         (inside if any(r.match(path) for r in allowed) else outside).append((status, path))
     res = {"worktree": str(root), "allowed": a.allow, "in_scope": [p for _, p in inside],
            "out_of_scope": [{
-               "path": p, "status": s.strip(), "recovery": recovery(s, p)}
+               "path": p, "status": s.strip(), "recovery": recovery(s, p, root)}
                for s, p in outside]}
     print(json.dumps(res, indent=2))
     return EXIT_OUT_OF_SCOPE if outside else EXIT_OK

@@ -463,6 +463,33 @@ with tempfile.TemporaryDirectory() as td:
     check("the saved patches bring back staged and unstaged edits alike",
           (r / "a.txt").read_text() == "not staged\n" and all((r / n).read_text() == f"staged {n}\n" for n in names))
 
+# A path git calls deleted while something else stands there: no diff shows that content, and the checkout replaces it.
+def on_disk(r, kind):
+    """Put new content where HEAD has t/f.txt; return (the path the advice must save, where the content is inside the copy)."""
+    f = r / "t/f.txt"
+    if kind in ("kept", "ignored"):
+        sh(r, "rm", "-q", "--cached", "t/f.txt"); f.write_text("only copy\n")
+        if kind == "ignored":
+            (r / ".git/info/exclude").write_text("f.txt\n")
+        return "t/f.txt", "."
+    f.unlink()
+    if kind == "a directory now":
+        f.mkdir(); (f / "x").write_text("only copy\n"); return "t/f.txt", "x"
+    (r / "t").rmdir(); (r / "t").write_text("only copy\n"); return "t", "."
+for kind in ("kept", "ignored", "a directory now", "its directory is a file now"):
+    with tempfile.TemporaryDirectory() as td:
+        r, ev = repo(td), Path(td) / "ev"
+        ev.mkdir(); (r / "t").mkdir(); (r / "t/f.txt").write_text("one\n"); sh(r, "add", "-A"); sh(r, "commit", "-q", "-m", "t")
+        new, inner = on_disk(r, kind)
+        rc, o = tool("scope", "--repo", str(r), "--allow", "none")
+        text = [x["recovery"] for x in json.loads(o)["out_of_scope"] if (x["path"], x["status"]) == ("t/f.txt", "D")][0]
+        one, two = text.split("worktree: ")[1].split(" ; 2) ")
+        subprocess.run(["sh", "-c", one.replace("<evidence-dir>", str(ev))], cwd=r, check=True)
+        subprocess.run(["sh", "-c", two.split("written: ")[1].split(", which")[0].split(". Another")[0]], cwd=r, check=True, capture_output=True)
+        saved = ev / (new.replace("/", "%2F") + ".on-disk") / inner if inner != "." else ev / (new.replace("/", "%2F") + ".on-disk")
+        check(f"a deletion with other content on disk ({kind}): the advice saves that content before the checkout replaces it",
+              saved.is_file() and saved.read_text() == "only copy\n" and (r / "t/f.txt").read_text() == "one\n", text)
+
 print()
 print("--- ownership: overlapping writers are found before they collide ---")
 def own(tasks):
