@@ -85,7 +85,9 @@ _C0 = r"(?:^|[;&|(]\s*|\bxargs\s+(?:-\S+\s+)*|\bsudo\s+(?:-\S+\s+)*|\bexec\s+|\b
 _GITO = r"git\s+(?:-\S+\s+(?:[^\s-]\S*\s+)?)*"      # git and its global options (-C dir, -c k=v)
 # The fetch AGENTS.md tells every agent to run drops only stale remote-tracking names. Exactly that form is no cleanup:
 # line ends are blanks here, so any other word after `fetch` may already be the next command.
-_FETCH_OK = _GITO + r"fetch(?:\s+(?:-[\w-]+|origin|upstream))*\s*(?:$|[;&|)]|\d?>)"
+# Not `--prune-tags`, `-P` or `--force` (local tags), and no `-c`, which can change what is pruned: hence case-sensitive.
+_FETCH_OK = (r"(?-i:git\s+(?:-C\s+[^\s-]\S*\s+)?fetch(?:\s+(?:--prune|-p|--quiet|-q|--verbose|-v|--all|--no-tags|origin|upstream)(?![\w=-]))*"
+             r"\s*(?:$|[;&|)]|\d?>))")
 FORBIDDEN = {
     "cleanup": re.compile(
         r"cargo\s+(\+\S+\s+)?(clean|sweep)\b|cargo\s+cache\s+(-a|--autoclean|-e|--remove|-r|--keep)"
