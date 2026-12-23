@@ -137,14 +137,16 @@ pub fn init_metrics() -> Result<()> {
     Ok(())
 }
 
-/// Start Prometheus metrics exporter on the given port
+/// Start the Prometheus metrics exporter listening on `addr`.
 ///
-/// Returns a handle that can be used to stop the server
-pub async fn start_metrics_server(port: u16) -> Result<()> {
-    let addr: SocketAddr = format!("[::]:{port}")
-        .parse()
-        .context("Failed to parse metrics address")?;
-
+/// The caller chooses the interface set: the exporter is unauthenticated plain HTTP, so there
+/// is deliberately no port-only form that picks a wildcard on the caller's behalf. Build the
+/// address with `SocketAddr::new(ip, port)`; the daemon resolves it from
+/// `observability.metrics_bind_addr` (default `127.0.0.1`).
+///
+/// Installs the process-global metrics recorder, so only one call can succeed per process. If
+/// the address cannot be bound no recorder is installed and an error is returned.
+pub async fn start_metrics_server(addr: SocketAddr) -> Result<()> {
     tracing::info!("Starting Prometheus metrics server on http://{}", addr);
 
     // Build and install the Prometheus exporter

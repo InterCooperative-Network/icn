@@ -7,6 +7,10 @@ data_dir = "/tmp/icn-beta"
 [network]
 listen_addr = "0.0.0.0:7778"
 rpc_port = 5602
+# LAN demo only: advertises and browses on the local multicast group (UDP 5353).
+# Intentional here: the two-node demo has no bootstrap_peers, so they rely on this to find each other on one host or LAN.
+# Whether a compose bridge network forwards multicast is NOT verified (docker/README.md says it does not); if not, set bootstrap_peers.
+# Multicast does not leave the local link. Do not copy this setting to an ordinary node.
 mdns_enabled = true
 bootstrap_peers = []
 # For local development, set to 0.0 to allow connections without pre-established trust
@@ -14,6 +18,7 @@ min_trust_threshold = 0.0
 
 [observability]
 metrics_port = 9101
+metrics_bind_addr = "::"  # published/scraped across containers; the default (key absent) is 127.0.0.1
 health_port = 8081
 log_level = "info"
 

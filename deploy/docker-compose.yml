@@ -26,7 +26,10 @@ services:
     ports:
       - "8080:8080"   # Gateway API
       - "7777:7777"   # QUIC/P2P
-      - "9100:9100"   # Prometheus metrics
+      # Prometheus metrics. deploy/config/icn.toml binds the unauthenticated exporter to all
+      # container interfaces (metrics_bind_addr = "::") so the Prometheus container can scrape
+      # it over the compose network; the host publish is limited to the loopback interface.
+      - "127.0.0.1:9100:9100"
       - "5601:5601"   # gRPC
     volumes:
       - icn-data:/root/.icn

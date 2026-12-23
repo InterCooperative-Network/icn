@@ -1511,8 +1511,8 @@ bootstrap_peers = [
   "icn://did:icn:PEER2@192.0.2.11:7777"
 ]
 
-# Enable mDNS for local network discovery
-mdns_enabled = true
+# mDNS LAN discovery is opt-in (LAN demo only): peers are reached via bootstrap_peers
+mdns_enabled = false  # opt-in; LAN demo only
 
 [gateway]
 # Enable Gateway API

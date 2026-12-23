@@ -70,7 +70,7 @@ data_dir = "/var/lib/icn"
 
 [network]
 listen_addr = "0.0.0.0:7777"
-mdns_enabled = true
+mdns_enabled = false  # opt-in; LAN demo only
 bootstrap_peers = [
     "icn://did:icn:abc@192.0.2.10:7777",
 ]

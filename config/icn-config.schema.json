@@ -37,8 +37,8 @@
         },
         "mdns_enabled": {
           "type": "boolean",
-          "description": "Enable mDNS for automatic local network peer discovery",
-          "default": true
+          "description": "Enable mDNS (link-local multicast) peer discovery: binds UDP 5353, joins the mDNS multicast groups and announces this node's DID, host name and QUIC port on the local link. false constructs no mDNS daemon at all. The key is required in a config file; generated configs (icnd --init) and a start without a config use false.",
+          "default": false
         },
         "bootstrap_peers": {
           "type": "array",
@@ -72,6 +72,13 @@
           "default": 9100,
           "minimum": 1024,
           "maximum": 65535
+        },
+        "metrics_bind_addr": {
+          "description": "IP literal the Prometheus metrics exporter binds (IPv4 or IPv6; no host names, no port, no zone id). Optional: when absent the exporter binds 127.0.0.1 (loopback only). \"::\" is the dual-stack wildcard (all interfaces), \"0.0.0.0\" the IPv4 wildcard. The exporter is unauthenticated plain HTTP.",
+          "anyOf": [
+            { "type": "string", "format": "ipv4" },
+            { "type": "string", "format": "ipv6" }
+          ]
         },
         "health_port": {
           "type": "integer",

@@ -12,7 +12,7 @@ Add to your `icn.toml` configuration file under the `[network]` section:
 [network]
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
-mdns_enabled = true
+mdns_enabled = false  # opt-in; LAN demo only
 bootstrap_peers = []
 min_trust_threshold = 0.1  # Default: 0.1
 ```
@@ -98,7 +98,7 @@ Edit `/etc/icn/icn.toml` or your config file:
 [network]
 listen_addr = "0.0.0.0:7777"
 rpc_port = 5601
-mdns_enabled = true
+mdns_enabled = false  # opt-in; LAN demo only
 bootstrap_peers = []
 min_trust_threshold = 0.0  # For cooperative deployment
 ```

@@ -6,7 +6,8 @@ data_dir = "~/.icn-demo/tool-library"
 
 [network]
 listen_addr = "127.0.0.1:7777"
-mdns_enabled = true
+# Single-node demo on loopback: no LAN discovery. Opt in with `mdns_enabled = true` only on a trusted LAN demo.
+mdns_enabled = false
 
 [api]
 listen_addr = "[::1]:5601"

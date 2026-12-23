@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed - mDNS discovery is opt-in and honoured; metrics exporter binds loopback by default (2026-12-16)
+
+**Safe defaults** (branch of draft PR #3019; includes the `mdns_enabled` fix cherry-picked from #2925; not yet released):
+
+- `network.mdns_enabled` is now read by the daemon. Before, nothing read it: every node advertised its DID, host name and QUIC port on the local link and browsed for peers whatever the file said. A node whose config says `false` now stops discovering peers through mDNS; give it `bootstrap_peers` or set `true`.
+- The built-in default is `false` (`Config::default()`). This affects starts without a config file and the config written by `icnd --init`. A config file must still state the key (it is required, so a file lacking it fails to load rather than changing silently). `icnctl init-coop` writes an explicit `false`.
+- Shipped templates, the k8s ConfigMap and `deploy-coop.sh` now say `false`; re-running `deploy-coop.sh` over an existing coop re-applies its whole ConfigMap (it now warns before asking to continue). The two-node demo and compose test configs (`config/icn-alpha.toml`, `icn-beta.toml`, `node1-4.toml`) keep an explicit `true`, labelled as LAN demo only. `update-trust-threshold.sh` regenerates the whole ConfigMap of running coops and restarts them, so it overwrites hand-set values; it keeps `mdns_enabled = true` so it does not change discovery on live coops.
+- New optional key `observability.metrics_bind_addr`. When absent the exporter binds `127.0.0.1` instead of all interfaces; `"::"` reproduces the previous bind. In-repo deployments that scrape across hosts, pods or containers set it explicitly.
+- Helm chart (`deploy/helm/icn`): renders a ConfigMap `icn-config` and runs `icnd --config /etc/icn/icn.toml` (the pod is rolled on upgrade). With the default loopback metrics bind the chart no longer renders the `icn-metrics` Service, the `prometheus.io/*` annotations or the `metrics` containerPort; set `icn.config.metricsBindAddr` to restore them. `helm upgrade --reuse-values` from a release of the previous chart fails at render; use `--reset-then-reuse-values` or pass values explicitly. See the chart README, "Upgrading".
+
 ### Added - Signed Revocation Gossip & Sequence-Based Replay Protection (2026-02-01)
 
 **Trust Hardening** (PR #1022):

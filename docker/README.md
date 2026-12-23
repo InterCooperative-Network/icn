@@ -104,16 +104,11 @@ docker-compose -f docker/docker-compose.dev.yml down -v
 
 ### Environment Variables
 
-Override configuration via environment variables in your compose file:
-
-```yaml
-environment:
-  - ICN_DATA_DIR=/data
-  - ICN_NETWORK_LISTEN_ADDR=0.0.0.0:4433
-  - ICN_NETWORK_MDNS_ENABLED=false
-  - ICN_OBSERVABILITY_LOG_LEVEL=info
-  - ICN_OBSERVABILITY_METRICS_PORT=9100
-```
+`icnd` does not override its configuration from `ICN_NETWORK_*`, `ICN_OBSERVABILITY_*` or
+`ICN_DATA_DIR` environment variables (verified by grep: nothing in the Rust sources reads them; it does read a few other
+`ICN_*` variables such as `ICN_GATEWAY_JWT_SECRET` and `ICN_KEYSTORE_PASSPHRASE`). Set options in a config file and
+mount it, or use CLI flags such as `--data-dir`. Without a config file the node runs on built-in
+defaults: mDNS off, metrics exporter on the container's loopback only.
 
 ### Custom Configuration
 
@@ -241,6 +236,17 @@ docker-compose -f docker/docker-compose.yml logs icn-alpha
 # Check health
 docker inspect icn-alpha | jq '.[0].State.Health'
 ```
+
+**Known defect (pre-existing, found by reading the files; not observed in a running container):**
+the health checks run `curl -f http://localhost:8080/health` (the `HEALTHCHECK` in
+`docker/Dockerfile` and the `healthcheck:` blocks in `docker-compose.yml`), but the runtime stage
+of `docker/Dockerfile` installs only `ca-certificates` and `libssl3`, so `curl` does not exist in
+the image. The check therefore cannot succeed and the containers should report `unhealthy`
+whatever the daemon is doing. Nothing restarts on `unhealthy` (`restart: unless-stopped` reacts to
+exit, and `depends_on` here has no health condition), so the nodes still run. The behaviour is
+left unchanged; fix by adding `curl` to that stage's `apt-get install` line, or by replacing the
+check with one that uses a binary the image has. `Dockerfile` and `deploy/Dockerfile.icnd` do
+install `curl`.
 
 ### Nodes not discovering each other
 
