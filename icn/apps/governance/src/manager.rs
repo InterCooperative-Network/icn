@@ -4988,6 +4988,20 @@ impl GovernanceManager {
             .map_err(|e| anyhow::anyhow!("Failed to list institutional effect records: {e}"))
     }
 
+    /// As [`Self::list_institutional_effects`], without the entries whose record is missing. For the
+    /// close handler, which attaches evidence to a record it has just written; not for reporting.
+    pub(crate) fn list_findable_institutional_effects(
+        &self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<InstitutionalEffectRecord>, anyhow::Error> {
+        let Some(ref store) = self.receipt_store else {
+            return Ok(vec![]);
+        };
+        store
+            .list_findable_institutional_effects(&proposal_id.0)
+            .map_err(|e| anyhow::anyhow!("Failed to list institutional effect records: {e}"))
+    }
+
     /// Persist downstream dispatch evidence attached to a previously
     /// emitted institutional effect record.
     ///
@@ -5034,7 +5048,7 @@ impl GovernanceManager {
     /// acceptance (matching the mapping in `http::handlers::close_proposal`).
     /// It reports shape only — not whether the effect was actually dispatched.
     ///
-    /// A failed read of a linked meeting record (including a domain-index
+    /// A failed read of any meeting record in the domain (including a domain-index
     /// entry whose record is missing), the decision receipt, the effect index
     /// or a record's dispatch evidence fails the call with
     /// [`DeliberationEvidenceUnavailable`]:

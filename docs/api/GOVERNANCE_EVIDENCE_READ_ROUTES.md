@@ -36,6 +36,8 @@ Other statuses: `401`/`403` for missing authentication or scope, `404` when the 
 
 ## Remaining gaps (not changed by this contract)
 
+- `GET /gov/proposals/{proposal_id}/chain` does not follow this contract yet. If the receipt or its allocations cannot be read, it still answers `200` without them and with `chain_complete: false`, which looks the same as "not recorded". Use `/deliberation` to tell the two apart.
+- Writers do not follow it either, on purpose. When the service attaches dispatch evidence to an effect, it skips index entries whose record is missing, so that one damaged entry neither blocks evidence for the healthy effects nor makes the start-up backfill write the same evidence again each time. The two routes above still refuse the damaged list.
 - Reading the proposal itself: if the proposal record cannot be read, both routes still return `500`, and the body can carry backend text. This is the general proposal-read error path, not an evidence read.
 - A meeting record that decodes but does not match its index entry (a different meeting id or domain) is not refused; it is used as read. A meeting whose domain was changed keeps its old domain-index row, so it still appears in the old domain's listing. No HTTP path that changes a meeting's domain was found, but this was not checked exhaustively.
 - A meeting id containing `:` hides the meeting from the domain listing, so the deliberation trail also omits it, with no refusal and a `200`, because the index key is split at its last `:`. This is an existing hazard of the key spelling and is not changed here.

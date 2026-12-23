@@ -148,7 +148,7 @@ impl GovernanceDispatchEvidenceSink {
             // durably written before the crash; skip to avoid a duplicate.
             match self
                 .backend
-                .list_effect_dispatch_evidence_by_record(effect_record_id)
+                .list_findable_dispatch_evidence(effect_record_id)
             {
                 Ok(existing) => {
                     let already_present = existing.iter().any(|e| {
@@ -266,7 +266,7 @@ impl GovernanceDispatchEvidenceSink {
         // poorly for multi-effect decisions.
         let records = match self
             .backend
-            .list_institutional_effects_by_proposal(proposal_id)
+            .list_findable_institutional_effects(proposal_id)
         {
             Ok(v) => v,
             Err(e) => {
@@ -274,7 +274,7 @@ impl GovernanceDispatchEvidenceSink {
                     proposal_id = %proposal_id,
                     receipt_id = %decision_receipt_id,
                     error = %e,
-                    "dispatch-evidence sink: list_institutional_effects_by_proposal failed; skipping batch"
+                    "dispatch-evidence sink: list_findable_institutional_effects failed; skipping batch"
                 );
                 return;
             }

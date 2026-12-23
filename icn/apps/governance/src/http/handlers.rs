@@ -1689,7 +1689,7 @@ pub async fn close_proposal<E: GovernanceEventEmitter + Clone + 'static>(
                 let target_record_id: Option<String> = match effect_kind_needed {
                     Some(kind) => ctx
                         .manager
-                        .list_institutional_effects(&proposal_id)
+                        .list_findable_institutional_effects(&proposal_id)
                         .ok()
                         .and_then(|records| {
                             records
@@ -2095,7 +2095,8 @@ async fn record_hook_dispatch_evidence<E: GovernanceEventEmitter + Clone + 'stat
 /// `"unhandled"`). It is a shape label only — dispatch evidence lives in
 /// `.../chain`, and cryptographic evidence in `.../proof`.
 ///
-/// If a linked meeting record, the decision receipt, the effect index or any
+/// If any meeting record of the domain (linked or not: an unreadable agenda
+/// cannot be checked for a link), the decision receipt, the effect index or any
 /// record's dispatch evidence cannot be read, the whole request is refused
 /// with 503: an unreadable read is never rendered as a shorter meeting list,
 /// an undecided proposal, an empty effect list or `emitted_only`.
