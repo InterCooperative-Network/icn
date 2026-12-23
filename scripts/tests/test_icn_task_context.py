@@ -145,6 +145,8 @@ check("no task is a usage error (rc 2)", r.returncode == 2)
 r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/icn-task-context.py"), "--class", "nope"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
 check("unknown class is rc 2", r.returncode == 2)
 r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/icn-task-context.py"), "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+for task, want in (("review the rust fix for the panic", "heavy"), ("audit the logs of the daemon", "light"), ("what is a typo", "none")):
+    check(f"the plan names the largest build need of all matched classes: {task!r}", tc.classify(task)["resources"] == want, tc.classify(task))
 check("11 classes", len(r.stdout.split()) == 11, r.stdout)
 
 print()

@@ -216,7 +216,9 @@ def classify(task: str) -> dict:
         why += ("; a mutating verb, a mutating matched class, or a task not PROVEN read-only (no read-only opening, "
                 "or an unrecognised clause) overrides the read-only class: mutation plan")
         verification.append("scope check: icn-evidence.py scope against the authorized paths before and after the change")
-    return plan(chosen, why, hits, mutation, verification, specialists)
+    res = plan(chosen, why, hits, mutation, verification, specialists)
+    res["resources"] = max((CLASSES[k]["resources"] for k in {chosen, *hits}), key=("none", "light", "heavy").index)    # and the largest build need
+    return res
 
 
 def plan(chosen: str, why: str, hits: list[str], mutation: bool, verification: list[str], specialists: list[str]) -> dict:
