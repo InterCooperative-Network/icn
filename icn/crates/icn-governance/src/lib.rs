@@ -214,7 +214,8 @@ pub use proposal_cleanup::{CleanupStats, ProposalArchive, ProposalCleanupTask, P
 // Action item types
 pub use action_item::{
     ActionItem, ActionItemFilter, ActionItemId, ActionItemNote, ActionItemPriority, ActionItemSpec,
-    ActionItemStatus, ActionItemStore, ActionItemStoreBackend, InMemoryActionItemStore,
+    ActionItemStatus, ActionItemStore, ActionItemStoreBackend, DerivedItemCreate,
+    InMemoryActionItemStore,
 };
 pub use activity::{
     Activity, ActivityId, ActivityKind, ActivityStatus, ActivityStoreBackend, InMemoryActivityStore,

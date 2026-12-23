@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use icn_kernel_api::effects::KernelEffect;
-use icn_kernel_api::events::EventCallback;
+use icn_kernel_api::events::{AckEventCallback, SubscriberAck};
 
 /// Handle types collected during actor initialization for gateway integration
 #[derive(Default)]
@@ -104,10 +104,15 @@ pub struct EventSubscriptionHandles {
 /// keeping governance-actor references out of the supervisor's lifecycle/effect wiring
 /// and centralizing effect subscription creation in the daemon.
 ///
-/// Arguments: `effect_callback` receives translated `Vec<KernelEffect>` + decision receipt ID.
-/// Returns: an `EventCallback` suitable for `EventBus::subscribe()`.
-pub type EffectSubscriptionFactory =
-    Box<dyn FnOnce(Arc<dyn Fn(Vec<KernelEffect>, String) + Send + Sync>) -> EventCallback + Send>;
+/// Arguments: `effect_callback` receives translated `Vec<KernelEffect>` + decision receipt ID
+/// and acknowledges whether it durably recorded the execution obligation (F1).
+/// Returns: an `AckEventCallback` suitable for `EventBus::subscribe_acknowledged()`.
+pub type EffectSubscriptionFactory = Box<
+    dyn FnOnce(
+            Arc<dyn Fn(Vec<KernelEffect>, String) -> SubscriberAck + Send + Sync>,
+        ) -> AckEventCallback
+        + Send,
+>;
 
 /// Generic runtime resources the supervisor can supply at the point a
 /// domain-specific subsystem factory is invoked.

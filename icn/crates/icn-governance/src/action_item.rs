@@ -459,6 +459,38 @@ pub trait ActionItemStoreBackend: Send + Sync {
     fn flush(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Materialize an item derived from a governance decision (H1).
+    ///
+    /// Creates `item` only if no item with its `(domain, id)` exists **and**
+    /// that id was not deliberately deleted. A deletion leaves a durable
+    /// tombstone, written in the same atomic step as the removal, so replaying
+    /// the decision that first created the item cannot undo the later
+    /// deletion. An existing item is never modified. The check and the insert
+    /// are one atomic step with respect to `delete`.
+    ///
+    /// A store that cannot establish deletion state reliably keeps this
+    /// default, which refuses (fail closed): the caller treats the
+    /// materialization as not done and keeps its recovery handle.
+    fn create_derived_if_absent(&self, item: &ActionItem) -> Result<DerivedItemCreate> {
+        let _ = item;
+        Err(crate::GovernanceError::Internal(
+            "this action-item store cannot establish deletion state; refusing to materialize a \
+             decision-derived item"
+                .to_string(),
+        ))
+    }
+}
+
+/// Outcome of [`ActionItemStoreBackend::create_derived_if_absent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedItemCreate {
+    /// The item did not exist and was created.
+    Created,
+    /// An item with this id exists; it was left untouched.
+    AlreadyExists,
+    /// The item was deliberately deleted after creation; it was not recreated.
+    Deleted,
 }
 
 /// In-memory action item store for testing
@@ -470,6 +502,8 @@ pub trait ActionItemStoreBackend: Send + Sync {
 #[derive(Debug, Default)]
 pub struct InMemoryActionItemStore {
     items: std::sync::RwLock<HashMap<(String, Uuid), ActionItem>>,
+    /// Ids deliberately deleted (H1). Lock order: `items`, then `tombstones`.
+    tombstones: std::sync::RwLock<std::collections::HashSet<(String, Uuid)>>,
 }
 
 impl InMemoryActionItemStore {
@@ -547,7 +581,35 @@ impl ActionItemStoreBackend for InMemoryActionItemStore {
             .items
             .write()
             .map_err(|_| crate::GovernanceError::LockPoisoned("action item store".to_string()))?;
-        Ok(items.remove(&key).is_some())
+        let mut tombstones = self
+            .tombstones
+            .write()
+            .map_err(|_| crate::GovernanceError::LockPoisoned("action item store".to_string()))?;
+        let existed = items.remove(&key).is_some();
+        if existed {
+            tombstones.insert(key);
+        }
+        Ok(existed)
+    }
+
+    fn create_derived_if_absent(&self, item: &ActionItem) -> Result<DerivedItemCreate> {
+        let key = (item.domain_id.0.clone(), item.id.0);
+        let mut items = self
+            .items
+            .write()
+            .map_err(|_| crate::GovernanceError::LockPoisoned("action item store".to_string()))?;
+        let tombstones = self
+            .tombstones
+            .read()
+            .map_err(|_| crate::GovernanceError::LockPoisoned("action item store".to_string()))?;
+        if tombstones.contains(&key) {
+            return Ok(DerivedItemCreate::Deleted);
+        }
+        if items.contains_key(&key) {
+            return Ok(DerivedItemCreate::AlreadyExists);
+        }
+        items.insert(key, item.clone());
+        Ok(DerivedItemCreate::Created)
     }
 
     fn count(&self, domain_id: &GovernanceDomainId, filter: &ActionItemFilter) -> Result<usize> {
@@ -574,6 +636,11 @@ impl ActionItemStoreBackend for InMemoryActionItemStore {
             .cloned()
             .collect();
 
+        let mut tombstones = self
+            .tombstones
+            .write()
+            .map_err(|_| crate::GovernanceError::LockPoisoned("action item store".to_string()))?;
+        tombstones.extend(keys_to_remove.iter().cloned());
         let count = keys_to_remove.len();
         for key in keys_to_remove {
             items.remove(&key);
