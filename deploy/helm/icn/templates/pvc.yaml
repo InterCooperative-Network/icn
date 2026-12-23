@@ -5,6 +5,12 @@ metadata:
   name: {{ include "icn.fullname" . }}-pvc
   labels:
     {{- include "icn.labels" . | nindent 4 }}
+  annotations:
+    # The volume holds the node identity (identity.age) and node state. Keep it
+    # on `helm uninstall`: deleting it destroys the identity, and a reinstall on
+    # fresh storage would mint a new node DID. Destroy it only deliberately
+    # (see the chart README, "Uninstalling and the identity volume").
+    "helm.sh/resource-policy": keep
 spec:
   accessModes:
     - ReadWriteOnce

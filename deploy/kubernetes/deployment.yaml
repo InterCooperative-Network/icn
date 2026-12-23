@@ -7,7 +7,12 @@ metadata:
     app: icn-node
     component: daemon
 spec:
-  replicas: 1  # Single node for now, can scale later
+  # Must stay 1: the node identity (identity.age) and the exclusively locked
+  # data dir live on one ReadWriteOnce volume (icn-data-pvc).
+  replicas: 1
+  # Never run an old and a new pod against the same volume at once.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: icn-node
@@ -21,10 +26,46 @@ spec:
         prometheus.io/port: "9090"
         prometheus.io/path: "/metrics"
     spec:
+      # Provision the node identity on the data volume BEFORE icnd starts (icnd
+      # reads its keystore only at startup). icn-identity-init keeps an existing
+      # keystore, verifies it unlocks, and never overwrites it; an empty,
+      # non-regular, corrupt or unreadable keystore, or a wrong passphrase,
+      # fails the pod here (untouched). It creates a keystore only on empty
+      # storage; nothing generates a replacement identity.
+      initContainers:
+      - name: init-identity
+        image: icn/icnd:latest  # Same image as icnd (provides icn-identity-init)
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            set -eu
+            if [ -z "${ICN_KEYSTORE_PASSPHRASE:-}" ]; then
+              echo "ERROR: icn-secrets KEYSTORE_PASSPHRASE is empty; refusing" >&2
+              exit 1
+            fi
+            exec icn-identity-init /data/icn
+        env:
+        - name: ICN_KEYSTORE_PASSPHRASE
+          valueFrom:
+            secretKeyRef:
+              name: icn-secrets
+              key: KEYSTORE_PASSPHRASE
+        volumeMounts:
+        - name: data
+          mountPath: /data/icn
       containers:
       - name: icnd
         image: icn/icnd:latest  # Replace with your image
         imagePullPolicy: IfNotPresent
+        # Pin icnd to the volume the init container provisioned (the same
+        # literal path). icnd does not read DATA_DIR; without this it would use
+        # the image default `--config /root/.icn/icn.toml` (absent here).
+        # The gateway posture is unchanged: icnd's gateway stays disabled
+        # unless explicitly enabled.
+        args:
+          - --data-dir
+          - /data/icn
         ports:
         - name: p2p
           containerPort: 3000
@@ -41,16 +82,26 @@ spec:
             configMapKeyRef:
               name: icn-config
               key: RUST_LOG
-        - name: JWT_SECRET
+        # icnd reads the gateway JWT secret from ICN_GATEWAY_JWT_SECRET (it does
+        # not read JWT_SECRET). It is consulted only when the gateway is
+        # enabled; this manifest does not enable it.
+        - name: ICN_GATEWAY_JWT_SECRET
           valueFrom:
             secretKeyRef:
               name: icn-secrets
               key: JWT_SECRET
+        # Not read by icnd (the --data-dir argument above is authoritative).
         - name: DATA_DIR
           valueFrom:
             configMapKeyRef:
               name: icn-config
               key: DATA_DIR
+        # Unlocks the node identity at startup without a TTY.
+        - name: ICN_KEYSTORE_PASSPHRASE
+          valueFrom:
+            secretKeyRef:
+              name: icn-secrets
+              key: KEYSTORE_PASSPHRASE
         volumeMounts:
         - name: data
           mountPath: /data/icn
@@ -61,22 +112,14 @@ spec:
           limits:
             memory: "2Gi"
             cpu: "2000m"
-        livenessProbe:
-          httpGet:
-            path: /health/liveness
-            port: 8000
-          initialDelaySeconds: 30
-          periodSeconds: 10
-          timeoutSeconds: 5
-          failureThreshold: 3
-        readinessProbe:
-          httpGet:
-            path: /health/readiness
-            port: 8000
-          initialDelaySeconds: 10
-          periodSeconds: 5
-          timeoutSeconds: 3
-          failureThreshold: 3
+        # No liveness/readiness probes: the previous probes targeted gateway
+        # routes that do not exist, and this manifest does not enable the gateway.
+        # icnd has no daemon-native health endpoint independent of the gateway
+        # yet (separate engineering obligation). Consequences: Kubernetes
+        # restarts icnd only when the process exits (identity, storage and
+        # config failures do exit), not when it hangs; the pod is reported
+        # Ready once its containers start, which says nothing about node
+        # service, gateway or authority readiness.
       volumes:
       - name: data
         persistentVolumeClaim:

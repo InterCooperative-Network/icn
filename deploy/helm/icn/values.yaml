@@ -54,6 +54,10 @@ icn:
   secrets:
     # WARNING: This is a placeholder. Override with --set or values-secrets.yaml
     jwtSecret: ""
+    # Node identity keystore passphrase. The init-identity init container
+    # creates the keystore with it and icnd unlocks it at startup (governance
+    # requires a node identity). Override with --set or values-secrets.yaml.
+    keystorePassphrase: ""
 
 prometheus:
   enabled: true
