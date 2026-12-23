@@ -76,6 +76,8 @@ rc, out, o = run(None, raw="not json at all\n")
 check("unreadable input exits 2 with a message", rc == 2 and "Traceback" not in out, (rc, out))
 rc, out, o = run(None, raw='{"type":"assistant","message":null}\n{"type":"user","message":"x"}\n[1]\n')
 check("hostile shapes never produce a traceback", "Traceback" not in out, out)
+rc, out, o = run(None, raw="[" * 200000 + "\n")
+check("deeply nested input exits 2 with a message", rc == 2 and "Traceback" not in out, (rc, out[-200:]))
 
 print("ALL SESSION-METRICS TESTS PASSED" if not fails else f"{fails} FAILURE(S)")
 sys.exit(1 if fails else 0)

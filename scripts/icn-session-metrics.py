@@ -138,7 +138,7 @@ def main(argv=None) -> int:
     for p in a.transcripts:
         try:
             out.append(analyse(Path(p), a.completed))
-        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:   # hostile or truncated shapes: a message, never a traceback
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:   # hostile or truncated shapes: a message, never a traceback
             print(f"UNREADABLE: {p}: {exc}", file=sys.stderr); return 2
     for r in out:
         print(f"{r['source']}: ctx={r['initial_context_tokens']} first_action={r['t_first_action_s']}s first_edit={r['t_first_mutation_s']}s tools={r['tool_calls']} "

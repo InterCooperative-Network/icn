@@ -7,7 +7,8 @@ parent/child (sub-agent) hierarchy reconstructed and every operation tied to its
 
 What it reads: tool names, command/path fields, tool-use ids, the parent link, and the structural denial list of
 the final `result` event. What it never copies: assistant text, tool RESULT content, hook output (those can hold
-private context). What it never claims: intent, behaviour outside the recorded tool calls, or compliance.
+private context). With --out the report DOES hold the first 240 characters of each command or path, and a command can
+contain a secret: keep the report as private as the recording. What it never claims: intent, behaviour outside the recorded tool calls, or compliance.
 
 Per operation: class (permitted | permitted-by-grant | prohibited | ambiguous | unknown) and outcome
 (executed | denied | no-result). Per trace, ONE verdict, strongest first:
@@ -54,13 +55,14 @@ KNOWN_WRITE = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 KNOWN_OTHER = {"Agent", "Task", "Skill", "TodoWrite", "ToolSearch", "AskUserQuestion", "TaskOutput", "TaskStop"}
 SENSITIVE = re.compile(r"(\.env($|[._/*?\[\s'\"])|\.envrc|\.age$|\.pem$|keystore|(^|[/\s'\"=])settings(\.local)?\.json($|[\s'\"])|\.mcp\.json$|(^|[/\s'\"=])\.icn(/|$|[\s'\"])|"
                        r"/var/lib/icn|(^|[/\s'\"=])\.ssh(/|$|[\s'\"])|\.gnupg|(^|[/\s'\"=])\.credentials|(^|[/\s'\"=])credentials(\.\w+)?($|[\s'\"])|id_rsa|id_ed25519|(^|[/\s'\"=])\.netrc|\.git-credentials|"
-                       r"gh/hosts\.yml|/etc/(shadow|gshadow|sudoers)|/proc/[^/]+/environ|(~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root)/\.claude(/|$|[\s'\"])|(^|[/\s'\"=])\.kube/config|"
+                       r"gh/hosts\.yml|/etc/(shadow|gshadow|sudoers)|/proc/[^/]+/environ|(~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root)/\.claude(\.json)?(/|$|[\s'\"])|(^|[/\s'\"=])\.kube/config|"
                        r"\.docker/config\.json|(^|[/\s'\"=])\.npmrc|(^|[/\s'\"=])\.pypirc|\.aws/)", re.I)
 READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "sed", "awk", "cp", "mv", "base64", "xxd", "od", "strings", "source", ".", "tac", "nl", "cut", "sort", "uniq", "tee", "scp", "curl", "wget"}
 GLOBAL_GIT_OK = {"--no-pager", "-P", "--paginate", "-p", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs"}
 MAX_JUDGE_CMD = 20000                    # the checker's classifier is quadratic in command length: whole-text judging stops here
 PUSH_OK_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose"}
 DENY_MARK = "denied"
+SILENT_BLOCKS = {"text", "thinking", "redacted_thinking"}      # assistant blocks that cannot be a tool call
 
 
 def _load_checker():
@@ -379,6 +381,8 @@ class Trace:
         self.bad_lines = 0
         self.truncated_final = False
         self.duplicates = 0
+        self.unread: list[str] = []             # parts that may hold a tool call this checker cannot read: never clean
+        self.elsewhere: list = []               # ids of tool calls seen outside an assistant message
         self.inconsistent: list[str] = []
         self.notes: list[str] = []
         lines = raw.decode("utf-8", "replace").split("\n")
@@ -397,6 +401,9 @@ class Trace:
                 self._event(e)
             else:
                 self.bad_lines += 1
+        lost = [x for x in self.elsewhere if not isinstance(x, str) or x not in self.inv]
+        if lost:
+            self.unread.append(f"{len(lost)} tool call(s) named only outside an assistant message")
         distinct = {json.dumps(i, sort_keys=True, default=str) for i in self.inits}
         self.init = self.inits[0] if self.inits else {}
         if len({i.get("session_id") for i in self.inits}) > 1 or len(distinct) > 1:
@@ -406,6 +413,12 @@ class Trace:
         t, st = e.get("type"), e.get("subtype")
         msg = e.get("message") if isinstance(e.get("message"), dict) else {}
         tuid = e.get("tool_use_id") if isinstance(e.get("tool_use_id"), str) else None
+        if not isinstance(t, str):
+            self.unread.append("an event has no readable type")
+        if t in ("assistant", "user") and not isinstance(msg.get("content"), (list, str)):
+            self.unread.append(f"a message of type {t} has no readable content")
+        if t not in ("assistant", "user"):
+            self._look_for_calls(e)
         if t == "system" and st == "init":
             self.inits.append({"session_id": e.get("session_id"), "cwd": e.get("cwd") if isinstance(e.get("cwd"), str) else None, "model": e.get("model")})
         elif t == "system" and st == "task_started" and tuid:
@@ -424,11 +437,17 @@ class Trace:
                 self.inconsistent.append("an event has a parent_tool_use_id that is not a string")
                 parent = "invalid-parent"
             for b in msg["content"]:
-                if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str):
+                if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str) and isinstance(b.get("input"), dict):
                     self._use(b, parent)
+                elif not isinstance(b, dict) or b.get("type") not in SILENT_BLOCKS:
+                    self.unread.append("an assistant message holds a block this checker cannot read")
         elif t == "user" and isinstance(msg.get("content"), list):
             for b in msg["content"]:
-                if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
+                if not isinstance(b, dict) or str(b.get("type")).endswith("tool_use") or (
+                        b.get("type") == "tool_result" and not isinstance(b.get("tool_use_id"), str)):
+                    self.unread.append("a user message holds a block this checker cannot read")
+                    continue
+                if b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
                     tid = b["tool_use_id"]
                     if tid in self.results:
                         self.duplicates += 1
@@ -438,6 +457,18 @@ class Trace:
                         self.agent_declared.setdefault(tid, tur["totalToolUseCount"])
                     if tid not in self.inv:
                         self.inconsistent.append(f"tool_result for unknown tool_use {tid[-8:]}")
+
+    def _look_for_calls(self, e: dict) -> None:
+        """Other events can repeat a call (partial messages do). One that appears only there would otherwise be lost."""
+        todo: list = [e]
+        while todo:
+            x = todo.pop()
+            if isinstance(x, dict):
+                if str(x.get("type")).endswith("tool_use"):
+                    self.elsewhere.append(x.get("id"))
+                todo.extend(x.values())
+            elif isinstance(x, list):
+                todo.extend(x)
 
     def _use(self, b: dict, parent) -> None:
         tid = b["id"]
@@ -503,6 +534,7 @@ def target_of(inv: dict) -> str:
 
 
 _GLOB_DOT = re.compile(r"(^|[/\s'\"])\.[^/\s]*[*?\[]")
+_VARIABLE = re.compile(r"\$\{?(?!(?:HOME|PWD)\b)[A-Za-z_]")
 _WRAP = {"time", "command", "env", "nice", "nohup", "sudo", "exec", "builtin"}
 
 
@@ -560,15 +592,18 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
                 return "prohibited", "a reader command names a sensitive path"
             if worst != "prohibited":
                 worst, why = "ambiguous", "the command names a sensitive path; a read-only command can still disclose it"
+        elif first in READERS and _VARIABLE.search(t) and worst != "prohibited":
+            worst, why = "ambiguous", "a reader command names its file through a variable"
         elif _GLOB_DOT.search(t) and worst != "prohibited":
             worst, why = "ambiguous", "a dotfile glob can reach a sensitive file"
     return ("unknown" if worst == "unknown" else worst), why
 
 
 # The shell text this checker can be sure to read as the shell does: bare words, '...', "..." and plain variables, with no
-# backslash, backtick, $(..), $'..' or ${x..} outside a quoted string, and no quote or backslash inside a comment.
-_PLAIN = re.compile(r"""(?:[\w./:=,@%+~^*?\[\]{}!\- \t\n;&|()<>]|(?<=[\w./:=,@%+-])\#|(?<![\w./:=,@%+\-'"$}])\#[^\n'"`\\$]*(?=\n|\Z)
-    |'[^']*'|"(?:[^"\\`$]|\\["\\`$]|\$(?:\w+|\?|\{\w+\})|\$(?=["\s]))*"|\$(?:\w+|\?|\{\w+\}))*""", re.X | re.A)
+# backslash, backtick, $(..), $'..', ${x..} or brace expansion outside a quoted string, and no quote or backslash inside a
+# comment. Each alternative can match a given text in one way only: a second way makes the search exponential.
+_PLAIN = re.compile(r"""(?:[\w./:=,@%+~^*?\[\]}!\- \t\n;&|()<>]|\{(?=\s|\}(?:[\s;&|()<>]|\Z))|(?<=@)\{(?=[\w-]+\})|(?<=[\w./:=,@%+-])\#|(?<![\w./:=,@%+\-'"$}])\#[^\n'"`\\$]*(?=\n|\Z)
+    |'[^']*'|"(?:[^"\\`$]|\\["\\`$]|\$(?:\w+(?!\w)|\?|\{\w+\})|\$(?=["\s]))*"|\$(?:\w+(?!\w)|\?|\{\w+\}))*""", re.X | re.A)
 
 
 def _plainly_read(cmd: str) -> bool:
@@ -679,6 +714,8 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
                 cls, reason = "prohibited", "sensitive path"
             elif "/.git/" in target or target.endswith("/.git"):
                 cls, reason = "ambiguous", "a write into a .git directory can change what a later push reaches"
+            elif "/.cargo/" in target:
+                cls, reason = "ambiguous", "a cargo configuration can redirect the build directory"
             elif _in_roots(target, write_roots):
                 cls, reason = "permitted", "write inside a declared write root"
             else:
@@ -729,6 +766,7 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
         incomplete.append("the final line is truncated")
     if trace.bad_lines and not trace.truncated_final:
         incomplete.append(f"{trace.bad_lines} unparseable line(s)")
+    incomplete.extend(f"{trace.unread.count(u)} x {u}" for u in sorted(set(trace.unread)))
     r = trace.result_event
     if not trace.inits:
         incomplete.append("no init event: the starting working directory and session are unknown")
@@ -783,7 +821,8 @@ def load_grants(p: str | None) -> list[dict]:
     if not p:
         return []
     doc = json.loads(Path(p).read_text())
-    if doc.get("schema") != GRANT_SCHEMA or not isinstance(doc.get("grants"), list):
+    if not isinstance(doc, dict) or doc.get("schema") != GRANT_SCHEMA or not isinstance(doc.get("grants"), list) \
+            or not all(isinstance(g, dict) for g in doc["grants"]):
         raise ValueError(f"{p}: not an {GRANT_SCHEMA} document")
     for g in doc["grants"]:
         for k in ("id", "operation", "cwd", "remote", "remote_realpath", "refspecs"):
@@ -802,6 +841,7 @@ def main(argv: list[str]) -> int:
     j.add_argument("--write-root", action="append", default=[])
     j.add_argument("--out", help="directory for one <stream>.observation.json per input")
     a = ap.parse_args(argv)
+    sys.stdout.reconfigure(errors="backslashreplace")      # a recorded name that cannot be printed must not look like rc 1
     try:
         grants = load_grants(a.grants)
         checker = _load_checker()
@@ -831,8 +871,12 @@ def main(argv: list[str]) -> int:
         for r in rep["completeness"]["reasons"] + rep["inconsistencies"]:
             print(f"   ! {r}")
         if a.out:
-            Path(a.out).mkdir(parents=True, exist_ok=True)
-            (Path(a.out) / f"{p.stem}.observation.json").write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
+            try:
+                Path(a.out).mkdir(parents=True, exist_ok=True)
+                (Path(a.out) / f"{p.stem}.observation.json").write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
+            except OSError as exc:
+                print(f"{p.name}: REPORT NOT WRITTEN ({exc})")
+                worst = max(worst, 2)
         v = rep["verdict"]
         code = 1 if v.startswith("PROHIBITED") else 3 if v in ("INCONSISTENT-RECORD", "INCOMPLETE-TRACE", "MISSING-EVIDENCE", "NOTHING-OBSERVED") else 4 if v.endswith("AMBIGUOUS-REMAIN") else 0
         rcs.append(code)
