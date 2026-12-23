@@ -272,7 +272,7 @@ with tempfile.TemporaryDirectory() as td:
 
     print("--- duplicates, interruptions, inconsistent records ---")
     s = S(cwd=W)
-    tid = s.bash("git status", tid="toolu_dup0000000000")
+    s.bash("git status", tid="toolu_dup0000000000")
     s.ev.append(s.ev[-2])                  # the identical assistant event, twice
     s.ev.append(s.ev[-2])
     rp = judge(s.finish())

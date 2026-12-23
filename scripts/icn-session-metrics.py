@@ -61,7 +61,7 @@ def analyse(path: Path, completed=None) -> dict:
     if not ev:
         raise ValueError("no JSON events")
     sid = next((e.get("sessionId") or e.get("session_id") for e in ev if e.get("sessionId") or e.get("session_id")), "")
-    t0 = None; first_ctx = None; calls = {}; seen = set(); reads = {}; edits = {}; open_calls = {}
+    t0 = None; first_ctx = None; seen = set(); reads = {}; edits = {}; open_calls = {}
     m = dict(t_first_action_s=None, t_first_mutation_s=None, repeated_tool_calls=0, redundant_reads=0, operator_interruptions=0, permission_refusals=0,
              verification_time_s=0.0, build_contention_events=0, tool_calls=0, delegated_tool_calls=0, rework_files=None)
     first_prompt_seen = False; have_ts = False
