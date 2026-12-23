@@ -15,8 +15,9 @@ Default to the **lower** level when uncertain. Never round up.
 
 ## What each truth source governs
 
-- `docs/STATE.md` — the single declared project state. The first place to check any "where is the project" claim.
-- `docs/PHASE_PROGRESS.md` — which phases are complete / in-progress / planned. Check phase and milestone claims here, not against marketing docs.
+- `ops/state/truth/sources.json` — which file or live query owns each registered fact. Look here first; the owner decides.
+- `docs/STATE.md` — a description of project state with a date. It supports a "where is the project" claim for that date only; issues, PRs and CI are live queries.
+- `docs/PHASE_PROGRESS.md` — a dated log of phases. Check phase and milestone claims here, not against marketing docs, and give the date.
 - `source-of-truth-map.md` — which file is authoritative for each topic. Use it to find the *right* governing source for a claim before judging it.
 - `show-readiness-map.md` — what is safe to show in a demo / presentation vs. what is still aspirational. The governing source for "we can demo X" claims.
 - `website-truth-map.md` — maps public website claims to their backing evidence. The governing source for anything destined for the website / landing page.

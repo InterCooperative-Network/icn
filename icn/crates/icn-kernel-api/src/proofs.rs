@@ -904,7 +904,9 @@ impl AntiEntropyProbe {
     /// Pure function. Used by [`AntiEntropyProbe::new`] and
     /// [`AntiEntropyProbe::verify_binding`]. The hash is `blake3(DOMAIN_TAG
     /// || len(payload) || payload)` where `payload` is the bincode
-    /// canonical encoding of [`ProbeBinding`]. The length prefix prevents
+    /// canonical encoding of the binding fields: this function's parameters,
+    /// in parameter order (the crate-private `ProbeBinding` struct). The length
+    /// prefix prevents
     /// canonical-form confusion with future binding fields and the domain
     /// tag prevents cross-protocol collisions.
     #[allow(clippy::too_many_arguments)]

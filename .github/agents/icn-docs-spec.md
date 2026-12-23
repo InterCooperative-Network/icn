@@ -24,8 +24,8 @@ You have expertise in:
 ```
 docs/
 ├── ARCHITECTURE.md           # System design
-├── STATE.md                 # Current project state (canonical)
-├── PHASE_PROGRESS.md        # Phase tracking (canonical)
+├── STATE.md                 # Dated description of project state, not the owner of a fact
+├── PHASE_PROGRESS.md        # Dated phase log, not the owner of a fact
 ├── PHASE_HISTORY.md         # Completed development phases
 ├── glossary.md              # ICN terminology
 ├── development/sessions/    # Session notes (by month)
@@ -38,6 +38,8 @@ docs/
 │   └── openapi.generated.yaml
 └── ...
 ```
+
+Which file owns a fact is registered in `ops/state/truth/sources.json`. Resolve the owner there before you repeat or correct a claim.
 
 ## Rules
 

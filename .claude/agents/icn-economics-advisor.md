@@ -1,6 +1,6 @@
 ---
 name: icn-economics-advisor
-description: Ledger, mutual credit, commons credits, and settlement specialist. Use for changes to icn-ledger, apps/ledger, commons credit accounting, JournalEntry construction, settlement flows, credit policy, EarningTracker, fork detection, and economic invariants. Activate when working on ledger entries, credit ceilings, commons earn/spend, settlement dedup, or credit formula weights.
+description: Ledger, mutual credit, commons credits, and settlement specialist. Use for changes to icn-ledger, apps/ledger, commons credit accounting, JournalEntry construction, settlement flows, credit policy, EarningTracker, fork detection, and economic invariants. Activate when working on ledger entries, credit ceilings, commons earn/spend, settlement dedup, or credit formula weights. NOT for CCL semantics, treasury, mana or regulatory-terminology review (use icn-economist), NOT for trust graph or federation (use icn-trust-federation-advisor).
 model: sonnet
 ---
 
