@@ -874,7 +874,8 @@ print()
 print("--- config identity: which configuration would a fresh session load? ---")
 # What an unread rule, command, instruction file or user file imports is not known, so `imports` must not be called covered.
 for kind in ("an ordinary rule", "a linked directory of rules", "a linked directory of commands", "a rule with a secret-looking name", "a user file with a secret-looking name",
-             "an instruction file linked to a secret-looking name", "an instruction file in a folder with a secret-looking name"):
+             "an instruction file linked to a secret-looking name", "an instruction file in a folder with a secret-looking name",
+             "an instruction file with an import name that is not UTF-8", "an instruction file in UTF-16", "an instruction file in UTF-16 without a mark", "an import in UTF-16"):
     with tempfile.TemporaryDirectory() as td:
         r = repo(td); tree = r / (".claude/commands" if "commands" in kind else ".claude/rules"); tree.mkdir(parents=True); (r / "docs").mkdir()
         (r / "CLAUDE.md").write_text("# C\n"); (r / "extra.md").write_text("one\n"); (r / "docs/rule.md").write_text("@../extra.md\n"); more = ()
@@ -882,6 +883,13 @@ for kind in ("an ordinary rule", "a linked directory of rules", "a linked direct
             (tree / "linked").symlink_to("../../docs")
         elif "linked to a secret" in kind:
             (r / "my-secret-token.md").write_text("@extra.md\n"); (r / "CLAUDE.md").unlink(); (r / "CLAUDE.md").symlink_to("my-secret-token.md")
+        elif "not UTF-8" in kind:
+            (r / "CLAUDE.md").write_bytes(b"@extra-\xe9.md\n"); (r / "extra.md").unlink(); (r / "extra.md").symlink_to(b"extra-\xe9.md".decode("utf-8", "surrogateescape"))
+            (r / "extra.md").write_text("one\n")
+        elif "UTF-16" in kind:
+            (r / ("first.md" if "an import" in kind else "CLAUDE.md")).write_bytes("@extra.md\n".encode("utf-16-le" if "without" in kind else "utf-16"))
+            if "an import" in kind:
+                (r / "CLAUDE.md").write_text("@first.md\n")
         elif "in a folder" in kind:
             (r / ".docker").mkdir(); (r / ".docker/CLAUDE.md").write_text("@../extra.md\n")
         elif "user file" in kind:

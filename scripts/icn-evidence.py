@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """icn-evidence.py - session frames, verification records and CI classification.
 
-Three small, deterministic, offline commands that replace prose procedures agents get wrong:
+Small, deterministic, offline commands that replace prose procedures agents get wrong. `--help` lists all of them:
 
   frame snapshot|check   Record where work stands (host, worktree, HEAD, dirty-state fingerprint,
                          active builds, stated authorization) and later say whether that record is
@@ -2077,7 +2077,7 @@ def _hash_file(f: Path) -> str:
 
 
 UNREADABLE = "UNREADABLE"
-LIMITS = ("count-limit", "depth-limit")     # what lies beyond was not looked at, so its absence shows nothing
+LIMITS = ("count-limit", "depth-limit", "not-utf-8")     # what lies beyond was not looked at, so its absence shows nothing
 
 
 def _tree_digest(root: Path, rel: str, skipped: list | None = None, linked: list | None = None) -> str | None:
@@ -2249,9 +2249,12 @@ def _imports(root: Path, start: list[Path], depth: int = 5, limit: int = 128) ->
             continue
         try:
             with open(f, "rb") as fh:
-                text = fh.read(1 << 20).decode("utf-8", "replace")    # at most 1 MiB is scanned for imports
+                raw = fh.read(1 << 20)          # at most 1 MiB is scanned for imports
+                text = raw.decode("utf-8", "replace")
                 if fh.read(1):
                     found[TRUNCATED_KEY] = "count-limit"
+                elif b"\0" in raw or text.encode("utf-8", "replace") != raw:      # another encoding: an `@` or the name after it is not read right
+                    found.setdefault(TRUNCATED_KEY, "not-utf-8")
         except (OSError, ValueError):
             continue
         def at(n: str) -> Path:
@@ -2360,7 +2363,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
              for p in dict.fromkeys((f, f.resolve()))]
     imports = _imports(root, start)
     stats = {name: _stat_meta(pth) for name, pth in (stat_surfaces or {}).items()}
-    unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "unresolvable root") for v in vals)
+    unobs = lambda vals: any(v in (SKIPPED, "skipped-outside-root", "depth-limit", "count-limit", "not-utf-8", "unresolvable root") for v in vals)
     memory = [v for k, v in ufiles.items() if Path(k).name == "MEMORY.md"]
     hooks = lambda p: bool(re.search(r"(^|/)\.claude/hooks(/|$)", p))
     rule = re.compile(r"(^|/)\.claude/(rules|commands)/")
