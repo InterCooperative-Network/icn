@@ -217,7 +217,9 @@ jobs:
             || { echo "session-orient.sh emitted no resolvable sprint state"; exit 1; }
 
       - name: A failed coverage run is reported as failed, and does not block
-        run: python3 scripts/tests/test_ci_coverage_result.py
+        run: |
+          python3 scripts/tests/test_ci_coverage_result.py
+          python3 scripts/tests/test_ci_coverage_profiles.py
 
       - name: Validate JSON truth files are parseable
         run: |

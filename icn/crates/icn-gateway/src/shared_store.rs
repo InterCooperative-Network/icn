@@ -33,7 +33,7 @@ impl SharedGatewayStore {
     /// holder has it locked.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let path = data_dir.join(GATEWAY_STORE_DIR);
-        let db = sled::open(&path)
+        let db = icn_store::sled_open::open(&path)
             .map_err(|e| format!("open gateway store at {}: {e}", path.display()))?;
         Ok(Self::from_db(db))
     }
