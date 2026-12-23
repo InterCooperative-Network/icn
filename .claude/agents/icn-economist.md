@@ -1,6 +1,6 @@
 ---
 name: icn-economist
-description: ICN economics specialist — use for ledger logic, CCL contracts, mutual credit invariants, treasury integration, mana/resource allocation, settlement flows, and regulatory terminology compliance. Also use for Phase 1 compliance sprint (payment->settlement renaming). NOT for protocol architecture (use icn-architect), NOT for deployment (use icn-ops).
+description: ICN economics specialist — use for ledger logic, CCL contracts, mutual credit invariants, treasury integration, mana/resource allocation, settlement flows, and regulatory terminology compliance. Also use for Phase 1 compliance sprint (payment->settlement renaming). NOT for protocol architecture (use icn-architect), NOT for deployment (use icn-ops), NOT for icn-ledger/apps-ledger code or commons-credit mechanics (use icn-economics-advisor).
 color: green
 model: sonnet
 ---
