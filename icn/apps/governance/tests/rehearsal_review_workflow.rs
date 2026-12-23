@@ -108,6 +108,14 @@ impl GovernanceReceiptBackend for OpaqueUniqueBackend {
     ) -> Result<Option<GovernanceDecisionReceipt>, String> {
         Ok(None)
     }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        p: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(p)
+    }
     fn put_allocation(&self, _r: &AllocationReceipt) -> Result<Hash, String> {
         Ok([0u8; 32])
     }
@@ -214,6 +222,13 @@ fn make_ctx(mode: GovernanceContextBuildMode) -> GovernanceContext<NoopEventEmit
 struct SharedItemStore(Arc<InMemoryActionItemStore>);
 
 impl icn_governance::ActionItemStoreBackend for SharedItemStore {
+    fn create_derived_if_absent(
+        &self,
+        item: &ActionItem,
+    ) -> icn_governance::Result<icn_governance::DerivedItemCreate> {
+        self.0.create_derived_if_absent(item)
+    }
+
     fn save(&self, item: &ActionItem) -> icn_governance::Result<()> {
         self.0.save(item)
     }

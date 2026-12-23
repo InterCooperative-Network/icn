@@ -362,6 +362,22 @@ pub trait MeetingStoreBackend: Send + Sync {
     fn list_by_domain(&self, domain_id: &str)
         -> std::result::Result<Vec<Meeting>, GovernanceError>;
 
+    /// List all meetings in a governance domain, newest first, strictly.
+    ///
+    /// [`Self::list_by_domain`] may skip a domain-index entry whose meeting
+    /// record is missing, so its result cannot tell "the domain has these
+    /// meetings" from "some indexed meetings could not be read". Callers that
+    /// report evidence completeness (the proposal deliberation trail) use this
+    /// method: every indexed meeting must resolve and decode, or the call is
+    /// an `Err`.
+    ///
+    /// No default implementation: a backend that forgot to provide one must
+    /// not silently inherit the lenient listing.
+    fn list_by_domain_strict(
+        &self,
+        domain_id: &str,
+    ) -> std::result::Result<Vec<Meeting>, GovernanceError>;
+
     /// Delete a meeting (hard delete — prefer `Cancelled` status for soft-cancel).
     fn delete(&self, id: &MeetingId) -> std::result::Result<bool, GovernanceError>;
 
@@ -448,6 +464,15 @@ impl MeetingStoreBackend for InMemoryMeetingStore {
             .collect();
         out.sort_by_key(|b| std::cmp::Reverse(b.created_at));
         Ok(out)
+    }
+
+    fn list_by_domain_strict(
+        &self,
+        domain_id: &str,
+    ) -> std::result::Result<Vec<Meeting>, GovernanceError> {
+        // One map, no secondary index: nothing can dangle, so the lenient
+        // listing is already complete.
+        self.list_by_domain(domain_id)
     }
 
     fn delete(&self, id: &MeetingId) -> std::result::Result<bool, GovernanceError> {
@@ -600,6 +625,9 @@ mod tests {
         assert_eq!(store.list_by_domain("nycn").unwrap().len(), 2);
         assert_eq!(store.list_by_domain("greenstar").unwrap().len(), 1);
         assert!(store.list_by_domain("other").unwrap().is_empty());
+        // No secondary index to dangle: the strict listing is the same set.
+        assert_eq!(store.list_by_domain_strict("nycn").unwrap().len(), 2);
+        assert!(store.list_by_domain_strict("other").unwrap().is_empty());
     }
 
     #[test]

@@ -456,6 +456,26 @@ pub trait GovernanceReceiptBackend: Send + Sync {
         proposal_id: &str,
     ) -> Result<Option<GovernanceDecisionReceipt>, String>;
 
+    /// The governance decision receipt for `proposal_id`, read strictly.
+    ///
+    /// [`Self::get_governance_by_proposal`] skips an index value that is not a
+    /// 32-byte hash and an index entry whose receipt is missing, so `Ok(None)`
+    /// there cannot distinguish "no receipt was ever recorded" from "a receipt
+    /// is indexed but cannot be read". Callers that report evidence completeness
+    /// (the deliberation trail) use this method: a damaged index entry is an
+    /// `Err`, and `Ok(None)` means the index holds no receipt at all.
+    ///
+    /// There is deliberately no default: a backend that inherited the lenient
+    /// lookup here would silently turn index damage back into "no receipt".
+    /// A backend with no persistent index (an in-memory map) may answer with
+    /// its lenient lookup; one that wraps another backend must forward to the
+    /// wrapped backend's strict read; one with a persistent index (the gateway
+    /// `ReceiptStore`) must refuse damaged entries.
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<GovernanceDecisionReceipt>, String>;
+
     /// Every governance decision receipt stored for `proposal_id`, strictly.
     ///
     /// [`Self::get_governance_by_proposal`] returns one receipt and hides
@@ -563,6 +583,18 @@ pub trait GovernanceReceiptBackend: Send + Sync {
         Ok(vec![])
     }
 
+    /// The effect records of a proposal that can be found, for a WRITER that attaches evidence to one of them.
+    ///
+    /// An index entry whose record is missing is skipped here, so that one damaged entry does not keep
+    /// evidence from being written for the healthy ones. Never use it to report what was recorded.
+    /// Default: the strict read.
+    fn list_findable_institutional_effects(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<InstitutionalEffectRecord>, String> {
+        self.list_institutional_effects_by_proposal(proposal_id)
+    }
+
     /// Persist downstream dispatch evidence for a previously emitted
     /// institutional effect record. Append-only; implementations treat a
     /// same-`evidence_id` re-write as idempotent.
@@ -585,6 +617,18 @@ pub trait GovernanceReceiptBackend: Send + Sync {
         _effect_record_id: &str,
     ) -> Result<Vec<EffectDispatchEvidence>, String> {
         Ok(vec![])
+    }
+
+    /// The dispatch evidence that can be found, for a WRITER that asks whether its row is already there.
+    ///
+    /// An index entry whose evidence is missing is skipped here. Refusing instead would make the backfill
+    /// write the same evidence again at every start. Never use it to report what was recorded.
+    /// Default: the strict read.
+    fn list_findable_dispatch_evidence(
+        &self,
+        effect_record_id: &str,
+    ) -> Result<Vec<EffectDispatchEvidence>, String> {
+        self.list_effect_dispatch_evidence_by_record(effect_record_id)
     }
 
     /// Persist a [`Mandate`] minted at proposal acceptance time.

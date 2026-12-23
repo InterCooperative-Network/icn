@@ -596,6 +596,14 @@ mod tests {
         ) -> Result<Option<GovernanceDecisionReceipt>, String> {
             Ok(self.list_governance_by_proposal(pid)?.into_iter().next())
         }
+
+        fn get_governance_by_proposal_strict(
+            &self,
+            pid: &str,
+        ) -> Result<Option<GovernanceDecisionReceipt>, String> {
+            // No persistent index to damage: the strict read is the lenient read.
+            self.get_governance_by_proposal(pid)
+        }
         fn list_governance_by_proposal(
             &self,
             pid: &str,

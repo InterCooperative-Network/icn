@@ -157,8 +157,36 @@ pub fn create_effect_subscription<F>(
 where
     F: Fn(Vec<KernelEffect>, String) + Send + Sync + 'static,
 {
+    let acknowledged = create_acknowledged_effect_subscription(move |effects, receipt_id| {
+        effect_callback(effects, receipt_id);
+        icn_kernel_api::events::SubscriberAck::NotApplicable
+    });
+    std::sync::Arc::new(move |event| {
+        acknowledged(event);
+    })
+}
+
+/// Acknowledging variant of [`create_effect_subscription`] (F1).
+///
+/// `effect_callback` returns whether it durably recorded the decision's
+/// execution obligation, and the subscription reports that to the emitter:
+/// - events other than `ProposalAccepted` → `NotApplicable`;
+/// - an accepted payload that cannot be deserialized → `Failed` (never a
+///   silent no-op: the close keeps its journal entry and is replayed);
+/// - otherwise the callback's own acknowledgement. A payload that translates
+///   to a classified non-executable `NoOp` is still handed to the callback, so
+///   that classification is durably recorded like any other obligation.
+pub fn create_acknowledged_effect_subscription<F>(
+    effect_callback: F,
+) -> icn_kernel_api::events::AckEventCallback
+where
+    F: Fn(Vec<KernelEffect>, String) -> icn_kernel_api::events::SubscriberAck
+        + Send
+        + Sync
+        + 'static,
+{
     use icn_governance::ProposalPayload;
-    use icn_kernel_api::events::SystemEvent;
+    use icn_kernel_api::events::{SubscriberAck, SystemEvent};
     use tracing::{debug, error, info};
 
     std::sync::Arc::new(move |event| {
@@ -210,7 +238,7 @@ where
                                     "Routing proposal through effect path"
                                 );
                             }
-                            effect_callback(effects, decision_receipt_id);
+                            effect_callback(effects, decision_receipt_id)
                         }
                         Err(e) => {
                             // Explicit non-executable classification: keep terminal outcome
@@ -228,7 +256,7 @@ where
                             effect_callback(
                                 vec![KernelEffect::NoOp { reason }],
                                 decision_receipt_id,
-                            );
+                            )
                         }
                     }
                 }
@@ -238,8 +266,13 @@ where
                         error = %e,
                         "Failed to deserialize ProposalPayload for effect routing"
                     );
+                    SubscriberAck::Failed(format!(
+                        "accepted proposal {proposal_id}: payload could not be deserialized: {e}"
+                    ))
                 }
             }
+        } else {
+            SubscriberAck::NotApplicable
         }
     })
 }

@@ -172,6 +172,14 @@ impl GovernanceReceiptBackend for AuthorityBackend {
     ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
         Ok(None)
     }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(proposal_id)
+    }
     // Stores no governance receipts, so it holds none for any proposal.
     fn list_governance_by_proposal(
         &self,
@@ -313,6 +321,19 @@ impl EventEmitter for AcceptedEvents {
                 .lock()
                 .unwrap()
                 .push((proposal_id, governance_decision_hash));
+        }
+    }
+
+    /// Stands in for the production execution layer, which acknowledges an
+    /// accepted decision once its execution obligation is durably recorded
+    /// (F1): without an acknowledgement the close keeps its journal entry.
+    async fn emit_acknowledged(&self, event: SystemEvent) -> icn_kernel_api::events::EmitAck {
+        let accepted = matches!(event, SystemEvent::ProposalAccepted { .. });
+        self.emit(event).await;
+        if accepted {
+            icn_kernel_api::events::EmitAck::Recorded
+        } else {
+            icn_kernel_api::events::EmitAck::NotApplicable
         }
     }
 }
@@ -1231,6 +1252,14 @@ impl GovernanceReceiptBackend for SledAuthorityBackend {
         _: &str,
     ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
         Ok(None)
+    }
+
+    fn get_governance_by_proposal_strict(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<icn_governance::GovernanceDecisionReceipt>, String> {
+        // No persistent index to damage: the strict read is the lenient read.
+        self.get_governance_by_proposal(proposal_id)
     }
     // Stores no governance receipts, so it holds none for any proposal.
     fn list_governance_by_proposal(
