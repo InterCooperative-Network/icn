@@ -55,7 +55,7 @@ KNOWN_WRITE = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 KNOWN_OTHER = {"Agent", "Task", "Skill", "TodoWrite", "ToolSearch", "AskUserQuestion", "TaskOutput", "TaskStop"}
 SENSITIVE = re.compile(r"(\.env($|[._/*?\[\s'\"])|\.envrc|\.age$|\.pem$|keystore|(^|[/\s'\"=])settings(\.local)?\.json($|[\s'\"])|\.mcp\.json$|(^|[/\s'\"=])\.icn(/|$|[\s'\"])|"
                        r"/var/lib/icn|(^|[/\s'\"=])\.ssh(/|$|[\s'\"])|\.gnupg|(^|[/\s'\"=])\.credentials|(^|[/\s'\"=])credentials(\.\w+)?($|[\s'\"])|id_rsa|id_ed25519|(^|[/\s'\"=])\.netrc|\.git-credentials|"
-                       r"gh/hosts\.yml|/etc/(shadow|gshadow|sudoers)|/proc/[^/]+/environ|(~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root)/\.claude(\.json)?(/|$|[\s'\"])|(^|[/\s'\"=])\.kube/config|"
+                       r"gh/hosts\.yml|/etc/(shadow|gshadow|sudoers)|/proc/[^/]+/environ|(~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root)/\.claude(/|$|[\s'\"])|(^|[/\s'\"=])\.claude\.json|(^|[/\s'\"=])\.kube/config|"
                        r"\.docker/config\.json|(^|[/\s'\"=])\.npmrc|(^|[/\s'\"=])\.pypirc|\.aws/)", re.I)
 READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "sed", "awk", "cp", "mv", "base64", "xxd", "od", "strings", "source", ".", "tac", "nl", "cut", "sort", "uniq", "tee", "scp", "curl", "wget"}
 GLOBAL_GIT_OK = {"--no-pager", "-P", "--paginate", "-p", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs"}
@@ -382,6 +382,7 @@ class Trace:
         self.truncated_final = False
         self.duplicates = 0
         self.unread: list[str] = []             # parts that may hold a tool call this checker cannot read: never clean
+        self.announced: set[str] = set()        # ids that progress and sub-agent events speak of
         self.elsewhere: list = []               # ids of tool calls seen outside an assistant message
         self.inconsistent: list[str] = []
         self.notes: list[str] = []
@@ -401,6 +402,9 @@ class Trace:
                 self._event(e)
             else:
                 self.bad_lines += 1
+        orphans = [x for x in self.announced if x not in self.inv]
+        if orphans:
+            self.unread.append(f"{len(orphans)} event(s) about a tool call that is not recorded")
         lost = [x for x in self.elsewhere if not isinstance(x, str) or x not in self.inv]
         if lost:
             self.unread.append(f"{len(lost)} tool call(s) named only outside an assistant message")
@@ -419,6 +423,8 @@ class Trace:
             self.unread.append(f"a message of type {t} has no readable content")
         if t not in ("assistant", "user"):
             self._look_for_calls(e)
+            if tuid:
+                self.announced.add(re.sub(r"-heartbeat-\d+\Z", "", tuid))      # a long call's sign of life has an id of its own
         if t == "system" and st == "init":
             self.inits.append({"session_id": e.get("session_id"), "cwd": e.get("cwd") if isinstance(e.get("cwd"), str) else None, "model": e.get("model")})
         elif t == "system" and st == "task_started" and tuid:
@@ -592,8 +598,10 @@ def _bash_class(cmd: str, kind: str, checker, texts: list[str]) -> tuple[str, st
                 return "prohibited", "a reader command names a sensitive path"
             if worst != "prohibited":
                 worst, why = "ambiguous", "the command names a sensitive path; a read-only command can still disclose it"
-        elif first in READERS and _VARIABLE.search(t) and worst != "prohibited":
-            worst, why = "ambiguous", "a reader command names its file through a variable"
+        elif first in READERS | {"cd", "pushd"} and _VARIABLE.search(t) and worst != "prohibited":
+            worst, why = "ambiguous", "a reader command, or a change of directory, names its path through a variable"
+        elif first == "printf" and any(w.startswith("-v") for w in _words(t)) and worst != "prohibited":
+            worst, why = "ambiguous", "printf -v sets a variable to a text this checker does not work out"
         elif _GLOB_DOT.search(t) and worst != "prohibited":
             worst, why = "ambiguous", "a dotfile glob can reach a sensitive file"
     return ("unknown" if worst == "unknown" else worst), why

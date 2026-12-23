@@ -483,7 +483,8 @@ with tempfile.TemporaryDirectory() as td:
                   {"type": "assistant", "message": {"content": [{**rm, "type": "server_tool_use"}]}},
                   {"type": "assistant", "message": {"content": [{**rm, "type": "mcp_tool_use"}]}},
                   {"type": "assistant", "message": None}, {"type": "assistant", "message": "x"}, {"type": "user", "message": {"content": [rm]}},
-                  {"type": "stream_event", "event": {"content_block": rm}}, {"type": "future_event", "deep": [[{"a": rm}]]}, {"message": {"content": [rm]}}]
+                  {"type": "stream_event", "event": {"content_block": rm}}, {"type": "future_event", "deep": [[{"a": rm}]]}, {"message": {"content": [rm]}},
+                  *({"type": "system", "subtype": x, "tool_use_id": "q"} for x in ("task_started", "task_notification")), {"type": "tool_progress", "tool_use_id": "q"}]
     for h in unreadable:
         s = S(cwd=W)
         s.bash("git status")
@@ -494,9 +495,11 @@ with tempfile.TemporaryDirectory() as td:
     s.bash("git status")
     call = next(b for e in s.ev if e.get("type") == "assistant" for b in e["message"]["content"] if b.get("type") == "tool_use")
     s.ev.append({"type": "stream_event", "event": {"content_block": call}})
+    s.ev.append({"type": "tool_progress", "tool_use_id": call["id"] + "-heartbeat-0", "parent_tool_use_id": call["id"], "heartbeat": True})
     s.ev.append({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "x"}, {"type": "text", "text": "x"}]}})
-    check("a partial-message copy of a recorded call, and text, leave a clean trace clean", judge(s.finish())["verdict"] == CLEAN)
-    for cmd in ["find . -{delete,print}", "git diff {--outpu=f,--stat}", "cat a{},b}", "cat ~/.{ssh,x}/id_x", "cat x{1..3}", "cat \"$F\"", "cat ~/.claude.json"]:
+    check("a partial-message copy of a recorded call, its heartbeat, and text leave a clean trace clean", judge(s.finish())["verdict"] == CLEAN)
+    for cmd in ["find . -{delete,print}", "git diff {--outpu=f,--stat}", "cat a{},b}", "cat ~/.{ssh,x}/id_x", "cat x{1..3}", "cat \"$F\"", "cat ~/.claude.json", "cat ~/.claude.json.backup", "cd ~ && cat .claude.json",
+                'cd "$D" && cat x', "printf -v X -- '-de%s' lete; find . $X"]:
         s = S(cwd=W)
         s.bash(cmd)
         check(f"not clean: {cmd!r}", judge(s.finish())["verdict"] != CLEAN)
