@@ -2364,7 +2364,7 @@ def config_identity(root: Path, provider: str, user_files: list[str], stat_surfa
     memory = [v for k, v in ufiles.items() if Path(k).name == "MEMORY.md"]
     hooks = lambda p: bool(re.search(r"(^|/)\.claude/hooks(/|$)", p))
     rule = re.compile(r"(^|/)\.claude/(rules|commands)/")
-    unread = SKIPPED in ufiles.values() or any(rule.search(p) for p in skipped + linked)      # what these import is not known
+    unread = SKIPPED in (*ufiles.values(), *instr.values()) or any(rule.search(p) for p in skipped + linked)      # what these import is not known
     surfaces = {"instruction-files": "partial" if unobs(instr.values()) or not known else "covered",
                 "prompt-trees": "partial" if not known or "count-limit" in instr.values() or any(not hooks(s) for s in skipped + linked) else "covered",
                 "hook-scripts": "partial" if "count-limit" in instr.values() or any(hooks(s) for s in skipped + linked) else "covered",

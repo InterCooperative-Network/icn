@@ -504,6 +504,7 @@ with tempfile.TemporaryDirectory() as td:
     got = [(x["status"], x["path"], x["recovery"]) for x in json.loads(tool("scope", "--repo", str(r), "--allow", "none")[1])["out_of_scope"]]
     check("scope: every kind of change is listed in this test", {p for _, p, _ in got} == {*names, "new", "lost", "loose"} and len({s for s, _, _ in got}) >= 8, [g[:2] for g in got])
     check("scope: no advice contains a command other than the ones that save", not [g for g in got if other_commands(g[2])], [(g, other_commands(g[2])) for g in got if other_commands(g[2])])
+    check("scope: the advice says what the patches do not hold", all("the patches do not hold nested repositories" in t for st, p, t in got if p in ("mod", "gone", "staged", "both", "type", "nested")), got)
     check("that check itself sees other commands", all(other_commands(x) for x in ("cp -a -- f <evidence-dir>/f", "git show HEAD:f > f", "git checkout HEAD -- f", "git -c a.b=c restore f", "x > f")))
 
 with tempfile.TemporaryDirectory() as td:
@@ -871,13 +872,18 @@ with tempfile.TemporaryDirectory() as td:
 
 print()
 print("--- config identity: which configuration would a fresh session load? ---")
-# What an unread rule, command or user file imports is not known, so `imports` must not be called covered.
-for kind in ("an ordinary rule", "a linked directory of rules", "a linked directory of commands", "a rule with a secret-looking name", "a user file with a secret-looking name"):
+# What an unread rule, command, instruction file or user file imports is not known, so `imports` must not be called covered.
+for kind in ("an ordinary rule", "a linked directory of rules", "a linked directory of commands", "a rule with a secret-looking name", "a user file with a secret-looking name",
+             "an instruction file linked to a secret-looking name", "an instruction file in a folder with a secret-looking name"):
     with tempfile.TemporaryDirectory() as td:
         r = repo(td); tree = r / (".claude/commands" if "commands" in kind else ".claude/rules"); tree.mkdir(parents=True); (r / "docs").mkdir()
         (r / "CLAUDE.md").write_text("# C\n"); (r / "extra.md").write_text("one\n"); (r / "docs/rule.md").write_text("@../extra.md\n"); more = ()
-        if "linked" in kind:
+        if "a linked directory" in kind:
             (tree / "linked").symlink_to("../../docs")
+        elif "linked to a secret" in kind:
+            (r / "my-secret-token.md").write_text("@extra.md\n"); (r / "CLAUDE.md").unlink(); (r / "CLAUDE.md").symlink_to("my-secret-token.md")
+        elif "in a folder" in kind:
+            (r / ".docker").mkdir(); (r / ".docker/CLAUDE.md").write_text("@../extra.md\n")
         elif "user file" in kind:
             (Path(td) / "my-secret-token.md").write_text(f"@{r}/extra.md\n"); more = ("--user-file", str(Path(td) / "my-secret-token.md"))
         else:
