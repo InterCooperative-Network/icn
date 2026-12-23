@@ -196,6 +196,10 @@ function findChrome() {
 }
 
 const PORT = 9333;
+// A busy CI runner can need far longer than a desktop to start Chrome.
+const START_TIMEOUT_MS = 60_000;
+/** The end of what Chrome printed: the only clue when it does not start. */
+let chromeOutput = "";
 
 function launchChrome() {
   const child = spawn(
@@ -213,13 +217,30 @@ function launchChrome() {
       "--host-resolver-rules=MAP fonts.googleapis.com 127.0.0.1,MAP fonts.gstatic.com 127.0.0.1",
       "about:blank",
     ],
-    { stdio: "ignore" },
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (text) => {
+    chromeOutput = (chromeOutput + text).slice(-4000);
+  });
+  child.on("error", (err) => {
+    chromeOutput += `\n${err.message}`;
+  });
   return child;
 }
 
-async function cdpTarget() {
-  for (let i = 0; i < 50; i++) {
+async function cdpTarget(chrome) {
+  const started = Date.now();
+  const failure = (what) =>
+    new Error(
+      `${what}\nChrome's own output:\n${chromeOutput.trim() || "(none)"}`,
+    );
+  while (Date.now() - started < START_TIMEOUT_MS) {
+    if (chrome.exitCode !== null || chrome.signalCode !== null) {
+      throw failure(
+        `Chrome ended before the audit began (${chrome.signalCode ?? `exit code ${chrome.exitCode}`})`,
+      );
+    }
     try {
       const res = await fetch(`http://127.0.0.1:${PORT}/json/new?about:blank`, {
         method: "PUT",
@@ -230,7 +251,9 @@ async function cdpTarget() {
     }
     await sleep(200);
   }
-  throw new Error("Chrome did not expose a DevTools endpoint");
+  throw failure(
+    `Chrome did not expose a DevTools endpoint within ${START_TIMEOUT_MS / 1000} s`,
+  );
 }
 
 /** Minimal CDP client over the built-in WebSocket. */
@@ -384,7 +407,7 @@ function cleanup() {
 }
 process.on("exit", cleanup);
 
-const target = await cdpTarget();
+const target = await cdpTarget(chrome);
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((res, rej) => {
   ws.addEventListener("open", res, { once: true });
