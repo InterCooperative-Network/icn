@@ -1588,8 +1588,11 @@ mod tests {
             "the ambiguous pair must still refuse"
         );
 
-        // And once the read is done the lock is free again, so a revocation is
-        // not blocked for longer than the read it had to wait for.
-        assert!(NAMESPACE_LOCK.try_write().is_ok());
+        // And once the read is done it has let go of the lock, so a revocation
+        // is not blocked for longer than the read it had to wait for. Taken the
+        // way a revocation takes it, by waiting: the lock is process-wide, so a
+        // probe here would also fail while another test's store holds it for a
+        // moment. A reader that never let go would make this wait forever.
+        drop(write_guard());
     }
 }
