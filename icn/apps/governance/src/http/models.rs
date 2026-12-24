@@ -25,6 +25,47 @@ pub struct GovernanceEvidenceUnavailableResponse {
     pub reason: EvidenceUnavailableReason,
 }
 
+/// The one stable `reason` value of a refused evidence read.
+///
+/// Distinct from `EvidenceUnavailableReason` (`pending` / `failed`), which is
+/// the write-path contract of the terminal-transition routes. This type exists
+/// so the OpenAPI document can state the exact wire value; the handlers still
+/// emit it through `ApiError::ServiceUnavailableWithReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceReadFailedReason {
+    /// Evidence needed to answer the read could not be read (a storage read
+    /// error, an undecodable or dangling record). It is never "no evidence".
+    EvidenceReadFailed,
+}
+
+impl EvidenceReadFailedReason {
+    /// Stable machine-readable representation (the `reason` on the wire).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EvidenceReadFailed => "evidence_read_failed",
+        }
+    }
+}
+
+/// HTTP 503 body of `GET /gov/proposals/{proposal_id}/effects` and
+/// `GET /gov/proposals/{proposal_id}/deliberation` when evidence required to
+/// answer the request could not be read. No partial result is returned.
+///
+/// `error` is a fixed, non-sensitive string per route; it never contains
+/// backend error text, record identifiers or paths. The exact strings are
+/// `service unavailable: dispatch evidence could not be read; the request was
+/// not carried out` (effects) and `service unavailable: deliberation evidence
+/// could not be read; the request was not carried out` (deliberation). Clients
+/// should branch on `reason`, not on `error`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GovernanceEvidenceReadFailedResponse {
+    /// Fixed client-safe explanation (see the type documentation).
+    pub error: String,
+    /// Stable machine-readable reason.
+    pub reason: EvidenceReadFailedReason,
+}
+
 /// HTTP 503 when a governance mutation is refused because the suspension
 /// standing of a domain member could not be established. Carries no `reason`.
 // Closed to extra fields (`additionalProperties: false`) so the evidence body
@@ -1873,9 +1914,8 @@ pub struct DeliberationMeetingResponse {
 
 /// A persisted institutional effect record, shaped for the HTTP wire.
 ///
-/// Mirrors [`crate::institutional_effect::InstitutionalEffectRecord`] with
-/// the binary `decision_hash` rendered as a lowercase hex string. See the
-/// record module docs for semantics.
+/// Mirrors the stored institutional effect record, with the binary
+/// `decision_hash` rendered as a lowercase hex string.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct InstitutionalEffectResponse {
     pub record_id: String,
@@ -1972,7 +2012,7 @@ pub struct ProposalDeliberationResponse {
     /// (`"draft"`, `"deliberation"`, `"open"`, `"accepted"`, `"rejected"`,
     /// `"no_quorum"`, `"cancelled"`, `"vetoed"`, `"force_closed"`).
     pub state: String,
-    /// Translated [`crate::http::configure::GovernanceEffect`] shape for this
+    /// Translated governance effect shape for this
     /// proposal payload. `"unhandled"` indicates no structured institutional
     /// effect is wired for this payload type — the acceptance would still be
     /// recorded but no gateway dispatch would occur beyond action items.

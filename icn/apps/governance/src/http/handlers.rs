@@ -77,7 +77,7 @@ fn err_evidence_read_unavailable() -> ApiError {
 /// Stable machine-readable `reason` carried by every 503 that refuses a read
 /// because required evidence (receipt, effect index, dispatch evidence) could
 /// not be read. Distinct from the write-path `pending` / `failed` reasons.
-const EVIDENCE_READ_FAILED_REASON: &str = "evidence_read_failed";
+const EVIDENCE_READ_FAILED_REASON: &str = EvidenceReadFailedReason::EvidenceReadFailed.as_str();
 
 /// The HTTP refusal for a write refused by the shared suspension rule
 /// (`icn_governance::suspension`): 403 when `role` is suspended, 503 when a
@@ -2090,19 +2090,55 @@ async fn record_hook_dispatch_evidence<E: GovernanceEventEmitter + Clone + 'stat
 /// domain whose agenda linked back to this proposal, with the agenda item's
 /// discussion notes, outcome, and generated action items. When the proposal
 /// is closed, the governance decision receipt is included. The `effect_kind`
-/// field labels the [`crate::http::configure::GovernanceEffect`] variant the
+/// field labels the `GovernanceEffect` variant the
 /// payload would translate into on acceptance (`"freeze_member"`, etc., or
 /// `"unhandled"`). It is a shape label only — dispatch evidence lives in
 /// `.../chain`, and cryptographic evidence in `.../proof`.
 ///
-/// If any meeting record of the domain (linked or not: an unreadable agenda
-/// cannot be checked for a link), the decision receipt, the effect index or any
-/// record's dispatch evidence cannot be read, the whole request is refused
-/// with 503: an unreadable read is never rendered as a shorter meeting list,
-/// an undecided proposal, an empty effect list or `emitted_only`.
+/// If any meeting record in the proposal's domain (linked to this proposal or
+/// not), the decision receipt, the effect index or any record's dispatch
+/// evidence cannot be read, the whole request is refused with 503: an
+/// unreadable read is never rendered as a shorter meeting list, an undecided
+/// proposal, an empty effect list or `emitted_only`.
 ///
 /// This endpoint is NOT an activity/progress tracker. It answers:
 /// "what deliberation produced the institutional decision on this proposal?"
+#[utoipa::path(
+    get,
+    path = "/gov/proposals/{proposal_id}/deliberation",
+    tag = "governance",
+    params(("proposal_id" = String, Path, description = "Proposal identifier")),
+    responses(
+        (status = 200,
+            description = "The proposal's deliberation trail. `deliberations` lists every \
+                meeting found through the proposal's domain meeting index whose agenda links the \
+                proposal; an empty list means none of the meetings found links it. A meeting can \
+                still be absent from a 200 trail without any refusal: a meeting id containing \
+                `:` and a meeting whose index entry was never written are invisible to this \
+                route. \
+                `governance_decision` is omitted when the receipt index holds no receipt for \
+                the proposal and also when the proposal has no recorded `decided_at`. \
+                `emitted_effects` is empty when the proposal was not accepted, the payload is \
+                unhandled, or no receipt store is wired.",
+            body = ProposalDeliberationResponse),
+        (status = 401, description = "Missing or invalid bearer token"),
+        (status = 403, description = "Token lacks the `governance:read` scope"),
+        (status = 404, description = "Proposal not found"),
+        (status = 500, description = "The proposal record itself could not be read, or another \
+            unexpected failure occurred. The body carries an `error` string whose text is not \
+            stable and is not part of this contract."),
+        (status = 503, description = "Evidence required to answer the request could not be read \
+            (a meeting record in the proposal's domain, the decision receipt, the effect index \
+            or dispatch evidence), so no partial trail is returned. This is \"evidence could not \
+            be established\", never \"no evidence\". One unreadable meeting refuses the trail \
+            of every proposal in its domain. The `error` text is fixed \
+            (`service unavailable: deliberation evidence could not be read; the request was \
+            not carried out`); `reason` is the stable value `evidence_read_failed`. No \
+            `Retry-After` header is sent.",
+            body = GovernanceEvidenceReadFailedResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_proposal_deliberation<E: GovernanceEventEmitter + Clone + 'static>(
     ctx: web::Data<GovernanceContext<E>>,
     http_req: HttpRequest,
@@ -2242,6 +2278,37 @@ fn reconciled_effect_to_response(
 /// Durable counterpart to the `effect_kind` shape label on `/deliberation`:
 /// this endpoint answers "what governance artifact was actually created?"
 /// rather than "what shape would this imply?"
+#[utoipa::path(
+    get,
+    path = "/gov/proposals/{proposal_id}/effects",
+    tag = "governance",
+    params(("proposal_id" = String, Path, description = "Proposal identifier")),
+    responses(
+        (status = 200,
+            description = "The institutional effect records emitted for the proposal, oldest \
+                first, each with its dispatch evidence and a derived `reconciliation_status`. \
+                An empty `effects` list means the effect index was read and holds no record \
+                for the proposal (or no receipt store is wired). `emitted_only` means a record \
+                exists and its dispatch evidence was read and is empty; it is never produced \
+                because a read failed.",
+            body = ProposalEffectsResponse),
+        (status = 401, description = "Missing or invalid bearer token"),
+        (status = 403, description = "Token lacks the `governance:read` scope"),
+        (status = 404, description = "Proposal not found"),
+        (status = 500, description = "The proposal record itself could not be read, or another \
+            unexpected failure occurred. The body carries an `error` string whose text is not \
+            stable and is not part of this contract."),
+        (status = 503, description = "Evidence required to answer the request could not be read \
+            (the effect index or the dispatch evidence of any record), so no partial result is \
+            returned. This is \"evidence could not be established\", never \"no evidence\", and \
+            must not be rendered as an empty or `emitted_only` result. The `error` text is fixed \
+            (`service unavailable: dispatch evidence could not be read; the request was not \
+            carried out`); `reason` is the stable value `evidence_read_failed`. No \
+            `Retry-After` header is sent.",
+            body = GovernanceEvidenceReadFailedResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
 pub async fn list_proposal_effects<E: GovernanceEventEmitter + Clone + 'static>(
     ctx: web::Data<GovernanceContext<E>>,
     http_req: HttpRequest,
@@ -12422,6 +12489,136 @@ mod tests {
                     .as_u16(),
                     404
                 );
+            }
+
+            // ---- the documented OpenAPI 503 body is the wire body ----
+
+            /// The typed `GovernanceEvidenceReadFailedResponse` (what the
+            /// OpenAPI document describes) serializes to exactly the body
+            /// both routes send, so the documented shape cannot drift from
+            /// the wire. Also pins the schema enum value to the handler const.
+            #[tokio::test]
+            async fn documented_503_body_is_exactly_the_wire_body_on_both_routes() {
+                let backend = Arc::new(HandlerTestReceiptBackend::new());
+                let (mgr, pid, member) = fixture(&backend).await;
+                let rec = seed_record(&mgr, 10);
+                fail_reads(&backend, &rec);
+
+                let effects = get_effects(&mgr, &member, "governance:read", &pid.0).await;
+                let trail = get_deliberation_route(&mgr, &member, "governance:read", &pid.0).await;
+                for ((status, body), message) in [
+                    (effects, FIXED_MESSAGE),
+                    (trail, DELIBERATION_FIXED_MESSAGE),
+                ] {
+                    assert_eq!(status, 503, "{body}");
+                    let wire: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let documented = serde_json::to_value(GovernanceEvidenceReadFailedResponse {
+                        error: message.to_string(),
+                        reason: EvidenceReadFailedReason::EvidenceReadFailed,
+                    })
+                    .unwrap();
+                    assert_eq!(wire, documented, "wire body vs documented type");
+                    assert_eq!(
+                        wire.as_object().map(|o| o.len()),
+                        Some(2),
+                        "exactly `error` and `reason`: {body}"
+                    );
+                }
+                assert_eq!(
+                    serde_json::to_value(EvidenceReadFailedReason::EvidenceReadFailed).unwrap(),
+                    serde_json::json!(EVIDENCE_READ_FAILED_REASON),
+                    "the schema enum value is the value the handlers emit"
+                );
+            }
+
+            /// CHARACTERIZATION (not a contract): what both routes return when
+            /// the PROPOSAL record itself cannot be read. This is the general
+            /// proposal-read error path (`anyhow_to_api` fallthrough), not an
+            /// evidence read. A stored row that does not decode stands in for
+            /// a store failure. The body carries the backend's own error text,
+            /// there is no `reason`, and the status is 500. If a later change
+            /// puts this path under the evidence-read contract, this test
+            /// must change with it, deliberately.
+            mod unreadable_proposal_characterization {
+                use super::*;
+                use icn_store::Store as _;
+
+                async fn manager_with_undecodable_proposal(
+                    proposal_id: &str,
+                ) -> Arc<GovernanceManager> {
+                    use crate::actor::GovernanceActor;
+                    use icn_gossip::{AccessControl, GossipActor, Topic};
+                    use icn_governance::GovernanceOps;
+
+                    let store = Arc::new(icn_store::SledStore::temporary().unwrap());
+                    let node = test_did(51);
+                    let gossip = GossipActor::spawn(node.clone(), None);
+                    gossip.write().await.create_topic(Topic::new(
+                        "governance:proposal".into(),
+                        AccessControl::Public,
+                    ));
+                    let handle = GovernanceActor::spawn(
+                        node,
+                        store.clone(),
+                        gossip,
+                        Arc::new(icn_governance::StaticMembershipResolver::new()),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    // Proposal records live under `gov:proposal:` (state_store.rs).
+                    store
+                        .put(
+                            format!("gov:proposal:{proposal_id}").as_bytes(),
+                            b"{ not a proposal",
+                        )
+                        .unwrap();
+                    Arc::new(GovernanceManager::with_handle(
+                        Arc::new(handle) as Arc<dyn GovernanceOps + Send + Sync>
+                    ))
+                }
+
+                #[tokio::test]
+                async fn unreadable_proposal_is_500_with_backend_text_and_no_reason() {
+                    let mgr = manager_with_undecodable_proposal("damaged-1").await;
+                    let member = test_did(52);
+
+                    let effects = get_effects(&mgr, &member, "governance:read", "damaged-1").await;
+                    let trail =
+                        get_deliberation_route(&mgr, &member, "governance:read", "damaged-1").await;
+                    for (route, (status, body)) in [("effects", effects), ("deliberation", trail)] {
+                        assert_eq!(status, 500, "{route}: {body}");
+                        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        assert!(
+                            v.get("reason").is_none(),
+                            "{route}: no stable reason: {body}"
+                        );
+                        let error = v["error"].as_str().unwrap();
+                        assert!(
+                            error.starts_with("internal error: "),
+                            "{route}: generic internal-error prefix: {body}"
+                        );
+                        // The leak: the decoder's own message is the body.
+                        assert!(
+                            error.contains("line 1 column"),
+                            "{route}: backend decode text is returned to the caller: {body}"
+                        );
+                    }
+
+                    // Control on the same manager: an absent proposal is a 404.
+                    let (status, _) =
+                        get_effects(&mgr, &member, "governance:read", "no-such-proposal").await;
+                    assert_eq!(status, 404);
+                    let (status, _) = get_deliberation_route(
+                        &mgr,
+                        &member,
+                        "governance:read",
+                        "no-such-proposal",
+                    )
+                    .await;
+                    assert_eq!(status, 404);
+                }
             }
         }
     }
