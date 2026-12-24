@@ -118,6 +118,17 @@ check("a single-clause question is still read-only", tc.classify("which file def
 p = tc.classify("implement the quorum change and verify it")
 check("a mutating task keeps the winner's AND the other matched classes' verification",
       any("mutation check" in v for v in p["verification"]) and any("cargo" in v for v in p["verification"]), p["verification"])
+FIELDS = {"instructions": "instructions", "sources": "required_sources", "optional": "optional_retrieval",
+          "specialists": "specialists", "verification": "verification"}
+for task in ["implement the governance admission guard in the daemon", "review the rust fix for the panic", "update the docs for the authority grant rules",
+             "show me how to push this branch to origin", "recover the interrupted governance migration and open a pr"]:
+    p = tc.classify(task)
+    lost = [(h, x) for h in p["all_matches"] for f, out in FIELDS.items() for x in tc.CLASSES[h][f] if x not in p[out]]
+    lost += [(h, "completion") for h in p["all_matches"] if tc.CLASSES[h]["completion"] not in p["completion_evidence"]]
+    check(f"the plan keeps everything each of its {len(p['all_matches'])} matched classes asks for: {task!r}", len(p["all_matches"]) > 1 and not lost, lost)
+    check(f"and repeats nothing: {task!r}", all(len(p[out]) == len(set(p[out])) for out in FIELDS.values()))
+_a, _b = (tc.classify("implement the governance admission guard" + x) for x in ("", " in the daemon"))
+check("an extra operational word removes no context", all(set(_a[out]) <= set(_b[out]) for out in FIELDS.values()))
 check("a purely read-only question is still a lookup without preflight",
       tc.classify("where is the gossip actor defined")["mutation"] is False)
 check("a read-only verb phrase 'show me the list' stays read-only", tc.classify("show me the list of crates")["mutation"] is False)

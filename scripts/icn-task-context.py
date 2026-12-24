@@ -206,17 +206,18 @@ def classify(task: str) -> dict:
     # a read-only class keeps mutation=False only when the task is PROVEN read-only (see read_only_proven)
     unproven = not proven
     mutation = c["mutation"] or any(CLASSES[h]["mutation"] for h in hits) or mutating_task or unproven
-    verification = list(c["verification"])
-    specialists = list(c["specialists"])
-    for h in hits:      # a plan keeps every matched class's verification and specialists, not only the winner's
-        if h != chosen:
-            verification += [v for v in CLASSES[h]["verification"] if v not in verification]
-            specialists += [s for s in CLASSES[h]["specialists"] if s not in specialists]
+    # a plan keeps what every matched class asks for, the winner's first: one more keyword must never remove context
+    ranked = [chosen, *(h for h in hits if h != chosen)]
+    merged = {f: list(dict.fromkeys(x for k in ranked for x in CLASSES[k][f]))
+              for f in ("instructions", "sources", "optional", "specialists", "verification")}
+    verification = merged["verification"]
     if mutation and not c["mutation"]:
         why += ("; a mutating verb, a mutating matched class, or a task not PROVEN read-only (no read-only opening, "
                 "or an unrecognised clause) overrides the read-only class: mutation plan")
         verification.append("scope check: icn-evidence.py scope against the authorized paths before and after the change")
-    res = plan(chosen, why, hits, mutation, verification, specialists)
+    res = plan(chosen, why, hits, mutation, verification, merged["specialists"])
+    res.update(instructions=merged["instructions"], required_sources=merged["sources"], optional_retrieval=merged["optional"],
+               completion_evidence="; ".join(dict.fromkeys(CLASSES[k]["completion"] for k in ranked)))
     res["resources"] = max((CLASSES[k]["resources"] for k in {chosen, *hits}), key=("none", "light", "heavy").index)    # and the largest build need
     return res
 
