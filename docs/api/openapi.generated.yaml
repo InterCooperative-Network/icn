@@ -368,6 +368,110 @@ paths:
                 $ref: '#/components/schemas/CloseProposalUnavailableResponse'
       security:
       - bearer_auth: []
+  /gov/proposals/{proposal_id}/deliberation:
+    get:
+      tags:
+      - governance
+      summary: GET /gov/proposals/{proposal_id}/deliberation — Reverse read-model.
+      description: |-
+        Returns the proposal's deliberation trail: every meeting in the proposal's
+        domain whose agenda linked back to this proposal, with the agenda item's
+        discussion notes, outcome, and generated action items. When the proposal
+        is closed, the governance decision receipt is included. The `effect_kind`
+        field labels the `GovernanceEffect` variant the
+        payload would translate into on acceptance (`"freeze_member"`, etc., or
+        `"unhandled"`). It is a shape label only — dispatch evidence lives in
+        `.../chain`, and cryptographic evidence in `.../proof`.
+
+        If any meeting record in the proposal's domain (linked to this proposal or
+        not), the decision receipt, the effect index or any record's dispatch
+        evidence cannot be read, the whole request is refused with 503: an
+        unreadable read is never rendered as a shorter meeting list, an undecided
+        proposal, an empty effect list or `emitted_only`.
+
+        This endpoint is NOT an activity/progress tracker. It answers:
+        "what deliberation produced the institutional decision on this proposal?"
+      operationId: get_proposal_deliberation
+      parameters:
+      - name: proposal_id
+        in: path
+        description: Proposal identifier
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 'The proposal''s deliberation trail. `deliberations` lists every meeting found through the proposal''s domain meeting index whose agenda links the proposal; an empty list means none of the meetings found links it. A meeting can still be absent from a 200 trail without any refusal: a meeting id containing `:` and a meeting whose index entry was never written are invisible to this route. `governance_decision` is omitted when the receipt index holds no receipt for the proposal and also when the proposal has no recorded `decided_at`. `emitted_effects` is empty when the proposal was not accepted, the payload is unhandled, or no receipt store is wired.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProposalDeliberationResponse'
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Token lacks the `governance:read` scope
+        '404':
+          description: Proposal not found
+        '500':
+          description: The proposal record itself could not be read, or another unexpected failure occurred. The body carries an `error` string whose text is not stable and is not part of this contract.
+        '503':
+          description: 'Evidence required to answer the request could not be read (a meeting record in the proposal''s domain, the decision receipt, the effect index or dispatch evidence), so no partial trail is returned. This is "evidence could not be established", never "no evidence". One unreadable meeting refuses the trail of every proposal in its domain. The `error` text is fixed (`service unavailable: deliberation evidence could not be read; the request was not carried out`); `reason` is the stable value `evidence_read_failed`. No `Retry-After` header is sent.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernanceEvidenceReadFailedResponse'
+      security:
+      - bearer_auth: []
+  /gov/proposals/{proposal_id}/effects:
+    get:
+      tags:
+      - governance
+      summary: |-
+        GET /gov/proposals/{proposal_id}/effects — List persisted institutional
+        effect records emitted at acceptance.
+      description: |-
+        Returns an empty list when the proposal was not accepted, when the
+        payload translated to `Unhandled`, or when no receipt store is wired.
+        Records are oldest-first.
+
+        If the dispatch evidence of any record cannot be read, the whole request
+        is refused with 503: an unreadable evidence list is never rendered as an
+        empty one (`emitted_only`).
+
+        Durable counterpart to the `effect_kind` shape label on `/deliberation`:
+        this endpoint answers "what governance artifact was actually created?"
+        rather than "what shape would this imply?"
+      operationId: list_proposal_effects
+      parameters:
+      - name: proposal_id
+        in: path
+        description: Proposal identifier
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The institutional effect records emitted for the proposal, oldest first, each with its dispatch evidence and a derived `reconciliation_status`. An empty `effects` list means the effect index was read and holds no record for the proposal (or no receipt store is wired). `emitted_only` means a record exists and its dispatch evidence was read and is empty; it is never produced because a read failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProposalEffectsResponse'
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Token lacks the `governance:read` scope
+        '404':
+          description: Proposal not found
+        '500':
+          description: The proposal record itself could not be read, or another unexpected failure occurred. The body carries an `error` string whose text is not stable and is not part of this contract.
+        '503':
+          description: 'Evidence required to answer the request could not be read (the effect index or the dispatch evidence of any record), so no partial result is returned. This is "evidence could not be established", never "no evidence", and must not be rendered as an empty or `emitted_only` result. The `error` text is fixed (`service unavailable: dispatch evidence could not be read; the request was not carried out`); `reason` is the stable value `evidence_read_failed`. No `Retry-After` header is sent.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernanceEvidenceReadFailedResponse'
+      security:
+      - bearer_auth: []
 components:
   schemas:
     AccountDeltaResponse:
@@ -1117,6 +1221,96 @@ components:
           $ref: '#/components/schemas/SessionQrData'
         session_id:
           type: string
+    DeliberationDecisionResponse:
+      type: object
+      description: |-
+        Decision receipt summary for a deliberation trail.
+
+        Flattens a `GovernanceDecisionReceipt` into the minimal set of fields
+        required to answer "what was decided, and when". Callers that need full
+        cryptographic proof should hit `GET /gov/proposals/{id}/proof`; callers
+        that need the economic-effect chain should hit `.../chain`.
+      required:
+      - outcome
+      - decided_at
+      - decision_hash
+      properties:
+        decided_at:
+          type: integer
+          format: int64
+          description: Unix seconds when the decision was recorded.
+          minimum: 0
+        decision_hash:
+          type: string
+          description: Hex-encoded decision hash (stable identifier of the receipt).
+        outcome:
+          type: string
+          description: 'Lowercase outcome label: `"accepted"`, `"rejected"`, `"no_quorum"`.'
+    DeliberationMeetingResponse:
+      type: object
+      description: |-
+        A single meeting in a proposal's deliberation trail.
+
+        Each entry captures one agenda item that referenced the proposal. The same
+        meeting may appear multiple times if its agenda includes the proposal in
+        more than one item.
+      required:
+      - meeting_id
+      - meeting_title
+      - meeting_status
+      - agenda_item_id
+      - agenda_item_title
+      - generated_action_items
+      properties:
+        agenda_item_id:
+          type: string
+        agenda_item_title:
+          type: string
+        discussion_notes:
+          type:
+          - string
+          - 'null'
+        ended_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        generated_action_items:
+          type: array
+          items:
+            type: string
+          description: Action items this agenda item generated on meeting close.
+        meeting_id:
+          type: string
+        meeting_status:
+          type: string
+          description: 'Lowercase meeting status: `"scheduled"`, `"in_progress"`, `"completed"`, `"cancelled"`.'
+        meeting_title:
+          type: string
+        outcome:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Free-form agenda outcome string recorded by the facilitator,
+            e.g. `"resolved"`, `"tabled"`, `"referred"`, `"no_action"`.
+        presenter:
+          type:
+          - string
+          - 'null'
+        scheduled_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        started_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
     DetailedComponentHealth:
       type: object
       description: Detailed component health with latency information
@@ -1185,6 +1379,55 @@ components:
           type: string
         revoked:
           type: boolean
+    DispatchEvidenceResponse:
+      type: object
+      description: |-
+        Downstream dispatch evidence entry as rendered on the wire.
+
+        Carries the subsystem name, optional receipt_ref, success flag, and
+        timestamp. `receipt_ref` is opaque — resolving it to a downstream
+        record is the subsystem's responsibility, not governance's.
+      required:
+      - evidence_id
+      - effect_record_id
+      - proposal_id
+      - subsystem
+      - success
+      - recorded_at
+      properties:
+        effect_record_id:
+          type: string
+        error_message:
+          type:
+          - string
+          - 'null'
+        evidence_id:
+          type: string
+        proposal_id:
+          type: string
+        receipt_ref:
+          type:
+          - string
+          - 'null'
+        recorded_at:
+          type: integer
+          format: int64
+          minimum: 0
+        subsystem:
+          type: string
+        success:
+          type: boolean
+    EvidenceReadFailedReason:
+      type: string
+      description: |-
+        The one stable `reason` value of a refused evidence read.
+
+        Distinct from `EvidenceUnavailableReason` (`pending` / `failed`), which is
+        the write-path contract of the terminal-transition routes. This type exists
+        so the OpenAPI document can state the exact wire value; the handlers still
+        emit it through `ApiError::ServiceUnavailableWithReason`.
+      enum:
+      - evidence_read_failed
     EvidenceUnavailableReason:
       type: string
       description: |-
@@ -1363,6 +1606,29 @@ components:
           items:
             $ref: '#/components/schemas/GovernanceActivityEvent'
           description: Recent activity events
+    GovernanceEvidenceReadFailedResponse:
+      type: object
+      description: |-
+        HTTP 503 body of `GET /gov/proposals/{proposal_id}/effects` and
+        `GET /gov/proposals/{proposal_id}/deliberation` when evidence required to
+        answer the request could not be read. No partial result is returned.
+
+        `error` is a fixed, non-sensitive string per route; it never contains
+        backend error text, record identifiers or paths. The exact strings are
+        `service unavailable: dispatch evidence could not be read; the request was
+        not carried out` (effects) and `service unavailable: deliberation evidence
+        could not be read; the request was not carried out` (deliberation). Clients
+        should branch on `reason`, not on `error`.
+      required:
+      - error
+      - reason
+      properties:
+        error:
+          type: string
+          description: Fixed client-safe explanation (see the type documentation).
+        reason:
+          $ref: '#/components/schemas/EvidenceReadFailedReason'
+          description: Stable machine-readable reason.
     GovernanceEvidenceUnavailableResponse:
       type: object
       description: HTTP 503 when an ordinary governance close is refused during evidence initialization.
@@ -1470,6 +1736,56 @@ components:
         title:
           type: string
           description: Title
+    InstitutionalEffectResponse:
+      type: object
+      description: |-
+        A persisted institutional effect record, shaped for the HTTP wire.
+
+        Mirrors the stored institutional effect record, with the binary
+        `decision_hash` rendered as a lowercase hex string.
+      required:
+      - record_id
+      - proposal_id
+      - domain_id
+      - effect_kind
+      - recorded_at
+      - payload
+      properties:
+        decision_hash:
+          type:
+          - string
+          - 'null'
+        domain_id:
+          type: string
+        effect_kind:
+          type: string
+          description: |-
+            `"freeze_member"`, `"unfreeze_member"`, `"deploy_charter"`,
+            `"appoint_steward"`, or `"revoke_steward"`.
+        payload:
+          description: |-
+            Full translation detail as JSON. Callers that need specifics beyond
+            the typed fields read from here.
+        proposal_id:
+          type: string
+        reason:
+          type:
+          - string
+          - 'null'
+        record_id:
+          type: string
+        recorded_at:
+          type: integer
+          format: int64
+          minimum: 0
+        target_did:
+          type:
+          - string
+          - 'null'
+        target_ref:
+          type:
+          - string
+          - 'null'
     InviteInfo:
       type: object
       description: Individual invite info (for listing)
@@ -1905,6 +2221,85 @@ components:
       - ios
       - android
       - web
+    ProposalDeliberationResponse:
+      type: object
+      description: |-
+        Reverse read-model: a proposal's deliberation trail.
+
+        Returned by `GET /gov/proposals/{proposal_id}/deliberation`. Links a
+        proposal backwards to every meeting where it appeared on the agenda,
+        together with the decision receipt (when closed) and the translated
+        institutional-effect shape.
+
+        `effect_kind` labels the `GovernanceEffect` variant the proposal would
+        translate into on acceptance (e.g. `"freeze_member"`, `"deploy_charter"`,
+        `"appoint_steward"`, `"unhandled"`). It is a shape claim only — the
+        presence of a label does NOT imply the effect was dispatched. Consult
+        `governance_decision` and, for economic effects, `GET .../chain` for
+        dispatch evidence.
+
+        This endpoint is NOT a progress or activity tracker: it answers
+        "what deliberation and decision produced this institutional action?"
+      required:
+      - proposal_id
+      - domain_id
+      - payload_type
+      - state
+      - effect_kind
+      - deliberations
+      properties:
+        deliberations:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeliberationMeetingResponse'
+          description: Meetings, in chronological order, where this proposal was on the agenda.
+        domain_id:
+          type: string
+        effect_kind:
+          type: string
+          description: |-
+            Translated governance effect shape for this
+            proposal payload. `"unhandled"` indicates no structured institutional
+            effect is wired for this payload type — the acceptance would still be
+            recorded but no gateway dispatch would occur beyond action items.
+        emitted_effects:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReconciledEffectResponse'
+          description: |-
+            Durable institutional effect records emitted at acceptance, paired
+            with dispatch evidence and derived reconciliation status. Oldest
+            first. Empty when the proposal was not accepted or when the payload
+            translated to `Unhandled`.
+        governance_decision:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/DeliberationDecisionResponse'
+            description: Decision receipt summary if the proposal has been closed.
+        payload_type:
+          type: string
+          description: Proposal payload type name (`"text"`, `"budget"`, `"freeze_member"`, …).
+        proposal_id:
+          type: string
+        state:
+          type: string
+          description: |-
+            Lowercase proposal lifecycle state
+            (`"draft"`, `"deliberation"`, `"open"`, `"accepted"`, `"rejected"`,
+            `"no_quorum"`, `"cancelled"`, `"vetoed"`, `"force_closed"`).
+    ProposalEffectsResponse:
+      type: object
+      description: Response body for `GET /gov/proposals/{proposal_id}/effects`.
+      required:
+      - proposal_id
+      - effects
+      properties:
+        effects:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReconciledEffectResponse'
+        proposal_id:
+          type: string
     ProposalPayloadRequest:
       oneOf:
       - type: object
@@ -2052,6 +2447,37 @@ components:
           type: string
         status:
           type: string
+    ReconciledEffectResponse:
+      allOf:
+      - $ref: '#/components/schemas/InstitutionalEffectResponse'
+      - type: object
+        required:
+        - reconciliation_status
+        - dispatch_evidence
+        properties:
+          dispatch_evidence:
+            type: array
+            items:
+              $ref: '#/components/schemas/DispatchEvidenceResponse'
+          reconciliation_error:
+            type:
+            - string
+            - 'null'
+          reconciliation_status:
+            type: string
+      description: |-
+        An emitted effect record paired with its dispatch evidence and a
+        derived reconciliation status.
+
+        `reconciliation_status` is one of:
+        - `"emitted_only"` — no downstream evidence yet (either not dispatched,
+          fire-and-forget dispatch, or subsystem never reported back);
+        - `"execution_evidenced"` — at least one successful evidence entry and
+          no recorded failures;
+        - `"execution_failed"` — at least one evidence entry reported failure.
+          `reconciliation_error` surfaces the most recent failure message.
+
+        A later success does NOT erase an earlier failure — audit discipline.
     RecordTransferRequest:
       type: object
       description: Record a transfer between participants (user-signed obligation exchange)

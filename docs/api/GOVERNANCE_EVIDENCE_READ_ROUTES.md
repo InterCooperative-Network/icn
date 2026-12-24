@@ -1,6 +1,6 @@
 # Governance evidence read routes: contract
 
-Status: living reference for two read routes that are not described in `openapi.yaml` or `openapi.generated.yaml`. This document states current behavior; it does not change it.
+Status: living reference for two read routes. Both are described in the generated OpenAPI document (`openapi.generated.yaml`, served at `/api-docs/openapi.json`); they are not described in the hand-written `openapi.yaml` files. This document states current behavior; it does not change it.
 
 ## Routes
 
@@ -13,7 +13,7 @@ Status: living reference for two read routes that are not described in `openapi.
 
 - `200` with an empty `effects` list means the effect index was read and holds no record for the proposal. A proposal with no receipt store wired also returns an empty list.
 - `reconciliation_status: "emitted_only"` means an effect record exists and its dispatch evidence was read and is empty. It is never produced because a read failed.
-- On the deliberation route, the `deliberations` list holds every meeting in the proposal's domain whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none of the meetings that could be listed links the proposal, not that some could not be read; a meeting can still be invisible with a `200` (a meeting id containing `:`, or an index entry that was never written — see the gaps below).
+- On the deliberation route, the `deliberations` list holds every meeting found through the proposal's domain meeting index whose agenda links the proposal; every meeting indexed for the domain was read to build it. An empty list means none of the meetings found links the proposal, not that some could not be read; a meeting can still be invisible with a `200` and no refusal (a meeting id containing `:`, or an index entry that was never written — see the gaps below).
 - On the deliberation route, an absent `governance_decision` field means the receipt index was read and holds no receipt for the proposal; the field is also omitted when the proposal has no recorded `decided_at`, so absence there is not evidence of a missing receipt either.
 
 ## Unavailable evidence
@@ -51,6 +51,17 @@ Other statuses: `401`/`403` for missing authentication or scope, `404` when the 
 
 The write-path evidence refusal (`pending` or `failed` reasons for a terminal transition when the evidence path is not ready) is a separate contract and keeps its own reasons.
 
+## OpenAPI
+
+Both routes are annotated with `#[utoipa::path]` in the governance app crate and listed in the gateway's `ApiDoc` (`icn/crates/icn-gateway/src/openapi.rs`), so they appear in `openapi.generated.yaml` and in the generated TypeScript SDK types. The documented responses are exactly: `200` (the response model), `401`, `403`, `404`, `500` and `503`.
+
+- The `503` body is the single schema `GovernanceEvidenceReadFailedResponse`: required `error` (string) and `reason`, where `reason` is the one-value enum `EvidenceReadFailedReason` = `evidence_read_failed`. It is a separate type from the close route's `EvidenceUnavailableReason` (`pending`, `failed`), which is the write-path contract and is unchanged.
+- The `error` text is fixed per route and includes the `service unavailable: ` prefix that the shared error type adds. Effects: `service unavailable: dispatch evidence could not be read; the request was not carried out`. Deliberation: `service unavailable: deliberation evidence could not be read; the request was not carried out`. The effects route returns the dispatch-evidence text for an effect-index read failure too.
+- The `500` is documented only as "the proposal record could not be read, or another unexpected failure"; its `error` text is stated to be unstable and is not part of the contract (see the first remaining gap above).
+- A contract test (`evidence_read_routes_document_the_503_contract`, gateway) pins the paths, the six statuses, the 503 schema and the reason value; handler tests pin that the typed 503 body equals the wire body on both routes.
+- Fields the handlers omit rather than send as null (`skip_serializing_if`) appear in the generated schema as optional and nullable; the handlers never send `null` for them.
+- Not changed by this documentation: the hand-written `docs/api/openapi.yaml`, `docs/reference/api/openapi.yaml` and `web/api-docs/openapi.yaml`, and the descriptive checklist `docs/dev/openapi-member-surface-gaps.md`.
+
 ## Not covered here
 
-These routes are not in the generated OpenAPI file, so no drift gate checks this document against the handlers. The generated file is a curated member-shell subset (seven paths are listed explicitly in the gateway's OpenAPI definition). Adding these two routes would mean adding schemas for their response models and regenerating the TypeScript SDK types. Doing that, and deciding whether `Retry-After` or a different status is wanted for storage damage, are API-owner decisions. The `evidence_read_failed` reason is not part of the typed OpenAPI reason enum (`pending`, `failed`) used by the close route.
+Deciding whether `Retry-After` or a different status is wanted for storage damage, and whether the proposal-read `500` should join this contract, are API-owner decisions. The `evidence_read_failed` reason is not part of the close route's typed reason enum (`pending`, `failed`); it has its own one-value enum above.
