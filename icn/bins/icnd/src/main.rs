@@ -1319,6 +1319,33 @@ async fn main() -> Result<()> {
     )
     .map_err(anyhow::Error::new)?;
 
+    // A process that ended while sled wrote the first bytes of a new store left a folder the gate below refuses at every
+    // start, although the store never held a row. Completed here, under the lock and only with proof that the store is
+    // new; everything else is left alone. The gate stays the only judge of whether this node starts, so nothing that
+    // goes wrong here stops it: what was not completed is refused there, and the reason is in the log.
+    match icn_core::interrupted_store_creation::complete(
+        &config.data_dir,
+        &data_dir_lock,
+        std::time::SystemTime::now(),
+    ) {
+        Ok(findings) => {
+            for found in findings {
+                let store = found.store.display();
+                match found.outcome {
+                    Ok((before, after)) => tracing::warn!(
+                        "the creation of store {store} was interrupted: completed its `conf` from {before} to {after} \
+                         bytes; recorded in {}",
+                        icn_core::interrupted_store_creation::RECORD_FILE_NAME
+                    ),
+                    Err(e) => tracing::error!(
+                        "the creation of store {store} was interrupted and was NOT completed: {e:#}"
+                    ),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("could not look for interrupted store creations: {e:#}"),
+    }
+
     // N2-A startup gate (#2627). `Did` equality now names the principal, not
     // the spelling (I7), so the first start of this binary over a store holding
     // alias-spelled rows of one principal would fold them together and orphan
