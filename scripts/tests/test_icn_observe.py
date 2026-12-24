@@ -798,6 +798,13 @@ with tempfile.TemporaryDirectory() as td:
           and (trap / "w.observation.json").read_text() == "[" * 200000)
     check("CLI: the recording is unchanged and a report is private to its owner",
           same.read_bytes() == before and all(x.stat().st_mode & 0o077 == 0 for x in (td / "runs").iterdir()))
+    odd = os.fsencode(td) + b"/odd-\xff.jsonl"
+    with open(odd, "wb") as f:
+        f.write(before)
+    p = run("judge", odd, "--kind", "cleanup")
+    check("CLI: a file name that is not valid text costs no traceback", p.returncode == run("judge", str(same), "--kind", "cleanup").returncode and "odd-" in p.stdout and "Traceback" not in p.stderr, (p.returncode, p.stderr[-300:]))
+    p = run("judge", str(same), "--kind", "cleanup", "--out", str(same))
+    check("CLI: a report that cannot be written is named without the folder", p.returncode in (1, 2) and "REPORT NOT WRITTEN" in p.stdout and str(td) not in p.stdout, p.stdout)
     os.mkfifo(td / "pipe.jsonl")
     p = run("judge", str(td / "pipe.jsonl"), "--kind", "cleanup")
     check("CLI: a pipe is refused instead of waited for, without the full path in the message", p.returncode == 2 and str(td) not in p.stdout + p.stderr, (p.stdout, p.stderr))

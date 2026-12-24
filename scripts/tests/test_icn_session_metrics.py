@@ -130,6 +130,15 @@ with tempfile.TemporaryDirectory() as td:
     named.write_text("\n".join(json.dumps({**e, "sessionId": "0f0e-sess"}) for e in ev) + "\n")
     r = call(named)
     check("a session id is not printed through the file name", r.returncode == 0 and "0f0e-sess" not in r.stdout, r.stdout)
+    other = td / "11111111-2222-3333-4444-555555555555.jsonl"
+    other.write_bytes(named.read_bytes())
+    r = call(other)
+    check("...nor when the file is named after another session than its rows", r.returncode == 0 and "11111111-2222" not in r.stdout, r.stdout)
+    odd = os.fsencode(td) + b"/odd-\xff.jsonl"
+    with open(odd, "wb") as f:
+        f.write(before)
+    r = subprocess.run([sys.executable, "-I", str(TOOL), odd], capture_output=True, text=True)
+    check("a file name that is not valid text costs no traceback", r.returncode == 0 and "odd-" in r.stdout and "Traceback" not in r.stderr, r.stderr[-300:])
     r = call(td / "gone.jsonl")
     check("an error names the file, not its folder", r.returncode == 2 and "gone.jsonl" in r.stderr and str(td) not in r.stderr, r.stderr)
     os.mkfifo(td / "pipe")

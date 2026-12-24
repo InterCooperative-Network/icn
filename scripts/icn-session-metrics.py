@@ -165,11 +165,15 @@ def analyse(path: Path, completed=None) -> dict:
     if completed is None:
         unavailable["objective_completion"] = "only the operator can say; pass --completed yes|no|partial"
     session = hashlib.sha256(str(sid).encode()).hexdigest()[:12]
-    return {"schema": "icn-session-metrics/1", "session": session, "source": session if sid and str(sid) in path.name else path.name, "initial_context_tokens": first_ctx,
+    source = path.name
+    if (sid and str(sid) in source) or re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-", source):
+        source = hashlib.sha256(path.stem.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    return {"schema": "icn-session-metrics/1", "session": session, "source": source, "initial_context_tokens": first_ctx,
             **m, "unreadable_lines": skipped, "scope_violations": None, "objective_completion": completed, "unavailable": unavailable}
 
 
 def main(argv=None) -> int:
+    sys.stdout.reconfigure(errors="backslashreplace"); sys.stderr.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("transcripts", nargs="+")
     ap.add_argument("--completed", choices=["yes", "no", "partial"])

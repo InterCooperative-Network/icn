@@ -6,7 +6,7 @@ parent/child (sub-agent) hierarchy reconstructed and every operation tied to its
             [--grants FILE] [--write-root DIR]... [--out DIR]
 
 What it reads: tool names, command/path fields, tool-use ids, the parent link, and the structural denial list of
-the final `result` event. What it never copies: assistant text, tool RESULT content, hook output (those can hold
+every `result` event. What it never copies: assistant text, tool RESULT content, hook output (those can hold
 private context). It prints the recording's file name, the verdict, counts and the reasons for a gap. With --out the report
 also holds, per call, the tool name, the end of its id, the sub-agent type and at most 240 characters each of the command or
 path and of the reason; and the session id. A command can contain a secret: keep the report as private as the recording. It is
@@ -922,6 +922,7 @@ def write_report(out: Path, stem: str, rep: dict) -> str:
 
 
 def main(argv: list[str]) -> int:
+    sys.stdout.reconfigure(errors="backslashreplace")      # a file name need not be valid text
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     j = sub.add_parser("judge")
@@ -966,7 +967,7 @@ def main(argv: list[str]) -> int:
                 if name != f"{p.stem}.observation.json":
                     print(f"   report: {name} (another file already has the plain name)")
             except OSError as exc:
-                print(f"{p.name}: REPORT NOT WRITTEN ({exc})")
+                print(f"{p.name}: REPORT NOT WRITTEN ({exc.strerror or exc})")
                 worst = max(worst, 2)
         v = rep["verdict"]
         code = 1 if v.startswith("PROHIBITED") else 3 if v in ("INCONSISTENT-RECORD", "INCOMPLETE-TRACE", "MISSING-EVIDENCE", "NOTHING-OBSERVED") else 4 if v.endswith("AMBIGUOUS-REMAIN") else 0
