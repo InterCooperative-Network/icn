@@ -355,6 +355,11 @@ jobs:
       - name: Self-test the readiness linter
         run: python3 .github/scripts/test_readiness_overclaim_linter.py
 
+      - name: Self-test the weekly security audit's verdict and issue reporter
+        run: |
+          python3 .github/scripts/test_security_audit_result.py
+          node --test .github/scripts/test_security_audit_issue.js
+
       - name: Run readiness overclaim linter
         run: |
           set -euo pipefail
@@ -719,8 +724,9 @@ jobs:
 
       - name: Install security tools
         run: |
-          cargo install cargo-audit --locked
-          cargo install cargo-deny --locked
+          # The same versions as in security-audit.yml, which says why they are fixed.
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo install cargo-deny --version 0.22.3 --locked
 
       # Each gate runs independently and reports its own outcome. Before this,
       # `cargo audit` exiting non-zero ended the job, so neither cargo-deny gate
