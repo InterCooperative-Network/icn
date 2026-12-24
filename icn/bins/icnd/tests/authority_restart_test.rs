@@ -360,8 +360,11 @@ fn a_corrupt_fact_stops_startup_before_anything_listens() {
 #[test]
 fn an_initialized_node_whose_store_is_gone_refuses_and_recreates_nothing() {
     let node = Node::init("n1r1-d");
-    let daemon = node.start();
-    drop(daemon);
+    // Stopped, not killed: `start` returns while the daemon is still creating its other stores, and
+    // a SIGKILL there can leave one half-created. The next start then refuses for that store
+    // instead of the missing one this test is about. Scenario A covers SIGKILL.
+    let mut daemon = node.start();
+    assert!(daemon.sigterm().success());
     assert!(node.store().is_dir() && init_record_path(node.dir()).is_file());
 
     std::fs::remove_dir_all(node.store()).unwrap();
