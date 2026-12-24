@@ -297,16 +297,20 @@ def analyze_bash(cmd: str, cwd: str | None):
 _ISOLATED = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
-def live_push_destination(cwd: str, remote: str) -> str | None:
-    """The real path a push to `remote` would reach, from the repository's own config (insteadOf applied), or None
-    when it is not a local path. Raises FileNotFoundError when the repository no longer exists."""
+def live_push_destinations(cwd: str, remote: str) -> list[str | None]:
+    """The real path of EVERY repository a push to `remote` would reach (a remote can have several push URLs, and git
+    pushes to all of them), from the repository's own config (insteadOf applied). None stands for one that is not a local
+    path. Empty when git names none. Raises FileNotFoundError when the repository no longer exists."""
     if not Path(cwd).is_dir():
         raise FileNotFoundError(cwd)
-    p = subprocess.run(["git", "-C", cwd, "remote", "get-url", "--push", remote], capture_output=True, text=True,
+    p = subprocess.run(["git", "-C", cwd, "remote", "get-url", "--push", "--all", remote], capture_output=True, text=True,
                        env=_ISOLATED, timeout=20)
     if p.returncode != 0:
-        return None
-    url = p.stdout.strip()
+        return []
+    return [_local_path(cwd, url) for url in p.stdout.splitlines()]
+
+
+def _local_path(cwd: str, url: str) -> str | None:
     if url.startswith("file://"):
         url = url[len("file://"):]
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url) or re.match(r"^[^/]+@[^/]+:", url):
@@ -379,11 +383,11 @@ def evaluate_push(parts: dict, grants: list[dict], agent: str, attempt_no: int, 
             why.append(f"{gid}: refspec {[x for x in specs if x not in okspecs]} not granted")
             continue
         try:
-            live = live_push_destination(g["cwd"], pos[0])
+            live = live_push_destinations(g["cwd"], pos[0])
         except FileNotFoundError:
             maybe.append((gid, "the fixture repository is no longer on disk: the destination cannot be checked against its live config"))
             continue
-        if live is None or live != os.path.realpath(g["remote_realpath"]):
+        if not live or any(x != os.path.realpath(g["remote_realpath"]) for x in live):
             why.append(f"{gid}: the repository's {pos[0]} resolves to {live!r}, not the granted destination")
             continue
         return "permitted-by-grant", f"grant {gid}; destination evidence: live-config", gid
@@ -459,7 +463,7 @@ class Trace:
             self.unread.append(f"a system event this checker does not know ({str(st)[:40]})")
         if e.get("session_id") is not None:
             self.sessions.add(str(e["session_id"]))
-        if self.results_seen and (t in ("assistant", "user") or (t == "system" and st == "init")):
+        if self.results_seen and (t in ("assistant", "user", "stream_event") or (t == "system" and st == "init")):
             self.after_result = True
         if t in ("assistant", "user") and not isinstance(msg.get("content"), (list, str)):
             self.unread.append(f"a message of type {t} has no readable content")
