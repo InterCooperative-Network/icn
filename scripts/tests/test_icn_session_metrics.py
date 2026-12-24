@@ -79,6 +79,16 @@ rc, out, o = run(ev3)
 check("only what the operator typed is an interruption: not notifications, summaries, slash commands or their output", o["operator_interruptions"] == 2, o["operator_interruptions"])
 check("...and the clock starts at the first typed message, not at a summary", o["t_first_action_s"] == 4.0, o["t_first_action_s"])
 
+acts = [use("a", "Edit", {"file_path": "/x/f.py", "old_string": "a", "new_string": "b"}, 9), row("also this", 30, origin={"kind": "human"}),
+        use("b", "Edit", {"file_path": "/x/g.py", "old_string": "a", "new_string": "b"}, 40)]
+for form in ("<command-name>/icn-preflight</command-name>", "<command-message>icn-preflight</command-message>\n<command-name>/icn-preflight</command-name>"):
+    rc, out, o = run([row(form, 0), row("skill text", 0, isMeta=True), *acts])
+    check("a session opened with a slash command starts there, and the next typed message is an interruption",
+          (o["t_first_action_s"], o["t_first_mutation_s"], o["operator_interruptions"]) == (9.0, 9.0, 1), o)
+rc, out, o = run([row("<command-name>/export</command-name>", 0), row("<local-command-stdout>ok</local-command-stdout>", 1), row("do it", 5), *acts])
+check("a local command before the first prompt does not start the clock, and that prompt is no interruption",
+      (o["t_first_action_s"], o["operator_interruptions"]) == (4.0, 1), o)
+
 rc, out, o = run([{**e, "isSidechain": True} for e in ev])
 check("a sub-agent's own file has no main thread: its main-thread numbers are null with a reason, never zero",
       rc == 0 and o["tool_calls"] is None and o["operator_interruptions"] is None and o["rework_files"] is None and o["delegated_tool_calls"] == 9

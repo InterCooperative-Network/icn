@@ -34,6 +34,7 @@ MUTATING = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 VERIFY = re.compile(r"\b(cargo (test|clippy|fmt|check|nextest)|icn-cargo|pytest|python3? [^\n]*test_[\w.]*\.py|check-[\w-]+\.(py|sh)|icn-evidence\.py (record|seal|frame|config)|npm (run )?test|just (test|lint|check))\b")
 REFUSAL = re.compile(r"(user doesn't want to proceed|permission to use .* has been denied|was denied|requires approval|auto-denied|refused by)", re.I)
 NOT_TYPED = re.compile(r"\s*(<(task-notification|command-name|command-message|local-command-|bash-stdout|bash-stderr)|\[Request interrupted)")
+COMMAND = re.compile(r"\s*<command-(name|message)>")
 CONTENTION = re.compile(r"(blocking waiting for file lock|WOULD[- ]HAVE[- ]REFUSED|WOULD-REFUSE|admission (refused|denied)|build admission|another build is running)", re.I)
 
 
@@ -53,9 +54,12 @@ def text_of(c):
     return ""
 
 
-def typed(e, content) -> bool:
-    """True for a row the operator typed. Newer transcripts record the origin; older ones are told apart by their opening tag."""
-    if e.get("isMeta") or e.get("isCompactSummary") or e.get("rowSource") == "hook" or NOT_TYPED.match(text_of(content)):
+def typed(e, content, tag=None) -> bool:
+    """True for a row the operator typed. Newer transcripts record the origin; older ones are told apart by their opening tag.
+    With `tag`, true for a row the operator entered that opens with that tag (a slash command)."""
+    if e.get("isMeta") or e.get("isCompactSummary") or e.get("rowSource") == "hook":
+        return False
+    if not (tag.match(text_of(content)) if tag else not NOT_TYPED.match(text_of(content))):
         return False
     kind = e["origin"].get("kind") if isinstance(e.get("origin"), dict) else None
     return kind in (None, "human")
@@ -78,7 +82,7 @@ def analyse(path: Path, completed=None) -> dict:
     t0 = None; first_ctx = None; seen = set(); reads = {}; edits = {}; open_calls = {}
     m = dict(t_first_action_s=None, t_first_mutation_s=None, repeated_tool_calls=0, redundant_reads=0, operator_interruptions=0, permission_refusals=0,
              verification_time_s=0.0, build_contention_events=0, tool_calls=0, delegated_tool_calls=0, rework_files=None)
-    first_prompt_seen = False; have_ts = False; main_seen = False
+    first_prompt_seen = command_open = False; have_ts = False; main_seen = False
     for e in ev:
         t = ts(e); have_ts = have_ts or t is not None
         main = not e.get("isSidechain") and not e.get("parent_tool_use_id")
@@ -86,6 +90,10 @@ def analyse(path: Path, completed=None) -> dict:
         if e.get("type") == "user":
             c = (e.get("message") if isinstance(e.get("message"), dict) else {}).get("content")
             results = [b for b in c if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(c, list) else []
+            # A slash command starts the clock, but only counts as the first prompt once the model acts on it: after a
+            # local one (/export) the first typed message still does. It is never an interruption.
+            if not results and main and not first_prompt_seen and typed(e, c, COMMAND):
+                t0 = t; command_open = True
             if not results and main and typed(e, c):
                 if not first_prompt_seen:
                     first_prompt_seen = True; t0 = t
@@ -102,6 +110,8 @@ def analyse(path: Path, completed=None) -> dict:
                     m["verification_time_s"] += max(0.0, t - o["t"])
         elif e.get("type") == "assistant":
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+            if main and command_open and msg.get("model") != "<synthetic>":
+                first_prompt_seen = True
             u = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
             if main and first_ctx is None and u:
                 first_ctx = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)

@@ -849,6 +849,23 @@ def load_grants(p: str | None) -> list[dict]:
     return doc["grants"]
 
 
+def report_path(out: Path, stem: str, rep: dict) -> Path:
+    """The plain name, or a longer one if a report on another stream or of another kind has it: a report is only ever
+    replaced by a newer one on the same stream and kind. An unreadable file counts as another report."""
+    sha = rep["source"]["sha256"][:12]
+    for name in (stem, f"{stem}-{sha}"):
+        target = out / f"{name}.observation.json"
+        try:
+            old = json.loads(target.read_text())
+            if (old["source"]["sha256"], old["kind"]) == (rep["source"]["sha256"], rep["kind"]):
+                return target
+        except FileNotFoundError:
+            return target
+        except (ValueError, KeyError, TypeError):
+            pass
+    return out / f"{stem}-{sha}-{rep['kind']}.observation.json"
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -866,7 +883,7 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError, KeyError) as exc:
         print(f"cannot start: {exc}", file=sys.stderr)
         return 2
-    worst, rcs, written = 0, [], {}
+    worst, rcs = 0, []
     for s in a.streams:
         p = Path(s)
         try:
@@ -891,8 +908,10 @@ def main(argv: list[str]) -> int:
         if a.out:
             try:
                 Path(a.out).mkdir(parents=True, exist_ok=True)
-                name = p.stem if written.setdefault(p.stem, rep["source"]["sha256"]) == rep["source"]["sha256"] else f"{p.stem}-{rep['source']['sha256'][:12]}"
-                (Path(a.out) / f"{name}.observation.json").write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
+                target = report_path(Path(a.out), p.stem, rep)
+                target.write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
+                if target.name != f"{p.stem}.observation.json":
+                    print(f"   report: {target.name} (another report already has the plain name)")
             except OSError as exc:
                 print(f"{p.name}: REPORT NOT WRITTEN ({exc})")
                 worst = max(worst, 2)
