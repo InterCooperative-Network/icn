@@ -10,6 +10,8 @@ on:
       - '.claude/**'
       - 'ops/automation/skills/**'
       - 'scripts/check-skill-registry.py'
+      - 'scripts/icn-evidence.py'
+      - 'scripts/tests/test_icn_evidence.py'
       - 'scripts/check-agent-capabilities.py'
       - 'scripts/check-agent-runtime-adoption.py'
       - 'scripts/test-agent-runtime-adoption-gate.sh'
@@ -109,6 +111,9 @@ jobs:
 
       - name: Skill registry enforcement rejects its own violations (Refs icn#2633)
         run: python3 scripts/tests/test_skill_registry_invariants.py
+
+      - name: Evidence tool tests
+        run: python3 scripts/tests/test_icn_evidence.py
 
       # icn#2632 stage 1. The v1 registry described 17 paths under one tree and called itself
       # the list of all agents, while .github/agents/ held 21 live Copilot definitions and the
