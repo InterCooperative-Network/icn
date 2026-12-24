@@ -20,11 +20,13 @@ FINDINGS = "findings"
 INCOMPLETE = "incomplete"
 SKIPPED = "skipped"
 INSTALL_FAILED = "install-failed"
+LISTED = "listed"  # only for the informational check, whose output this program does not judge
 
 # Worst first. Everything before FINDINGS means that the audit was not carried out in full.
 ORDER = [INSTALL_FAILED, SKIPPED, INCOMPLETE, FINDINGS, PASSED]
 MEANING = {
     PASSED: "ran to the end, no findings",
+    LISTED: "ran to the end, not judged",
     FINDINGS: "ran to the end, with findings",
     INCOMPLETE: "started, but did not finish",
     SKIPPED: "did not run",
@@ -94,7 +96,8 @@ def judge(installed, ran, read, report_path):
     if ran not in ("success", "failure"):
         return INCOMPLETE, f"the step ended as {ran}"
     if read is None:
-        return (PASSED, "") if ran == "success" else (INCOMPLETE, "the step failed")
+        # Its output is for people to read, so finishing says nothing about what it found.
+        return (LISTED, "the list is in the log") if ran == "success" else (INCOMPLETE, "the step failed")
     try:
         with open(report_path, encoding="utf-8", errors="replace") as f:
             findings, detail = read(f.read())
@@ -134,7 +137,7 @@ def main(env=os.environ):
 
     print(summary)
     for name, (s, detail) in informational.items():
-        if s != PASSED:
+        if s != LISTED:
             print(f"::warning title=Informational check::{describe(name, s, detail)}")
     for path, text in ((get("GITHUB_STEP_SUMMARY"), summary), (get("GITHUB_OUTPUT"), f"state={state}\nheadline={headline}\n")):
         if path:

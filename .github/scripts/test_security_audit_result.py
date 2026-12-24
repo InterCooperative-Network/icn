@@ -81,6 +81,9 @@ class Verdict(unittest.TestCase):
         self.assertEqual((code, state), (0, "passed"))
         self.assertIn("844 dependencies checked", headline)
         self.assertNotIn("incomplete", summary)
+        # Nobody read what cargo outdated listed, so nobody may say that it found nothing.
+        self.assertIn("`cargo outdated` | no | ran to the end, not judged", summary)
+        self.assertNotIn("::warning", self.log)
 
     def test_findings_of_either_tool(self):
         for reports, outcome in (({"audit_report": audit(20)}, "RUN_AUDIT"), ({"deny_report": deny(advisories=24)}, "RUN_DENY"),
