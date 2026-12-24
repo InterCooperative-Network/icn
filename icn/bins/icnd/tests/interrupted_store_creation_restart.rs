@@ -5,8 +5,9 @@
 //!
 //! | | state of one store | expected |
 //! |---|---|---|
-//! | 1 | `conf` of 58 bytes, no `db` | starts. **Fails today**: every start is refused. Ignored until a repair is approved |
-//! | 2 | `conf` of 58 bytes beside a `db` | refused, nothing in the store changed. Holds today, and must still hold after a repair |
+//! | 1 | `conf` of 58 bytes, no `db` | starts: the missing 4 bytes are appended and that is recorded |
+//! | 2 | `conf` of 58 bytes beside a `db` | refused, nothing in the store changed |
+//! | 3 | as 1, but an earlier start had found the store complete | refused, nothing in the store changed: its `db` is lost |
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
@@ -14,6 +15,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+use icn_core::interrupted_store_creation::RECORD_FILE_NAME;
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const PASSPHRASE: &str = "test-only-not-a-real-credential";
@@ -162,6 +165,10 @@ impl Node {
             .collect()
     }
 
+    fn record(&self) -> String {
+        std::fs::read_to_string(self.root.path().join(RECORD_FILE_NAME)).unwrap_or_default()
+    }
+
     fn cut_conf(&self) {
         let conf = self.store().join("conf");
         let bytes = std::fs::read(&conf).unwrap();
@@ -170,7 +177,6 @@ impl Node {
 }
 
 #[test]
-#[ignore = "fails today: the recovery of a half-created store is a proposal, not approved"]
 fn a_node_with_a_half_created_store_starts() {
     let node = Node::after_a_clean_run("half-created");
     let complete = node.files()[OsStr::new("conf")].clone();
@@ -179,14 +185,21 @@ fn a_node_with_a_half_created_store_starts() {
     std::fs::create_dir(node.store()).unwrap();
     std::fs::write(node.store().join("conf"), &complete[..TEXT]).unwrap();
 
-    let mut daemon = node.spawn();
-    let ended = daemon.running_or_exit();
-    assert!(
-        ended.is_none(),
-        "a store that was never finished holds no data and must not keep the node down: {ended:?}\n{}",
-        daemon.log()
-    );
-    daemon.stop();
+    // The second start finds nothing left to do.
+    for said in [true, false] {
+        let mut daemon = node.spawn();
+        let ended = daemon.running_or_exit();
+        assert!(
+            ended.is_none(),
+            "a store that was never finished holds no data and must not keep the node down: {ended:?}\n{}",
+            daemon.log()
+        );
+        let log = daemon.log();
+        daemon.stop();
+        assert_eq!(log.contains("was interrupted: completed"), said, "{log}");
+        assert_eq!(node.record().lines().count(), 1);
+    }
+    assert!(node.record().contains("\"store\":\"store/dead_letter\""));
     assert_eq!(
         node.files()[OsStr::new("conf")],
         complete,
@@ -214,4 +227,52 @@ fn a_cut_conf_beside_a_db_is_refused_and_left_as_it_is() {
         );
         assert!(node.files() == before, "start {attempt} changed the store");
     }
+}
+
+/// Between the two runs the startup gate opened the store and named it in its receipt. So it was not being created when
+/// `db` disappeared, whatever the folder looks like now.
+#[test]
+fn a_store_an_earlier_start_found_complete_is_not_completed_again() {
+    let node = Node::after_a_clean_run("lost-db");
+    let mut daemon = node.spawn();
+    let ended = daemon.running_or_exit();
+    assert!(ended.is_none(), "fixture: second start:\n{}", daemon.log());
+    daemon.stop();
+    let aside = tempfile::TempDir::new().unwrap();
+    let put_aside = |name: &OsStr| {
+        std::fs::rename(node.store().join(name), aside.path().join(name)).unwrap();
+    };
+    let refused_unchanged_saying = |reason: &str| {
+        let before = node.files();
+        let mut daemon = node.spawn();
+        let ended = daemon.running_or_exit();
+        let log = daemon.log();
+        assert!(
+            ended.is_some_and(|status| !status.success() && status.code().is_some()),
+            "must be refused with an exit code, got {ended:?}:\n{log}"
+        );
+        assert!(log.contains(reason), "expected \"{reason}\":\n{log}");
+        // The last line an operator reads must not contradict the reason: this store did hold rows.
+        assert!(!log.contains("never held"), "{log}");
+        assert!(log.to_lowercase().contains("do not delete"), "{log}");
+        assert!(node.files() == before, "the store was changed");
+        assert_eq!(node.record(), "");
+    };
+
+    // What sled keeps beside `db` already shows that this store was used.
+    put_aside(OsStr::new("db"));
+    node.cut_conf();
+    let kept: Vec<_> = std::fs::read_dir(node.store())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "conf" && name != "blobs")
+        .collect();
+    assert!(!kept.is_empty(), "fixture: a used store keeps more files");
+    refused_unchanged_saying("not recognisable as a creation that was interrupted");
+
+    // Without that, the folder is exactly what an interruption leaves. The receipt still knows the store.
+    for name in &kept {
+        put_aside(name);
+    }
+    refused_unchanged_saying("names this store");
 }

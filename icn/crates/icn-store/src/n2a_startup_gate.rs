@@ -457,7 +457,12 @@ fn audit_one(root: &Path) -> Result<SledStoreAudit, GateRefusal> {
     // Scoped so the handle is gone before the caller opens the same database for
     // real. sled's exclusive lock can outlive it by a moment, which is why the
     // daemon opens its stores with `sled_open::open`.
-    let store = SledStore::open(root).map_err(|e| unverifiable(format!("open failed: {e:#}")))?;
+    let store = SledStore::open(root).map_err(|e| {
+        let hint = crate::sled_conf::explain(root)
+            .map(|h| format!("; {h}"))
+            .unwrap_or_default();
+        unverifiable(format!("open failed: {e:#}{hint}"))
+    })?;
     let audit = audit_sled_store(&store).map_err(|e| unverifiable(format!("audit failed: {e:#}")));
     drop(store);
     audit
@@ -507,6 +512,25 @@ fn check_prior_receipt(receipt_path: &Path) -> Result<(), GateRefusal> {
     }
 
     Ok(())
+}
+
+/// The receipt of the last gate run that reached a verdict, if there is one.
+///
+/// Refuses what [`enforce`] would refuse, and a receipt that cannot be read in full.
+pub fn last_receipt(data_dir: &Path) -> Result<Option<GateReceipt>, GateRefusal> {
+    let receipt_path = receipt_path(data_dir);
+    check_prior_receipt(&receipt_path)?;
+    let unreadable = |reason: String| GateRefusal::UnreadableReceipt {
+        receipt_path: receipt_path.clone(),
+        reason,
+    };
+    match std::fs::read(&receipt_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| unreadable(format!("not a complete receipt: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(format!("read failed: {e}"))),
+    }
 }
 
 /// Write the receipt so that a reader sees either the previous receipt or the

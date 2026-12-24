@@ -1,12 +1,13 @@
 //! What a store looks like when the process died while sled was still creating it, and what the N2-A startup gate does
-//! with it today.
+//! with it.
 //!
 //! sled 0.34 creates a store in this order: folder, `conf`, `db`. `conf` is written in two calls, 58 bytes of settings
 //! and then their 4-byte checksum. A process killed between the two leaves 58 bytes and no `db`. No later open
-//! succeeds, so the gate refuses every start. The store never held a row: `db` is opened only after `conf` is complete.
+//! succeeds, so the gate refuses it. The store never held a row: `db` is opened only after `conf` is complete.
 //!
-//! These tests change nothing about that. They fix the facts a repair would rest on, and the damage that must never be
-//! mistaken for this state: a `conf` that is broken next to a `db`.
+//! These tests fix the facts that `icn_core::interrupted_store_creation` rests on when it completes such a store before
+//! the gate runs, and the damage that must never be mistaken for this state: a `conf` that is broken next to a `db`.
+//! The gate itself repairs nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use icn_store::n2a_startup_gate::{enforce, GateRefusal};
+use icn_store::sled_conf;
 
 /// Length of the settings text; the checksum follows.
 const TEXT: usize = 58;
@@ -74,6 +76,69 @@ fn a_new_store_has_the_expected_conf() {
         "segment_size: 524288\nuse_compression: false\nversion: 0.34\n"
     );
     assert_eq!(conf, complete_conf(), "the same bytes for every new store");
+    assert_eq!(conf, sled_conf::COMPLETE, "the bytes a repair completes to");
+}
+
+/// What the refusal tells an operator in each case, and that it never recommends removing something.
+#[test]
+fn a_refusal_says_what_is_wrong_with_conf_and_what_not_to_do() {
+    type Change = fn(&Path);
+    let cases: [(&[u8], Change, &str); 6] = [
+        (
+            &sled_conf::COMPLETE[..TEXT],
+            |_| {},
+            "`conf` holds 58 of 62 bytes and there is no `db`. A process that is stopped while it creates a store \
+             leaves this, but a store that lost its files can look the same.",
+        ),
+        (
+            &sled_conf::COMPLETE[..TEXT],
+            |store| std::fs::write(store.join("db"), vec![7; 4096]).unwrap(),
+            "`db` exists (4096 bytes) and may hold rows. Nothing was repaired. Do not delete anything",
+        ),
+        (
+            &sled_conf::COMPLETE[..40],
+            |_| {},
+            "there is no `db`, and this is not recognisable as a creation that was interrupted. Nothing was repaired. \
+             Do not delete anything",
+        ),
+        (
+            &[0; COMPLETE],
+            |store| std::fs::write(store.join("db"), b"").unwrap(),
+            "`db` exists (0 bytes) and may hold rows. Nothing was repaired. Do not delete anything",
+        ),
+        // The settings are right and `db` is not a database: sled's own words, and nothing about `conf`.
+        (
+            sled_conf::COMPLETE,
+            |store| std::fs::create_dir(store.join("db")).unwrap(),
+            "open failed",
+        ),
+        // Without its last byte sled accepts `conf`, so it is not what is wrong here either.
+        (
+            &sled_conf::COMPLETE[..61],
+            |store| std::fs::create_dir(store.join("db")).unwrap(),
+            "open failed",
+        ),
+    ];
+    for (conf, change, expected) in cases {
+        let dir = data_dir_with(conf);
+        change(&dir.path().join("store/victim"));
+        let refusal = enforce(dir.path(), SystemTime::now())
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains(expected), "{expected}\n in {refusal}");
+        assert_eq!(
+            refusal.contains("`conf`"),
+            conf.len() != 61 && conf != sled_conf::COMPLETE,
+            "{refusal}"
+        );
+        // Nothing here has looked at a receipt, so nothing may call the store empty or new.
+        assert!(!refusal.contains("never held"), "{refusal}");
+        assert_eq!(
+            refusal.contains("`conf`"),
+            refusal.to_lowercase().contains("do not delete"),
+            "{refusal}"
+        );
+    }
 }
 
 /// The state of the defect, at every length an interrupted write could leave.
