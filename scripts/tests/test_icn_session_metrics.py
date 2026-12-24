@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for scripts/icn-session-metrics.py on a synthetic transcript. Run: python3 -I scripts/tests/test_icn_session_metrics.py"""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,40 @@ rc, out, o = run(None, raw='{"type":"assistant","message":null}\n{"type":"user",
 check("hostile shapes never produce a traceback", "Traceback" not in out, out)
 rc, out, o = run(None, raw="[" * 200000 + "\n")
 check("deeply nested input exits 2 with a message", rc == 2 and "Traceback" not in out, (rc, out[-200:]))
+
+# evidence: --json never replaces a file, above all not a transcript
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    A, B, link = td / "a.jsonl", td / "b.jsonl", td / "link"
+    for x in (A, B):
+        x.write_text("\n".join(json.dumps(e) for e in ev) + "\n")
+    link.symlink_to(td / "nowhere")
+    call = lambda *x: subprocess.run([sys.executable, "-I", str(TOOL), *map(str, x)], capture_output=True, text=True)
+    before = A.read_bytes()
+    for what, args in (("the transcript itself", (A, "--json", A)), ("another transcript, as a shell glob does", ("--json", A, B)), ("a link", (B, "--json", link))):
+        r = call(*args)
+        check(f"--json refuses {what} and changes nothing", r.returncode == 2 and A.read_bytes() == before and not (td / "nowhere").exists(), (r.returncode, r.stderr))
+    r = call(A, "--json", td / "no/such/o.json")
+    check("--json into a missing directory is a message, not a traceback", r.returncode == 2 and "Traceback" not in r.stderr, r.stderr)
+    r = call(A, "--json", td / "o.json")
+    check("the written file is private to its owner", r.returncode == 0 and (td / "o.json").stat().st_mode & 0o077 == 0)
+    named = td / "0f0e-sess.jsonl"
+    named.write_text("\n".join(json.dumps({**e, "sessionId": "0f0e-sess"}) for e in ev) + "\n")
+    r = call(named)
+    check("a session id is not printed through the file name", r.returncode == 0 and "0f0e-sess" not in r.stdout, r.stdout)
+    r = call(td / "gone.jsonl")
+    check("an error names the file, not its folder", r.returncode == 2 and "gone.jsonl" in r.stderr and str(td) not in r.stderr, r.stderr)
+    os.mkfifo(td / "pipe")
+    check("a pipe is refused instead of waited for", call(td / "pipe").returncode == 2)
+
+for what, events in (("no result", [e for e in ev if e is not ev[13]]), ("no time on its result", [{k: v for k, v in e.items() if k != "timestamp"} if e is ev[13] else e for e in ev])):
+    rc, out, o = run(events)
+    check(f"a check with {what} makes the verification time null with a reason, not zero", o["verification_time_s"] is None and "verification_time_s" in o["unavailable"], o)
+blank = {**use("s", "ToolSearch", {}, 1), "message": {"model": "<synthetic>", "usage": {"input_tokens": 0}, "content": []}}
+nothing = {**blank, "message": {"usage": {"output_tokens": 3}, "content": []}}
+check("a synthetic message or one without input counts does not make the context 0", run([ev[0], blank, nothing, *ev[1:]])[2]["initial_context_tokens"] == 1105)
+rc, out, o = run([prompt("a\u2028b\x85c", 0), *ev[1:]], raw="\n".join(json.dumps(e, ensure_ascii=False) for e in [prompt("a\u2028b\x85c", 0), *ev[1:]]))
+check("a line separator inside a JSON string does not split the row", o["unreadable_lines"] == 0 and o["t_first_action_s"] == 10.0, o)
 
 print("ALL SESSION-METRICS TESTS PASSED" if not fails else f"{fails} FAILURE(S)")
 sys.exit(1 if fails else 0)

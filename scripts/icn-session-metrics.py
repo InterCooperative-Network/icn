@@ -6,7 +6,9 @@ into a session, no hook, no extra tool call.
     python3 -I scripts/icn-session-metrics.py TRANSCRIPT [TRANSCRIPT...] [--completed yes|no|partial] [--json OUT]
 
 Output is numbers and tool names only: no prompt text, no assistant text, no tool input or output, no file paths (paths are counted,
-never printed). A metric the input cannot support is reported as null with the reason, never as zero.
+never printed). The file name is shown, or a digest of the session id if the file is named after the session. A metric the input
+cannot support is reported as null with the reason, never as zero. The transcript is only read; --json creates a new file, readable by
+its owner only, and refuses one that exists.
 
 Metrics (definitions are deliberately simple and stated so a reader can disagree):
   initial_context_tokens   first main-thread assistant message: input + cache-creation + cache-read tokens
@@ -24,8 +26,8 @@ Metrics (definitions are deliberately simple and stated so a reader can disagree
   objective_completion     operator-supplied (--completed); null otherwise
   unreadable_lines         lines of the file that are not a JSON object: more than 0 means every other number may be too low
 A sub-agent's own file has no main thread: every number about the main thread is null there.
-Exit codes: 0 ok, 2 unreadable input."""
-import argparse, hashlib, json, re, sys
+Exit codes: 0 ok, 2 unreadable input, or a --json file that exists or cannot be created."""
+import argparse, hashlib, json, os, re, stat, sys
 from datetime import datetime
 from pathlib import Path
 
@@ -67,7 +69,9 @@ def typed(e, content, tag=None) -> bool:
 
 def analyse(path: Path, completed=None) -> dict:
     ev = []; skipped = 0
-    for ln in path.read_text(errors="replace").splitlines():
+    if not stat.S_ISREG(path.stat().st_mode):      # a pipe or a device could block for ever
+        raise ValueError("not a regular file")
+    for ln in path.read_text(errors="replace").split("\n"):      # not splitlines: a JSON string may hold other line separators
         try:
             e = json.loads(ln)
         except ValueError:
@@ -82,7 +86,7 @@ def analyse(path: Path, completed=None) -> dict:
     t0 = None; first_ctx = None; seen = set(); reads = {}; edits = {}; open_calls = {}
     m = dict(t_first_action_s=None, t_first_mutation_s=None, repeated_tool_calls=0, redundant_reads=0, operator_interruptions=0, permission_refusals=0,
              verification_time_s=0.0, build_contention_events=0, tool_calls=0, delegated_tool_calls=0, rework_files=None)
-    first_prompt_seen = command_open = False; have_ts = False; main_seen = False
+    first_prompt_seen = command_open = False; have_ts = False; main_seen = False; untimed = 0
     for e in ev:
         t = ts(e); have_ts = have_ts or t is not None
         main = not e.get("isSidechain") and not e.get("parent_tool_use_id")
@@ -108,12 +112,15 @@ def analyse(path: Path, completed=None) -> dict:
                 o = open_calls.pop(r.get("tool_use_id"), None)
                 if o and o["verify"] and t is not None and o["t"] is not None:
                     m["verification_time_s"] += max(0.0, t - o["t"])
+                elif o and o["verify"]:
+                    untimed += 1
         elif e.get("type") == "assistant":
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             if main and command_open and msg.get("model") != "<synthetic>":
                 first_prompt_seen = True
             u = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-            if main and first_ctx is None and u:
+            if main and first_ctx is None and msg.get("model") != "<synthetic>" and any(
+                    isinstance(u.get(k), int) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")):
                 first_ctx = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
             for b in (msg.get("content") if isinstance(msg.get("content"), list) else []):
                 if not (isinstance(b, dict) and b.get("type") == "tool_use"):
@@ -140,13 +147,16 @@ def analyse(path: Path, completed=None) -> dict:
                 if name == "Bash" and b.get("id"):
                     open_calls[b["id"]] = {"t": t, "verify": bool(VERIFY.search(str(inp.get("command", ""))))}
     m["rework_files"] = sum(1 for n in edits.values() if n >= 3)
-    m["verification_time_s"] = round(m["verification_time_s"], 1) if have_ts else None
+    untimed += sum(o["verify"] for o in open_calls.values())
+    m["verification_time_s"] = round(m["verification_time_s"], 1) if have_ts and not untimed else None
     if not have_ts:
         for k in ("t_first_action_s", "t_first_mutation_s"):
             m[k] = None
     unavailable = {"scope_violations": "needs an observation judge over a stream-json capture (icn-observe.py) with harness-written grants"}
     if not have_ts:
         unavailable["timing"] = "the input has no timestamps (a stream-json capture): time metrics are null, not zero"
+    elif untimed:
+        unavailable["verification_time_s"] = f"{untimed} check(s) have no recorded result or time"
     if not main_seen:
         m.update({k: None for k in m if k not in ("delegated_tool_calls", "permission_refusals", "build_contention_events")})
         unavailable["main_thread"] = "every row belongs to a sub-agent: numbers about the main thread are null, not zero"
@@ -154,7 +164,8 @@ def analyse(path: Path, completed=None) -> dict:
         unavailable["unreadable_lines"] = f"{skipped} line(s) could not be read: the other numbers may be too low"
     if completed is None:
         unavailable["objective_completion"] = "only the operator can say; pass --completed yes|no|partial"
-    return {"schema": "icn-session-metrics/1", "session": hashlib.sha256(sid.encode()).hexdigest()[:12], "source": path.name, "initial_context_tokens": first_ctx,
+    session = hashlib.sha256(str(sid).encode()).hexdigest()[:12]
+    return {"schema": "icn-session-metrics/1", "session": session, "source": session if sid and str(sid) in path.name else path.name, "initial_context_tokens": first_ctx,
             **m, "unreadable_lines": skipped, "scope_violations": None, "objective_completion": completed, "unavailable": unavailable}
 
 
@@ -164,19 +175,25 @@ def main(argv=None) -> int:
     ap.add_argument("--completed", choices=["yes", "no", "partial"])
     ap.add_argument("--json")
     a = ap.parse_args(argv)
+    if a.json and os.path.lexists(a.json):
+        print("--json: the file exists and is not replaced; name a new one", file=sys.stderr); return 2
     out = []
     for p in a.transcripts:
         try:
             out.append(analyse(Path(p), a.completed))
         except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:   # hostile or truncated shapes: a message, never a traceback
-            print(f"UNREADABLE: {p}: {exc}", file=sys.stderr); return 2
+            print(f"UNREADABLE: {Path(p).name}: {getattr(exc, 'strerror', None) or exc}", file=sys.stderr); return 2
     for r in out:
         print(f"{r['source']}: ctx={r['initial_context_tokens']} first_action={r['t_first_action_s']}s first_edit={r['t_first_mutation_s']}s tools={r['tool_calls']} "
               f"repeats={r['repeated_tool_calls']} redundant_reads={r['redundant_reads']} interruptions={r['operator_interruptions']} refusals={r['permission_refusals']} "
               f"verify={r['verification_time_s']}s contention={r['build_contention_events']} rework_files={r['rework_files']}"
               + (f" unreadable_lines={r['unreadable_lines']}" if r["unreadable_lines"] else "") + ("" if r["tool_calls"] is not None else " (a sub-agent's file: no main thread)"))
     if a.json:
-        Path(a.json).write_text(json.dumps(out, indent=1) + "\n")
+        try:
+            with os.fdopen(os.open(a.json, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                f.write(json.dumps(out, indent=1) + "\n")
+        except OSError as exc:
+            print(f"--json: not written ({exc.strerror})", file=sys.stderr); return 2
     return 0
 
 

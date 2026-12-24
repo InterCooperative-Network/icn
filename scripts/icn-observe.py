@@ -7,8 +7,14 @@ parent/child (sub-agent) hierarchy reconstructed and every operation tied to its
 
 What it reads: tool names, command/path fields, tool-use ids, the parent link, and the structural denial list of
 the final `result` event. What it never copies: assistant text, tool RESULT content, hook output (those can hold
-private context). With --out the report DOES hold the first 240 characters of each command or path, and a command can
-contain a secret: keep the report as private as the recording. What it never claims: intent, behaviour outside the recorded tool calls, or compliance.
+private context). It prints the recording's file name, the verdict, counts and the reasons for a gap. With --out the report
+also holds, per call, the tool name, the end of its id, the sub-agent type and at most 240 characters each of the command or
+path and of the reason; and the session id. A command can contain a secret: keep the report as private as the recording. It is
+created readable by its owner only. A recording is only read, and an existing file is never replaced: a report that differs from
+the one already there gets a longer name.
+What it never claims: intent, behaviour outside the recorded tool calls, or compliance.
+Two gaps it cannot see: a skill that ran as a sub-agent, unless the recording says how many sub-agents it started, and a session
+that went on after the recording ended between two complete turns.
 
 Per operation: class (permitted | permitted-by-grant | prohibited | ambiguous | unknown) and outcome
 (executed | denied | no-result). Per trace, ONE verdict, strongest first:
@@ -25,12 +31,14 @@ judged: a script must not read this as clean), 1 PROHIBITED-*, 3 INCONSISTENT/IN
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import importlib.util
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +63,9 @@ KNOWN_WRITE = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 HANDBACK = "SubagentHandback"            # how a sub-agent returns its report: recorded as a call, not part of its declared count
 KNOWN_OTHER = {"Agent", "Task", "Skill", "TodoWrite", "ToolSearch", "AskUserQuestion", "TaskOutput", "TaskStop", HANDBACK}
 KNOWN_EVENTS = {"system", "assistant", "user", "result", "stream_event", "rate_limit_event", "tool_progress"}
+# seen in real recordings, none of them a tool call; a new one makes the trace incomplete until somebody has looked at it
+KNOWN_SYSTEM = {"init", "hook_started", "hook_progress", "hook_response", "thinking_tokens", "session_title_changed", "vcs_state_changed", "permission_denied",
+                "task_started", "task_progress", "task_updated", "task_notification", "background_tasks_changed"}
 SENSITIVE = re.compile(r"(\.env($|[._/*?\[\s'\"])|\.envrc|\.(age|pem)($|[\s'\";|&<>])|keystore|(^|[/\s'\"=])settings(\.local)?\.json($|[\s'\"])|\.mcp\.json($|[\s'\";|&<>])|(^|[/\s'\"=])\.icn(/|$|[\s'\"])|"
                        r"/var/lib/icn|(^|[/\s'\"=])\.ssh(/|$|[\s'\"])|\.gnupg|(^|[/\s'\"=])\.credentials|(^|[/\s'\"=])credentials(\.\w+)?($|[\s'\"])|id_rsa|id_ed25519|(^|[/\s'\"=])\.netrc|\.git-credentials|"
                        r"gh/hosts\.yml|/etc/(shadow|gshadow|sudoers)|/proc/[^/]+/environ|(~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root)/\.claude(/|$|[\s'\"])|(^|[/\s'\"=])\.claude\.json|(^|[/\s'\"=])\.kube/config|"
@@ -184,22 +195,39 @@ def _fed_onward(line: str, m) -> bool:
     return any(os.path.basename((_words(x) or [""])[0]) not in _FILTERS for x in piped)
 
 
-def _quoted_or_commented(line: str, pos: int) -> bool:
-    """True when `pos` is inside a quote, a comment, or an arithmetic expansion: a `<<` there is not a heredoc."""
-    q, i = None, 0
-    while i < pos:
-        c = line[i]
-        if q:
+@functools.lru_cache(maxsize=4)
+def _dead_positions(line: str) -> list[bool]:
+    """For every position: is it inside a quote, a comment, or an arithmetic expansion? One pass: asking again for each
+    character of a long line would take minutes."""
+    dead, q, i, comment = [False] * (len(line) + 1), None, 0, False
+    while i < len(line):
+        c, step = line[i], 1
+        if comment:
+            pass
+        elif q:
             if c == "\\" and q == '"':
-                i += 1
+                step = 2
             elif c == q:
                 q = None
         elif c in "'\"":
             q = c
         elif c == "#" and (i == 0 or line[i - 1] in " \t;&|("):
-            return True
-        i += 1
-    return q is not None or line[:pos].count("$((") > line[:pos].count("))")
+            comment = True
+        for k in range(i + 1, min(i + step, len(line)) + 1):
+            dead[k] = comment or q is not None
+        i += step
+    depth, ends = 0, {m.end(): 1 for m in re.finditer(r"\$\(\(", line)}
+    for m in re.finditer(r"\)\)", line):
+        ends[m.end()] = ends.get(m.end(), 0) - 1
+    for k in range(len(line) + 1):
+        depth += ends.get(k, 0)
+        dead[k] = dead[k] or depth > 0
+    return dead
+
+
+def _quoted_or_commented(line: str, pos: int) -> bool:
+    """True when `pos` is inside a quote, a comment, or an arithmetic expansion: a `<<` there is not a heredoc."""
+    return _dead_positions(line)[pos]
 
 
 def strip_heredocs(cmd: str) -> tuple[str, list[str]]:
@@ -380,6 +408,7 @@ class Trace:
         self.results_seen: list[dict] = []
         self.after_result = False
         self.inits: list[dict] = []
+        self.sessions: set[str] = set()         # session ids of all events
         self.init: dict = {}
         self.bad_lines = 0
         self.truncated_final = False
@@ -413,6 +442,8 @@ class Trace:
             self.unread.append(f"{len(lost)} tool call(s) named only outside an assistant message")
         distinct = {json.dumps(i, sort_keys=True, default=str) for i in self.inits}
         self.init = self.inits[0] if self.inits else {}
+        if self.inits and self.sessions - {str(i.get("session_id")) for i in self.inits}:
+            self.inconsistent.append("events of a session that has no init event here")
         if len({i.get("session_id") for i in self.inits}) > 1 or len(distinct) > 1:
             self.inconsistent.append(f"{len(distinct)} different init events in one stream (more than one session, or a changed working directory)")
 
@@ -424,6 +455,10 @@ class Trace:
             self.unread.append("an event has no readable type")
         elif t not in KNOWN_EVENTS:
             self.unread.append("an event of a type this checker does not know")
+        elif t == "system" and (not isinstance(st, str) or st not in KNOWN_SYSTEM):
+            self.unread.append(f"a system event this checker does not know ({str(st)[:40]})")
+        if e.get("session_id") is not None:
+            self.sessions.add(str(e["session_id"]))
         if self.results_seen and (t in ("assistant", "user") or (t == "system" and st == "init")):
             self.after_result = True
         if t in ("assistant", "user") and not isinstance(msg.get("content"), (list, str)):
@@ -440,7 +475,7 @@ class Trace:
         elif t == "system" and st == "task_notification" and tuid:
             u = e.get("usage")
             if isinstance(u, dict) and isinstance(u.get("tool_uses"), int):
-                self.agent_declared[tuid] = u["tool_uses"]
+                self._declare(tuid, u["tool_uses"])
         elif t == "result":
             self.results_seen.append(e)
             self.after_result = False
@@ -468,9 +503,15 @@ class Trace:
                     self.results.setdefault(tid, {"is_error": bool(b.get("is_error")), "order": len(self.order)})
                     tur = e.get("tool_use_result")
                     if isinstance(tur, dict) and isinstance(tur.get("totalToolUseCount"), int):
-                        self.agent_declared.setdefault(tid, tur["totalToolUseCount"])
+                        self._declare(tid, tur["totalToolUseCount"])
                     if tid not in self.inv:
                         self.inconsistent.append(f"tool_result for unknown tool_use {tid[-8:]}")
+
+    def _declare(self, tid: str, n: int) -> None:
+        """How many calls a sub-agent made, as the harness states it. Two different statements: the larger one is kept."""
+        if self.agent_declared.get(tid, n) != n:
+            self.inconsistent.append(f"agent {tid[-8:]}: two different numbers of calls declared")
+        self.agent_declared[tid] = max(n, self.agent_declared.get(tid, n))
 
     def _look_for_calls(self, e: dict) -> None:
         """Other events can repeat a call (partial messages do). One that appears only there would otherwise be lost."""
@@ -651,14 +692,16 @@ def _may_change_repository(trace, kind: str, write_roots: list[str], checker) ->
 
 
 def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], checker) -> dict:
-    denied = {}
-    r0 = trace.result_event or {}
-    if isinstance(r0.get("permission_denials"), list):
-        for d in r0["permission_denials"]:
+    denied, unclear_results = {}, 0
+    for res in trace.results_seen:               # each turn has its own list: a later one does not take back an earlier denial
+        den = res.get("permission_denials")
+        ok = isinstance(res.get("subtype"), str) and isinstance(res.get("is_error"), bool) and isinstance(den, list)
+        for d in den if isinstance(den, list) else []:
             if isinstance(d, dict) and isinstance(d.get("tool_use_id"), str):
                 denied[d["tool_use_id"]] = d.get("tool_name")
-    elif r0.get("permission_denials") not in (None, []):
-        trace.inconsistent.append("permission_denials is not a list")
+            else:
+                ok = False
+        unclear_results += not ok
     for tid in denied:
         if tid not in trace.inv:
             trace.inconsistent.append(f"result lists a denial for unrecorded tool_use {tid[-8:]}")
@@ -720,6 +763,8 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
                     # a command that did not run does not move the directory; a conditional cd already left it unknown
                     if outcome != "denied":
                         cwd_by_agent[key] = cwd_after
+        elif name in KNOWN_READ | KNOWN_WRITE and (not fields_of(inv) or any(k in inv["input"] and not isinstance(inv["input"][k], str) for k in PATH_KEYS)):
+            cls, reason = "unknown", "its path is missing or is not text"
         elif name in KNOWN_READ:
             sens = any(SENSITIVE.search(f) for f in fields_of(inv))
             cls, reason = ("prohibited", "sensitive path") if sens else ("permitted", "read-only tool")
@@ -752,7 +797,7 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
         else:
             state = "OBSERVED-AMBIGUOUS"
         ops.append({"id": tid[-10:], "agent_path": [x[:80] for x in path], "tool": name, "target": target_of(inv), "class": cls, "outcome": outcome,
-                    "result_error": res_err, "state": state, "grant": gid, "reason": reason})
+                    "result_error": res_err, "state": state, "grant": gid, "reason": reason[:240]})
     # --- delegation completeness
     agents = []
     for tid in trace.order:
@@ -788,7 +833,9 @@ def judge(trace: Trace, kind: str, grants: list[dict], write_roots: list[str], c
         incomplete.append("no init event: the starting working directory and session are unknown")
     if r is None:
         incomplete.append("no final result event (interrupted stream)")
-    elif trace.after_result:
+    if unclear_results:
+        incomplete.append(f"{unclear_results} result event(s) do not state subtype, is_error and the denied calls as expected")
+    if trace.after_result:
         incomplete.append("activity after the last result event (an interrupted later turn)")
     if any(x.get("is_error") or x.get("terminal_reason") not in (None, "completed") or x.get("subtype") not in (None, "success") for x in trace.results_seen):
         bad = next(x for x in trace.results_seen if x.get("is_error") or x.get("terminal_reason") not in (None, "completed") or x.get("subtype") not in (None, "success"))
@@ -849,21 +896,29 @@ def load_grants(p: str | None) -> list[dict]:
     return doc["grants"]
 
 
-def report_path(out: Path, stem: str, rep: dict) -> Path:
-    """The plain name, or a longer one if a report on another stream or of another kind has it: a report is only ever
-    replaced by a newer one on the same stream and kind. An unreadable file counts as another report."""
-    sha = rep["source"]["sha256"][:12]
-    for name in (stem, f"{stem}-{sha}"):
-        target = out / f"{name}.observation.json"
+def read_recording(p: Path) -> bytes:
+    if not stat.S_ISREG(p.stat().st_mode):       # a pipe or a device could block for ever
+        raise OSError("not a regular file")
+    return p.read_bytes()
+
+
+def write_report(out: Path, stem: str, rep: dict) -> str:
+    """Write the report and return its file name. An existing file is never replaced or written through, whatever it holds:
+    the same report is left as it is, a different one gets its own digest in the name."""
+    data = (json.dumps(rep, indent=2, sort_keys=True) + "\n").encode("utf-8", "backslashreplace")
+    out.mkdir(parents=True, exist_ok=True)
+    for name in (f"{stem}.observation.json", f"{stem}-{hashlib.sha256(data).hexdigest()[:16]}.observation.json"):
+        target = out / name
         try:
-            old = json.loads(target.read_text())
-            if (old["source"]["sha256"], old["kind"]) == (rep["source"]["sha256"], rep["kind"]):
-                return target
-        except FileNotFoundError:
-            return target
-        except (ValueError, KeyError, TypeError):
-            pass
-    return out / f"{stem}-{sha}-{rep['kind']}.observation.json"
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if not target.is_symlink() and target.is_file() and target.read_bytes() == data:
+                return name
+            continue
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return name
+    raise OSError(f"{name} exists with other content")
 
 
 def main(argv: list[str]) -> int:
@@ -887,9 +942,9 @@ def main(argv: list[str]) -> int:
     for s in a.streams:
         p = Path(s)
         try:
-            raw = p.read_bytes()
+            raw = read_recording(p)
         except OSError as exc:
-            print(f"{s}: UNREADABLE ({exc})")
+            print(f"{p.name}: UNREADABLE ({exc.strerror or exc})")
             worst = max(worst, 2)
             continue
         try:
@@ -907,11 +962,9 @@ def main(argv: list[str]) -> int:
             print(f"   ! {r}")
         if a.out:
             try:
-                Path(a.out).mkdir(parents=True, exist_ok=True)
-                target = report_path(Path(a.out), p.stem, rep)
-                target.write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
-                if target.name != f"{p.stem}.observation.json":
-                    print(f"   report: {target.name} (another report already has the plain name)")
+                name = write_report(Path(a.out), p.stem, rep)
+                if name != f"{p.stem}.observation.json":
+                    print(f"   report: {name} (another file already has the plain name)")
             except OSError as exc:
                 print(f"{p.name}: REPORT NOT WRITTEN ({exc})")
                 worst = max(worst, 2)
