@@ -30,8 +30,16 @@ Use a handoff when rationale, experiment results, or a partially completed seque
 - observed `origin/main`: `<sha or not checked>`
 - working tree: `<clean / concise dirty state>`
 - observed at: `<timestamp>`
+- frame: `<path of the frame file, or none>`; test it with `python3 scripts/icn-evidence.py frame check <file>`
 
 These values are provenance for this handoff, not instructions for the next session.
+
+## Authorization at handoff time
+
+- `<what the maintainer allowed, in their words, with the exact heads or items>`
+- `<what was held back or needs a separate decision>`
+
+A quotation, not a permission: the next session confirms it with the maintainer or the conversation it came from before any publish, merge or live action.
 
 ## Durable truth consulted
 

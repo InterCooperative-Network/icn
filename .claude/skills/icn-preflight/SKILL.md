@@ -23,7 +23,31 @@ truth_contract:
     - toolchain version
 ---
 
-Ground the session before non-trivial work. This skill **does not load a universal project-state narrative** and does not treat the latest handoff as current state.
+Ground the session before non-trivial work. A task that only reads one file or answers a question about a named file does not need it. This skill **does not load a universal project-state narrative** and does not treat the latest handoff as current state.
+
+## 0. Is an earlier preflight still true?
+
+Do not repeat the whole ritual when a recorded frame is still valid, and do not trust one that is not.
+A frame is a claim about one moment; test it:
+
+```bash
+python3 scripts/icn-evidence.py frame check <frame.json>
+```
+
+| Exit | Meaning | Action |
+| --- | --- | --- |
+| 0 | branch, HEAD and working tree match; the frame is within its age limit | if its `worktree` is the checkout you are in: reuse it; skip steps 1-2 |
+| 3 | HEAD, tree, branch, age or an unknown build differs | redo steps 1-4 and write a new frame |
+| 4 | the frame was written on another host | treat it as evidence only; redo the checks here |
+| 2 | no readable frame | run the full preflight |
+
+The check tests the checkout named in the frame, not the one you run it from, so a valid frame of another worktree
+also exits 0. Compare first: `git rev-parse --show-toplevel` must print the frame's `worktree`. If it does not, run the
+full preflight.
+
+Reuse never extends to authorization. The check always reports that authorization is not machine-verifiable:
+restate it before any publish, merge or live action. Write a new frame with
+`python3 scripts/icn-evidence.py frame snapshot --out <frame.json> --authorization <text>`.
 
 ## 1. Verify the checkout
 
