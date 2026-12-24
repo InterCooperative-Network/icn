@@ -5,7 +5,7 @@
 **Canonical:** no — `docs/architecture/IDENTITY_SEMANTICS.md` owns the semantic contract and
 `docs/architecture/n2-a0-stored-key-inventory.md` owns the measured stored-key surface; this
 document owns only N2-A's *dispositions and design*
-**Last reviewed:** 2026-09-04
+**Last reviewed:** 2026-12-23
 **Source basis:** live `main` at `2f9def5d5aca40c8b2c357df9abd2a731f542cc7` (§1 baseline rows
 still cite the `83682563` measurement they were taken at)
 **Gates:** N2-A / #2627 (`Did` canonicalization, I7)
@@ -441,6 +441,7 @@ rule authorizes choosing or combining them, the disposition is **fail closed**.
 | 20 | `icn-federation` `idx_agreement_party/` (#28) | `as_str` + `/` + agreement id | **not measured** — outside the registry when §3 was scanned (#2707) | **equivalent** (projection) | **yes** — the rows are derived from `federation/agreements/` and the store proves membership from the canonical row, retires superseded rows, refuses what it cannot attribute and can rebuild the projection (§11.3) | yes | no | — | safe (no byte moves) | N2-A | registered `Equivalent`/`Established` in code **and at the gate**; **projection, not authority** |
 | 21 | `icn-ledger` `ledger:treasury:<did>` (#10, #41) | `Display` | **not measured** — outside the registry when §3 was scanned (#2627 M1) | **fail closed** | yes — the loader classifies every primary row and refuses an alias pair, an unreadable key or value, a key/body spelling disagreement and a disagreeing cooperative index before adopting anything (§4.2); the merge rule itself is undecided | n/a | no | — | safe (no byte moves) | N2-A | fail-closed in code **and at the gate**; **no merge rule authorized** |
 | 22 | `icn-commons` `commons/holders/by_did/` (#67) | `Display` | **not measured** — outside the registry when §3 was scanned (#2627 M3) | **fail closed** | yes — two spellings reach two independent `CommonsHolderRecord`s with their own status, personhood level and rights, so a merge decides a member's standing; the live mint seam refuses the same state before it can be created (§11.7) | n/a | no | — | safe (no byte moves) | N2-A | fail-closed in code **and at the gate**; **no merge rule authorized**, existing duplicates not dispositioned |
+| 23 | `icn-ledger` `membership:since:` (#16) | `Display` | **not measured** — outside the registry when §3 was scanned | **fail closed** | yes, for the refusal — two rows are two join dates of one account, max would take tenure away and min is not in the vocabulary; which date holds is a credit-policy decision (§11.4, §11.11) | n/a | no | — | safe (no byte moves) | N2-A | fail-closed in code **and at the gate**; **no merge rule authorized** |
 | — | `CompressedVectorClock` (#46) | dormant | n/a | derive-shape fix | n/a | yes | no | 3 | safe | N2-A | no data step |
 
 Rows 10 and 11 are security-specific namespaces. Their **existence and migration dependency are
@@ -1062,13 +1063,14 @@ open, which the daemon would perform moments later regardless.
 |---|---|---|
 | Collision in a registered keyspace whose rule is `Established` and automatable (`replay_max_seq`, `replay_finalized`, `journal`, `agreement_party_index`) | **clear**, group recorded | the live loader already implements the merge (§1.1, §4) — or, for the party index, proves membership from the canonical row on every read, so the group is a redundancy and not a decision (§11.3) |
 | Collision in a registered keyspace whose rule is `AwaitingDomainSignOff` (§2.4's seven, including `sequences_receiver`) | **refuse** | a plausible rule is not an authorized one, and a rule written down by precedent is not one a loader performs |
-| Collision in a `FailClosed` keyspace (`replay_sender_regime`, `icn-coop/member`) | **refuse** | no rule exists |
+| Collision in a `FailClosed` keyspace (`replay_sender_regime`, `icn-coop/member`, `icn-ledger/member_since`) | **refuse** | no rule exists |
 | Unreadable principal row in a registered keyspace | **refuse** | cannot be classified, so cannot be merged on its own recognizance |
 | Principal-bearing row under no registered keyspace and no named gate | **refuse**, masked shape reported | a keyspace nobody classified is the one that collapses unexamined |
 | Principal-bearing row in a named tree | **refuse** | `Store::scan` cannot examine it |
 | Collision or unreadable row in `security:*` | **refuse** | `DeferredCollisionPosture::BlockStartup` — `MisbehaviorDetector::load_from_store` folds alias rows into principal-keyed maps and `save_to_store` at shutdown orphans the losers (#2676) |
 | Collision in `gov:vote:*` | **report only** | `ReportOnly` — votes are read per proposal, tallied through `VoteTally::try_from_votes` which fails closed on conflicting rows (#2641/#2677), and nothing at startup writes vote rows back. Deciding this is §7.5's business |
 | Collision in `auth:challenge:*` | **report only** | `ReportOnly` — a TTL-bounded nonce; collapse drops an in-flight challenge the client re-requests, nothing is written back, and blocking would trap the daemon that alone expires the rows |
+| Collision or unreadable row in `idx_notif_recipient:*` | **report only** | `ReportOnly` — a lookup projection read on demand by one exact spelling; nothing at startup reads or folds it and no survivor is written back (§11.11). The lookup is not principal-correct yet, and that stays open in §11.4 |
 | A store that cannot be opened (held elsewhere, corrupt) or read completely | **refuse** | a store nothing can be said about is not one to start over |
 
 The postures are recorded on each `DeferredNamespace` with a one-line rationale citing the loader
@@ -1553,7 +1555,8 @@ re-verified against `main` at `5add7a48`. *Live* means a production binary const
 *dormant* means only library code or tests do. None of these is fixed here; each is dispositioned
 by mechanism so it can be closed by the proof its class requires. At the time of the pass the
 scanner registry covered none of the prefixes in this table; `adr0014:grant:by_grantee:` has since
-been registered and closed (§11.6), and the rest are unchanged.
+been registered and closed (§11.6), and the rest are unchanged. Later rows are marked where they
+stand; §11.11 accounts for two of them at the gate without closing the projection.
 
 **P5 projections over a P1 or P3 canonical row — close with the §11.3 mechanism (source-of-truth
 declaration, canonical-membership reads, superseded-row cleanup, every-spelling delete, rebuild):**
@@ -1562,7 +1565,7 @@ declaration, canonical-membership reads, superseded-row cleanup, every-spelling 
 |---|---|---|---|---|
 | ~~`apps/governance` `action_item_by_assignee:<did>:<domain>:<item>`~~ **closed in M4c, §11.10** | live | the action-item row (`assignee: Option<Did>`) | principal-aware namespace scan; every candidate proved against the canonical row | **regressed by I7** at both ends: `save` decided stale-index removal with `existing.assignee != item.assignee`, principal equality since I7, so re-saving under another spelling leaked the old row; and the reader prefix-scanned the querying spelling, so `/gov/me/work` and `/gov/digest` missed items assigned under an alias. Dispositioned and registered in §11.10: the writer compares projection **keys**, the reader decodes every spelling and proves the canonical row's own assignee, delete and `delete_all` retire every spelling, and an explicit rebuild recomputes the projection. Historical alias rows are not reconciled |
 | ~~`icn-gateway` `adr0014:grant:by_grantee:`~~ **closed in M2, §11.6** and `receipt:meeting_attendance:by_pair:` | live | `adr0014:grant:<uuid>` / `receipt:meeting_attendance:rec:<hash>` | spelling prefix scan; the rebuild write-back adds and never deletes | authorization enumeration by grantee missed alias rows, and alias-issued authority survived alias-spelled revocation. The by-grantee half is dispositioned in §11.6 and registered; the meeting-attendance pair index is untouched and remains open |
-| `icn-gateway` `idx_device_owner:` and `idx_notif_recipient:` | live | `device:<token>` / `notif:<id>` | `String` prefix scan; `mark_read`/`delete_notification` authorize by raw `String` compare against the JWT `sub` | fail-closed for the caller (empty inbox), not principal-correct |
+| `icn-gateway` `idx_device_owner:` and `idx_notif_recipient:` | live | `device:<token>` / `notif:<id>` | `String` prefix scan; `mark_read`/`delete_notification` authorize by raw `String` compare against the JWT `sub` | fail-closed for the caller (empty inbox), not principal-correct. `idx_notif_recipient:` is a named `ReportOnly` deferral since §11.11, still open here; `idx_device_owner:` is untouched and uncovered |
 | ~~`icn-gateway` `v1:interest_idx:<listing>:<did>`~~ **closed in M4b, §11.9** | live | the `v1:interest:` row | a sled compare-and-swap on the spelling key *is* the one-interest-per-member rule | alias defeated the de-dup. Dispositioned and registered in §11.9: the guard is on the canonical side, the projection is read as corroborating evidence rather than trusted, and the maintenance parser now follows the writer's framing. Historical duplicates are not reconciled |
 | `apps/ledger-app` `idx_owner:`, `idx_escrow_creator:`, `idx_escrow_beneficiary:`, `idx_budget_owner:` (constructed by the gateway) | live | `payment:<id>` / `escrow:<id>` / `budget:<id>` | `String` prefix scan against the raw JWT `sub` | the clearest `sub`-versus-stored-spelling surface; normalize `sub` through `Did` before index construction |
 | `icn-commons` `commons/{anchors,holders,stewards}/by_did/` — the **holders** third is **registered and mint-guarded in M3, §11.7**; the **anchors** third is **registered and enrollment-guarded in M4a, §11.8**; stewards are untouched (twin: `icn-gateway/src/commons_store.rs`, dead) | live | `commons/{anchors,holders,stewards}/<id>` — **P2 rows** | `String` lookup; `delete_holder` removes one spelling; the governance `FreezeMember` side-effect no-ops on an alias | the projection can be made correct, but the canonical id is hashed from the spelling: see the P2 group |
@@ -1594,7 +1597,7 @@ domain authorizes (or `FailClosed` until it does):**
 | Boundary | Reach | Consumer today | Proposed rule | Owner |
 |---|---|---|---|---|
 | `icn-gateway` `did_doc:<did>` | live | exact key behind a `String`-keyed LRU; `revoke_device` mutates only the caller's spelling; no delete | `FailClosed` / `Established` — merging two key sets decides who may sign | identity |
-| `icn-ledger` `membership:since:<did>` | live | write-once-if-absent; an alias re-registers tenure at today | `FailClosed` until credit policy speaks — `MaxMonotonic` is the *wrong* rule (max = latest join = tenure loss) and the safe rule (min) is not in the vocabulary | ledger credit policy |
+| `icn-ledger` `membership:since:<did>` | live | write-once-if-absent; an alias re-registers tenure at today | `FailClosed` until credit policy speaks — `MaxMonotonic` is the *wrong* rule (max = latest join = tenure loss) and the safe rule (min) is not in the vocabulary. **Registered `FailClosed` in §11.11**; the choice between two dates is still open | ledger credit policy |
 | `icn-ledger` `patronage:account:` / `patronage:entry:` | dormant | exact key; the entry de-dup is spelling-scoped | `AwaitingDomainSignOff` (plausibly sum / union) | cooperative finance |
 | `icn-core` `federation:provenance:<raw coop_did String>` | service live; durable store wired only in tests | `String` map lookup; leave under one spelling does not delete the other | validate `coop_did` as a `Did` at the boundary first; `FailClosed` if registered — two records name two governance decisions | federation |
 | `icn-trust` `sybil:verification:<did>` and `sybil:flag:<did>:<ts>:<type>` (P3 values) | dormant, absent from the inventory | exact key / spelling prefix; `clear` deletes one spelling | delete-dead-code, else `FailClosed` — `Revoked` versus `Verified` under two spellings is contradictory by construction, and a permissive rule would weaken an anti-sybil control | trust |
@@ -1621,7 +1624,9 @@ principal-aware while its partner still counts, deletes or keys by spelling.
   row 26, #2627 M4b, §11.9) have since been added as the sixteenth whole-key layout, for
   **nineteen**. The governance action-item assignee projection (inventory row 81, #2627 M4c,
   §11.10) has since been added as the **third anchored layout** — and the first whose terminator is
-  `:` rather than `/` — for **twenty**. The §3 figures are not re-stated in any of these cases: a
+  `:` rather than `/` — for **twenty**. The Commons steward-by-DID index
+  (inventory row 64) has since been added as the seventeenth whole-key layout, for **twenty-one**,
+  and the member join date (inventory row 16, §11.11) as the eighteenth, for **twenty-two**. The §3 figures are not re-stated in any of these cases: a
   registry expansion does not enlarge old evidence (§3.2).
 * **#2700 (startup gate, merged).** The gate-level fixtures this section owed are in
   `icn/crates/icn-store/tests/n2a_startup_gate.rs` (§11.3). The gate consumes the party-index
@@ -2524,3 +2529,63 @@ runs on the development host; with the guard it passes. No claim is made that no
   `a:b`'s canonical rows while leaving `a:b`'s projection rows, which reads then filter as stale. The
   over-wide canonical prefix predates I7 and changing it would change delete semantics, so M4c states
   the asymmetry instead of silently widening the new half to match a rule it believes is wrong.
+
+### 11.11 `membership:since:` and `idx_notif_recipient:` — a node must be able to start again after it has booked something
+
+**The defect.** Ordinary use writes both rows. The first ledger entry that touches an account records
+its join date under `membership:since:<did>`; the first in-app notification writes
+`idx_notif_recipient:<did>:<created_at>:<id>`, and an ordinary settlement sends one. §11.4 had
+classified both prefixes and the scanner knew neither, so each such row was *uncovered*, and §10.2
+refuses a store that holds one. A node ran until it was restarted and then refused its own data
+directory. Reproduced with the real `icnd`: one accepted budget decision, a clean shutdown, and the
+next start ends with `UNCOVERED: … principal-bearing row(s) under no registered keyspace and no named
+gate`.
+
+Each row is enough on its own. The join date needs an entry the ledger accepts, and it accepts a
+decision's entry only when the node that writes it has trust (the reproduction seeds that with
+`ICN_DEV_SELF_TRUST`). The notification needs no more than one settlement between two members.
+
+The refusal was the gate working as designed on an incomplete registry. The registry changes; the
+gate does not.
+
+**`membership:since:` — `FailClosed` / `Established`, as §11.4 decided.** The row is authoritative:
+nothing else records the date, and the new-member credit ramp is computed from it.
+`SledMembershipStore` writes `prefix ‖ Display` and nothing after it, so the layout is whole-key with
+`did_ends_key`. One row per principal is clear. Two spellings of one principal refuse the start, and
+so does a row whose suffix names no principal. `Established` covers the refusal only: no rule picks
+between two dates, none is proposed, and the owner is still the ledger's credit policy. An alias
+pair refused the start before this section too, as an uncovered row, so nothing that was refused is
+now accepted.
+
+**`idx_notif_recipient:` — a `ReportOnly` deferral, not a disposition.** The row is a P5 projection:
+the canonical `notif:<id>` row holds the recipient, and the index value is empty. It meets the
+posture's definition. The store is opened at startup and the index is not read; a lookup scans one
+exact spelling; `mark_read` and `delete_notification` compare the caller with the canonical row; no
+code folds the rows by principal or writes a survivor back. It is **not** registered as
+`Equivalent`. That word says the reader proves membership from the canonical row (§11.3, §11.10),
+and this reader does not: a recipient who asks under a second spelling finds nothing. Registering it
+as `FailClosed` would be wrong in the other direction. It would stop a node over a redundancy, and
+because the recipient is a free `String`, over a badly spelled one too. The boundary stays open in
+§11.4 until the reader is changed.
+
+**What an alias pair or unreadable row does now.**
+
+| Row | Before | After |
+|---|---|---|
+| one `membership:since:` row per principal | refuse, uncovered | clear |
+| two spellings of one principal under `membership:since:` | refuse, uncovered | refuse, collision named |
+| unreadable or trailing bytes under `membership:since:` | refuse, uncovered | refuse, unreadable |
+| any `idx_notif_recipient:` row | refuse, uncovered | start; collisions and unreadable rows counted on the receipt |
+| any other unregistered principal-bearing prefix | refuse, uncovered | unchanged |
+
+**Evidence.** `icn/bins/icnd/tests/restart_after_booked_decision.rs` runs the real daemon: members and
+budget decided by vote, a settlement, a clean stop, a start on the same directory, the same
+membership, decisions and positions, a further budget and settlement, a kill, and a start again.
+It also shows that the daemon still refuses two join dates for one principal and an unclassified
+row. The gate fixtures are in `icn/crates/icn-store/tests/n2a_startup_gate.rs`.
+
+**Non-claims.** No live store was scanned or repaired. One node on loopback was exercised, not
+several. The test kills the daemon after its writes were visible, not during one. The other live
+prefixes of §11.4 that nobody registered (`idx_device_owner:`,
+`receipt:meeting_attendance:by_pair:` and the rest) are untouched: a store that holds such a row
+still refuses to open.
