@@ -173,3 +173,27 @@ test('a look-alike issue opened by another account is never adopted or commented
   assert.equal(created.length, 1, 'the workflow opens its own tracker instead');
   assert.equal(mod.WORKFLOW_AUTHOR, BOT.login);
 });
+
+test('the issue says what the audit established, and an unfinished one is never described as findings', async () => {
+  const cases = [
+    [{ result: 'failure', state: 'findings', headline: '20 vulnerabilities' }, 'findings', false],
+    [{ result: 'failure', state: 'install-failed', headline: 'x' }, 'install-failed', true],
+    [{ result: 'failure', state: 'skipped', headline: 'x' }, 'skipped', true],
+    [{ result: 'failure', state: 'incomplete', headline: 'x' }, 'incomplete', true],
+    // The job was stopped, or never started, or says that it passed although it failed.
+    [{ result: 'cancelled', state: '', headline: '' }, 'infrastructure-failure', true],
+    [{ result: 'failure', state: 'passed', headline: 'x' }, 'infrastructure-failure', true],
+    [{ result: 'failure', state: 'constructor', headline: 'x' }, 'infrastructure-failure', true],
+    [undefined, 'infrastructure-failure', true],
+  ];
+  for (const [audit, result, unfinished] of cases) {
+    const { github, state } = fakeGitHub();
+    await run({ github, context: context(7), audit }); // opens the issue
+    await run({ github, context: context(8), audit }); // comments on it
+    for (const text of [openTrackers(state)[0].body, state.comments[0].body]) {
+      assert.ok(text.includes(`**Result: ${result}.**`), text);
+      assert.equal(text.includes('says nothing about whether the dependencies are safe'), unfinished, text);
+      if (result === 'findings') assert.ok(text.includes('20 vulnerabilities'));
+    }
+  }
+});

@@ -32,6 +32,25 @@ const isTracker = (issue) =>
 // Deterministic choice among several candidates: the most recently opened.
 const newest = (issues) => issues.reduce((a, b) => (b.number > a.number ? b : a));
 
+// What the audit established, for people who read only the issue. The states come from security_audit_result.py. With no
+// state, or one that contradicts a failed job, the audit job did not get to judge itself.
+const NOT_A_STATEMENT = 'It says nothing about whether the dependencies are safe.';
+const MEANING = {
+  findings: 'The audit ran to the end and has findings.',
+  'install-failed': `The audit did NOT run in full: a tool could not be installed. ${NOT_A_STATEMENT}`,
+  skipped: `The audit did NOT run in full: a check was skipped. ${NOT_A_STATEMENT}`,
+  incomplete: `The audit did NOT finish. ${NOT_A_STATEMENT}`,
+};
+
+function describe({ result, state, headline } = {}) {
+  if (Object.hasOwn(MEANING, state ?? '')) {
+    return [`**Result: ${state}.** ${MEANING[state]}`, ...(headline ? ['', headline] : [])];
+  }
+  return [
+    `**Result: infrastructure-failure.** The audit job ended (${result || 'unknown'}) before it could judge itself. ${NOT_A_STATEMENT}`,
+  ];
+}
+
 async function ensureDedupLabel(github, repo) {
   try {
     await github.rest.issues.getLabel({ ...repo, name: DEDUP_LABEL });
@@ -69,7 +88,7 @@ async function findTracker(github, repo) {
   return null;
 }
 
-async function reportAuditFailure({ github, context }) {
+async function reportAuditFailure({ github, context, audit }) {
   const repo = { owner: context.repo.owner, repo: context.repo.repo };
   const runUrl = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`;
 
@@ -82,7 +101,7 @@ async function reportAuditFailure({ github, context }) {
     await github.rest.issues.createComment({
       ...repo,
       issue_number: found.issue.number,
-      body: `Another security audit failure detected.\n\n**Workflow Run:** ${runUrl}`,
+      body: ['The weekly security audit did not pass again.', '', ...describe(audit), '', `**Workflow Run:** ${runUrl}`].join('\n'),
     });
     return { action: 'commented', number: found.issue.number, adopted: found.adopted };
   }
@@ -92,11 +111,13 @@ async function reportAuditFailure({ github, context }) {
     ...repo,
     title: TITLE,
     body: [
-      'The weekly security audit has detected issues that need attention.',
+      'The weekly security audit did not pass.',
+      '',
+      ...describe(audit),
       '',
       `**Workflow Run:** ${runUrl}`,
       '',
-      'Please review the workflow logs and address any security advisories.',
+      'The summary page of the run lists every check. Later runs that do not pass are added as comments.',
       '',
       '---',
       '_This issue was automatically created by the weekly security audit workflow._',
