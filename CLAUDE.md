@@ -60,7 +60,9 @@ Run Cargo from `${RUST_ROOT}`. Run monorepo scripts, docs tooling, SDK tooling, 
 - When a task is review-only, do not mutate the tree.
 - When the maintainer authorizes a merge, use the merge policy in `ops/state/truth/policy.json` and live branch protection. Do not hardcode a required-check list here.
 - Do not upgrade `icn/rust-toolchain.toml` unless explicitly requested.
-- If a local incremental Rust cache is demonstrably corrupted, `cargo clean` may be appropriate; do not make it a reflexive first response to ordinary build failures.
+- A denied tool call can come from an automated oversight check, not from the user. Do not reach the same effect another way (another tool, a script, a wrapper, a subagent). Finish the work that is not blocked, then report what was refused, what remains, and why it is needed, so the user can decide.
+- On a shared host, build and test through the host's documented admission path when one exists. Contention is a scheduling problem: do not redirect or share Cargo target directories, and do not stop or restart processes you did not start.
+- `cargo clean` only for a demonstrated corrupted incremental cache (a compiler crash that reproduces on a second run, with the log kept as evidence), only after the operator says yes, and only against this worktree's own target directory (confirm it with `cargo metadata --format-version 1`; `-p <crate>` first). Never as a response to disk pressure or an ordinary build failure.
 
 ## Publishing completed work
 
