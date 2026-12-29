@@ -1418,9 +1418,11 @@ impl Ledger {
                     self.cleared_volume_index = next_volumes;
                     self.journal_version = next_version;
 
+                    self.finish_fx_append(&entry, &hash, &previous_balances)?;
                     drop(store_write_guard);
-                    self.finish_fx_append(&entry, &hash, &previous_balances)
-                        .await?;
+                    if let Some(gossip) = &self.gossip {
+                        self.publish_to_gossip(gossip, &entry).await?;
+                    }
                     return Ok(hash);
                 }
                 CompareAndWrite::Conflict { key, .. }
@@ -1442,7 +1444,7 @@ impl Ledger {
         unreachable!("the bounded FX commit loop always returns")
     }
 
-    async fn finish_fx_append(
+    fn finish_fx_append(
         &mut self,
         entry: &JournalEntry,
         hash: &ContentHash,
@@ -1561,9 +1563,6 @@ impl Ledger {
         }
 
         self.fork_detector.index_entry(entry);
-        if let Some(gossip) = &self.gossip {
-            self.publish_to_gossip(gossip, entry).await?;
-        }
         Ok(())
     }
 
