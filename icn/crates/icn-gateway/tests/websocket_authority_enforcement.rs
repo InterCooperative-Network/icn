@@ -56,6 +56,55 @@ async fn start_server(
     (handle, address.to_string())
 }
 
+// Fixed RFC 6455 example nonce used by the synthetic client below.
+const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+fn valid_upgrade(head: &str) -> bool {
+    let mut lines = head.lines();
+    let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
+    if status.next() != Some("HTTP/1.1") || status.next() != Some("101") {
+        return false;
+    }
+    let mut upgrade = false;
+    let mut connection = false;
+    let mut accept = false;
+    for line in lines.take_while(|s| !s.is_empty()) {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        let has = |token: &str| {
+            value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case(token))
+        };
+        if name.eq_ignore_ascii_case("upgrade") {
+            upgrade |= has("websocket");
+        } else if name.eq_ignore_ascii_case("connection") {
+            connection |= has("upgrade");
+        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            if accept || value.trim() != ACCEPT {
+                return false;
+            }
+            accept = true;
+        }
+    }
+    upgrade && connection && accept
+}
+
+#[test]
+fn upgrade_requires_all_three_response_headers() {
+    let head = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\n\
+         connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {ACCEPT}\r\n\r\n"
+    );
+    assert!(valid_upgrade(&head));
+    for field in ["Upgrade:", "connection:", "Sec-WebSocket-Accept:"] {
+        assert!(!valid_upgrade(&head.replace(field, "Other:")));
+    }
+    assert!(!valid_upgrade(&head.replace(ACCEPT, "incorrect")));
+    assert!(!valid_upgrade(&head.replace("101", "1010")));
+}
+
 /// Opens a WebSocket to the test server over plain HTTP/1.1.
 ///
 /// The upgrade request is written by hand so that the test needs no HTTP
@@ -88,7 +137,7 @@ async fn connect(address: &str) -> Framed<TcpStream, Codec> {
     }
     let head = String::from_utf8_lossy(&head);
     assert!(
-        head.starts_with("HTTP/1.1 101"),
+        valid_upgrade(&head),
         "expected a WebSocket upgrade, received {head}"
     );
     Framed::new(stream, Codec::new().client_mode())
