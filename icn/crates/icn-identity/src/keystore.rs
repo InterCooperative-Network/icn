@@ -611,12 +611,6 @@ impl AgeKeyStore {
         Ok(())
     }
 
-    /// Decrypt and load v4 key material
-    fn decrypt_and_load_v4(path: &Path, passphrase: &[u8]) -> Result<StoredKeyV4> {
-        let decrypted = Self::decrypt_record(path, passphrase)?;
-        serde_json::from_slice(&decrypted).context("Failed to parse v4 key material")
-    }
-
     fn decrypt_record(path: &Path, passphrase: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         // Read encrypted file
         let encrypted = std::fs::read(path).context("Failed to read keystore file")?;
@@ -893,37 +887,6 @@ impl AgeKeyStore {
         Ok(())
     }
 
-    /// Decrypt and load key material
-    fn decrypt_and_load(path: &Path, passphrase: &[u8]) -> Result<StoredKey> {
-        // Read encrypted file
-        let encrypted = std::fs::read(path).context("Failed to read keystore file")?;
-
-        // Create age decryptor
-        let decryptor = age::Decryptor::new(encrypted.as_slice())?;
-        if !decryptor.is_scrypt() {
-            anyhow::bail!("Unsupported age encryption type");
-        }
-
-        // Decrypt with scrypt identity
-        let passphrase_str =
-            String::from_utf8(passphrase.to_vec()).context("Passphrase must be valid UTF-8")?;
-        let identity =
-            age::scrypt::Identity::new(SecretString::new(passphrase_str.into_boxed_str()));
-
-        let mut decrypted = Vec::new();
-        let mut reader = decryptor
-            .decrypt(std::iter::once(&identity as &dyn age::Identity))
-            .context("Failed to decrypt (wrong passphrase?)")?;
-
-        std::io::copy(&mut reader, &mut decrypted).context("Failed to read decrypted data")?;
-
-        // Deserialize
-        let stored: StoredKey =
-            serde_json::from_slice(&decrypted).context("Failed to parse key material")?;
-
-        Ok(stored)
-    }
-
     /// Encrypt and save v3 key material
     fn encrypt_and_save_v3(
         path: &Path,
@@ -961,37 +924,6 @@ impl AgeKeyStore {
         // json is automatically zeroized when dropped here
         Ok(())
     }
-
-    /// Decrypt and load v3 key material
-    fn decrypt_and_load_v3(path: &Path, passphrase: &[u8]) -> Result<StoredKeyV3> {
-        // Read encrypted file
-        let encrypted = std::fs::read(path).context("Failed to read keystore file")?;
-
-        // Create age decryptor
-        let decryptor = age::Decryptor::new(encrypted.as_slice())?;
-        if !decryptor.is_scrypt() {
-            anyhow::bail!("Unsupported age encryption type");
-        }
-
-        // Decrypt with scrypt identity
-        let passphrase_str =
-            String::from_utf8(passphrase.to_vec()).context("Passphrase must be valid UTF-8")?;
-        let identity =
-            age::scrypt::Identity::new(SecretString::new(passphrase_str.into_boxed_str()));
-
-        let mut decrypted = Vec::new();
-        let mut reader = decryptor
-            .decrypt(std::iter::once(&identity as &dyn age::Identity))
-            .context("Failed to decrypt (wrong passphrase?)")?;
-
-        std::io::copy(&mut reader, &mut decrypted).context("Failed to read decrypted data")?;
-
-        // Deserialize
-        let stored: StoredKeyV3 =
-            serde_json::from_slice(&decrypted).context("Failed to parse v3 key material")?;
-
-        Ok(stored)
-    }
 }
 
 impl KeyStore for AgeKeyStore {
@@ -1001,8 +933,18 @@ impl KeyStore for AgeKeyStore {
             return Ok(());
         }
 
-        // Try loading as v4 first (newest format with SDIS support)
-        if let Ok(stored_v4) = Self::decrypt_and_load_v4(&self.path, passphrase) {
+        // Older schemas ignore unknown fields. Never retry a failed versioned
+        // decode as an older identity or migrate it in place.
+        let record = Self::decrypt_record(&self.path, passphrase)?;
+        let fields: std::collections::BTreeMap<&str, &serde_json::value::RawValue> =
+            serde_json::from_slice(&record)?;
+        let version = fields
+            .get("version")
+            .map(|v| serde_json::from_str::<u8>(v.get()))
+            .transpose()?;
+        if version == Some(4) {
+            let stored_v4: StoredKeyV4 = serde_json::from_slice(&record)
+                .map_err(|_| anyhow::anyhow!("Invalid V4 keystore record"))?;
             info!(
                 "Unlocked v4 keystore (SDIS support) for DID: {}",
                 stored_v4.did
@@ -1089,8 +1031,9 @@ impl KeyStore for AgeKeyStore {
             return Ok(());
         }
 
-        // Try loading as v3
-        if let Ok(stored_v3) = Self::decrypt_and_load_v3(&self.path, passphrase) {
+        if version == Some(3) {
+            let stored_v3: StoredKeyV3 = serde_json::from_slice(&record)
+                .map_err(|_| anyhow::anyhow!("Invalid V3 keystore record"))?;
             // V3 keystore: has multi-device support
             info!(
                 "Unlocked v3 keystore (multi-device) for DID: {}",
@@ -1124,8 +1067,12 @@ impl KeyStore for AgeKeyStore {
         }
 
         // Fall back to v2.1/v2/v1 format and migrate to v3
-        info!("Not a v3 keystore, trying legacy format...");
-        let stored = Self::decrypt_and_load(&self.path, passphrase)?;
+        anyhow::ensure!(
+            version.is_none() && !fields.contains_key("did_document"),
+            "Unsupported keystore format"
+        );
+        let stored: StoredKey = serde_json::from_slice(&record)
+            .map_err(|_| anyhow::anyhow!("Invalid legacy keystore record"))?;
 
         // Construct DidKey::Software from stored bytes
         let did_key = crate::DidKey::from_software_bytes(stored.secret_bytes, stored.public_bytes)?;
@@ -1296,6 +1243,30 @@ mod pq_compat;
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn malformed_v4_never_falls_back_to_v3() -> Result<()> {
+        use serde_json::value::RawValue;
+        use std::collections::BTreeMap;
+
+        let dir = tempdir()?;
+        let path = dir.path().join("synthetic.age");
+        let passphrase = b"disposable-only";
+        let mut store = AgeKeyStore::init(&path, passphrase)?;
+        store.init_sdis(Anchor::genesis("reject"), passphrase)?;
+        store.lock();
+        let record = AgeKeyStore::decrypt_record(&path, passphrase)?;
+        let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(&record)?;
+        assert_eq!(fields["version"].get(), "4");
+        fields.insert("current_keybundle_version", serde_json::from_str("false")?);
+        AgeKeyStore::encrypt_and_save_record(&path, &fields, passphrase, false)?;
+        let before = std::fs::read(&path)?;
+        let mut reader = AgeKeyStore::open(&path)?;
+        assert!(reader.unlock(passphrase).is_err());
+        assert!(reader.is_locked());
+        assert!(std::fs::read(&path)? == before);
+        Ok(())
+    }
 
     #[test]
     fn test_keystore_init_unlock() {
