@@ -11,7 +11,7 @@ use icn_governance::subject_recognition::SubjectRecognitionV1;
 use icn_governance::{
     ActorModelError, Delegation, DelegationId, DomainPolicyId, GovernanceDomain,
     GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId,
-    SubjectAdmissionV1, Timestamp, Vote, VotingProcessSnapshotV1,
+    SemanticProposalCommitmentV1, SubjectAdmissionV1, Timestamp, Vote, VotingProcessSnapshotV1,
 };
 use icn_identity::{
     authority_log::{SubjectId, WitnessSignature},
@@ -1061,6 +1061,16 @@ impl GovernanceStateStore for SledGovernanceStateStore {
                 snapshot.proposal_id().0,
                 proposal.domain_id.0,
                 snapshot.domain_id().0
+            );
+        }
+
+        let commitment = SemanticProposalCommitmentV1::from_payload(&proposal.payload)?;
+        if commitment.proposal_hash() != snapshot.proposal_commitment_hash()
+            || commitment.ordered_effect_hashes() != snapshot.ordered_effect_hashes()
+        {
+            anyhow::bail!(
+                "voting-process commitment does not match the stored proposal '{}'",
+                snapshot.proposal_id().0
             );
         }
 

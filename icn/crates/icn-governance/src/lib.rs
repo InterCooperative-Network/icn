@@ -74,6 +74,7 @@ pub mod replication;
 pub mod resolver;
 #[allow(missing_docs)]
 pub mod sdis;
+pub mod semantic_proposal;
 #[allow(missing_docs)]
 pub mod steward;
 #[allow(missing_docs)]
@@ -172,6 +173,10 @@ pub use resolver::{MembershipResolver, StaticMembershipResolver, TrustServiceMem
 pub use sdis::{
     AttestationType, InstitutionalAuthority, JurisdictionTier, RevocationTarget, SdisProposal,
     SdisVotingRequirements, StewardPenalty, StewardStats, ThresholdOp, ThresholdType,
+};
+pub use semantic_proposal::{
+    SemanticProposalCommitmentError, SemanticProposalCommitmentV1, SEMANTIC_EFFECT_COMMITMENT_TAG,
+    SEMANTIC_PROPOSAL_COMMITMENT_TAG,
 };
 pub use steward::{
     AttestationType as StewardAttestationType, ContactMethod, DisputeOutcome, StewardAttestation,

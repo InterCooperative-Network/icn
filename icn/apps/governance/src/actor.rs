@@ -23,7 +23,9 @@ use icn_governance::subject_membership::{
     AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
 };
 use icn_governance::subject_recognition::SubjectRecognitionV1;
-use icn_governance::voting_process::VotingProcessSnapshotV1;
+use icn_governance::voting_process::{
+    DecisionRuleRefV1, SubjectElectorateEntryV1, VotingProcessSnapshotV1,
+};
 
 use icn_governance::{
     check_execution_gate, DecisionOutcome, Delegation, DelegationId, GovernanceConfig,
@@ -31,7 +33,8 @@ use icn_governance::{
     GovernanceParams, GovernanceProfile, GovernanceProfileId, MembershipAction, MembershipConfig,
     MembershipResolver, MembershipSource, PaginatedResult, ParameterChange, Proposal, ProposalId,
     ProposalOutcome, ProposalPayload, ProposalScope, ProposalState, ProtocolParameter,
-    ProtocolParameterStore, TallySnapshot, Timestamp, Vote, VoteChoice, VoteTally, VotingPrincipal,
+    ProtocolParameterStore, SemanticProposalCommitmentV1, TallySnapshot, Timestamp, Vote,
+    VoteChoice, VoteTally, VotingPrincipal,
 };
 
 use icn_kernel_api::events::{EmitAck, EventEmitter, SystemEvent};
@@ -602,16 +605,35 @@ impl GovernanceHandle {
             .get_subject_admission(domain_id, subject)
     }
 
-    /// Persist frozen Subject-mode process inputs through the serialized actor.
-    pub async fn create_voting_process_snapshot(
+    /// Derive and persist frozen Subject-mode process inputs.
+    ///
+    /// Proposal and effect hashes are always recomputed from the stored typed
+    /// proposal. Callers choose the rule and admitted electorate, but cannot
+    /// substitute unrelated action commitments.
+    pub async fn freeze_subject_process(
         &self,
-        snapshot: VotingProcessSnapshotV1,
-    ) -> Result<()> {
-        self.inner
-            .write()
-            .await
-            .store
-            .create_voting_process_snapshot(&snapshot)
+        proposal_id: &ProposalId,
+        decision_rule: DecisionRuleRefV1,
+        electorate: Vec<SubjectElectorateEntryV1>,
+    ) -> Result<VotingProcessSnapshotV1> {
+        let actor = self.inner.write().await;
+        let proposal = actor.store.get_proposal(proposal_id)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing proposal '{}' for voting-process snapshot",
+                proposal_id.0
+            )
+        })?;
+        let commitment = SemanticProposalCommitmentV1::from_payload(&proposal.payload)?;
+        let snapshot = VotingProcessSnapshotV1::new(
+            proposal.domain_id,
+            proposal.id,
+            *commitment.proposal_hash(),
+            decision_rule,
+            electorate,
+            commitment.ordered_effect_hashes().to_vec(),
+        )?;
+        actor.store.create_voting_process_snapshot(&snapshot)?;
+        Ok(snapshot)
     }
 
     /// Load one immutable Subject-mode process snapshot.

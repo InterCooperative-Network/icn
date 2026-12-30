@@ -14,14 +14,14 @@ use icn_governance::voting_process::{
 };
 use icn_governance::{
     GovernanceConfig, GovernanceDomain, GovernanceDomainId, HumanActorModel, MembershipConfig,
-    Proposal, ProposalId, ProposalPayload,
+    Proposal, ProposalId, ProposalPayload, SemanticProposalCommitmentV1, TreasuryProposalOperation,
 };
 use icn_governance_actor::{GovernanceStateStore, SledGovernanceStateStore};
 use icn_identity::authority_log::{ContinuityRoot, PrincipalKey};
 use icn_identity::subject_context::{
     incept_subject_context_v1, ContextSalt, SubjectContextDescriptor, SubjectContextGenesisV1,
 };
-use icn_identity::KeyPair;
+use icn_identity::Did;
 use icn_store::SledStore;
 
 const DOMAIN: &str = "coop.example.governance";
@@ -84,15 +84,25 @@ fn subject_domain() -> GovernanceDomain {
     .unwrap()
 }
 
+fn did(seed: u8) -> Did {
+    Did::from_public_key(&SigningKey::from_bytes(&[seed; 32]).verifying_key())
+}
+
 fn proposal() -> Proposal {
-    let proposer = KeyPair::generate().unwrap().did().clone();
     let mut proposal = Proposal::new(
         GovernanceDomainId::new(DOMAIN),
-        proposer,
+        did(0x33),
         "Bounded allocation".into(),
         "R-136 storage boundary".into(),
-        ProposalPayload::Text {
-            body: "commitment supplied separately".into(),
+        ProposalPayload::Treasury {
+            operation: TreasuryProposalOperation::Spend {
+                treasury_did: did(0x11),
+                amount: 10,
+                currency: "compute-hours".into(),
+                recipient: did(0x22),
+                memo: "R-136 bounded direct spend".into(),
+                nonce: 7,
+            },
         },
     );
     proposal.id = ProposalId::new(PROPOSAL);
@@ -100,13 +110,14 @@ fn proposal() -> Proposal {
 }
 
 fn snapshot(admission: &SubjectAdmissionV1, rule_version: u64) -> VotingProcessSnapshotV1 {
+    let commitment = SemanticProposalCommitmentV1::from_payload(&proposal().payload).unwrap();
     VotingProcessSnapshotV1::new(
         GovernanceDomainId::new(DOMAIN),
         ProposalId::new(PROPOSAL),
-        [0x31; 32],
+        *commitment.proposal_hash(),
         DecisionRuleRefV1::new(rule_version, [0x41; 32]).unwrap(),
         vec![SubjectElectorateEntryV1::new(admission, 7).unwrap()],
-        vec![[0x61; 32], [0x62; 32]],
+        commitment.ordered_effect_hashes().to_vec(),
     )
     .unwrap()
 }
@@ -117,6 +128,34 @@ fn seed(state: &SledGovernanceStateStore) {
     state
         .create_subject_recognition(&recognition(), &genesis())
         .unwrap();
+}
+
+#[test]
+fn snapshot_refuses_a_caller_chosen_proposal_commitment() {
+    let state = SledGovernanceStateStore::new(Arc::new(SledStore::temporary().unwrap()));
+    seed(&state);
+    let admitted = admission(0x51);
+    state.create_subject_admission(&admitted).unwrap();
+
+    let caller_chosen = VotingProcessSnapshotV1::new(
+        GovernanceDomainId::new(DOMAIN),
+        ProposalId::new(PROPOSAL),
+        [0x31; 32],
+        DecisionRuleRefV1::new(1, [0x41; 32]).unwrap(),
+        vec![SubjectElectorateEntryV1::new(&admitted, 7).unwrap()],
+        vec![[0x61; 32]],
+    )
+    .unwrap();
+    let err = state
+        .create_voting_process_snapshot(&caller_chosen)
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("does not match the stored proposal"));
+    assert!(state
+        .get_voting_process_snapshot(&ProposalId::new(PROPOSAL))
+        .unwrap()
+        .is_none());
 }
 
 #[test]

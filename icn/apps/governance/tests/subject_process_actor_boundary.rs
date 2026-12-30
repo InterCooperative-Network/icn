@@ -14,12 +14,10 @@ use icn_governance::subject_membership::{
     AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
 };
 use icn_governance::subject_recognition::SubjectRecognitionV1;
-use icn_governance::voting_process::{
-    DecisionRuleRefV1, SubjectElectorateEntryV1, VotingProcessSnapshotV1,
-};
+use icn_governance::voting_process::{DecisionRuleRefV1, SubjectElectorateEntryV1};
 use icn_governance::{
     GovernanceConfig, GovernanceDomain, GovernanceDomainId, HumanActorModel, MembershipConfig,
-    Proposal, ProposalId, ProposalPayload,
+    Proposal, ProposalId, ProposalPayload, TreasuryProposalOperation,
 };
 use icn_governance_actor::actor::{GovernanceActor, GovernanceHandle};
 use icn_governance_actor::state_store::{GovernanceStateStore, SledGovernanceStateStore};
@@ -102,24 +100,21 @@ fn proposal(node: &Did) -> Proposal {
         node.clone(),
         "Bound Subject process".into(),
         "Alpha-only actor boundary".into(),
-        ProposalPayload::Text {
-            body: "bounded".into(),
+        ProposalPayload::Treasury {
+            operation: TreasuryProposalOperation::Spend {
+                treasury_did: node.clone(),
+                amount: 10,
+                currency: "compute-hours".into(),
+                recipient: Did::from_public_key(
+                    &SigningKey::from_bytes(&seq(0x30)).verifying_key(),
+                ),
+                memo: "R-136 bounded direct spend".into(),
+                nonce: 7,
+            },
         },
     );
     proposal.id = ProposalId("alpha-subject-actor-proposal".into());
     proposal
-}
-
-fn snapshot(admitted: &SubjectAdmissionV1) -> VotingProcessSnapshotV1 {
-    VotingProcessSnapshotV1::new(
-        GovernanceDomainId::new(DOMAIN),
-        ProposalId("alpha-subject-actor-proposal".into()),
-        seq(0x60),
-        DecisionRuleRefV1::new(1, seq(0x61)).unwrap(),
-        vec![SubjectElectorateEntryV1::new(admitted, 7).unwrap()],
-        vec![seq(0x62)],
-    )
-    .unwrap()
 }
 
 async fn spawn(node: &Did, store: Arc<SledStore>) -> GovernanceHandle {
@@ -203,15 +198,48 @@ async fn actor_boundary_runs_the_institution_policy_before_admission() {
 }
 
 #[tokio::test]
+async fn actor_boundary_refuses_an_unsupported_proposal_before_freezing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = IdentityBundle::generate().unwrap().did().clone();
+    let store = Arc::new(SledStore::open(tmp.path()).unwrap());
+    let state = SledGovernanceStateStore::new(store.clone());
+    state.save_domain(&domain()).unwrap();
+    let mut unsupported = Proposal::new(
+        GovernanceDomainId::new(DOMAIN),
+        node.clone(),
+        "Unsupported Subject process".into(),
+        "Text has no bounded resource effect".into(),
+        ProposalPayload::Text { body: "no".into() },
+    );
+    unsupported.id = ProposalId("unsupported-subject-process".into());
+    state.create_proposal(&unsupported).unwrap();
+    let handle = spawn(&node, store).await;
+
+    let err = handle
+        .freeze_subject_process(
+            &unsupported.id,
+            DecisionRuleRefV1::new(1, seq(0x61)).unwrap(),
+            vec![],
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("bounded Treasury Spend"));
+    assert!(handle
+        .get_voting_process_snapshot(&unsupported.id)
+        .await
+        .unwrap()
+        .is_none());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn actor_boundary_recovers_subject_prerequisites_after_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("governance");
     let node = IdentityBundle::generate().unwrap().did().clone();
     let recognized = recognition();
     let admitted = admission();
-    let frozen = snapshot(&admitted);
-
-    {
+    let frozen = {
         let store = Arc::new(SledStore::open(&path).unwrap());
         seed(store.clone(), &node);
         let handle = spawn(&node, store).await;
@@ -228,12 +256,17 @@ async fn actor_boundary_recovers_subject_prerequisites_after_restart() {
             .await
             .map(|created| assert_eq!(created, admitted))
             .unwrap();
-        handle
-            .create_voting_process_snapshot(frozen.clone())
+        let frozen = handle
+            .freeze_subject_process(
+                &ProposalId("alpha-subject-actor-proposal".into()),
+                DecisionRuleRefV1::new(1, seq(0x61)).unwrap(),
+                vec![SubjectElectorateEntryV1::new(&admitted, 7).unwrap()],
+            )
             .await
             .unwrap();
         handle.shutdown().await;
-    }
+        frozen
+    };
 
     let reopened_store = Arc::new(SledStore::open(&path).unwrap());
     let reopened = spawn(&node, reopened_store).await;
