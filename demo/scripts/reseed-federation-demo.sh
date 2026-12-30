@@ -9,11 +9,17 @@
 #   1. Starts kubectl port-forwards for all 4 coop gateways
 #   2. Fetches auth tokens from each pod via icnctl
 #   3. Creates the coop record on each node (if missing)
-#   4. Creates the canonical governance domain on each node (if missing)
-#   5. Clears stale demo proposals (roof-repair, equipment-agreement)
-#   6. Creates the Q1 patronage proposal on BrightWorks (Flow 2 pre-seed)
-#   7. Updates the node's self-DID display name on each gateway
-#   8. Prints a summary of what was seeded vs. what already existed
+#   4. Ensures the governance domains on each node, matched by exact id
+#      (cooperative domains use the cooperative id; legacy domains are kept)
+#   5. Creates the Q1 patronage pre-seed on BrightWorks when no open proposal
+#      with that exact title exists in the BrightWorks domain (Flow 2)
+#   6. Updates the node's self-DID display name on each gateway
+#   7. Prints a summary of what was seeded vs. what already existed
+#
+# Nothing is closed, reopened or deleted. Existing proposals, including
+# terminal ones, are historical records and are left as they are. If a
+# gateway list cannot be read in full, the script creates nothing for that
+# check and counts it as a failure.
 #
 # NOTE: ICN gateway state is in-memory and does not survive pod restarts.
 # If pods have been restarted since last reseed, all prior state is gone
@@ -40,6 +46,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib-demo-ports.sh"
+source "${SCRIPT_DIR}/lib-governance-receipts.sh"
 
 # ---------------------------------------------------------------------------
 # Internal counters for the summary
@@ -198,77 +205,135 @@ _ensure_coop() {
   fi
 }
 
-# _domain_exists <url> <domain_id> <token> → 0 if found in list (by name), 1 if not
+# ---------------------------------------------------------------------------
+# Governance domains and proposals
 #
-# NOTE: The governance domain list endpoint returns UUIDs in the `id` field, not
-# the string ID we pass on create. This is a known routing inconsistency: the
-# create handler stores the domain under our string key, but the list/get handler
-# serialises with a UUID. Proposal creation uses our string key and works correctly.
-# We detect existence by checking whether the `name` field matches — names are
-# unique per domain within a node.
-_domain_exists_by_name() {
-  local url="$1" name="$2" token="$3"
-  local found
-  found=$(curl -s \
-    -H "Authorization: Bearer $token" \
-    "${url}/v1/gov/domains" 2>/dev/null \
-    | python3 -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-    names = [x.get('name','') for x in d.get('data', [])]
-    print('yes' if '${name}' in names else 'no')
-except:
-    print('no')
-" 2>/dev/null || echo "no")
-  [ "$found" = "yes" ]
-}
+# Identity rules:
+#   - A governance domain is identified by its exact id. Existence is checked
+#     against the id field of a complete, paginated list. Display names are
+#     never used for matching: two domains can share a name.
+#   - A proposal is identified by domain id plus exact title. Substring
+#     matches are not used, and nothing outside the target domain is read
+#     for matching or changed.
+#   - Existing domains and proposals are never edited, closed or deleted.
+#   - If the list cannot be read completely, nothing is created: an incomplete
+#     list would look like "missing" and create a duplicate.
+# ---------------------------------------------------------------------------
 
-# _ensure_domain <url> <domain_id> <name> <node_did> <token>
-# NOTE: domain_id must match the id field sent on create. Proposal creation uses
-# this string key, not the UUID that appears in the list response.
-# Idempotency: if create returns "already exists" we treat it as a skip (not a
-# failure), because the domain was created in a previous run.
+# Governance domain ids. A cooperative's domain id equals its cooperative id,
+# because the receipt read path only returns receipts whose domain_id equals
+# the caller's cooperative id. Legacy ids stay in place, unchanged.
+BRIGHTWORKS_GOV_DOMAIN_ID="$BRIGHTWORKS_COOP_ID"
+HARBOR_GOV_DOMAIN_ID="$HARBOR_COOP_ID"
+BRIGHTWORKS_LEGACY_DOMAIN_ID="brightworks-governance"
+HARBOR_LEGACY_DOMAIN_ID="harborhomes-governance"
+
+# _ensure_domain <url> <domain_id> <name> <node_did> <token> <quorum> <approval>
 _ensure_domain() {
   local url="$1" domain_id="$2" name="$3" node_did="$4" token="$5"
-  if _domain_exists_by_name "$url" "$name" "$token"; then
-    aside "  Domain '${domain_id}': already exists"
+  local quorum="$6" approval="$7"
+  local list code body
+  list="$(mktemp)"
+  if ! gov_list_all "$url" "$token" "/v1/gov/domains" "$list"; then
+    warn "  Domain '${domain_id}': domain list unreadable (${GOV_LAST_CLASS}) — not creating"
+    _count_failed
+    rm -f "$list"
+    return 1
+  fi
+  if gov_domain_has_id "$list" "$domain_id"; then
+    aside "  Domain '${domain_id}': already exists (id match) — left unchanged"
+    _count_skipped
+    rm -f "$list"
+    return 0
+  fi
+  rm -f "$list"
+
+  body=$(python3 -c "
+import json, sys
+print(json.dumps({
+    'id': sys.argv[1],
+    'name': sys.argv[2],
+    'profile': 'cooperative_default',
+    'quorum_percent': int(sys.argv[3]),
+    'approval_percent': int(sys.argv[4]),
+    'voting_period_days': 7,
+    'members': [sys.argv[5]],
+}))" "$domain_id" "$name" "$quorum" "$approval" "$node_did")
+  local resp; resp="$(mktemp)"
+  code=$(gov_fetch "${url}/v1/gov/domains" "$token" "$resp" POST "$body")
+  rm -f "$resp"
+  if [[ "$code" =~ ^2 ]]; then
+    result "  Domain '${domain_id}': created (${code}, quorum ${quorum}% / approval ${approval}%)"
+    _count_seeded
+    return 0
+  fi
+
+  # A non-2xx create is not trusted on its own (the error text is not a
+  # contract). Re-read the list: the domain counts as present only if its id
+  # now appears in a complete list.
+  list="$(mktemp)"
+  if gov_list_all "$url" "$token" "/v1/gov/domains" "$list" && gov_domain_has_id "$list" "$domain_id"; then
+    aside "  Domain '${domain_id}': present after create returned HTTP ${code} — left unchanged"
+    _count_skipped
+    rm -f "$list"
+    return 0
+  fi
+  rm -f "$list"
+  warn "  Domain '${domain_id}': create failed (HTTP ${code}) and id not found in list"
+  _count_failed
+  return 1
+}
+
+# _ensure_proposal <url> <domain_id> <title> <description> <payload_json> <token>
+# Creates the canonical proposal only when no non-terminal proposal has this
+# exact domain id and exact title. A terminal proposal (accepted, rejected,
+# cancelled, ...) is history: it is never reopened, and it does not block a
+# fresh pre-seed for the next flow run.
+_ensure_proposal() {
+  local url="$1" domain_id="$2" title="$3" description="$4" payload="$5" token="$6"
+  local title_short="${title:0:40}"
+  local list existing body code prop_id
+  list="$(mktemp)"
+  if ! gov_list_all "$url" "$token" "/v1/gov/proposals" "$list"; then
+    warn "  Proposal '${title_short}...': proposal list unreadable (${GOV_LAST_CLASS}) — not creating"
+    _count_failed
+    rm -f "$list"
+    return 1
+  fi
+  existing="$(gov_find_proposal "$list" "$domain_id" "$title" open-ended || true)"
+  rm -f "$list"
+  if [ -n "$existing" ]; then
+    aside "  Proposal '${title_short}...': open pre-seed already exists as ${existing} — skipping"
     _count_skipped
     return 0
   fi
-  local code
-  code=$(curl -s -o /tmp/reseed-domain.json -w "%{http_code}" -X POST \
-    -H "Authorization: Bearer $token" \
-    -H "Content-Type: application/json" \
-    -d "{
-      \"id\": \"${domain_id}\",
-      \"name\": \"${name}\",
-      \"profile\": \"cooperative_default\",
-      \"quorum_percent\": 60,
-      \"approval_percent\": 67,
-      \"voting_period_days\": 7,
-      \"members\": [\"${node_did}\"]
-    }" \
-    "${url}/v1/gov/domains" 2>/dev/null || echo "000")
-  if [[ "$code" =~ ^2 ]]; then
-    result "  Domain '${domain_id}': created (${code})"
+
+  body=$(python3 -c "
+import json, sys
+print(json.dumps({
+    'domain_id': sys.argv[1],
+    'title': sys.argv[2],
+    'description': sys.argv[3],
+    'payload': json.loads(sys.argv[4]),
+}))" "$domain_id" "$title" "$description" "$payload")
+  local resp; resp="$(mktemp)"
+  code=$(gov_fetch "${url}/v1/gov/proposals" "$token" "$resp" POST "$body")
+  prop_id=$(python3 -c "import sys,json
+try:
+    print(json.load(open(sys.argv[1])).get('id',''))
+except Exception:
+    pass" "$resp" 2>/dev/null || true)
+  rm -f "$resp"
+  if [[ "$code" =~ ^2 ]] && [ -n "$prop_id" ]; then
+    result "  Proposal '${title_short}...': created as ${prop_id} (${code})"
     _count_seeded
   else
-    # Treat "already exists" as idempotent (domain was created in a prior run)
-    local errmsg
-    errmsg=$(cat /tmp/reseed-domain.json 2>/dev/null \
-      | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("error","?"))' 2>/dev/null || echo "?")
-    if echo "$errmsg" | grep -qi "already exists"; then
-      aside "  Domain '${domain_id}': already exists (confirmed via error)"
-      _count_skipped
-    else
-      warn "  Domain '${domain_id}': create failed (HTTP ${code}) — ${errmsg}"
-      _count_failed
-    fi
+    warn "  Proposal '${title_short}...': create failed (HTTP ${code})"
+    _count_failed
   fi
 }
 
-# _list_proposals <url> <token> → JSON array of {id, title, state}
+# _list_proposals <url> <token> → diagnostic print of the node's proposals (read-only)
 _list_proposals() {
   local url="$1" token="$2"
   curl -s \
@@ -283,133 +348,6 @@ try:
 except:
     pass
 " 2>/dev/null || true
-}
-
-# _close_stale_proposals <url> <token> <title_pattern> [<exact_title_to_keep>]
-# Closes any non-closed proposals whose title matches the pattern (case-insensitive),
-# EXCEPT for proposals whose title exactly matches the optional keep_title argument.
-# NOTE: There is no DELETE /v1/gov/proposals/{id} endpoint in the gateway.
-# The only lifecycle transitions are: Draft→Open→Closed.
-# We close stale Draft proposals by opening them immediately and then closing them.
-# NOTE: title strings are written to a temp file to safely handle non-ASCII chars.
-_close_stale_proposals() {
-  local url="$1" token="$2" pattern="$3" keep_title="${4:-}"
-  # Write filter script to temp file to avoid heredoc-in-subshell issues
-  local _py; _py=$(mktemp /tmp/reseed-filter.XXXXXX.py)
-  cat > "$_py" << 'PYEOF'
-import sys, json
-pattern = sys.argv[1].lower()
-keep_title = sys.argv[2] if len(sys.argv) > 2 else ""
-try:
-    d = json.load(sys.stdin)
-    for p in d.get('data', []):
-        title = p.get('title', '')
-        state = p.get('state', '')
-        is_closed = isinstance(state, dict) or state in ('Closed', 'Executed', 'Rejected', 'NoQuorum')
-        matches = pattern in title.lower()
-        is_kept = bool(keep_title) and title == keep_title
-        if matches and not is_closed and not is_kept:
-            print(p['id'])
-except Exception:
-    pass
-PYEOF
-  local ids
-  ids=$(curl -s \
-    -H "Authorization: Bearer $token" \
-    "${url}/v1/gov/proposals" 2>/dev/null \
-    | python3 "$_py" "$pattern" "$keep_title" 2>/dev/null || true)
-  rm -f "$_py"
-
-  if [ -z "$ids" ]; then
-    return 0
-  fi
-
-  for prop_id in $ids; do
-    # Open it (required before closing)
-    curl -s -o /dev/null -X POST \
-      -H "Authorization: Bearer $token" \
-      -H "Content-Type: application/json" \
-      -d '{}' \
-      "${url}/v1/gov/proposals/${prop_id}/open" 2>/dev/null || true
-    # Close it
-    local code
-    code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-      -H "Authorization: Bearer $token" \
-      -H "Content-Type: application/json" \
-      -d '{}' \
-      "${url}/v1/gov/proposals/${prop_id}/close" 2>/dev/null || echo "000")
-    if [[ "$code" =~ ^2 ]]; then
-      warn "  Proposal '${prop_id}': closed stale '${pattern}' proposal (${code})"
-    else
-      aside "  Proposal '${prop_id}': could not close stale (HTTP ${code}) — continuing"
-    fi
-  done
-}
-
-# _proposal_exists_with_title <url> <token> <title_substring> → 0 if found (non-closed), 1 if not
-# Matches case-insensitively on the title substring.
-# Uses a temp file to safely handle non-ASCII title characters (em-dashes, etc.).
-_proposal_exists_with_title() {
-  local url="$1" token="$2" pattern="$3"
-  local _py; _py=$(mktemp /tmp/reseed-check.XXXXXX.py)
-  cat > "$_py" << 'PYEOF'
-import sys, json
-pattern = sys.argv[1].lower()
-try:
-    d = json.load(sys.stdin)
-    for p in d.get('data', []):
-        state = p.get('state', '')
-        is_closed = isinstance(state, dict) or state in ('Closed', 'Rejected', 'Executed', 'NoQuorum')
-        if pattern in p.get('title', '').lower() and not is_closed:
-            print('yes'); sys.exit()
-    print('no')
-except Exception:
-    print('no')
-PYEOF
-  local found
-  found=$(curl -s \
-    -H "Authorization: Bearer $token" \
-    "${url}/v1/gov/proposals" 2>/dev/null \
-    | python3 "$_py" "$pattern" 2>/dev/null || echo "no")
-  rm -f "$_py"
-  [ "$found" = "yes" ]
-}
-
-# _ensure_proposal <url> <domain_id> <title> <description> <payload_json> <token>
-_ensure_proposal() {
-  local url="$1" domain_id="$2" title="$3" description="$4" payload="$5" token="$6"
-  local title_short="${title:0:40}"
-  if _proposal_exists_with_title "$url" "$token" "${title:0:20}"; then
-    aside "  Proposal '${title_short}...': already exists"
-    _count_skipped
-    return 0
-  fi
-  local body
-  body=$(python3 -c "
-import json, sys
-print(json.dumps({
-    'domain_id': '${domain_id}',
-    'title': sys.argv[1],
-    'description': sys.argv[2],
-    'payload': json.loads(sys.argv[3])
-}))" "$title" "$description" "$payload" 2>/dev/null)
-
-  local code
-  code=$(curl -s -o /tmp/reseed-prop.json -w "%{http_code}" -X POST \
-    -H "Authorization: Bearer $token" \
-    -H "Content-Type: application/json" \
-    -d "$body" \
-    "${url}/v1/gov/proposals" 2>/dev/null || echo "000")
-  if [[ "$code" =~ ^2 ]]; then
-    local prop_id
-    prop_id=$(cat /tmp/reseed-prop.json 2>/dev/null \
-      | python3 -c "import sys,json; print(json.load(sys.stdin).get('id','?'))" 2>/dev/null || echo "?")
-    result "  Proposal '${title_short}...': created as ${prop_id} (${code})"
-    _count_seeded
-  else
-    warn "  Proposal '${title_short}...': create failed (HTTP ${code}) — $(cat /tmp/reseed-prop.json 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("error","?"))' 2>/dev/null || echo '?')"
-    _count_failed
-  fi
 }
 
 # _update_display_name <url> <coop_id> <node_did> <display_name> <token>
@@ -453,21 +391,23 @@ seed_brightworks() {
   _ensure_federation_init "$BRIGHTWORKS_URL" "$BRIGHTWORKS_COOP_ID" "BrightWorks Cooperative" "$token"
   _ensure_coop "$BRIGHTWORKS_URL" "$BRIGHTWORKS_COOP_ID" "BrightWorks Cooperative" "$token"
   _update_display_name "$BRIGHTWORKS_URL" "$BRIGHTWORKS_COOP_ID" "$ALPHA_DID" "BrightWorks Cooperative" "$token"
-  _ensure_domain "$BRIGHTWORKS_URL" "brightworks-governance" "BrightWorks Governance" "$ALPHA_DID" "$token"
-
-  # Flow 2: Q1 patronage proposal (pre-seeded as Draft, voted through live during Flow 2)
-  # Close any stale/test Q1 proposals, keeping only the canonical one if it exists.
-  _close_stale_proposals "$BRIGHTWORKS_URL" "$token" "Q1 2026 patronage" \
-    "Q1 2026 patronage distribution — 3,840 credits across 524 labor hours"
-
-  # Canonical title must be matched exactly (prefix ≥ 30 chars) to avoid false positives.
-  _ensure_proposal \
-    "$BRIGHTWORKS_URL" \
-    "brightworks-governance" \
-    "Q1 2026 patronage distribution — 3,840 credits across 524 labor hours" \
-    "Q1 has closed. Total distributable surplus is 3,840 credits, to be allocated proportionally to member labor hours. Allocation formula: (member_hours / 524) * 3840. Rosa Mendez (Treasurer) has verified the figures." \
-    '{"type":"text","body":"Allocations: Yusuf Okafor 880 credits (120h), Devraj Singh 843 credits (115h), Anton Kowalski 763 credits (104h), Camille Tran 719 credits (98h), Rosa Mendez 638 credits (87h). Total: 3843 credits distributed."}' \
-    "$token"
+  # Legacy domain: ensured by id, never edited. Kept so existing records resolve.
+  _ensure_domain "$BRIGHTWORKS_URL" "$BRIGHTWORKS_LEGACY_DOMAIN_ID" "BrightWorks Governance" "$ALPHA_DID" "$token" 60 67 || true
+  # Cooperative governance domain: id equals the cooperative id, so receipts
+  # written under it are visible to the cooperative's own token.
+  if _ensure_domain "$BRIGHTWORKS_URL" "$BRIGHTWORKS_GOV_DOMAIN_ID" "BrightWorks Cooperative Governance" "$ALPHA_DID" "$token" 60 67; then
+    # Flow 2: Q1 patronage proposal (pre-seeded as Draft, voted through live during Flow 2).
+    # Matched by exact domain id and exact title; no other proposal is read or changed.
+    _ensure_proposal \
+      "$BRIGHTWORKS_URL" \
+      "$BRIGHTWORKS_GOV_DOMAIN_ID" \
+      "Q1 2026 patronage distribution — 3,840 credits across 524 labor hours" \
+      "Q1 has closed. Total distributable surplus is 3,840 credits, to be allocated proportionally to member labor hours. Allocation formula: (member_hours / 524) * 3840. Rosa Mendez (Treasurer) has verified the figures." \
+      '{"type":"text","body":"Allocations: Yusuf Okafor 880 credits (120h), Devraj Singh 843 credits (115h), Anton Kowalski 763 credits (104h), Camille Tran 719 credits (98h), Rosa Mendez 638 credits (87h). Total: 3843 credits distributed."}' \
+      "$token" || true
+  else
+    aside "  Q1 pre-seed skipped: domain '${BRIGHTWORKS_GOV_DOMAIN_ID}' is not confirmed"
+  fi
 
   # Print current proposal state for diagnostics
   aside "  Current proposals:"
@@ -482,12 +422,7 @@ seed_rivercity() {
   _ensure_federation_init "$RIVERCITY_URL" "$RIVERCITY_COOP_ID" "River City Tool Library" "$token"
   _ensure_coop "$RIVERCITY_URL" "$RIVERCITY_COOP_ID" "River City Tool Library" "$token"
   _update_display_name "$RIVERCITY_URL" "$RIVERCITY_COOP_ID" "$BETA_DID" "River City Tool Library" "$token"
-  _ensure_domain "$RIVERCITY_URL" "rivercity-governance" "River City Governance" "$BETA_DID" "$token"
-
-  # Flow 3: clear any stale equipment-agreement proposals
-  # (the equipment agreement is created live during Flow 3)
-  _close_stale_proposals "$RIVERCITY_URL" "$token" "equipment"
-  _close_stale_proposals "$RIVERCITY_URL" "$token" "river city"
+  _ensure_domain "$RIVERCITY_URL" "rivercity-governance" "River City Governance" "$BETA_DID" "$token" 60 67 || true
 
   aside "  Current proposals:"
   _list_proposals "$RIVERCITY_URL" "$token" | sed 's/^/    /'
@@ -501,12 +436,12 @@ seed_harborhomes() {
   _ensure_federation_init "$HARBOR_URL" "$HARBOR_COOP_ID" "Harbor Homes Cooperative" "$token"
   _ensure_coop "$HARBOR_URL" "$HARBOR_COOP_ID" "Harbor Homes Cooperative" "$token"
   _update_display_name "$HARBOR_URL" "$HARBOR_COOP_ID" "$GAMMA_DID" "Harbor Homes Cooperative" "$token"
-  _ensure_domain "$HARBOR_URL" "harborhomes-governance" "Harbor Homes Governance" "$GAMMA_DID" "$token"
-
-  # Flow 1: clear any stale roof-repair proposals
-  # (the roof-repair proposal is created LIVE during Flow 1 to demonstrate governance)
-  _close_stale_proposals "$HARBOR_URL" "$token" "roof"
-  _close_stale_proposals "$HARBOR_URL" "$token" "harbor homes"
+  # Legacy domain: ensured by id, never edited.
+  _ensure_domain "$HARBOR_URL" "$HARBOR_LEGACY_DOMAIN_ID" "Harbor Homes Governance" "$GAMMA_DID" "$token" 60 67 || true
+  # Cooperative governance domain: id equals the cooperative id (see flow-1).
+  # Created with the Harbor cooperative rules (51/60), the same rules flow 1
+  # creates. An existing domain is never edited; flow 1 reports the rules in effect.
+  _ensure_domain "$HARBOR_URL" "$HARBOR_GOV_DOMAIN_ID" "Harbor Homes Cooperative Governance" "$GAMMA_DID" "$token" 51 60 || true
 
   aside "  Current proposals:"
   _list_proposals "$HARBOR_URL" "$token" | sed 's/^/    /'
@@ -520,11 +455,7 @@ seed_fingerlakes() {
   _ensure_federation_init "$FINGERLAKES_URL" "$FINGERLAKES_COOP_ID" "Finger Lakes Cooperative Development Network" "$token"
   _ensure_coop "$FINGERLAKES_URL" "$FINGERLAKES_COOP_ID" "Finger Lakes Cooperative Development Network" "$token"
   _update_display_name "$FINGERLAKES_URL" "$FINGERLAKES_COOP_ID" "$DELTA_DID" "Finger Lakes CDN" "$token"
-  _ensure_domain "$FINGERLAKES_URL" "fingerlakes-governance" "Finger Lakes Governance" "$DELTA_DID" "$token"
-
-  # Flow 3: clear any stale equipment-agreement / federation proposals
-  _close_stale_proposals "$FINGERLAKES_URL" "$token" "equipment"
-  _close_stale_proposals "$FINGERLAKES_URL" "$token" "finger lakes"
+  _ensure_domain "$FINGERLAKES_URL" "fingerlakes-governance" "Finger Lakes Governance" "$DELTA_DID" "$token" 60 67 || true
 
   # NOTE: federation history transactions (maintenance contributions, dues)
   # from federation-history.json are narrative context only — there is no
@@ -605,10 +536,11 @@ fi
 
 echo ""
 echo "Canonical state:"
-echo "  brightworks-cooperative  — coop + governance domain + Q1 patronage proposal (Draft)"
-echo "  river-city-tool-library  — coop + governance domain (no pending proposals)"
-echo "  harbor-homes-cooperative — coop + governance domain (no pending proposals)"
+echo "  brightworks-cooperative  — governance domain 'brightworks-cooperative' + open Q1 patronage pre-seed"
+echo "  river-city-tool-library  — coop + governance domain 'rivercity-governance'"
+echo "  harbor-homes-cooperative — governance domain 'harbor-homes-cooperative' (Flow 1 votes here)"
 echo "  fingerlakes-cdn          — coop + governance domain + compute trust seeded (score=0.85)"
+echo "  Legacy domains 'brightworks-governance' and 'harborhomes-governance' are kept unchanged."
 echo ""
 echo "Run flows:"
 echo "  Flow 1 (Harbor Homes governance):  bash demo/scripts/flow-1-governance.sh"

@@ -29,6 +29,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib-demo-ports.sh"
+source "$SCRIPT_DIR/lib-governance-receipts.sh"
 
 # Parse presenter mode flag
 for _arg in "$@"; do
@@ -48,8 +49,11 @@ BRIGHTWORKS_NODE_DID="did:icn:zHdQuwTTniwcV4TT1ZcfXsVP7dCojE5czv7vUghmNSmgB"
 # Harbor Homes node DID — used as settlement recipient (demo has one DID per coop)
 HARBOR_NODE_DID="did:icn:zyWqWVqGERfRvUz4LVGd4coCZDuNhnufxRpNVTR1BBA7"
 
-# Governance domain used for BrightWorks (pre-seeded by reseed script)
-BRIGHTWORKS_DOMAIN_ID="brightworks-governance"
+# Governance domain used for BrightWorks. Its id equals the cooperative id so the
+# receipts written here are readable with BrightWorks' own token (see reseed).
+BRIGHTWORKS_DOMAIN_ID="$BRIGHTWORKS_COOP_ID"
+# Exact title of the Q1 pre-seed. Lookups match on domain id + this title.
+Q1_PROPOSAL_TITLE="Q1 2026 patronage distribution — 3,840 credits across 524 labor hours"
 
 # Temp file for response bodies (same pattern as flow-1-governance.sh)
 # See _do_curl comment below for why this is needed.
@@ -80,7 +84,9 @@ _do_curl() {
     args+=(-H "Content-Type: application/json" -d "$body")
   fi
 
-  DEMO_LAST_HTTP_CODE=$(curl "${args[@]}" "$url" 2>/dev/null || echo "000")
+  # curl prints its own code (000 on a connection failure); never append another.
+  DEMO_LAST_HTTP_CODE=$(curl "${args[@]}" "$url" 2>/dev/null) || DEMO_LAST_HTTP_CODE="000"
+  [[ "$DEMO_LAST_HTTP_CODE" =~ ^[1-5][0-9][0-9]$ ]] || DEMO_LAST_HTTP_CODE="000"
   export DEMO_LAST_HTTP_CODE
   cp "$_tmp" "$_RESP_FILE"
   rm -f "$_tmp"
@@ -113,31 +119,31 @@ else:
 }
 
 # ---------------------------------------------------------------------------
-# _find_q1_proposal <token>: find the Q1 patronage proposal ID from the list
-# Returns the proposal ID if found (non-closed), empty string if not found.
+# _find_q1_proposal <token>
+# Sets _Q1_ID to the open Q1 pre-seed in BrightWorks' domain (exact domain id
+# and exact title), or leaves it empty. Sets _Q1_STATUS to "found", "none", or
+# the failure class of an unreadable list. Runs in the current shell (no $(...)),
+# so the status is not lost.
 # ---------------------------------------------------------------------------
+_Q1_ID=""
+_Q1_STATUS=""
 _find_q1_proposal() {
-  local token="$1"
-  local _tmp; _tmp=$(mktemp)
-
-  curl -s \
-    -H "Authorization: Bearer $token" \
-    -H "Accept: application/json" \
-    "${BRIGHTWORKS_URL}/v1/gov/proposals" 2>/dev/null > "$_tmp" || true
-
-  python3 -c "
-import sys, json
-with open('$_tmp') as f:
-    d = json.load(f)
-for p in d.get('data', []):
-    title = p.get('title', '')
-    state = p.get('state', '')
-    is_closed = isinstance(state, dict) or state in ('Closed', 'Rejected', 'Executed', 'NoQuorum')
-    if 'q1 2026 patronage' in title.lower() and not is_closed:
-        print(p['id'])
-        sys.exit()
-" 2>/dev/null || true
-  rm -f "$_tmp"
+  local token="$1" list
+  _Q1_ID=""
+  list="$(mktemp)"
+  if ! gov_list_all "$BRIGHTWORKS_URL" "$token" "/v1/gov/proposals" "$list"; then
+    _Q1_STATUS="$GOV_LAST_CLASS"
+    rm -f "$list"
+    return 1
+  fi
+  _Q1_ID="$(gov_find_proposal "$list" "$BRIGHTWORKS_DOMAIN_ID" "$Q1_PROPOSAL_TITLE" open-ended || true)"
+  rm -f "$list"
+  if [ -n "$_Q1_ID" ]; then
+    _Q1_STATUS="found"
+    return 0
+  fi
+  _Q1_STATUS="none"
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -229,10 +235,16 @@ _beat "The allocation formula was already submitted as a governance proposal. Me
 aside "This proposal was pre-seeded by reseed-federation-demo.sh"
 echo ""
 
-PROPOSAL_ID=$(_find_q1_proposal "$BRIGHTWORKS_TOKEN")
+_find_q1_proposal "$BRIGHTWORKS_TOKEN" || true
+PROPOSAL_ID="$_Q1_ID"
+
+if [ -z "$PROPOSAL_ID" ] && [ "$_Q1_STATUS" != "none" ]; then
+  fail "Could not read BrightWorks proposals (${_Q1_STATUS}) — not creating a proposal"
+  exit 1
+fi
 
 if [ -z "$PROPOSAL_ID" ]; then
-  warn "Pre-seeded Q1 patronage proposal not found."
+  warn "No open Q1 patronage pre-seed in the BrightWorks domain."
   warn "Run ./demo/scripts/reseed-federation-demo.sh first, then re-run this flow."
   echo ""
   aside "Creating Q1 patronage proposal now as fallback..."
@@ -263,7 +275,7 @@ echo ""
 # STEP 3: The allocation breakdown — member-visible formula
 # ---------------------------------------------------------------------------
 narrate "Step 3: The allocation formula — transparent to every member"
-_beat "Every member can see the formula. 120 hours gets 880 credits. 115 hours gets 843. The math is public and verifiable — not decided behind closed doors."
+_beat "The formula is stated in the proposal. 120 hours gets 880 credits. 115 hours gets 843."
 echo ""
 echo "  Rosa Mendez (Treasurer) prepared the Q1 figures."
 echo "  Any BrightWorks member can open this proposal and see:"
@@ -376,10 +388,8 @@ _pretty
 result "For: ${FOR_VOTES}  Against: ${AGAINST_VOTES}  Total: ${TOTAL_VOTES}"
 echo ""
 echo "  What this means:"
-echo "    The patronage allocation has been ratified by a member vote."
-echo "    The governance record links the allocation to the approved decision."
-echo "    If a member disputes their allocation, the proposal record shows"
-echo "    exactly how their figure was calculated — no black box."
+echo "    The proposal state is read after the close, below."
+echo "    The proposal record shows the allocation text it was created with."
 echo ""
 aside "Any member can query this tally independently — not just the treasurer"
 echo ""
@@ -412,30 +422,55 @@ echo ""
 # GovernanceProofV2 serializes as {"receipt": {"decision_hash": [u8;32], ...}, ...}
 # decision_hash is a raw [u8;32] byte array — convert to hex for query params.
 BRIGHTWORKS_DECISION_HASH=""
-_do_curl "${BRIGHTWORKS_URL}/v1/gov/proposals/${PROPOSAL_ID}/proof" GET "" "$BRIGHTWORKS_TOKEN"
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  result "GovernanceReceipt available (HTTP ${DEMO_LAST_HTTP_CODE})"
-  _pretty
-  BRIGHTWORKS_DECISION_HASH=$(python3 -c "
-import sys, json, binascii
-with open('$_RESP_FILE') as f:
-    d = json.load(f)
-dh = d.get('receipt', {}).get('decision_hash', [])
-if isinstance(dh, list) and len(dh) == 32:
-    print(binascii.hexlify(bytes(dh)).decode())
-elif isinstance(dh, str) and len(dh) == 64:
-    print(dh)
-" 2>/dev/null || echo "")
-  if [ -n "$BRIGHTWORKS_DECISION_HASH" ]; then
-    result "decision_hash: ${BRIGHTWORKS_DECISION_HASH:0:16}..."
-    aside "This hash links every downstream receipt to the governance decision that authorized them"
-  else
-    aside "decision_hash not found in proof response — receipt chain queries will run without it"
-  fi
-else
-  aside "GovernanceReceipt: HTTP ${DEMO_LAST_HTTP_CODE} — signing key may not be configured in pod"
-  aside "Receipt chain queries will run without decision_hash"
-fi
+PROOF_OUTCOME="UNVERIFIED"
+CHAIN_OUTCOME="NOT_QUERIED"
+_PROOF_FILE="$(mktemp)"
+_proof_code="$(gov_fetch "${BRIGHTWORKS_URL}/v1/gov/proposals/${PROPOSAL_ID}/proof" "$BRIGHTWORKS_TOKEN" "$_PROOF_FILE")"
+_proof_class="$(gov_classify "$_proof_code" "$_PROOF_FILE" proof)"
+case "$_proof_class" in
+  OK)
+    if gov_proof_matches "$_PROOF_FILE" "$PROPOSAL_ID" "$BRIGHTWORKS_DOMAIN_ID"; then
+      BRIGHTWORKS_DECISION_HASH="$(gov_decision_hash_hex "$_PROOF_FILE")"
+      if [ -n "$BRIGHTWORKS_DECISION_HASH" ]; then
+        PROOF_OUTCOME="RETURNED_AND_MATCHED"
+        result "GovernanceReceipt returned for this proposal and domain"
+        aside "decision_hash: ${BRIGHTWORKS_DECISION_HASH:0:16}..."
+      else
+        PROOF_OUTCOME="NO_DECISION_HASH"
+        warn "Proof returned, but it carries no usable decision_hash — receipt reads are not made"
+      fi
+    else
+      PROOF_OUTCOME="MISMATCH"
+      warn "Proof returned, but its proposal or domain does not match this run — not used"
+    fi
+    ;;
+  HIDDEN_OR_MISSING)
+    PROOF_OUTCOME="HIDDEN_OR_MISSING"
+    warn "Proof endpoint returned 404 — no proof is visible for this proposal to this token."
+    ;;
+  UNAUTHENTICATED)
+    PROOF_OUTCOME="UNAUTHENTICATED"
+    warn "Proof endpoint returned 401 — the token was not accepted."
+    ;;
+  FORBIDDEN)
+    PROOF_OUTCOME="FORBIDDEN"
+    warn "Proof endpoint returned 403 — the token lacks the required scope."
+    ;;
+  TRANSPORT)
+    PROOF_OUTCOME="TRANSPORT"
+    warn "Proof request failed at the transport layer."
+    ;;
+  EMPTY)
+    PROOF_OUTCOME="EMPTY"
+    warn "Proof endpoint returned 200 with an empty body."
+    ;;
+  *)
+    PROOF_OUTCOME="${_proof_class}"
+    warn "Proof endpoint returned an unexpected response (HTTP ${_proof_code}, ${_proof_class})."
+    ;;
+esac
+rm -f "$_PROOF_FILE"
+aside "Proof check for this run: ${PROOF_OUTCOME}"
 echo ""
 
 _beat "The proposal is now closed. On to settlement — or the fallback explanation if quorum wasn't met."
@@ -449,7 +484,7 @@ _beat "The proposal is now closed. On to settlement — or the fallback explanat
 if [ "$FINAL_STATE" = "Accepted" ]; then
 
 narrate "Step 8: Ledger settlement — credits distributed to members"
-_beat "The governance decision just authorized this ledger entry. 880 patronage credits to Yusuf Okafor. This is what the coop approved happening."
+_beat "Settlement is reported as this run observed it. The receipt lines below show whether the decision could be linked to it."
 echo ""
 echo "  The approved governance decision authorizes the ledger settlement."
 echo "  Each allocation is posted as a ledger entry. The memo records provenance."
@@ -525,7 +560,7 @@ echo ""
 # STEP 10: Ledger history — the allocation trail
 # ---------------------------------------------------------------------------
 narrate "Step 10: Ledger history — the full allocation trail"
-_beat "Every transaction is in the history. Governance decision → formula → vote → settlement → balance. The whole chain is traceable."
+_beat "The history below is what this run read. The chain is reported only as far as the receipt lines confirm."
 echo ""
 aside "GET /v1/ledger/${BRIGHTWORKS_COOP_ID}/history"
 echo ""
@@ -556,87 +591,69 @@ fi
 echo ""
 
 # ---------------------------------------------------------------------------
-# STEP 11: Receipt chain — allocation provenance
+# STEP 11 / 12: Receipt chain, scoped to this decision
 # ---------------------------------------------------------------------------
-narrate "Step 11: Receipt chain — allocation provenance"
-_beat "This is the foundation for grant reporting, audit, external accountability — anyone the coop authorizes can follow this chain."
-echo ""
-
-_ALLOC_URL="${BRIGHTWORKS_URL}/v1/receipts/allocations"
-if [ -n "${BRIGHTWORKS_DECISION_HASH:-}" ]; then
-  aside "GET /v1/receipts/allocations?decision_hash=${BRIGHTWORKS_DECISION_HASH:0:16}..."
-  _ALLOC_URL="${BRIGHTWORKS_URL}/v1/receipts/allocations?decision_hash=${BRIGHTWORKS_DECISION_HASH}"
+# A single read, scoped by decision hash. There is no listing of receipts: a
+# read without a verified decision_hash is not made, because it could show
+# receipts that belong to other decisions.
+CHAIN_FILE="$(mktemp)"
+if [ -z "${BRIGHTWORKS_DECISION_HASH:-}" ]; then
+  aside "Not queried: no verified decision_hash for this proposal (proof check: ${PROOF_OUTCOME})."
+  aside "A receipt read without a decision_hash would not be tied to this decision, so it is not made."
 else
-  aside "GET /v1/receipts/allocations (no decision_hash — GovernanceReceipt not available)"
-fi
-echo ""
-
-_do_curl "$_ALLOC_URL" GET "" "$BRIGHTWORKS_TOKEN"
-
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  result "Allocation receipts (HTTP ${DEMO_LAST_HTTP_CODE}):"
-  _pretty
-  echo ""
-  echo "  Each receipt contains:"
-  echo "    - The decision that authorized this allocation"
-  echo "    - The amount and recipient"
-  echo "    - A cryptographic hash linking to the governance record"
-elif [ "$DEMO_LAST_HTTP_CODE" = "400" ] && [ -z "${BRIGHTWORKS_DECISION_HASH:-}" ]; then
-  warn "HTTP 400 — allocations endpoint requires decision_hash (Bug #1334)"
-  warn "GovernanceReceipt proof endpoint must return a valid decision_hash for this step."
-  aside "The receipt schema is live; the threading fix resolves this once proof is available."
-elif [ "$DEMO_LAST_HTTP_CODE" = "403" ] || [ "$DEMO_LAST_HTTP_CODE" = "401" ]; then
-  aside "Receipt chain scope error — verify token includes settlements:read scope"
-  echo ""
-  echo "  The allocation receipt schema includes:"
-  echo "    decision_id:  the governance proposal that authorized the distribution"
-  echo "    recipient:    member DID"
-  echo "    amount:       credits allocated"
-  echo "    formula_note: human-readable formula used (hours/total × surplus)"
-  echo "    timestamp:    when the settlement was posted"
-  echo ""
-  aside "Receipts are what distinguish 'we paid this person' from 'we can prove why.'"
-else
-  warn "Unexpected response (HTTP ${DEMO_LAST_HTTP_CODE}):"
-  _pretty
-fi
-echo ""
-
-# ---------------------------------------------------------------------------
-# STEP 12: Receipt chain — governance → settlement provenance link
-# ---------------------------------------------------------------------------
-narrate "Step 12: Receipt chain — governance → settlement provenance"
-_beat "The receipt chain is the cryptographic proof that the right governance decision authorized the right settlement. This is the audit trail."
-echo ""
-
-if [ -n "${BRIGHTWORKS_DECISION_HASH:-}" ]; then
   aside "GET /v1/receipts/chain?decision_hash=${BRIGHTWORKS_DECISION_HASH:0:16}..."
-  _do_curl "${BRIGHTWORKS_URL}/v1/receipts/chain?decision_hash=${BRIGHTWORKS_DECISION_HASH}" GET "" "$BRIGHTWORKS_TOKEN"
-  if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-    result "Receipt chain (HTTP ${DEMO_LAST_HTTP_CODE}):"
-    _pretty
-    echo ""
-    echo "  The receipt chain links:"
-    echo "    governance decision → ledger settlement → member allocation"
-    echo "  Any member with access can verify this chain independently."
-  elif [ "$DEMO_LAST_HTTP_CODE" = "404" ]; then
-    result "Receipt chain: no entries yet (HTTP 404)"
-    aside "Chain entries are written on settlement. If settlement succeeded above, this will populate."
-  else
-    warn "Receipt chain: HTTP ${DEMO_LAST_HTTP_CODE}"
-    _pretty
+  _chain_code="$(gov_fetch "${BRIGHTWORKS_URL}/v1/receipts/chain?decision_hash=${BRIGHTWORKS_DECISION_HASH}" "$BRIGHTWORKS_TOKEN" "$CHAIN_FILE")"
+  CHAIN_OUTCOME="$(gov_classify "$_chain_code" "$CHAIN_FILE" chain)"
+  _binding="$(gov_chain_binding "$CHAIN_FILE" "$BRIGHTWORKS_DECISION_HASH")"
+  if [ "$_binding" = "mismatch" ] || { [ "$_binding" = "absent" ] && [ "$CHAIN_OUTCOME" = "OK" ]; }; then
+    CHAIN_OUTCOME="MISMATCH"
   fi
-else
-  aside "decision_hash not available — receipt chain query requires GovernanceReceipt"
-  echo ""
-  echo "  The receipt chain query:"
-  echo "    GET /v1/receipts/chain?decision_hash=<hex>"
-  echo ""
-  echo "  Links every settlement receipt back to the governance decision."
-  echo "  When the GovernanceReceipt proof endpoint is fully configured in this"
-  echo "  pod deployment, this step provides cryptographic proof of the full chain:"
-  echo "    proposal → vote → accepted → settlement → member credit"
 fi
+
+narrate "Step 11: Receipt chain — allocation provenance"
+_beat "The receipt chain for this run is reported below. A chain that was not read is reported as not verified."
+echo ""
+case "$CHAIN_OUTCOME" in
+  OK)
+    result "Allocation receipts for this decision: $(gov_chain_summary "$CHAIN_FILE")"
+    echo "  Each allocation receipt is returned only for this decision, to BrightWorks' own token."
+    ;;
+  EMPTY)
+    aside "No allocation receipts are recorded for this decision yet. Nothing is claimed for settlement."
+    ;;
+  HIDDEN_OR_MISSING)
+    warn "Receipt chain returned 404: not visible to this token, or no such decision. Not diagnosed further."
+    ;;
+  UNAUTHENTICATED)
+    warn "Receipt chain returned 401 — the token was not accepted."
+    ;;
+  FORBIDDEN)
+    warn "Receipt chain returned 403 — verify the token includes settlements:read."
+    ;;
+  MISMATCH)
+    warn "Receipt chain response names a different decision — not used."
+    ;;
+  NOT_QUERIED)
+    aside "Allocation receipts: not queried (no verified decision)."
+    ;;
+  *)
+    warn "Receipt chain: ${CHAIN_OUTCOME}"
+    ;;
+esac
+echo ""
+
+narrate "Step 12: Receipt chain — governance → settlement provenance"
+_beat "The receipt chain read below states what this run observed for this decision. It is not a proof beyond that."
+echo ""
+if [ "$CHAIN_OUTCOME" = "OK" ]; then
+  python3 -m json.tool "$CHAIN_FILE" 2>/dev/null || cat "$CHAIN_FILE"
+  echo ""
+  echo "  The receipt chain links governance decision → settlement intents → allocations"
+  echo "  for this decision only. Any member with access can verify it independently."
+else
+  aside "Receipt chain outcome for this run: ${CHAIN_OUTCOME}. Settlement provenance is not claimed."
+fi
+rm -f "$CHAIN_FILE"
 echo ""
 
 else
@@ -663,8 +680,8 @@ else
   echo "    [ { to: <did>, amount: 880, decision_id: <prop-id>, timestamp: ... }, ...]"
   echo ""
   echo "  STEP 11 (receipt chain) — what a receipt links:"
-  echo "    GET /v1/receipts/allocations"
-  echo "    [ { decision_id: <prop-id>, recipient: <did>, amount: 880, formula_note: ... } ]"
+  echo "    GET /v1/receipts/chain?decision_hash=<hex>"
+  echo "    { decision_hash: <hex>, allocations: [ ... ], intents: [ ... ] }"
   echo ""
   aside "The governance record (proposal ID: ${PROPOSAL_ID}) exists and is queryable."
   aside "The mechanism is real. The precondition (Accepted state) was not met in this run."
@@ -681,24 +698,24 @@ echo " Patronage, contribution, and value legibility demonstrated."
 echo ""
 echo " What was shown:"
 echo "   - Context: Q1 closed, surplus of 3,840 credits to distribute"
-echo "   - Formula: labor hours / total hours × surplus — public, verifiable"
-echo "   - Allocation table: each member's share derived transparently"
-echo "   - Governance: allocation ratified by member vote, not just declared"
-echo "   - Record: governance decision persisted on the cooperative's node"
-echo "   - Ledger: settlement posts credits with provenance (decision_id)"
-echo "   - Audit: any member can query position and trace back to the vote"
+echo "   - Formula: labor hours / total hours × surplus, as stated in the proposal"
+echo "   - Allocation table: as created in this run"
+echo "   - Governance state read this run: ${FINAL_STATE}"
+echo "   - Decision ID for this run: ${PROPOSAL_ID}"
 echo ""
 echo " The cooperator question answered:"
 echo "   'Why did this member get this distribution?'"
 echo "   Because: (their hours / total hours) × Q1 surplus"
-echo "   Verified: the formula is in the proposal, the vote is on-chain"
-echo "   Traceable: position → settlement entry → approved decision → vote"
+echo "   Recorded: the formula is in the proposal payload; the tally is the one read above"
+echo "   Proof check for this run: ${PROOF_OUTCOME}"
+echo "   Receipt chain for this run: ${CHAIN_OUTCOME}"
+echo "   Receipt chain read this run: ${CHAIN_OUTCOME}"
 echo ""
 if [ "$FINAL_STATE" = "Accepted" ]; then
   echo " Governance outcome: ACCEPTED — distribution officially ratified"
 else
   echo " Governance outcome: ${FINAL_STATE}"
-  echo " Note: non-Accepted outcome still produces a verifiable governance record"
+  echo " Note: non-Accepted outcome is reported as observed; no ratification is claimed"
 fi
 echo ""
 echo " Presenter note (audience framing by coop type):"

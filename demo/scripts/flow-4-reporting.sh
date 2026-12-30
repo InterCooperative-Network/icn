@@ -8,7 +8,7 @@
 #   - Governance and expenditure evidence for grant/compliance reporting
 #   - Federation-level reporting without centralized control
 #   - Audit without bureaucracy: query records, don't own them
-#   - PR #1327 (ExecutionReceiptGate) is merged (2026-03-07): gate is fully wired — no ProposalAccepted fires without passing it
+#   - Claims in this report follow the outcomes this run observed (see Step 11)
 #
 # Core institutional question:
 #   "Can this produce trustworthy reporting without adding massive admin overhead?"
@@ -36,6 +36,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib-demo-ports.sh"
+source "$SCRIPT_DIR/lib-governance-receipts.sh"
 
 # Parse presenter mode flag
 for _arg in "$@"; do
@@ -75,7 +76,9 @@ _do_curl() {
     args+=(-H "Content-Type: application/json" -d "$body")
   fi
 
-  DEMO_LAST_HTTP_CODE=$(curl "${args[@]}" "$url" 2>/dev/null || echo "000")
+  # curl prints its own code (000 on a connection failure); never append another.
+  DEMO_LAST_HTTP_CODE=$(curl "${args[@]}" "$url" 2>/dev/null) || DEMO_LAST_HTTP_CODE="000"
+  [[ "$DEMO_LAST_HTTP_CODE" =~ ^[1-5][0-9][0-9]$ ]] || DEMO_LAST_HTTP_CODE="000"
   export DEMO_LAST_HTTP_CODE
   cp "$_tmp" "$_RESP_FILE"
   rm -f "$_tmp"
@@ -170,88 +173,84 @@ echo ""
 echo "  Amara Diallo (Executive Director) needs to produce this report"
 echo "  without calling each coop and asking them to email spreadsheets."
 echo ""
-echo "  The ICN approach: query verifiable governance records directly."
+echo "  The ICN approach: query governance records directly."
 echo "  No spreadsheets. No email chains. No manual aggregation."
 echo ""
 aside "This is the funder question: accountability at scale without bureaucracy"
 echo ""
 
+# _outcome_text <class>
+# Plain wording for a lookup outcome from lib-governance-receipts.sh. A 404 is
+# not explained further: the gateway does not say why it is returned.
+_outcome_text() {
+  case "$1" in
+    OK)                echo "receipts returned with records" ;;
+    RETURNED_AND_MATCHED)   echo "proof returned and names this decision" ;;
+    NO_DECISION_HASH)  echo "proof returned without a usable decision hash" ;;
+    MISMATCH)          echo "response names a different decision (not used)" ;;
+    HIDDEN_OR_MISSING) echo "404: not visible to this token, or no such record" ;;
+    UNAUTHENTICATED)   echo "401: the token was not accepted" ;;
+    FORBIDDEN)         echo "403: the token lacks the required scope" ;;
+    TRANSPORT)         echo "request failed (no HTTP status)" ;;
+    EMPTY)             echo "200 with no records" ;;
+    MALFORMED)         echo "200 with an unexpected body" ;;
+    NOT_QUERIED)       echo "not queried" ;;
+    *)                 echo "unexpected response ($1)" ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------
 # STEP 2: Harbor Homes — roof repair governance evidence
 # ---------------------------------------------------------------------------
 narrate "Step 2: Harbor Homes — governance and capital expenditure evidence"
-_beat "The foundation can see the vote. Not a summary, not a claim — the actual on-chain record of the democratic decision."
-echo "  Querying Harbor Homes' governance record for capital reserve decisions..."
+_beat "The proof lookup below reports whether this run could read a proof for the decision and whether it names that decision."
+echo "  Looking up the Harbor Homes decision by domain '${HARBOR_COOP_ID}' and its exact title..."
 echo ""
 
-# decision_hash extracted from GovernanceReceipt proof (if available)
-# Must be initialized before the nested conditional blocks to satisfy set -u
 HARBOR_DECISION_HASH=""
+HARBOR_PROOF_OUTCOME="NOT_QUERIED"
+HARBOR_CHAIN_OUTCOME="NOT_QUERIED"
+HARBOR_PROPOSAL_ID=""
+FLOW1_TITLE="Authorize \$12,000 Capital Reserve Draw — Building A Roof Repair"
 
-# List recent proposals from Harbor Homes
-_do_curl "${HARBOR_URL}/v1/gov/proposals" GET "" "$HARBOR_TOKEN"
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  # Find any closed/accepted proposal about roof or capital
-  HARBOR_PROPOSAL_ID=$(python3 -c "
-import sys, json
-with open('$_RESP_FILE') as f:
-    d = json.load(f)
-for p in d.get('data', []):
-    state = p.get('state', '')
-    is_closed = isinstance(state, dict) or state in ('Closed', 'Rejected', 'Executed', 'Accepted')
-    title = p.get('title', '').lower()
-    if is_closed and ('roof' in title or 'capital' in title or 'repair' in title):
-        print(p['id'])
-        break
-" 2>/dev/null || echo "")
+_HLIST="$(mktemp)"
+if gov_list_all "$HARBOR_URL" "$HARBOR_TOKEN" "/v1/gov/proposals" "$_HLIST"; then
+  HARBOR_PROPOSAL_ID="$(gov_find_proposal "$_HLIST" "$HARBOR_COOP_ID" "$FLOW1_TITLE" accepted || true)"
+else
+  warn "Harbor Homes proposal list unreadable (${GOV_LAST_CLASS})"
+fi
+rm -f "$_HLIST"
 
-  if [ -n "$HARBOR_PROPOSAL_ID" ]; then
-    result "Found Harbor Homes capital decision: ${HARBOR_PROPOSAL_ID}"
-    _evidence "Harbor Homes: capital reserve governance decision on record"
-
-    # Get the full record
-    _do_curl "${HARBOR_URL}/v1/gov/proposals/${HARBOR_PROPOSAL_ID}" GET "" "$HARBOR_TOKEN"
-    if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-      echo "  Full governance record:"
-      _pretty
-    fi
-
-    # Try to get proof
-    aside "Checking for governance proof (GovernanceReceipt)..."
-    _do_curl "${HARBOR_URL}/v1/gov/proposals/${HARBOR_PROPOSAL_ID}/proof" GET "" "$HARBOR_TOKEN"
-    if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-      result "GovernanceReceipt available:"
-      _pretty
-      _evidence "Harbor Homes: cryptographic governance proof on record"
-      # Extract decision_hash for use in the receipt chain query (step 5).
-      # GovernanceProofV2 serializes as {"receipt": {"decision_hash": [u8;32], ...}, ...}
-      # decision_hash is a raw [u8;32] byte array — convert to hex for the query param.
-      HARBOR_DECISION_HASH=$(python3 -c "
-import sys, json, binascii
-with open('$_RESP_FILE') as f:
-    d = json.load(f)
-dh = d.get('receipt', {}).get('decision_hash', [])
-if isinstance(dh, list) and len(dh) == 32:
-    print(binascii.hexlify(bytes(dh)).decode())
-elif isinstance(dh, str) and len(dh) == 64:
-    print(dh)  # already hex-encoded
-" 2>/dev/null || echo "")
-    else
-      aside "Proof endpoint: HTTP ${DEMO_LAST_HTTP_CODE} (signing key not configured in pod)"
-      aside "Diagnose: kubectl logs -n icn-coop-gamma deploy/icn-gamma --tail=200 | grep GovernanceProof"
-      _gap "Harbor Homes: GovernanceReceipt proof (signing key not configured in pod — not a code gap)"
-      HARBOR_DECISION_HASH=""
-    fi
-  else
-    aside "No closed capital decisions found yet on Harbor Homes node."
-    aside "Run flow-1-governance.sh first to create the roof repair governance record."
-    echo ""
-    # Still list what's there
-    echo "  Current Harbor Homes proposals:"
+if [ -z "$HARBOR_PROPOSAL_ID" ]; then
+  aside "No accepted Harbor Homes decision with this title in this domain."
+  aside "Run flow-1-governance.sh first to create and vote the roof repair decision."
+else
+  result "Found accepted Harbor Homes decision: ${HARBOR_PROPOSAL_ID}"
+  _evidence "Harbor Homes: accepted governance decision on record"
+  _do_curl "${HARBOR_URL}/v1/gov/proposals/${HARBOR_PROPOSAL_ID}" GET "" "$HARBOR_TOKEN"
+  if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
+    echo "  Full governance record:"
     _pretty
   fi
-else
-  aside "Harbor Homes governance query: HTTP ${DEMO_LAST_HTTP_CODE}"
+
+  _PF="$(mktemp)"
+  _pcode="$(gov_fetch "${HARBOR_URL}/v1/gov/proposals/${HARBOR_PROPOSAL_ID}/proof" "$HARBOR_TOKEN" "$_PF")"
+  HARBOR_PROOF_OUTCOME="$(gov_classify "$_pcode" "$_PF" proof)"
+  if [ "$HARBOR_PROOF_OUTCOME" = "OK" ]; then
+    if gov_proof_matches "$_PF" "$HARBOR_PROPOSAL_ID" "$HARBOR_COOP_ID"; then
+      HARBOR_DECISION_HASH="$(gov_decision_hash_hex "$_PF")"
+      if [ -n "$HARBOR_DECISION_HASH" ]; then
+        HARBOR_PROOF_OUTCOME="RETURNED_AND_MATCHED"
+        _evidence "Harbor Homes: governance proof returned for this decision and domain"
+      else
+        HARBOR_PROOF_OUTCOME="NO_DECISION_HASH"
+      fi
+    else
+      HARBOR_PROOF_OUTCOME="MISMATCH"
+    fi
+  fi
+  rm -f "$_PF"
+  aside "Harbor Homes proof check: $(_outcome_text "$HARBOR_PROOF_OUTCOME")"
 fi
 echo ""
 
@@ -259,44 +258,33 @@ echo ""
 # STEP 3: BrightWorks — patronage distribution evidence
 # ---------------------------------------------------------------------------
 narrate "Step 3: BrightWorks — patronage distribution evidence"
-_beat "The patronage allocation is verifiable. The formula, the vote, the ledger entry — all of it."
-echo "  Querying BrightWorks' governance record for Q1 patronage distribution..."
+_beat "The patronage lookup below reports which records this run could read. Anything not read is reported as not verified."
+echo "  Looking up the BrightWorks Q1 decision by domain '${BRIGHTWORKS_COOP_ID}' and its exact title..."
 echo ""
 
-_do_curl "${BRIGHTWORKS_URL}/v1/gov/proposals" GET "" "$BRIGHTWORKS_TOKEN"
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  BW_PATRONAGE_ID=$(python3 -c "
-import sys, json
-with open('$_RESP_FILE') as f:
-    d = json.load(f)
-for p in d.get('data', []):
-    state = p.get('state', '')
-    title = p.get('title', '').lower()
-    if 'patronage' in title or 'q1' in title:
-        print(p['id'])
-        break
-" 2>/dev/null || echo "")
+BW_PATRONAGE_ID=""
+Q1_TITLE="Q1 2026 patronage distribution — 3,840 credits across 524 labor hours"
+_BLIST="$(mktemp)"
+if gov_list_all "$BRIGHTWORKS_URL" "$BRIGHTWORKS_TOKEN" "/v1/gov/proposals" "$_BLIST"; then
+  BW_PATRONAGE_ID="$(gov_find_proposal "$_BLIST" "$BRIGHTWORKS_COOP_ID" "$Q1_TITLE" accepted || true)"
+else
+  warn "BrightWorks proposal list unreadable (${GOV_LAST_CLASS})"
+fi
+rm -f "$_BLIST"
 
-  if [ -n "$BW_PATRONAGE_ID" ]; then
-    result "Found BrightWorks patronage decision: ${BW_PATRONAGE_ID}"
-    _do_curl "${BRIGHTWORKS_URL}/v1/gov/proposals/${BW_PATRONAGE_ID}" GET "" "$BRIGHTWORKS_TOKEN"
-    if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-      BW_STATE=$(_field "state")
-      echo "  BrightWorks Q1 patronage proposal (state: ${BW_STATE}):"
-      _pretty
-      if [ "$BW_STATE" = "Accepted" ]; then
-        _evidence "BrightWorks: Q1 patronage ratified by member vote (${BW_PATRONAGE_ID})"
-      else
-        _evidence "BrightWorks: Q1 patronage governance record on file (state: ${BW_STATE})"
-      fi
-    fi
-  else
-    aside "No patronage proposal found. Run flow-2-patronage.sh first."
-    echo "  Current BrightWorks proposals:"
+if [ -n "$BW_PATRONAGE_ID" ]; then
+  result "Found accepted BrightWorks patronage decision: ${BW_PATRONAGE_ID}"
+  _do_curl "${BRIGHTWORKS_URL}/v1/gov/proposals/${BW_PATRONAGE_ID}" GET "" "$BRIGHTWORKS_TOKEN"
+  if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
+    echo "  BrightWorks Q1 patronage proposal (state: Accepted):"
     _pretty
+    _evidence "BrightWorks: Q1 patronage ratified by member vote (${BW_PATRONAGE_ID})"
+  else
+    aside "BrightWorks decision record: HTTP ${DEMO_LAST_HTTP_CODE} — not counted as evidence"
   fi
 else
-  aside "BrightWorks governance query: HTTP ${DEMO_LAST_HTTP_CODE}"
+  aside "No accepted BrightWorks Q1 patronage decision in this domain."
+  aside "Run flow-2-patronage.sh first. Nothing is claimed for this step."
 fi
 echo ""
 
@@ -318,7 +306,7 @@ elif [ "$DEMO_LAST_HTTP_CODE" = "403" ] || [ "$DEMO_LAST_HTTP_CODE" = "401" ]; t
   echo "    - Each patronage entry with the governance decision that authorized it"
   echo "    - Member DIDs as recipients (pseudonymous unless mapped to names)"
   echo "    - Amounts, timestamps, and formula context from the proposal memo"
-  echo "    - Verifiable: the funder can re-derive every entry from public inputs"
+  echo "    - Not checked in this run: re-deriving each entry from public inputs"
   echo ""
 else
   aside "Ledger history: HTTP ${DEMO_LAST_HTTP_CODE}"
@@ -332,39 +320,26 @@ narrate "Step 5: Receipt chain — allocation provenance across the federation"
 _beat ""
 echo ""
 
-if [ -n "$HARBOR_DECISION_HASH" ]; then
-  aside "Querying Harbor Homes receipt chain for decision: ${HARBOR_DECISION_HASH:0:16}..."
-  _do_curl "${HARBOR_URL}/v1/receipts/chain?decision_hash=${HARBOR_DECISION_HASH}" GET "" "$HARBOR_TOKEN"
-  if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-    result "Receipt chain (HTTP ${DEMO_LAST_HTTP_CODE}):"
-    _pretty
-    _evidence "Harbor Homes: governance decision linked in receipt chain"
-    echo ""
-    echo "  The chain shows:"
-    echo "    governance:    the signed decision that authorized action"
-    echo "    allocations:   economic receipts linked to this decision"
-    echo "    chain_complete: whether all expected links are present"
-    echo ""
-    echo "  This is what a funder or regulator verifies — not a PDF,"
-    echo "  a cryptographic chain from vote to settlement."
-  else
-    aside "Receipt chain: HTTP ${DEMO_LAST_HTTP_CODE}"
-    echo "  The receipt chain infrastructure is live — the economic allocation"
-    echo "  layer is the next integration milestone."
-    echo ""
-    echo "  What the chain will show when fully wired:"
-    echo "    decision_hash:  links to the governance proposal"
-    echo "    allocations:    each member's patronage, amount, and timing"
-    echo "    chain_complete: confirmed when all settlement intents are present"
-  fi
+if [ -z "$HARBOR_DECISION_HASH" ]; then
+  aside "Receipt chain not queried: no verified decision hash for the Harbor Homes decision."
+  aside "Proof check: $(_outcome_text "$HARBOR_PROOF_OUTCOME")"
+  aside "The chain is read only by decision hash. An unscoped read is not made."
 else
-  _beat "Receipt chain requires a GovernanceReceipt with a decision_hash."
-  echo "  Run flow-1-governance.sh first, then flow-4, to see the full chain."
-  echo ""
-  echo "  When available, the chain links:"
-  echo "    governance decision → allocation receipts → settlement intents"
-  echo "  Giving funders a single verifiable audit trail."
-  _gap "Receipt chain: no GovernanceReceipt decision_hash available this run"
+  aside "Querying Harbor Homes receipt chain for decision: ${HARBOR_DECISION_HASH:0:16}..."
+  _CF="$(mktemp)"
+  _ccode="$(gov_fetch "${HARBOR_URL}/v1/receipts/chain?decision_hash=${HARBOR_DECISION_HASH}" "$HARBOR_TOKEN" "$_CF")"
+  HARBOR_CHAIN_OUTCOME="$(gov_classify "$_ccode" "$_CF" chain)"
+  _binding="$(gov_chain_binding "$_CF" "$HARBOR_DECISION_HASH")"
+  if [ "$_binding" = "mismatch" ] || { [ "$_binding" = "absent" ] && [ "$HARBOR_CHAIN_OUTCOME" = "OK" ]; }; then
+    HARBOR_CHAIN_OUTCOME="MISMATCH"
+  fi
+  if [ "$HARBOR_CHAIN_OUTCOME" = "OK" ]; then
+    result "Receipt chain for this decision: $(gov_chain_summary "$_CF")"
+    _evidence "Harbor Homes: decision linked to receipts in its chain"
+  else
+    aside "Receipt chain: $(_outcome_text "$HARBOR_CHAIN_OUTCOME")"
+  fi
+  rm -f "$_CF"
 fi
 echo ""
 
@@ -375,35 +350,45 @@ narrate "Step 6: River City Tool Library — federation coordination evidence"
 _beat "The federation agreement is also auditable. River City didn't just claim they were cooperating with BrightWorks — the agreement is on the record."
 echo ""
 
-_do_curl "${RIVERCITY_URL}/v1/gov/proposals" GET "" "$RIVERCITY_TOKEN"
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  RC_EQUIP_ID=$(python3 -c "
-import sys, json
-with open('$_RESP_FILE') as f:
-    d = json.load(f)
-for p in d.get('data', []):
-    title = p.get('title', '').lower()
-    if 'equipment' in title or 'brightworks' in title:
-        print(p['id'])
-        break
-" 2>/dev/null || echo "")
-
+# Exact lookup: the River City domain, the flow-3 title (only the numeric run
+# tag varies), and state Accepted. Substring matches are never used.
+RC_DOMAIN_ID="rivercity-governance"
+RC_TITLE_PREFIX="Authorize equipment-sharing: metalworking access ↔ BrightWorks maintenance ("
+_RC_LIST="$(mktemp)"
+RC_EQUIP_ID=""
+if gov_list_all "$RIVERCITY_URL" "$RIVERCITY_TOKEN" "/v1/gov/proposals" "$_RC_LIST"; then
+  RC_EQUIP_ID="$(python3 - "$_RC_LIST" "$RC_DOMAIN_ID" "$RC_TITLE_PREFIX" <<'PY' || true
+import json, re, sys
+path, dom, prefix = sys.argv[1:4]
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+pat = re.compile("^" + re.escape(prefix) + r"\d{1,6}\)$")
+def state(p):
+    s = p.get("state")
+    if isinstance(s, dict) and len(s) == 1:
+        return next(iter(s))
+    return s if isinstance(s, str) else ""
+def created(p):
+    v = p.get("created_at")
+    return (1, float(v), "") if isinstance(v, (int, float)) else (0, 0.0, str(v or ""))
+hits = [p for p in doc.get("data", [])
+        if p.get("domain_id") == dom and isinstance(p.get("title"), str)
+        and pat.match(p["title"]) and state(p) == "Accepted"]
+if hits:
+    print(max(hits, key=lambda p: (created(p), str(p.get("id", "")))).get("id", ""))
+PY
+)"
+  rm -f "$_RC_LIST"
   if [ -n "$RC_EQUIP_ID" ]; then
-    result "Found River City equipment-sharing governance record: ${RC_EQUIP_ID}"
-    _do_curl "${RIVERCITY_URL}/v1/gov/proposals/${RC_EQUIP_ID}" GET "" "$RIVERCITY_TOKEN"
-    if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-      RC_STATE=$(_field "state")
-      echo "  River City equipment-sharing proposal (state: ${RC_STATE}):"
-      _pretty
-      _evidence "River City: equipment-sharing agreement ratified by member vote"
-    fi
+    result "Found River City equipment-sharing record in state Accepted: ${RC_EQUIP_ID}"
+    _evidence "River City: equipment-sharing record is in state Accepted (read this run)"
   else
-    aside "No equipment-sharing proposal found. Run flow-3-federation.sh first."
-    echo "  Current River City proposals:"
-    _pretty
+    aside "No accepted River City equipment-sharing record for this flow was found."
+    aside "Not counted as evidence. Run flow-3-federation.sh and let it close first."
   fi
 else
-  aside "River City governance query: HTTP ${DEMO_LAST_HTTP_CODE}"
+  rm -f "$_RC_LIST"
+  aside "River City governance list could not be read (${GOV_LAST_CLASS}); not counted as evidence"
 fi
 echo ""
 
@@ -450,53 +435,46 @@ echo "  That boundary — visible, demonstrated, not merely claimed — is the"
 echo "  institutional trust property that makes ICN useful to intermediary orgs."
 echo ""
 
-# Attempt 1: Write — create a proposal on Harbor Homes using Finger Lakes CDN token
+# Attempt 1: Write. Only 401 or 403 counts as a refusal. A 404, a transport
+# failure or any other status is reported as what it is, not as a boundary.
 aside "Attempting write: POST /v1/gov/proposals on Harbor Homes (Finger Lakes token)"
 _do_curl "${HARBOR_URL}/v1/gov/proposals" POST \
-  "{\"domain_id\":\"harborhomes-governance\",\"title\":\"Finger Lakes CDN: test write attempt\",\"description\":\"This should be rejected — Finger Lakes CDN does not have write access to Harbor Homes governance.\",\"payload\":{\"type\":\"text\",\"body\":\"test\"}}" \
+  "{\"domain_id\":\"${HARBOR_COOP_ID}\",\"title\":\"Finger Lakes CDN: test write attempt\",\"description\":\"This should be rejected — Finger Lakes CDN does not have write access to Harbor Homes governance.\",\"payload\":{\"type\":\"text\",\"body\":\"test\"}}" \
   "$FINGERLAKES_TOKEN"
 
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^4 ]]; then
-  result "Write rejected (HTTP ${DEMO_LAST_HTTP_CODE}) — Finger Lakes CDN cannot create proposals on Harbor Homes"
-  _evidence "Authorization boundary: write rejected across coop boundary"
-  echo ""
-  echo "  Response:"
-  _pretty
-elif [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  warn "Write was accepted (HTTP ${DEMO_LAST_HTTP_CODE}) — boundary not enforced in this deployment"
-  warn "This may mean the JWT coop_id check is not applied to cross-coop requests."
-  aside "Presenter: note this as a deployment configuration gap, not an architecture gap."
-  echo ""
-else
-  aside "Write attempt: HTTP ${DEMO_LAST_HTTP_CODE}"
-  echo ""
-fi
+WRITE_OUTCOME="$DEMO_LAST_HTTP_CODE"
+case "$DEMO_LAST_HTTP_CODE" in
+  401|403)
+    result "Write refused (HTTP ${DEMO_LAST_HTTP_CODE}) — Finger Lakes CDN cannot create proposals on Harbor Homes"
+    _evidence "Authorization boundary: write refused (HTTP ${DEMO_LAST_HTTP_CODE}) for a federation token"
+    ;;
+  2[0-9][0-9])
+    warn "Write was accepted (HTTP ${DEMO_LAST_HTTP_CODE}) — boundary not enforced in this run"
+    aside "Presenter: report this as a finding, not as a passed boundary check."
+    ;;
+  *)
+    aside "Write attempt: HTTP ${DEMO_LAST_HTTP_CODE} — no authorization verdict; not counted as evidence"
+    ;;
+esac
+echo ""
 
-# Attempt 2: Read — query Harbor Homes proposals using Finger Lakes CDN token
+# Attempt 2: Read
 aside "Attempting read: GET /v1/gov/proposals on Harbor Homes (Finger Lakes token)"
 _do_curl "${HARBOR_URL}/v1/gov/proposals" GET "" "$FINGERLAKES_TOKEN"
-
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  result "Read succeeded (HTTP ${DEMO_LAST_HTTP_CODE}) — Harbor Homes proposals visible to federation participant"
-  _evidence "Authorization boundary: read permitted — Finger Lakes CDN has visibility"
-  echo ""
-  echo "  Harbor Homes proposals (read via Finger Lakes CDN token):"
-  _pretty
-elif [[ "$DEMO_LAST_HTTP_CODE" =~ ^4 ]]; then
-  aside "Read also returned HTTP ${DEMO_LAST_HTTP_CODE} — cross-coop read may require same-node token"
-  echo ""
-  echo "  What cross-coop read access would show:"
-  echo "    The federation participant (Finger Lakes CDN) can query governance"
-  echo "    records from member coops using their own credential."
-  echo "    Harbor Homes retains full control — they can revoke this access."
-  echo "    No data was transferred to Finger Lakes CDN's systems — it was queried live."
-  echo ""
-  aside "If cross-coop read requires the queried node's own token, this is a scope config"
-  aside "question, not an architecture limitation. The data is still there and verifiable."
-  _gap "Cross-coop read with federation token (may require per-node auth config)"
-else
-  aside "Read attempt: HTTP ${DEMO_LAST_HTTP_CODE}"
-fi
+READ_OUTCOME="$DEMO_LAST_HTTP_CODE"
+case "$DEMO_LAST_HTTP_CODE" in
+  2[0-9][0-9])
+    result "Read succeeded (HTTP ${DEMO_LAST_HTTP_CODE}) — Harbor Homes proposals visible to federation participant"
+    _evidence "Authorization boundary: read permitted for Finger Lakes CDN's token"
+    ;;
+  401|403)
+    aside "Read refused (HTTP ${DEMO_LAST_HTTP_CODE}): this token cannot read Harbor Homes proposals"
+    _gap "Cross-coop read with federation token refused (HTTP ${DEMO_LAST_HTTP_CODE})"
+    ;;
+  *)
+    aside "Read attempt: HTTP ${DEMO_LAST_HTTP_CODE} — no verdict; not counted as evidence"
+    ;;
+esac
 echo ""
 
 # ---------------------------------------------------------------------------
@@ -525,38 +503,19 @@ echo ""
 # STEP 9: The grant report summary
 # ---------------------------------------------------------------------------
 narrate "Step 10: The grant report — what Amara has to show the foundation"
-_beat "This is the output. A verifiable report. Not PDFs and spreadsheets — cryptographic proof that the coops governed and distributed as promised."
+_beat "The lines below state what this run observed. A step whose data was not returned is reported as not verified."
 echo ""
 echo "  Finger Lakes CDN's quarterly report to the regional funder:"
 echo ""
-echo "  ┌─────────────────────────────────────────────────────────────────┐"
-echo "  │ MEMBER COOPERATIVE GOVERNANCE REPORT — Q1 2026                 │"
-echo "  │ Submitted by: Amara Diallo, Executive Director, Finger Lakes CDN│"
-echo "  ├─────────────────────────────────────────────────────────────────┤"
-echo "  │ Harbor Homes Cooperative                                        │"
-echo "  │   Governance action: Capital reserve authorization (\$12,000)   │"
-echo "  │   Evidence: Member vote on record, decision ID on-chain         │"
-echo "  │   Provenance: Proposal → vote → decision → treasury action      │"
-echo "  │   Verification: Query ${HARBOR_URL}/v1/gov/proposals   │"
-echo "  ├─────────────────────────────────────────────────────────────────┤"
-echo "  │ BrightWorks Cooperative                                         │"
-echo "  │   Governance action: Q1 patronage distribution (3,840 credits)  │"
-echo "  │   Evidence: Formula on record, ratification vote on-chain        │"
-echo "  │   Provenance: Labor hours → formula → vote → allocation → ledger │"
-echo "  │   Verification: Query ${BRIGHTWORKS_URL}/v1/gov/proposals │"
-echo "  ├─────────────────────────────────────────────────────────────────┤"
-echo "  │ River City Tool Library                                         │"
-echo "  │   Governance action: Equipment-sharing agreement ratified        │"
-echo "  │   Evidence: Cross-coop agreement with BrightWorks, on-chain      │"
-echo "  │   Provenance: Both parties ratified independently; FL/CDN vouch  │"
-echo "  │   Verification: Query ${RIVERCITY_URL}/v1/gov/proposals  │"
-echo "  ├─────────────────────────────────────────────────────────────────┤"
-echo "  │ NOTES:                                                          │"
-echo "  │   This report was generated by querying member coop nodes       │"
-echo "  │   directly. No coop was required to submit spreadsheets or      │"
-echo "  │   grant Finger Lakes CDN administrative access.                 │"
-echo "  │   Each coop retains full control of its own governance records. │"
-echo "  └─────────────────────────────────────────────────────────────────┘"
+echo "  Finger Lakes CDN's quarterly report, from what this run observed:"
+echo ""
+echo "  Harbor Homes Cooperative"
+echo "    Decision record:  $( [ -n "$HARBOR_PROPOSAL_ID" ] && echo "accepted, ${HARBOR_PROPOSAL_ID}" || echo "not found this run")"
+echo "    Proof check:      $(_outcome_text "$HARBOR_PROOF_OUTCOME")"
+echo "    Receipt chain:    $(_outcome_text "$HARBOR_CHAIN_OUTCOME")"
+echo "  BrightWorks Cooperative"
+echo "    Decision record:  $( [ -n "$BW_PATRONAGE_ID" ] && echo "accepted, ${BW_PATRONAGE_ID}" || echo "not found this run")"
+echo "  Verification: query each member node's /v1/gov/proposals with its own token."
 echo ""
 aside "The foundation can verify any claim in this report independently"
 aside "by querying the same endpoints — no intermediary required"
@@ -565,32 +524,17 @@ echo ""
 # ---------------------------------------------------------------------------
 # STEP 10: What is deployed vs. what remains
 # ---------------------------------------------------------------------------
-narrate "Step 11: Receipt chain architecture — what is deployed vs. what remains"
-_beat "PR #1327 (ExecutionReceiptGate) is merged. Here is the current state of each layer."
+narrate "Step 11: What this run verified, and what it did not"
+_beat "Claims here follow the outcomes above. A step that did not return verifiable data is reported as not verified."
 echo ""
-echo "  What is deployed (PR #1327, merged 2026-03-07):"
-echo "    - check_execution_gate(): stateless gate primitive"
-echo "      Validates GovernanceDecisionReceipt has outcome=Accepted and hash integrity"
-echo "    - /v1/receipts/chain?decision_hash=<hex>: live endpoint"
-echo "      Returns GovernanceDecisionReceipt + AllocationReceipts + SettlementIntents"
-echo "    - /v1/gov/proposals/{id}/proof: implemented with full signature validation"
-echo "      Requires attestations with valid Ed25519 signatures"
+echo "  Harbor Homes decision:  $( [ -n "$HARBOR_PROPOSAL_ID" ] && echo "found (${HARBOR_PROPOSAL_ID})" || echo "not found")"
+echo "  Proof check:            $(_outcome_text "$HARBOR_PROOF_OUTCOME")"
+echo "  Receipt chain:          $(_outcome_text "$HARBOR_CHAIN_OUTCOME")"
+echo "  Authorization write:    HTTP ${WRITE_OUTCOME:-not run}"
+echo "  Authorization read:     HTTP ${READ_OUTCOME:-not run}"
 echo ""
-echo "  What is also deployed (wired in governance actor, integration-tested):"
-echo "    - check_execution_gate() is called at proposal-close time in GovernanceActor"
-echo "      before any ProposalAccepted event fires (actor.rs, Invariant 7 enforcement)"
-echo "    - Integration tests in execution_receipt_gate_integration.rs prove this"
-echo ""
-echo "  What remains:"
-echo "    - Defense-in-depth at ledger write-path (optional future hardening)"
-echo "      create_budget_allocation() still takes a raw hash; gate ran upstream"
-echo "    - Proof endpoint requires signing key configured in pod"
-echo "      (cluster constraint — not a code gap)"
-echo ""
-echo "  Presenter note:"
-echo "    'The governance records are real and verifiable. The receipt chain"
-echo "     endpoint is live. Invariant 7 is enforced — no allocation effect fires"
-echo "     without a passing gate check. Proof attestations require pod signing key config.'"
+echo "  Presenter note: state only what the lines above show. A 404 is not a"
+echo "  diagnosis, and no deployment configuration is inferred from it."
 echo ""
 
 # ---------------------------------------------------------------------------
@@ -604,24 +548,19 @@ echo " Evidence collected in this session:"
 result "  Items collected: ${_EVIDENCE_ITEMS}"
 aside  "  Scope gaps:      ${_GAPS} (deployment constraints, not design gaps)"
 echo ""
-echo " What was shown:"
-echo "   - Finger Lakes CDN queried governance records across 3 member coops"
-echo "   - Each coop retains control — Finger Lakes CDN has visibility, not access"
-echo "   - Harbor Homes: capital authorization governance record"
-echo "   - BrightWorks: patronage distribution ratification record"
-echo "   - River City: federation agreement governance record"
-echo "   - A funder can verify any claim by querying member coop nodes directly"
-echo "   - No spreadsheets, no email chains, no admin overhead"
+echo " What this run queried:"
+echo "   - Governance and receipt reads for Harbor Homes, BrightWorks and River City"
+echo "   - Each read is reported with its HTTP outcome; see the lines above"
+echo "   - A read that was refused or not returned is not counted as evidence"
 echo ""
-echo " Receipt chain state (PR #1327 merged):"
-echo "   ✓ Gate primitive: check_execution_gate() enforces Invariant 7"
-echo "   ✓ Chain endpoint: /v1/receipts/chain?decision_hash=<hex> is live"
-echo "   ✓ Proof endpoint: /v1/gov/proposals/{id}/proof implemented"
-echo "   ✓ Wiring: gate enforced at governance actor proposal-close (Invariant 7 active)"
-echo "   · Pod config: signing key required for proof endpoint (cluster constraint)"
+echo " Outcomes for this run:"
+echo "   Harbor Homes proof:    $(_outcome_text "$HARBOR_PROOF_OUTCOME")"
+echo "   Harbor Homes receipts: $(_outcome_text "$HARBOR_CHAIN_OUTCOME")"
+echo "   Authorization write:   HTTP ${WRITE_OUTCOME:-not run}"
+echo "   Authorization read:    HTTP ${READ_OUTCOME:-not run}"
 echo ""
 echo " Presenter note (audience: funders):"
-echo "   'This is what accountability without bureaucracy looks like. The records"
-echo "    are already on-chain. The foundation can verify them. We didn't ask"
-echo "    any cooperative to fill out a form.'"
+echo "   'This is what accountability without bureaucracy looks like. Each line"
+echo "    above reports only what the cooperatives returned. Anything else is"
+echo "    reported as not verified.'"
 echo "================================================================"
