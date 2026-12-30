@@ -15052,12 +15052,9 @@ async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
                     println!();
                 }
 
-                // Ledger entries
+                // Keep individual transaction details in the explicit JSON output.
                 if let Some(ledger) = ledger_data {
                     println!("Ledger Entries: {}", ledger.transactions.len());
-                    for entry in ledger.transactions {
-                        println!("  • {} ({} accounts)", entry.id, entry.accounts.len());
-                    }
                 }
 
                 println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");

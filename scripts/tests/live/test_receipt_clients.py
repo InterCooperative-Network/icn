@@ -254,6 +254,17 @@ class CliTests(ClientTests):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["ledgerEntries"]["transactions"], [row])
 
+    def test_default_ledger_summary_omits_transaction_and_account_details(self):
+        row = dict(id="private-entry", accounts=[], timestamp=1, author="private-author",
+                   decision_hash=DECISION)
+        page = dict(LEDGER, transactions=[row], pagination=dict(LEDGER["pagination"], count=1))
+        result = self.invoke([BINARY, "receipts", "chain", DECISION, "--gateway", self.url,
+                              "--coop-id", "fixture"], [(200, CHAIN), (200, page)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Ledger Entries: 1", result.stdout)
+        for detail in ("private-entry", "private-author", "0 accounts"):
+            self.assertNotIn(detail, result.stdout + result.stderr)
+
     def test_invalid_coop_or_non_loopback_http_sends_nothing(self):
         for coop in ("bad/cooperative", "coop:fixture"):
             with self.subTest(coop=coop):
