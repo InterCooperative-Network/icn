@@ -1032,6 +1032,7 @@ jobs:
           curl -sf http://127.0.0.1:8099/member-shell/index.html > /dev/null
           export NODE_PATH="$GITHUB_WORKSPACE/web/pilot-ui/node_modules"
           mkdir -p member-shell-a11y-out
+          node --test web/member-shell/completion-recovery.test.cjs
           node web/member-shell/pending-publish.test.cjs    http://127.0.0.1:8099
           node web/member-shell/a11y-walkthrough.cjs        http://127.0.0.1:8099 ./member-shell-a11y-out
           for variant in community process-evidence; do
