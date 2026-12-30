@@ -3,11 +3,12 @@
 //! Provides REST endpoints for querying AllocationReceipt and SettlementIntent
 //! by canonical hash.
 
-use actix_web::{get, web, HttpResponse};
+use actix_web::{get, web, HttpRequest, HttpResponse, ResponseError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::ledger_mgr::LedgerManager;
+use crate::middleware::{get_claims, require_scope};
 use crate::receipt_store::ReceiptStore;
 use icn_kernel_api::economics::SettlementIntent;
 use icn_kernel_api::execution::{ExecutionRecord, ExecutionStatus};
@@ -243,6 +244,38 @@ fn parse_hash(hex_str: &str) -> Result<Hash, Box<HttpResponse>> {
     Ok(hash)
 }
 
+/// Require the receipt read capability and return the caller's cooperative namespace.
+fn authorize_receipt_read(req: &HttpRequest) -> Result<String, Box<HttpResponse>> {
+    require_scope(req, "settlements:read").map_err(|error| Box::new(error.error_response()))?;
+    get_claims(req).map(|claims| claims.coop_id).ok_or_else(|| {
+        Box::new(
+            crate::error::GatewayError::AuthenticationFailed("No claims found".to_string())
+                .error_response(),
+        )
+    })
+}
+
+/// Resolve a decision's cooperative from its authoritative governance receipt.
+///
+/// Missing governance provenance fails closed: an economic artifact without a
+/// tenant-bearing parent cannot be safely exposed through a tenant-scoped API.
+fn decision_belongs_to_coop(
+    receipt_store: &ReceiptStore,
+    decision_hash: &Hash,
+    coop_id: &str,
+) -> Result<bool, String> {
+    Ok(receipt_store
+        .list_governance_by_decision(decision_hash)?
+        .iter()
+        .any(|receipt| receipt.domain_id == coop_id))
+}
+
+fn receipt_not_found() -> HttpResponse {
+    HttpResponse::NotFound().json(serde_json::json!({
+        "error": "Receipt not found"
+    }))
+}
+
 fn key_for_decision_hash(decision_hash: &str) -> Vec<u8> {
     let mut key = b"exec:".to_vec();
     key.extend_from_slice(decision_hash.as_bytes());
@@ -286,9 +319,14 @@ fn load_execution_truth(
 /// GET /v1/receipts/allocations/{hash}
 #[get("/allocations/{hash}")]
 pub async fn get_allocation(
+    http_req: HttpRequest,
     receipt_store: web::Data<Arc<ReceiptStore>>,
     path: web::Path<String>,
 ) -> HttpResponse {
+    let coop_id = match authorize_receipt_read(&http_req) {
+        Ok(coop_id) => coop_id,
+        Err(response) => return *response,
+    };
     let hash_hex = path.into_inner();
     let hash = match parse_hash(&hash_hex) {
         Ok(h) => h,
@@ -296,10 +334,16 @@ pub async fn get_allocation(
     };
 
     match receipt_store.get_allocation(&hash) {
-        Ok(Some(receipt)) => HttpResponse::Ok().json(AllocationReceiptResponse::from(&receipt)),
-        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({
-            "error": format!("Allocation receipt {} not found", hash_hex)
-        })),
+        Ok(Some(receipt)) => match decision_belongs_to_coop(
+            receipt_store.get_ref().as_ref(),
+            &receipt.decision_hash,
+            &coop_id,
+        ) {
+            Ok(true) => HttpResponse::Ok().json(AllocationReceiptResponse::from(&receipt)),
+            Ok(false) => receipt_not_found(),
+            Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
+        },
+        Ok(None) => receipt_not_found(),
         Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({
             "error": e
         })),
@@ -309,9 +353,14 @@ pub async fn get_allocation(
 /// GET /v1/receipts/intents/{hash}
 #[get("/intents/{hash}")]
 pub async fn get_intent(
+    http_req: HttpRequest,
     receipt_store: web::Data<Arc<ReceiptStore>>,
     path: web::Path<String>,
 ) -> HttpResponse {
+    let coop_id = match authorize_receipt_read(&http_req) {
+        Ok(coop_id) => coop_id,
+        Err(response) => return *response,
+    };
     let hash_hex = path.into_inner();
     let hash = match parse_hash(&hash_hex) {
         Ok(h) => h,
@@ -319,10 +368,16 @@ pub async fn get_intent(
     };
 
     match receipt_store.get_intent(&hash) {
-        Ok(Some(intent)) => HttpResponse::Ok().json(SettlementIntentResponse::from(&intent)),
-        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({
-            "error": format!("Settlement intent {} not found", hash_hex)
-        })),
+        Ok(Some(intent)) => match decision_belongs_to_coop(
+            receipt_store.get_ref().as_ref(),
+            &intent.decision_hash,
+            &coop_id,
+        ) {
+            Ok(true) => HttpResponse::Ok().json(SettlementIntentResponse::from(&intent)),
+            Ok(false) => receipt_not_found(),
+            Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
+        },
+        Ok(None) => receipt_not_found(),
         Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({
             "error": e
         })),
@@ -335,9 +390,14 @@ pub async fn get_intent(
 /// chain (allocations + intents) for a specific governance decision.
 #[get("/chain")]
 pub async fn get_chain(
+    http_req: HttpRequest,
     receipt_store: web::Data<Arc<ReceiptStore>>,
     query: web::Query<ByDecisionQuery>,
 ) -> HttpResponse {
+    let coop_id = match authorize_receipt_read(&http_req) {
+        Ok(coop_id) => coop_id,
+        Err(response) => return *response,
+    };
     let hex = match &query.decision_hash {
         Some(h) => h,
         None => {
@@ -351,6 +411,14 @@ pub async fn get_chain(
         Ok(h) => h,
         Err(resp) => return *resp,
     };
+
+    match decision_belongs_to_coop(receipt_store.get_ref().as_ref(), &hash, &coop_id) {
+        Ok(true) => {}
+        Ok(false) => return receipt_not_found(),
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({ "error": e }))
+        }
+    }
 
     match receipt_store.get_chain_by_decision(&hash) {
         Ok((allocations, intents)) => {
@@ -385,6 +453,7 @@ pub async fn get_chain(
 /// `governance` field reflects actual receipt-store state.
 #[get("/chain/{decision_hash}")]
 pub async fn get_full_chain(
+    http_req: HttpRequest,
     receipt_store: web::Data<Arc<ReceiptStore>>,
     execution_store: web::Data<Arc<dyn Store>>,
     ledger_mgr: Option<web::Data<Arc<LedgerManager>>>,
@@ -392,6 +461,10 @@ pub async fn get_full_chain(
     path: web::Path<String>,
     query: web::Query<ChainQuery>,
 ) -> HttpResponse {
+    let coop_id = match authorize_receipt_read(&http_req) {
+        Ok(coop_id) => coop_id,
+        Err(response) => return *response,
+    };
     let hash_hex = path.into_inner();
     let hash = match parse_hash(&hash_hex) {
         Ok(h) => h,
@@ -400,7 +473,9 @@ pub async fn get_full_chain(
 
     // Fetch governance receipt
     let governance = match receipt_store.list_governance_by_decision(&hash) {
-        Ok(receipts) => receipts.into_iter().next(),
+        Ok(receipts) => receipts
+            .into_iter()
+            .find(|receipt| receipt.domain_id == coop_id),
         Err(e) => {
             return HttpResponse::InternalServerError().json(serde_json::json!({
                 "error": e
@@ -442,17 +517,30 @@ pub async fn get_full_chain(
     // contexts where the kernel ledger service is not wired. domain_id is
     // derived from the governance receipt when present; for forced-accept
     // decisions (no stored receipt) the caller may supply it as a query param.
-    let mut journal_entries =
-        query_journal_entries_via_decision_service(&ledger_service, &normalized_decision_hash)
-            .await;
+    let mut journal_entries = if governance.is_some() {
+        query_journal_entries_via_decision_service(&ledger_service, &normalized_decision_hash).await
+    } else {
+        Vec::new()
+    };
     if journal_entries.is_empty() {
         let receipt_domain_id = governance.as_ref().map(|g| g.domain_id.as_str());
+        let authorized_hint = query
+            .domain_id
+            .as_deref()
+            .filter(|domain_id| *domain_id == coop_id);
         journal_entries = query_journal_entries_for_decision(
             &ledger_mgr,
-            receipt_domain_id.or(query.domain_id.as_deref()),
+            receipt_domain_id.or(authorized_hint),
             &normalized_decision_hash,
         )
         .await;
+    }
+
+    // Forced-accept decisions have no governance receipt. In that case, only a
+    // matching entry in the caller's own domain-scoped ledger can establish
+    // ownership; a caller-controlled domain_id alone is never authorization.
+    if governance.is_none() && journal_entries.is_empty() {
+        return receipt_not_found();
     }
 
     let structural_complete =
@@ -573,9 +661,14 @@ async fn query_journal_entries_via_decision_service(
 /// With `decision_hash`: returns only receipts linked to that decision.
 #[get("/allocations")]
 pub async fn list_allocations(
+    http_req: HttpRequest,
     receipt_store: web::Data<Arc<ReceiptStore>>,
     query: web::Query<ByDecisionQuery>,
 ) -> HttpResponse {
+    let coop_id = match authorize_receipt_read(&http_req) {
+        Ok(coop_id) => coop_id,
+        Err(response) => return *response,
+    };
     let result = match &query.decision_hash {
         None => receipt_store.list_all_allocations(),
         Some(hex) => match parse_hash(hex) {
@@ -586,7 +679,28 @@ pub async fn list_allocations(
 
     match result {
         Ok(allocations) => {
-            let responses: Vec<_> = allocations
+            let visible = allocations
+                .into_iter()
+                .filter_map(|allocation| {
+                    match decision_belongs_to_coop(
+                        receipt_store.get_ref().as_ref(),
+                        &allocation.decision_hash,
+                        &coop_id,
+                    ) {
+                        Ok(true) => Some(Ok(allocation)),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>();
+            let visible = match visible {
+                Ok(visible) => visible,
+                Err(e) => {
+                    return HttpResponse::InternalServerError()
+                        .json(serde_json::json!({ "error": e }))
+                }
+            };
+            let responses: Vec<_> = visible
                 .iter()
                 .map(AllocationReceiptResponse::from)
                 .collect();
@@ -602,9 +716,14 @@ pub async fn list_allocations(
 /// With `decision_hash`: returns only intents linked to that decision.
 #[get("/intents")]
 pub async fn list_intents(
+    http_req: HttpRequest,
     receipt_store: web::Data<Arc<ReceiptStore>>,
     query: web::Query<ByDecisionQuery>,
 ) -> HttpResponse {
+    let coop_id = match authorize_receipt_read(&http_req) {
+        Ok(coop_id) => coop_id,
+        Err(response) => return *response,
+    };
     let result = match &query.decision_hash {
         None => receipt_store.list_all_intents(),
         Some(hex) => match parse_hash(hex) {
@@ -615,7 +734,28 @@ pub async fn list_intents(
 
     match result {
         Ok(intents) => {
-            let responses: Vec<_> = intents.iter().map(SettlementIntentResponse::from).collect();
+            let visible = intents
+                .into_iter()
+                .filter_map(|intent| {
+                    match decision_belongs_to_coop(
+                        receipt_store.get_ref().as_ref(),
+                        &intent.decision_hash,
+                        &coop_id,
+                    ) {
+                        Ok(true) => Some(Ok(intent)),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>();
+            let visible = match visible {
+                Ok(visible) => visible,
+                Err(e) => {
+                    return HttpResponse::InternalServerError()
+                        .json(serde_json::json!({ "error": e }))
+                }
+            };
+            let responses: Vec<_> = visible.iter().map(SettlementIntentResponse::from).collect();
             HttpResponse::Ok().json(responses)
         }
         Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
@@ -635,11 +775,164 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{test, App};
+    use crate::auth::TokenClaims;
+    use actix_web::{test, App, HttpMessage};
     use icn_kernel_api::execution::{ExecutionRecord, ExecutionTruthSummary};
     use icn_kernel_api::receipts::AllocationReceipt;
     use icn_kernel_api::ScopeLevel;
     use icn_store::{SledStore, Store};
+
+    fn receipt_claims(coop_id: &str, scopes: &[&str]) -> TokenClaims {
+        TokenClaims {
+            sub: "did:icn:receipt-reader".to_string(),
+            iat: 1,
+            exp: u64::MAX,
+            coop_id: coop_id.to_string(),
+            scopes: scopes.iter().map(|scope| (*scope).to_string()).collect(),
+            entity_id: None,
+            entity_type: None,
+            jti: None,
+        }
+    }
+
+    fn put_governance_receipt(store: &ReceiptStore, proposal_id: &str, domain_id: &str) -> Hash {
+        store
+            .put_test_governance_receipt_for_domain(proposal_id, domain_id)
+            .expect("governance receipt")
+    }
+
+    #[actix_web::test]
+    async fn list_intents_requires_settlements_read_scope() {
+        let db = sled::Config::new().temporary(true).open().expect("temp db");
+        let receipt_store = Arc::new(ReceiptStore::new(db));
+        let decision_hash = put_governance_receipt(&receipt_store, "proposal-a", "coop-a");
+        receipt_store
+            .put_intent(&SettlementIntent::new(
+                "receipt-a",
+                decision_hash,
+                "treasury-a",
+                "member-a",
+                10,
+                "HOURS",
+            ))
+            .expect("intent");
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(receipt_store))
+                .service(web::scope("/v1/receipts").service(list_intents)),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/v1/receipts/intents")
+            .to_request();
+        req.extensions_mut()
+            .insert(receipt_claims("coop-a", &["profile:read"]));
+
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
+    }
+
+    #[actix_web::test]
+    async fn list_intents_returns_only_callers_cooperative() {
+        let db = sled::Config::new().temporary(true).open().expect("temp db");
+        let receipt_store = Arc::new(ReceiptStore::new(db));
+
+        let coop_a_hash = put_governance_receipt(&receipt_store, "proposal-a", "coop-a");
+        receipt_store
+            .put_intent(&SettlementIntent::new(
+                "receipt-a",
+                coop_a_hash,
+                "treasury-a",
+                "member-a",
+                10,
+                "HOURS",
+            ))
+            .expect("coop-a intent");
+
+        let coop_b_hash = put_governance_receipt(&receipt_store, "proposal-b", "coop-b");
+        receipt_store
+            .put_intent(&SettlementIntent::new(
+                "receipt-b",
+                coop_b_hash,
+                "treasury-b",
+                "member-b",
+                20,
+                "HOURS",
+            ))
+            .expect("coop-b intent");
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(receipt_store))
+                .service(web::scope("/v1/receipts").service(list_intents)),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/v1/receipts/intents")
+            .to_request();
+        req.extensions_mut()
+            .insert(receipt_claims("coop-a", &["settlements:read"]));
+
+        let resp: Vec<SettlementIntentResponse> = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(resp.len(), 1);
+        assert_eq!(resp[0].from, "treasury-a");
+        assert_eq!(resp[0].to, "member-a");
+        assert_eq!(resp[0].amount, 10);
+    }
+
+    #[actix_web::test]
+    async fn get_intent_hides_foreign_receipt_like_a_missing_hash() {
+        let db = sled::Config::new().temporary(true).open().expect("temp db");
+        let receipt_store = Arc::new(ReceiptStore::new(db));
+        let decision_hash = put_governance_receipt(&receipt_store, "proposal-b", "coop-b");
+        let intent_hash = receipt_store
+            .put_intent(&SettlementIntent::new(
+                "receipt-b",
+                decision_hash,
+                "treasury-b",
+                "member-b",
+                20,
+                "HOURS",
+            ))
+            .expect("coop-b intent");
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(receipt_store))
+                .service(web::scope("/v1/receipts").service(get_intent)),
+        )
+        .await;
+
+        let foreign_req = test::TestRequest::get()
+            .uri(&format!(
+                "/v1/receipts/intents/{}",
+                hex::encode(intent_hash)
+            ))
+            .to_request();
+        foreign_req
+            .extensions_mut()
+            .insert(receipt_claims("coop-a", &["settlements:read"]));
+        let foreign_resp = test::call_service(&app, foreign_req).await;
+        let foreign_status = foreign_resp.status();
+        let foreign_body = test::read_body(foreign_resp).await;
+
+        let missing_req = test::TestRequest::get()
+            .uri(&format!("/v1/receipts/intents/{}", "00".repeat(32)))
+            .to_request();
+        missing_req
+            .extensions_mut()
+            .insert(receipt_claims("coop-a", &["settlements:read"]));
+        let missing_resp = test::call_service(&app, missing_req).await;
+        let missing_status = missing_resp.status();
+        let missing_body = test::read_body(missing_resp).await;
+
+        assert_eq!(foreign_status, actix_web::http::StatusCode::NOT_FOUND);
+        assert_eq!(foreign_status, missing_status);
+        assert_eq!(foreign_body, missing_body);
+    }
 
     #[actix_web::test]
     async fn partial_execution_chain_is_not_complete() {
@@ -688,6 +981,8 @@ mod tests {
 
         let uri = format!("/v1/receipts/chain/{}", hex::encode(decision_hash));
         let req = test::TestRequest::get().uri(&uri).to_request();
+        req.extensions_mut()
+            .insert(receipt_claims("test-domain", &["settlements:read"]));
         let resp: ReceiptChainResponse = test::call_and_read_body_json(&app, req).await;
 
         assert!(resp.structural_complete);
@@ -743,6 +1038,8 @@ mod tests {
 
         let uri = format!("/v1/receipts/chain/{}", hex::encode(decision_hash));
         let req = test::TestRequest::get().uri(&uri).to_request();
+        req.extensions_mut()
+            .insert(receipt_claims("test-domain", &["settlements:read"]));
         let resp: ReceiptChainResponse = test::call_and_read_body_json(&app, req).await;
 
         assert!(resp.structural_complete);
@@ -775,10 +1072,10 @@ mod tests {
         test::init_service(app).await
     }
 
-    /// Forced-accept chain without domain_id hint: journal_entries stays empty.
+    /// Forced-accept chain without domain evidence fails closed.
     /// governance is None (no stored receipt), no domain_id query param.
     #[actix_web::test]
-    async fn forced_accept_without_domain_id_hint_returns_empty_journal() {
+    async fn forced_accept_without_domain_id_hint_is_hidden() {
         let db = sled::Config::new().temporary(true).open().expect("temp db");
         let receipt_store = Arc::new(ReceiptStore::new(db));
         let execution_store: Arc<dyn Store> =
@@ -825,16 +1122,10 @@ mod tests {
         let app = build_chain_app(receipt_store, execution_store, Some(mgr)).await;
         let uri = format!("/v1/receipts/chain/{decision_hash_hex}");
         let req = test::TestRequest::get().uri(&uri).to_request();
-        let resp: ReceiptChainResponse = test::call_and_read_body_json(&app, req).await;
-
-        assert!(
-            resp.governance.is_none(),
-            "forced accept must not invent a governance receipt"
-        );
-        assert!(
-            resp.journal_entries.is_empty(),
-            "without domain_id hint, journal cross-reference must return empty"
-        );
+        req.extensions_mut()
+            .insert(receipt_claims("test-domain", &["settlements:read"]));
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
     }
 
     /// Forced-accept chain with correct domain_id hint: journal_entries populated.
@@ -881,6 +1172,8 @@ mod tests {
         // Provide the correct domain_id hint.
         let uri = format!("/v1/receipts/chain/{decision_hash_hex}?domain_id=test-domain");
         let req = test::TestRequest::get().uri(&uri).to_request();
+        req.extensions_mut()
+            .insert(receipt_claims("test-domain", &["settlements:read"]));
         let resp: ReceiptChainResponse = test::call_and_read_body_json(&app, req).await;
 
         assert!(
@@ -895,10 +1188,10 @@ mod tests {
         assert_eq!(resp.journal_entries[0].decision_hash, decision_hash_hex);
     }
 
-    /// Forced-accept chain with wrong domain_id hint: journal_entries remains empty.
+    /// Forced-accept chain with a wrong domain_id hint fails closed.
     /// No match should be returned for an unrelated domain.
     #[actix_web::test]
-    async fn wrong_domain_id_hint_returns_empty_journal() {
+    async fn wrong_domain_id_hint_is_hidden() {
         let db = sled::Config::new().temporary(true).open().expect("temp db");
         let receipt_store = Arc::new(ReceiptStore::new(db));
         let execution_store: Arc<dyn Store> =
@@ -939,11 +1232,9 @@ mod tests {
         let app = build_chain_app(receipt_store, execution_store, Some(mgr)).await;
         let uri = format!("/v1/receipts/chain/{decision_hash_hex}?domain_id=wrong-domain");
         let req = test::TestRequest::get().uri(&uri).to_request();
-        let resp: ReceiptChainResponse = test::call_and_read_body_json(&app, req).await;
-
-        assert!(
-            resp.journal_entries.is_empty(),
-            "wrong domain_id hint must not produce false matches"
-        );
+        req.extensions_mut()
+            .insert(receipt_claims("wrong-domain", &["settlements:read"]));
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
     }
 }
