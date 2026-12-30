@@ -8,6 +8,7 @@
 //! No permissive production admission policy is shipped here. Construction requires a
 //! [`SubjectAdmissionPolicy`] supplied by the application or institution package. The record is
 //! content-addressed evidence of that decision, not a signature and not a policy engine.
+//! Admission ids use BLAKE3 through [`CanonicalHasher`].
 
 use icn_identity::authority_log::SubjectId;
 use icn_kernel_api::canonical::{CanonicalHasher, DomainTag};

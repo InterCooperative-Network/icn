@@ -52,6 +52,7 @@ pub mod handle;
 pub mod institutional_domain;
 #[allow(missing_docs)]
 pub mod invariant_gate;
+pub mod member_vote_action;
 pub mod membership;
 #[allow(missing_docs)]
 pub mod message;

@@ -3,6 +3,7 @@
 //! This module intentionally supports exactly one payload shape: a direct
 //! treasury spend. It does not use JSON canonicalization and it does not make
 //! other proposal payloads part of the Subject-process rail.
+//! Commitment ids use BLAKE3 through [`CanonicalHasher`].
 
 use icn_kernel_api::canonical::{CanonicalHasher, DomainTag};
 use thiserror::Error;

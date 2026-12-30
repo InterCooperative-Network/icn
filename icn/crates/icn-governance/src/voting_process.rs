@@ -3,6 +3,7 @@
 //! A snapshot freezes *references* to the proposal commitment, rule body, admitted Subject
 //! electorate, relying-party authority positions and ordered effects. It does not evaluate votes
 //! and does not enable Subject voting or closure.
+//! Process ids use BLAKE3 through [`CanonicalHasher`].
 
 use icn_identity::authority_log::{SubjectId, MAX_POSITION};
 use icn_kernel_api::canonical::{CanonicalHasher, DomainTag};
