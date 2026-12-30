@@ -45,6 +45,9 @@ cryptoki = { version = "0.12", optional = true }
 # TPM support (optional)
 tss-esapi = { version = "7.6", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+tempfile = "3.24"
+
 [dev-dependencies]
 tempfile = "3.24"
 # Property tests for the N1 authority-log join/derive obligations
