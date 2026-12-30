@@ -130,6 +130,23 @@ async fn a_repeated_operation_is_one_settlement_across_a_reopen() {
     };
 
     let reopened = LedgerManager::new_with_storage(dir.path().to_path_buf());
+    // A client reconstructing a lost response may supply the wrong payee.
+    // Reject that conflict before the first valid replay warms any local state.
+    let carol = IdentityBundle::generate().unwrap();
+    let changed = reopened
+        .create_settlement_for_operation(
+            &coop,
+            alice.did(),
+            carol.did(),
+            7,
+            UNIT.into(),
+            None,
+            op(1),
+        )
+        .await;
+    assert!(matches!(changed, Err(GatewayError::Conflict(_))));
+    assert_eq!(journal_len(&reopened).await, 1);
+
     let after_restart = reopened
         .create_settlement_for_operation(&coop, alice.did(), bob.did(), 7, UNIT.into(), None, op(1))
         .await
@@ -141,6 +158,7 @@ async fn a_repeated_operation_is_one_settlement_across_a_reopen() {
     let guard = ledger.read().await;
     assert_eq!(guard.get_all_entries().unwrap().len(), 1);
     assert_eq!(guard.get_balance(bob.did(), UNIT).abs(), 7);
+    assert_eq!(guard.get_balance(carol.did(), UNIT), 0);
     guard.verify_integrity().unwrap();
 }
 
