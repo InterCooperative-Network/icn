@@ -2,7 +2,6 @@
 //! and a spend. Exercise the event-to-journal path, starting AFTER acceptance.
 //! An injected event and permissive test oracle establish no voting authority.
 use anyhow::Result;
-use ed25519_dalek::SigningKey;
 use icn_core::services::LedgerServiceImpl;
 use icn_core::supervisor::effect_dispatcher::EffectDispatcher;
 use icn_core::supervisor::governance_executor::KernelGovernanceExecutor;
@@ -16,7 +15,6 @@ use icn_kernel_api::protocol_params::StubParamStore;
 use icn_ledger::types::ProvenanceRef;
 use icn_ledger::Ledger;
 use icn_store::SledStore;
-use sha2::{Digest, Sha256};
 use std::sync::{mpsc, Arc};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
@@ -29,10 +27,12 @@ const AMOUNT: i64 = 4;
 async fn budget_funds_liability_but_only_spend_credits_beneficiary() -> Result<()> {
     let treasury = KeyPair::generate()?.did().clone();
     let beneficiary = KeyPair::generate()?.did().clone();
-    // Fixed fixture for the liability account of (alpha-coop, budget-access, compute-hours).
-    // Pin the expected destination independently of the journal and its account order.
-    let seed = Sha256::digest(b"icn:budget:liability:v1\0alpha-coop\0budget-access\0compute-hours");
-    let liability = Did::from_public_key(&SigningKey::from_bytes(&seed.into()).verifying_key());
+    // Golden destination for (alpha-coop, budget-access, compute-hours), computed
+    // outside ICN using the v1 liability convention. Characterizes the existing
+    // domain-keyed allocation, without endorsing a future account policy.
+    let liability: Did = "did:icn:zDhfGLtNQBLhehjQmVY7ejMsd2s2MvpMNzpoP3XczQFRK".parse()?;
+    assert_ne!(treasury, beneficiary);
+    assert_ne!(treasury, liability);
     assert_ne!(beneficiary, liability);
 
     let allocation = ProposalPayload::Budget {
@@ -123,6 +123,18 @@ async fn budget_funds_liability_but_only_spend_credits_beneficiary() -> Result<(
                 if receipt_id == &receipt && decision_hash == &decision
         ));
         assert_eq!(entry.accounts.len(), 2);
+        let excluded = if proposal == "allocate" {
+            &beneficiary
+        } else {
+            &liability
+        };
+        assert!(
+            entry
+                .accounts
+                .iter()
+                .all(|delta| &delta.account_id != excluded),
+            "{proposal} also touched the other destination"
+        );
         assert!(entry.accounts.iter().all(|a| a.currency == UNIT));
         assert!(
             entry.accounts.iter().any(|a| {
