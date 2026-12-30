@@ -1,0 +1,53 @@
+name: SDIS reopen diagnostics
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sdis-reopen-probe.yml'
+      - 'tools/sdis-reopen-probe/**'
+permissions:
+  contents: read
+jobs:
+  stages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        revision:
+          - 0eeea02e38328bb878432adc77429aa8fefef11c
+          - 02753622a43763c3aa3fa2917ac9277f2b00264f
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: harness
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: tools/sdis-reopen-probe
+      - uses: actions/checkout@v6
+        with:
+          path: subject
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: ./subject/.github/actions/install-build-tools
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Repeat untouched SDIS reopen and isolate write, decode and unlock
+        working-directory: subject/icn
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          fixtures="$(mktemp -d /dev/shm/sdis.XXXXXXXX)"
+          trap 'rm -rf "$fixtures"' EXIT
+          test "$(stat -f -c %T "$fixtures")" = tmpfs
+          failed=0
+          for i in {1..8}; do
+            if cargo test --config "target.x86_64-unknown-linux-gnu.runner=['env', 'TMPDIR=$fixtures']" --locked -p icn-identity --features post-quantum --test pq_encrypted_reopen -- sdis_identity_keeps_pq_keys --exact | tee "$RUNNER_TEMP/case"; then
+              grep -Fx 'test sdis_identity_keeps_pq_keys ... ok' "$RUNNER_TEMP/case"
+            else
+              failed=1
+            fi
+          done
+          cat ../../harness/tools/sdis-reopen-probe/probe.rs >> crates/icn-identity/src/keystore.rs
+          cargo test --config "target.x86_64-unknown-linux-gnu.runner=['env', 'TMPDIR=$fixtures']" --locked -p icn-identity --features post-quantum --lib -- keystore::sdis_reopen_probe::verify_each_sdis_stage --exact | tee "$RUNNER_TEMP/stages"
+          grep -Fx 'test keystore::sdis_reopen_probe::verify_each_sdis_stage ... ok' "$RUNNER_TEMP/stages"
+          test "$failed" = 0
