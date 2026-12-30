@@ -905,39 +905,44 @@ impl AgeKeyStore {
             identity_bundle.x25519_public_bytes(),
         );
 
-        // Extract secret and public bytes from DidKey
-        let (secret_bytes, public_bytes) = match did_key {
-            crate::DidKey::Software {
+        // V3 cannot persist ML-DSA or ML-KEM material. Keep the existing
+        // classical writer only for builds that do not generate those keys.
+        #[cfg(not(feature = "post-quantum"))]
+        {
+            // Extract secret and public bytes from DidKey
+            let (secret_bytes, public_bytes) = match did_key {
+                crate::DidKey::Software {
+                    secret_bytes,
+                    verifying_key,
+                    ..
+                } => (Zeroizing::new(**secret_bytes), verifying_key.to_bytes()),
+                crate::DidKey::Hardware { .. } => {
+                    anyhow::bail!("Cannot initialize keystore with hardware-backed key")
+                }
+            };
+
+            // Save to disk (v3 format for multi-device)
+            let stored_v3 = StoredKeyV3 {
+                version: 3,
                 secret_bytes,
-                verifying_key,
-                ..
-            } => (Zeroizing::new(**secret_bytes), verifying_key.to_bytes()),
-            crate::DidKey::Hardware { .. } => {
-                anyhow::bail!("Cannot initialize keystore with hardware-backed key")
-            }
-        };
+                public_bytes,
+                did: identity_bundle.did().as_str().to_string(),
+                tls_cert_der: identity_bundle.tls_cert().as_ref().to_vec(),
+                tls_key_der: Zeroizing::new(identity_bundle.tls_key_der_bytes().to_vec()),
+                tls_binding_sig: identity_bundle.binding_info().tls_binding_sig.clone(),
+                created_at: identity_bundle.binding_info().created_at,
+                x25519_secret: Zeroizing::new(identity_bundle.x25519_secret_bytes().to_vec()),
+                x25519_public: *identity_bundle.x25519_public_bytes(),
+                did_document: did_document.clone(),
+                device_id: "device-1".to_string(),
+                rotation_chain: Vec::new(),
+            };
 
-        // Save to disk (v3 format for multi-device)
-        let stored_v3 = StoredKeyV3 {
-            version: 3,
-            secret_bytes,
-            public_bytes,
-            did: identity_bundle.did().as_str().to_string(),
-            tls_cert_der: identity_bundle.tls_cert().as_ref().to_vec(),
-            tls_key_der: Zeroizing::new(identity_bundle.tls_key_der_bytes().to_vec()),
-            tls_binding_sig: identity_bundle.binding_info().tls_binding_sig.clone(),
-            created_at: identity_bundle.binding_info().created_at,
-            x25519_secret: Zeroizing::new(identity_bundle.x25519_secret_bytes().to_vec()),
-            x25519_public: *identity_bundle.x25519_public_bytes(),
-            did_document: did_document.clone(),
-            device_id: "device-1".to_string(),
-            rotation_chain: Vec::new(),
-        };
+            Self::encrypt_and_save_v3(&path, &stored_v3, passphrase)?;
+            info!("Saved encrypted v3 keystore (multi-device) to {:?}", path);
+        }
 
-        Self::encrypt_and_save_v3(&path, &stored_v3, passphrase)?;
-        info!("Saved encrypted v3 keystore (multi-device) to {:?}", path);
-
-        Ok(Self {
+        let store = Self {
             path,
             identity_bundle: Some(identity_bundle),
             did_document: Some(did_document),
@@ -946,7 +951,12 @@ impl AgeKeyStore {
             anchor: None,
             keybundles: Vec::new(),
             current_keybundle_version: 0,
-        })
+        };
+        // V4 already supports identities without an SDIS anchor. Write once,
+        // before returning the new identity, without upgrading existing files.
+        #[cfg(feature = "post-quantum")]
+        store.save_v4(passphrase)?;
+        Ok(store)
     }
 
     /// Open an existing keystore (locked)
