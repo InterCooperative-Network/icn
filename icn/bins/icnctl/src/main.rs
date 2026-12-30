@@ -456,7 +456,7 @@ enum ReceiptCommands {
         #[arg(short, long, default_value = "http://localhost:8080")]
         gateway: String,
 
-        /// Cooperative ID for an additional ledger query (also requires ledger:read)
+        /// Cooperative hint for journal-only chains and ledger lookup (requires ledger:read)
         #[arg(short, long)]
         coop_id: Option<String>,
 
@@ -14954,11 +14954,15 @@ async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
                 bail!("Invalid decision hash: expected 64 hex characters");
             }
 
-            if let Some(coop) = &coop_id {
+            // Journal-only decisions need the caller's ledger hint on the first
+            // request. Authorization remains with the gateway. Never retry a 404.
+            let path = if let Some(coop) = &coop_id {
                 icn_gateway::validation::validate_coop_id(coop)
                     .map_err(|e| anyhow::anyhow!("Invalid cooperative ID: {e}"))?;
-            }
-            let path = format!("receipts/chain/{decision_hash}");
+                format!("receipts/chain/{decision_hash}?domain_id={coop}")
+            } else {
+                format!("receipts/chain/{decision_hash}")
+            };
             let chain: ReceiptChainResponse = receipt_get(&gateway, &path, &token).await?;
             if !chain.decision_hash.eq_ignore_ascii_case(&decision_hash) {
                 bail!("Gateway returned a different decision");

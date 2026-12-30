@@ -163,12 +163,32 @@ class CliTests(ClientTests):
                     self.assertEqual(self.server.requests[0][1],
                                      "Bearer cli-override" if args else "Bearer fixture-bearer")
 
+    def test_forced_accept_forwards_only_an_explicit_cooperative(self):
+        journal = dict(entryId="entry", decisionReceiptId="receipt", decisionHash=DECISION,
+                       accountCount=2, timestamp=1)
+        forced = dict(CHAIN, journalEntries=[journal])
+        path = f"/v1/receipts/chain/{DECISION}"
+        result = self.cli("chain", [(404, None)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HTTP 404", result.stderr)
+        self.assertEqual(self.server.requests, [(path, "Bearer fixture-bearer")])
+
+        result = self.cli("chain", [(200, forced), (200, LEDGER)], "--coop-id", "food-coop")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, [
+            (path + "?domain_id=food-coop", "Bearer fixture-bearer"),
+            (f"/v1/ledger/food-coop/entries/by-decision?decision_hash={DECISION}", "Bearer fixture-bearer"),
+        ])
+        data = json.loads(result.stdout)
+        self.assertIsNone(data["governance"])
+        self.assertEqual(data["journalEntries"], [journal])
+
     def test_additional_ledger_query_uses_the_same_bearer_and_must_succeed(self):
         for code in (200, 403, 404):
             result = self.cli("chain", [(200, CHAIN), (code, LEDGER)],
                               "--coop-id", "fixture", "--token", "cli-override")
             self.assertEqual(self.server.requests, [
-                (f"/v1/receipts/chain/{DECISION}", "Bearer cli-override"),
+                (f"/v1/receipts/chain/{DECISION}?domain_id=fixture", "Bearer cli-override"),
                 (f"/v1/ledger/fixture/entries/by-decision?decision_hash={DECISION}", "Bearer cli-override"),
             ])
             if code == 200:
@@ -196,7 +216,7 @@ class CliTests(ClientTests):
                 self.assertEqual(output["governance"]["domainId"], domain)
                 self.assertEqual(output["ledgerEntries"]["transactions"], [])
                 self.assertEqual(self.server.requests, [
-                    (f"/v1/receipts/chain/{DECISION}", "Bearer fixture-bearer"),
+                    (f"/v1/receipts/chain/{DECISION}?domain_id=fixture", "Bearer fixture-bearer"),
                     (f"/v1/ledger/fixture/entries/by-decision?decision_hash={DECISION}", "Bearer fixture-bearer"),
                 ])
 
@@ -210,7 +230,7 @@ class CliTests(ClientTests):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("does not match the receipt domain", result.stderr)
                 self.assertEqual(self.server.requests, [
-                    (f"/v1/receipts/chain/{DECISION}", "Bearer fixture-bearer"),
+                    (f"/v1/receipts/chain/{DECISION}?domain_id=fixture", "Bearer fixture-bearer"),
                 ])
 
     def test_hidden_chain_is_never_retried_or_followed_by_ledger_read(self):
@@ -219,7 +239,7 @@ class CliTests(ClientTests):
         self.assertEqual(result.stdout, "")
         self.assertIn("HTTP 404", result.stderr)
         self.assertEqual(self.server.requests, [
-            (f"/v1/receipts/chain/{DECISION}", "Bearer fixture-bearer"),
+            (f"/v1/receipts/chain/{DECISION}?domain_id=fixture", "Bearer fixture-bearer"),
         ])
 
     def test_ledger_body_and_provenance_are_required(self):
