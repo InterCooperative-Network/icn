@@ -663,10 +663,17 @@ fn an_interrupted_init_never_leaves_a_partial_identity_and_the_retry_explains_it
         staging.is_dir(),
         "the unfinished keystore's private directory must be identifiable by name"
     );
-    assert!(
-        staging.join("identity.age").is_file(),
-        "the partial keystore must sit INSIDE the private staging directory, never at identity.age"
-    );
+    // SIGXFSZ interrupts the atomic writer before it publishes even the staged identity.
+    use std::os::unix::fs::MetadataExt as _;
+    let mut entries = std::fs::read_dir(&staging).unwrap();
+    let partial = entries.next().expect("missing interrupted write").unwrap();
+    assert!(entries.next().is_none(), "unexpected extra staging entries");
+    assert_ne!(partial.file_name(), "identity.age");
+    let md = std::fs::symlink_metadata(partial.path()).unwrap();
+    assert!(md.is_file());
+    assert_eq!(md.nlink(), 1);
+    assert_eq!(md.mode() & 0o7777, 0o600);
+    assert_eq!(md.len(), 2 * 512, "must reach the imposed file size limit");
     let before = snapshot(&fx.data);
     let retry = run_init(&fx);
     let t = text(&retry);
