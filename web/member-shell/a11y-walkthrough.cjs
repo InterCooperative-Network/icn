@@ -126,6 +126,21 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     log('reduced_motion_standing_visible', await rmPage.isVisible('#standing-section').catch(() => false));
     await rmPage.screenshot({ path: `${OUT}/04-reduced-motion.png`, fullPage: true });
 
+    // Exercise the native skip link on a fresh page, without disturbing the Tab trail.
+    await rmPage.keyboard.press('Tab');
+    log('skip_first', await rmPage.locator('a.skip-link:focus').count() === 1);
+    if (report.steps.skip_first) {
+      await rmPage.keyboard.press('Enter');
+      log('skip_target', await rmPage.evaluate(() => {
+        const main = document.querySelector('main#main:focus');
+        if (!main) return false;
+        const style = getComputedStyle(main);
+        return style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0;
+      }));
+      await rmPage.keyboard.press('Tab');
+      log('skip_continuation', await rmPage.locator('main :focus').count() === 1);
+    }
+
     writeFileSync(`${OUT}/walkthrough-report.json`, JSON.stringify(report, null, 2));
 
     // Fail closed on a regression: a regenerated run must NOT exit 0 / print
@@ -135,6 +150,9 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     // reproduction command can never be mistaken for a fresh pass after the
     // member-shell markup regresses.
     const failures = [];
+    if (!report.steps.skip_first || !report.steps.skip_target || !report.steps.skip_continuation) {
+      failures.push('keyboard: skip link must visibly focus main and continue inside it');
+    }
     if (report.axe.violation_count > 0) {
       failures.push(`axe: ${report.axe.violation_count} WCAG violation(s) [${report.axe.violations.map((v) => v.id).join(', ')}]`);
     }
