@@ -11,13 +11,16 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
+use actix_codec::Framed;
+use actix_http::ws::{Codec, Frame, Message};
 use actix_web::{web, App, HttpServer};
-use awc::ws::{Frame, Message};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use icn_gateway::auth::{AuthManager, TokenClaims};
 use icn_gateway::events::{EventBroadcaster, GatewayEvent};
 use icn_gateway::session_authority::SessionAuthority;
 use icn_identity::IdentityBundle;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const SECRET: &[u8] = b"websocket-authority-integration-secret";
 const COOP_ID: &str = "test-coop";
@@ -50,7 +53,45 @@ async fn start_server(
     .run();
     let handle = server.handle();
     actix_web::rt::spawn(server);
-    (handle, format!("ws://{address}/ws/{COOP_ID}"))
+    (handle, address.to_string())
+}
+
+/// Opens a WebSocket to the test server over plain HTTP/1.1.
+///
+/// The upgrade request is written by hand so that the test needs no HTTP
+/// client crate. The response head is read one byte at a time so that no
+/// WebSocket frame is consumed before the codec takes over.
+async fn connect(address: &str) -> Framed<TcpStream, Codec> {
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("connect to test server");
+    let request = format!(
+        "GET /ws/{COOP_ID} HTTP/1.1\r\n\
+         Host: {address}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         \r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("send upgrade request");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
+            .await
+            .expect("timed out waiting for upgrade response")
+            .expect("read upgrade response");
+        head.push(byte);
+    }
+    let head = String::from_utf8_lossy(&head);
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "expected a WebSocket upgrade, received {head}"
+    );
+    Framed::new(stream, Codec::new().client_mode())
 }
 
 async fn authenticate<S, E>(socket: &mut S, token: &str)
@@ -101,12 +142,8 @@ fn protected_event() -> GatewayEvent {
 async fn revoked_connection_receives_no_live_event() {
     let (authority, token, claims) = authority_and_token(Duration::from_secs(3600));
     let broadcaster = Arc::new(EventBroadcaster::new());
-    let (server, url) = start_server(authority.clone(), broadcaster.clone()).await;
-    let (_response, mut socket) = awc::Client::new()
-        .ws(url)
-        .connect()
-        .await
-        .expect("connect WebSocket");
+    let (server, address) = start_server(authority.clone(), broadcaster.clone()).await;
+    let mut socket = connect(&address).await;
     authenticate(&mut socket, &token).await;
 
     authority.revoke(&claims).expect("revoke credential");
@@ -126,12 +163,8 @@ async fn revoked_connection_receives_no_backfill() {
     let (authority, token, claims) = authority_and_token(Duration::from_secs(3600));
     let broadcaster = Arc::new(EventBroadcaster::new());
     broadcaster.broadcast(COOP_ID, protected_event()).await;
-    let (server, url) = start_server(authority.clone(), broadcaster).await;
-    let (_response, mut socket) = awc::Client::new()
-        .ws(url)
-        .connect()
-        .await
-        .expect("connect WebSocket");
+    let (server, address) = start_server(authority.clone(), broadcaster).await;
+    let mut socket = connect(&address).await;
     authenticate(&mut socket, &token).await;
 
     authority.revoke(&claims).expect("revoke credential");
@@ -157,12 +190,8 @@ async fn revoked_connection_receives_no_backfill() {
 async fn expired_connection_receives_no_live_event() {
     let (authority, token, _claims) = authority_and_token(Duration::from_secs(1));
     let broadcaster = Arc::new(EventBroadcaster::new());
-    let (server, url) = start_server(authority, broadcaster.clone()).await;
-    let (_response, mut socket) = awc::Client::new()
-        .ws(url)
-        .connect()
-        .await
-        .expect("connect WebSocket");
+    let (server, address) = start_server(authority, broadcaster.clone()).await;
+    let mut socket = connect(&address).await;
     authenticate(&mut socket, &token).await;
 
     tokio::time::sleep(Duration::from_secs(2)).await;

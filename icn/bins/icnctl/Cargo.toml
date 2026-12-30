@@ -87,7 +87,8 @@ tempfile = "3.24"
 # inherited independently of stdin — and a passphrase test blocks forever on the
 # developer's own terminal. Already in the lock file via other crates.
 libc = "0.2"
-actix-web = "4"
+# HTTP/1.x only: no listener negotiates HTTP/2, and the `http2` feature pulls h2 0.3 (RUSTSEC-2026-0258).
+actix-web = { version = "4", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "cookies", "unicode", "compat", "ws"] }
 actix-web-httpauth = "0.8"
 actix-rt = "2"
 icn-governance-actor = { path = "../../apps/governance" }
