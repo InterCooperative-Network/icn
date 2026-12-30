@@ -77,6 +77,7 @@ jobs:
             # pack + the dependency tree the drivers borrow, both validators, and
             # this workflow file.
             member_shell_relevant:
+              - 'icn/apps/governance/src/http/models.rs'
               - 'web/member-shell/**'
               - 'web/rehearsal-landing/**'
               - 'web/pilot-ui/fixtures/icn-organizer-demo/**'
@@ -1033,6 +1034,10 @@ jobs:
           mkdir -p member-shell-a11y-out
           node web/member-shell/pending-publish.test.cjs    http://127.0.0.1:8099
           node web/member-shell/a11y-walkthrough.cjs        http://127.0.0.1:8099 ./member-shell-a11y-out
+          for variant in community process-evidence; do
+            MSHELL_SET="$variant" node web/member-shell/a11y-walkthrough.cjs \
+              http://127.0.0.1:8099 "./member-shell-a11y-out/$variant"
+          done
           node web/member-shell/organizer-workflow.test.cjs http://127.0.0.1:8099
           node web/member-shell/organizer-a11y.cjs          http://127.0.0.1:8099 ./member-shell-a11y-out
 
