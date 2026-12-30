@@ -112,10 +112,7 @@ fn stored_identity_is_unchanged_after_reopen() -> Result<()> {
     drop(store);
 
     let mut reopened = AgeKeyStore::open(&path)?;
-    ensure!(
-        reopened.is_locked(),
-        "a reopened store was not locked"
-    );
+    ensure!(reopened.is_locked(), "a reopened store was not locked");
     reopened.unlock(passphrase)?;
     let again = reopened.get_keypair()?;
 
