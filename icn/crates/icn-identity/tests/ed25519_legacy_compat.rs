@@ -57,7 +57,10 @@ fn legacy_key_bytes_keep_the_same_did() -> Result<()> {
 fn legacy_key_bytes_reject_a_public_key_that_is_not_theirs() -> Result<()> {
     let secret = bytes32(SECRET_HEX)?;
     let other = bytes32(OTHER_PUBLIC_HEX)?;
-    ensure!(KeyPair::from_bytes(&secret, &other).is_err(), "a mismatched public key was accepted");
+    ensure!(
+        KeyPair::from_bytes(&secret, &other).is_err(),
+        "a mismatched public key was accepted"
+    );
     Ok(())
 }
 
@@ -70,7 +73,10 @@ fn legacy_key_produces_and_verifies_the_published_signature() -> Result<()> {
 
     let key = Did::from_str(LEGACY_DID)?.to_verifying_key()?;
     let signature = Signature::from_bytes(&expected);
-    ensure!(key.verify(MESSAGE, &signature).is_ok(), "the published signature did not verify");
+    ensure!(
+        key.verify(MESSAGE, &signature).is_ok(),
+        "the published signature did not verify"
+    );
     ensure!(
         key.verify_strict(MESSAGE, &signature).is_ok(),
         "the published signature did not verify strictly"
@@ -83,7 +89,8 @@ fn legacy_key_produces_and_verifies_the_published_signature() -> Result<()> {
     let mut altered = expected;
     altered[0] ^= 0x01;
     ensure!(
-        key.verify(MESSAGE, &Signature::from_bytes(&altered)).is_err(),
+        key.verify(MESSAGE, &Signature::from_bytes(&altered))
+            .is_err(),
         "an altered signature verified"
     );
     Ok(())
@@ -105,7 +112,10 @@ fn stored_identity_is_unchanged_after_reopen() -> Result<()> {
     drop(store);
 
     let mut reopened = AgeKeyStore::open(&path)?;
-    ensure!(reopened.is_locked(), "a reopened store was not locked");
+    ensure!(
+        reopened.is_locked(),
+        "a reopened store was not locked"
+    );
     reopened.unlock(passphrase)?;
     let again = reopened.get_keypair()?;
 
@@ -116,7 +126,8 @@ fn stored_identity_is_unchanged_after_reopen() -> Result<()> {
 
     let key = Did::from_str(&did)?.to_verifying_key()?;
     ensure!(
-        key.verify(message, &Signature::from_bytes(&signature)).is_ok(),
+        key.verify(message, &Signature::from_bytes(&signature))
+            .is_ok(),
         "the signature made before reopening did not verify through the DID"
     );
     Ok(())
