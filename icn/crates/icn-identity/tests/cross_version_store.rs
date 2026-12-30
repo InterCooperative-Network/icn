@@ -21,11 +21,7 @@ fn check_store(dir: &std::path::Path, write: bool, sdis: bool) -> Result<()> {
     let path = dir.join(format!("{name}.age"));
     let evidence = dir.join(format!("{name}.bin"));
     let passphrase = b"disposable-ci-fixture";
-    let original = if write {
-        None
-    } else {
-        Some(fs::read(&path)?)
-    };
+    let original = if write { None } else { Some(fs::read(&path)?) };
     let mut store = if write {
         ensure!(!path.exists() && !evidence.exists());
         let mut writer = AgeKeyStore::init(&path, passphrase)?;
