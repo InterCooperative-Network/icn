@@ -34,6 +34,12 @@ jobs:
             tools/pq-kem-compat
             icn/crates/icn-crypto-pq/tests/fixtures
           persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: mixed
+          ref: a1819fd1094fb9dcc8b3fcea267aff227fc308d8
+          sparse-checkout: tools/mixed-3103
+          persist-credentials: false
       - uses: ./store/.github/actions/install-build-tools
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Stage test-only module and verify provider and production graph
@@ -43,6 +49,8 @@ jobs:
           test "$(git -C store rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           test "$(git -C harness rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           test "$(git -C provider rev-parse HEAD)" = 7bd3d7df56fcef468cc3da0145b1593a86e6b59d
+          test "$(git -C mixed rev-parse HEAD)" = a1819fd1094fb9dcc8b3fcea267aff227fc308d8
+          echo 'ab228e75db9581fd877ba8dc08d1e6128463b29faaaf4f45551787a408e39734  mixed/tools/mixed-3103/mixed_pq_store.rs' | sha256sum -c -
           provider="$GITHUB_WORKSPACE/provider/tools/pq-kem-compat"
           harness="$GITHUB_WORKSPACE/harness/tools/pq-encrypted-import"
           mkdir "$RUNNER_TEMP/combined"
@@ -56,12 +64,18 @@ jobs:
           grep -F 'curve25519-dalek v4.1.4 ' "$RUNNER_TEMP/before.tree"
 
           # Use Rust module privacy to test both private interfaces in place.
-          # Only the disposable copy gains declarations and a dev dependency.
+          # Only the disposable copy gains declarations and dev dependencies.
           identity=crates/icn-identity
           cp "$provider/tests/stored_import.rs" "$identity/src/stored_import.rs"
           cp "$harness/encrypted_store.rs" "$identity/src/encrypted_store.rs"
           printf '\n#[cfg(all(test, feature = "post-quantum"))]\nmod stored_import;\n' >> "$identity/src/lib.rs"
           printf '\n#[path = "encrypted_store.rs"]\nmod encrypted_store;\n' >> "$identity/src/stored_import.rs"
+
+          test ! -e "$identity/src/provider_ops.rs"
+          test ! -e "$identity/tests/mixed_pq_store.rs"
+          cp "$harness/provider_ops.rs" "$identity/src/provider_ops.rs"
+          printf '\n#[path = "provider_ops.rs"]\nmod provider_ops;\n' >> "$identity/src/stored_import.rs"
+          cp "$GITHUB_WORKSPACE/mixed/tools/mixed-3103/mixed_pq_store.rs" "$identity/tests/"
 
           # The pinned adapter target has a manifest-relative include_str! for
           # its public ACVP tests. Mirror that fixture for compilation only.
@@ -69,6 +83,7 @@ jobs:
           install -D -m 0644 "$GITHUB_WORKSPACE/provider/$fixture" "$fixture"
           grep '^libcrux-ml-kem = ' "$provider/Cargo.toml" > "$RUNNER_TEMP/provider.dep"
           test "$(wc -l < "$RUNNER_TEMP/provider.dep")" -eq 1
+          echo 'libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa65"] }' >> "$RUNNER_TEMP/provider.dep"
           sed -i "/^\[dev-dependencies\]$/r $RUNNER_TEMP/provider.dep" "$identity/Cargo.toml"
           cargo tree -p icn-identity --features post-quantum --edges normal,dev > /dev/null
           python3 - "$GITHUB_WORKSPACE/store/icn/Cargo.lock" <<'PY'
@@ -101,10 +116,16 @@ jobs:
           checksum = "39c44bacc9330cc97492ab535ac35edcb65085509e6643a9d17366eaf91f2949"
           if [(p["version"], p["checksum"]) for p in providers] != [("0.0.13", checksum)]:
               raise SystemExit("unexpected ML-KEM provider pin")
+          dsa = [p for p in packages if p["name"] == "libcrux-ml-dsa"]
+          expected = "2b00332309ea847bf528a0676c6115b506711fa755a9546949d72291d849b1c5"
+          if [(p["version"], p["checksum"]) for p in dsa] != [("0.0.13", expected)]:
+              raise SystemExit("unexpected ML-DSA provider pin")
           PY
           graph > "$RUNNER_TEMP/after.tree"
           diff -u "$RUNNER_TEMP/before.tree" "$RUNNER_TEMP/after.tree"
           cargo test --locked -p icn-identity --features post-quantum --lib --no-run
+          cargo test --locked -p icn-identity --no-default-features --features post-quantum --test mixed_pq_store --no-run
+          cargo test --locked -p icn-identity --no-default-features --test mixed_pq_store --no-run
       - name: Require fresh and SDIS encrypted reopen with public-only import checks
         shell: bash
         run: |
@@ -131,3 +152,52 @@ jobs:
               }'
           git -C "$GITHUB_WORKSPACE/store" diff --exit-code -- icn
           git -C "$GITHUB_WORKSPACE/provider" diff --exit-code -- tools/pq-kem-compat
+      - name: Verify both providers after PQ-on write, PQ-off edit and PQ-on reopen
+        shell: bash
+        env:
+          MIXED_LANE: version-check
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          cd "$RUNNER_TEMP/combined/icn"
+          test "$(stat -f -c %T /dev/shm)" = tmpfs
+          MIXED_DIR="$(mktemp -d /dev/shm/mixed-3103.XXXXXXXX)"
+          export MIXED_DIR
+          trap 'rm -rf -- "${MIXED_DIR:?}"' EXIT
+          phase() {
+            local mode=$1
+            shift
+            echo "MIXED_PHASE=$mode"
+            MIXED_PHASE="$mode" cargo test --locked --offline -p icn-identity --no-default-features \
+              --test mixed_pq_store "$@" -- --ignored --format pretty --test-threads=1 --show-output 2>&1 |
+              awk -v mode="$mode" '
+                /^test mixed_fresh \.\.\. ok$/ { fresh++; print }
+                /^test mixed_sdis \.\.\. ok$/ { sdis++; print }
+                /^test mixed_(fresh|sdis) \.\.\. FAILED$/ { print }
+                /^MIXED sdis=(true|false) updated=(true|false) document=(true|false) identity=(true|false) dsa=(true|false) kem=(true|false) anchor=(true|false) bundles=(true|false)$/ { print; rows++ }
+                /^OPERATIONS sdis=false signature=true agreement=true bundle=na$/ { print; fresh_ops++ }
+                /^OPERATIONS sdis=true signature=true agreement=true bundle=pass$/ { print; sdis_ops++ }
+                END {
+                  if (fresh != 1 || sdis != 1 || (mode == "verify" && rows != 2)) exit 1
+                  if (mode == "verify" && (fresh_ops != 1 || sdis_ops != 1)) exit 1
+                }'
+          }
+          phase write --features post-quantum
+          phase edit
+          phase verify --features post-quantum
+          fresh=stored_import::provider_ops::fresh_mixed_expanded_kem_and_dsa_interoperate
+          sdis=stored_import::provider_ops::sdis_mixed_expanded_kem_and_dsa_interoperate
+          cargo test --locked --offline -p icn-identity --features post-quantum --lib \
+            -- --exact "$fresh" "$sdis" --test-threads=1 --format pretty 2>&1 |
+            awk -v f="$fresh" -v s="$sdis" '
+              $0 == "test " f " ... ok" { fresh++ }
+              $0 == "test " s " ... ok" { sdis++ }
+              END {
+                print f, fresh == 1 ? "PASS" : "MISSING OR FAILED"
+                print s, sdis == 1 ? "PASS" : "MISSING OR FAILED"
+                if (fresh != 1 || sdis != 1) exit 1
+              }'
+          git -C "$GITHUB_WORKSPACE/store" diff --exit-code -- icn
+          git -C "$GITHUB_WORKSPACE/provider" diff --exit-code -- tools/pq-kem-compat
+          git -C "$GITHUB_WORKSPACE/mixed" diff --exit-code -- tools/mixed-3103
