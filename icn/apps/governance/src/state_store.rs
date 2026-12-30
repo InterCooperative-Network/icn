@@ -7,12 +7,17 @@
 use anyhow::Result;
 use std::sync::Arc;
 
+use icn_governance::subject_recognition::SubjectRecognitionV1;
 use icn_governance::{
     ActorModelError, Delegation, DelegationId, DomainPolicyId, GovernanceDomain,
     GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId,
     SubjectAdmissionV1, Timestamp, Vote, VotingProcessSnapshotV1,
 };
-use icn_identity::{authority_log::SubjectId, Did};
+use icn_identity::{
+    authority_log::{SubjectId, WitnessSignature},
+    subject_context::{ContextSalt, SubjectContextGenesisV1, SubjectContextKind},
+    Did,
+};
 use icn_store::{CompareAndPut, Store};
 
 use crate::close_journal::CloseJournalEntry;
@@ -84,7 +89,32 @@ pub trait GovernanceStateStore: Send + Sync {
     /// Return all proposals in the store.
     fn list_proposals(&self) -> Result<Vec<Proposal>>;
 
-    // --- Subject-mode admission and process snapshots ---
+    // --- Subject-mode recognition, admission, and process snapshots ---
+
+    /// Load a recognition only after re-verifying its persisted GEN-A genesis
+    /// evidence. **Default impl FAILS CLOSED**.
+    fn get_subject_recognition(
+        &self,
+        _domain_id: &GovernanceDomainId,
+        _subject: &SubjectId,
+    ) -> Result<Option<SubjectRecognitionV1>> {
+        anyhow::bail!(
+            "subject-recognition persistence not implemented by this GovernanceStateStore"
+        )
+    }
+
+    /// Atomically create recognition evidence after verifying that `genesis`
+    /// derives the exact recognition. Exact replay is idempotent; all other
+    /// second writes are refused.
+    fn create_subject_recognition(
+        &self,
+        _recognition: &SubjectRecognitionV1,
+        _genesis: &SubjectContextGenesisV1,
+    ) -> Result<()> {
+        anyhow::bail!(
+            "this GovernanceStateStore cannot create subject recognition atomically; refusing"
+        )
+    }
 
     /// Load the immutable admission fact for one Subject in one domain.
     ///
@@ -100,9 +130,10 @@ pub trait GovernanceStateStore: Send + Sync {
 
     /// Atomically create an immutable Subject admission record.
     ///
-    /// An exact replay is idempotent. A different record under the same
-    /// `(domain, Subject)` key is refused. Implementations that cannot perform
-    /// the create atomically must fail closed.
+    /// Matching durable recognition evidence must already exist. An exact
+    /// replay is idempotent. A different record under the same `(domain,
+    /// Subject)` key is refused. Implementations that cannot perform the
+    /// create atomically must fail closed.
     fn create_subject_admission(&self, _admission: &SubjectAdmissionV1) -> Result<()> {
         anyhow::bail!(
             "this GovernanceStateStore cannot create a subject admission atomically; refusing"
@@ -311,6 +342,10 @@ fn subject_admission_key(domain_id: &GovernanceDomainId, subject: &SubjectId) ->
     format!("gov:subject-admission:{}:{subject}", domain_id.0).into_bytes()
 }
 
+fn subject_recognition_key(domain_id: &GovernanceDomainId, subject: &SubjectId) -> Vec<u8> {
+    format!("gov:subject-recognition:{}:{subject}", domain_id.0).into_bytes()
+}
+
 fn voting_process_snapshot_key(proposal_id: &ProposalId) -> Vec<u8> {
     format!("gov:voting-process:{}", proposal_id.0).into_bytes()
 }
@@ -352,6 +387,93 @@ pub(crate) fn load_json<T: for<'a> serde::Deserialize<'a>>(
     match store.get(key)? {
         Some(v) => Ok(Some(serde_json::from_slice::<T>(&v)?)),
         None => Ok(None),
+    }
+}
+
+/// Private durable wire for GEN-B recognition evidence.
+///
+/// `SubjectRecognitionV1` deliberately has no public serde/wire form. The
+/// store persists its GEN-A proof bundle instead, then derives and verifies the
+/// recognition again on every read.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSubjectRecognitionWire {
+    genesis_version: u16,
+    context_kind: u8,
+    context_id: String,
+    context_salt: [u8; 32],
+    inception_body_bytes: Vec<u8>,
+    inception_witness: Vec<u8>,
+    authorize_body_bytes: Vec<u8>,
+    authorize_witness: Vec<u8>,
+    recognition_hash: [u8; 32],
+}
+
+impl StoredSubjectRecognitionWire {
+    fn verified(
+        recognition: &SubjectRecognitionV1,
+        genesis: &SubjectContextGenesisV1,
+    ) -> Result<Self> {
+        recognition.verify_against_genesis(genesis)?;
+        Ok(Self {
+            genesis_version: genesis.version,
+            context_kind: genesis.context_kind.tag(),
+            context_id: genesis.context_id.clone(),
+            context_salt: *genesis.context_salt.as_bytes(),
+            inception_body_bytes: genesis.inception_body_bytes.clone(),
+            inception_witness: genesis.inception_witness.as_bytes().to_vec(),
+            authorize_body_bytes: genesis.authorize_body_bytes.clone(),
+            authorize_witness: genesis.authorize_witness.as_bytes().to_vec(),
+            recognition_hash: *recognition.recognition_hash().as_bytes(),
+        })
+    }
+
+    fn derive(
+        self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<SubjectRecognitionV1> {
+        if self.context_kind != SubjectContextKind::GovernanceDomainV1.tag() {
+            anyhow::bail!(
+                "stored subject recognition has unsupported context-kind tag {:#04x}",
+                self.context_kind
+            );
+        }
+        let inception_witness: [u8; 64] =
+            self.inception_witness.try_into().map_err(|v: Vec<u8>| {
+                anyhow::anyhow!(
+                    "stored subject recognition has {}-byte inception witness, expected 64",
+                    v.len()
+                )
+            })?;
+        let authorize_witness: [u8; 64] =
+            self.authorize_witness.try_into().map_err(|v: Vec<u8>| {
+                anyhow::anyhow!(
+                    "stored subject recognition has {}-byte authorize witness, expected 64",
+                    v.len()
+                )
+            })?;
+        let genesis = SubjectContextGenesisV1 {
+            version: self.genesis_version,
+            context_kind: SubjectContextKind::GovernanceDomainV1,
+            context_id: self.context_id,
+            context_salt: ContextSalt::from_bytes(self.context_salt),
+            inception_body_bytes: self.inception_body_bytes,
+            inception_witness: WitnessSignature::from_bytes(inception_witness),
+            authorize_body_bytes: self.authorize_body_bytes,
+            authorize_witness: WitnessSignature::from_bytes(authorize_witness),
+        };
+        let recognition = SubjectRecognitionV1::recognize_bootstrap_rehearsal(domain_id, &genesis)?;
+        if recognition.subject() != subject {
+            anyhow::bail!(
+                "stored subject recognition derives subject {}, not key subject {}",
+                recognition.subject(),
+                subject
+            );
+        }
+        if recognition.recognition_hash().as_bytes() != &self.recognition_hash {
+            anyhow::bail!("stored subject recognition hash does not match its GEN-A evidence");
+        }
+        Ok(recognition)
     }
 }
 
@@ -796,7 +918,56 @@ impl GovernanceStateStore for SledGovernanceStateStore {
             .collect()
     }
 
-    // --- Subject-mode admission and process snapshots ---
+    // --- Subject-mode recognition, admission, and process snapshots ---
+
+    fn get_subject_recognition(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectRecognitionV1>> {
+        let key = subject_recognition_key(domain_id, subject);
+        match self.store.get(&key)? {
+            Some(bytes) => {
+                let wire: StoredSubjectRecognitionWire = serde_json::from_slice(&bytes)?;
+                Ok(Some(wire.derive(domain_id, subject)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn create_subject_recognition(
+        &self,
+        recognition: &SubjectRecognitionV1,
+        genesis: &SubjectContextGenesisV1,
+    ) -> Result<()> {
+        let domain = self.get_domain(recognition.domain_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing governance domain '{}' for subject recognition",
+                recognition.domain_id().0
+            )
+        })?;
+        if domain.human_actor_model() != HumanActorModel::ContextSubjectV1 {
+            anyhow::bail!(
+                "governance domain '{}' is not ContextSubjectV1; refusing subject recognition",
+                recognition.domain_id().0
+            );
+        }
+
+        let wire = StoredSubjectRecognitionWire::verified(recognition, genesis)?;
+        let bytes = serde_json::to_vec(&wire)?;
+        let key = subject_recognition_key(recognition.domain_id(), recognition.subject());
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { current } if current.as_deref() == Some(bytes.as_slice()) => {
+                Ok(())
+            }
+            CompareAndPut::Conflict { .. } => anyhow::bail!(
+                "different subject recognition already exists for domain '{}' and subject {}",
+                recognition.domain_id().0,
+                recognition.subject()
+            ),
+        }
+    }
 
     fn get_subject_admission(
         &self,
@@ -820,6 +991,22 @@ impl GovernanceStateStore for SledGovernanceStateStore {
             anyhow::bail!(
                 "governance domain '{}' is not ContextSubjectV1; refusing subject admission",
                 admission.domain_id().0
+            );
+        }
+
+        let recognition = self
+            .get_subject_recognition(admission.domain_id(), admission.subject())?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing subject recognition for domain '{}' and subject {}",
+                    admission.domain_id().0,
+                    admission.subject()
+                )
+            })?;
+        if recognition.recognition_hash() != admission.recognition_hash() {
+            anyhow::bail!(
+                "stored subject recognition for {} does not match the admission",
+                admission.subject()
             );
         }
 

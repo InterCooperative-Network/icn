@@ -19,7 +19,7 @@ use icn_governance::{
 use icn_governance_actor::{GovernanceStateStore, SledGovernanceStateStore};
 use icn_identity::authority_log::{ContinuityRoot, PrincipalKey};
 use icn_identity::subject_context::{
-    incept_subject_context_v1, ContextSalt, SubjectContextDescriptor,
+    incept_subject_context_v1, ContextSalt, SubjectContextDescriptor, SubjectContextGenesisV1,
 };
 use icn_identity::KeyPair;
 use icn_store::SledStore;
@@ -35,7 +35,7 @@ fn seq(start: u8) -> [u8; 32] {
     bytes
 }
 
-fn recognition() -> SubjectRecognitionV1 {
+fn genesis() -> SubjectContextGenesisV1 {
     let descriptor =
         SubjectContextDescriptor::governance_domain_v1(DOMAIN, ContextSalt::from_bytes(seq(0x81)))
             .unwrap();
@@ -43,9 +43,15 @@ fn recognition() -> SubjectRecognitionV1 {
     let device =
         PrincipalKey::try_from_verifying_key(SigningKey::from_bytes(&seq(0x40)).verifying_key())
             .unwrap();
-    let genesis = incept_subject_context_v1(&descriptor, &root, device).unwrap();
-    SubjectRecognitionV1::recognize_bootstrap_rehearsal(&GovernanceDomainId::new(DOMAIN), &genesis)
-        .unwrap()
+    incept_subject_context_v1(&descriptor, &root, device).unwrap()
+}
+
+fn recognition() -> SubjectRecognitionV1 {
+    SubjectRecognitionV1::recognize_bootstrap_rehearsal(
+        &GovernanceDomainId::new(DOMAIN),
+        &genesis(),
+    )
+    .unwrap()
 }
 
 struct Permit([u8; 32]);
@@ -108,6 +114,80 @@ fn snapshot(admission: &SubjectAdmissionV1, rule_version: u64) -> VotingProcessS
 fn seed(state: &SledGovernanceStateStore) {
     state.save_domain(&subject_domain()).unwrap();
     state.create_proposal(&proposal()).unwrap();
+    state
+        .create_subject_recognition(&recognition(), &genesis())
+        .unwrap();
+}
+
+#[test]
+fn recognition_evidence_is_idempotent_and_survives_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("governance");
+    let recognized = recognition();
+    let genesis = genesis();
+
+    {
+        let state = SledGovernanceStateStore::new(Arc::new(SledStore::open(&path).unwrap()));
+        state.save_domain(&subject_domain()).unwrap();
+        state
+            .create_subject_recognition(&recognized, &genesis)
+            .unwrap();
+        state
+            .create_subject_recognition(&recognized, &genesis)
+            .unwrap();
+    }
+
+    let reopened = SledGovernanceStateStore::new(Arc::new(SledStore::open(&path).unwrap()));
+    assert_eq!(
+        reopened
+            .get_subject_recognition(&GovernanceDomainId::new(DOMAIN), recognized.subject())
+            .unwrap()
+            .unwrap(),
+        recognized
+    );
+}
+
+#[test]
+fn admission_refuses_when_matching_recognition_evidence_is_missing() {
+    let state = SledGovernanceStateStore::new(Arc::new(SledStore::temporary().unwrap()));
+    state.save_domain(&subject_domain()).unwrap();
+    let admitted = admission(0x51);
+
+    assert!(state
+        .create_subject_admission(&admitted)
+        .unwrap_err()
+        .to_string()
+        .contains("missing subject recognition"));
+    assert!(state
+        .get_subject_admission(&GovernanceDomainId::new(DOMAIN), admitted.subject())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn recognition_evidence_refuses_a_mismatched_genesis() {
+    let state = SledGovernanceStateStore::new(Arc::new(SledStore::temporary().unwrap()));
+    state.save_domain(&subject_domain()).unwrap();
+    let recognized = recognition();
+
+    let descriptor =
+        SubjectContextDescriptor::governance_domain_v1(DOMAIN, ContextSalt::from_bytes(seq(0x91)))
+            .unwrap();
+    let root = ContinuityRoot::new(seq(0x90), descriptor.context_nonce(), 4);
+    let device =
+        PrincipalKey::try_from_verifying_key(SigningKey::from_bytes(&seq(0x50)).verifying_key())
+            .unwrap();
+    let other_genesis = incept_subject_context_v1(&descriptor, &root, device).unwrap();
+
+    assert!(state
+        .create_subject_recognition(&recognized, &other_genesis)
+        .unwrap_err()
+        .to_string()
+        .contains("does not match the supplied genesis"));
+    assert!(state
+        .get_subject_recognition(&GovernanceDomainId::new(DOMAIN), recognized.subject())
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -234,6 +314,9 @@ fn subject_records_refuse_legacy_domains_and_cross_domain_proposals() {
     let mut foreign_proposal = proposal();
     foreign_proposal.domain_id = GovernanceDomainId::new("other.example.governance");
     state.create_proposal(&foreign_proposal).unwrap();
+    state
+        .create_subject_recognition(&recognition(), &genesis())
+        .unwrap();
     let admitted = admission(0x51);
     state.create_subject_admission(&admitted).unwrap();
     assert!(state
