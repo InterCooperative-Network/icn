@@ -1,0 +1,79 @@
+name: Receipt candidate verification
+on:
+  push:
+    branches: [test/receipt-3077-validation-deee1962]
+permissions:
+  contents: read
+concurrency:
+  group: receipt-validation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rust:
+    name: Receipt ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [gateway, cli]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/free-disk-space
+        with:
+          aggressive: 'true'
+      - uses: ./.github/actions/install-build-tools
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "icn -> target"
+          cache-on-failure: true
+          key: receipt-${{ matrix.lane }}
+      - name: Rust receipt gateway tests
+        if: matrix.lane == 'gateway'
+        working-directory: icn
+        run: |
+          set -eo pipefail
+          cargo test --locked -p icn-gateway --lib api::receipts::tests | tee "$RUNNER_TEMP/gateway.log"
+          grep -F 'prefixed_domain_requires_a_matching_persisted_cooperative ... ok' "$RUNNER_TEMP/gateway.log"
+          grep -F 'prefixed_governance_reads_are_scoped_on_all_receipt_routes ... ok' "$RUNNER_TEMP/gateway.log"
+      - name: Build CLI and daemon
+        if: matrix.lane == 'cli'
+        working-directory: icn
+        run: cargo build --locked -p icnctl -p icnd
+      - name: Exercise CLI and pilot
+        if: matrix.lane == 'cli'
+        run: python3 scripts/tests/live/test_receipt_clients.py -v
+      - name: Live receipt chain and tenant isolation
+        if: matrix.lane == 'cli' && !cancelled() && hashFiles('icn/target/debug/icnd') != ''
+        run: |
+          python3 -m pip install jsonschema
+          export ICNCTL="$PWD/icn/target/debug/icnctl" ICND="$PWD/icn/target/debug/icnd"
+          python3 scripts/tests/live/test_economic_receipt_chain_demo.py -v
+          python3 scripts/tests/live/test_receipt_wire.py -v
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt
+      - name: Rust formatting
+        working-directory: icn
+        run: cargo fmt -p icn-gateway -p icnctl -- --check
+      - name: UI consumers
+        if: "!cancelled()"
+        run: node --test web/pilot-ui/tests/receipt-session.test.js
+      - name: Offline cooperative demos
+        if: "!cancelled()"
+        run: bash demo/scripts/test-governance-receipts.sh
