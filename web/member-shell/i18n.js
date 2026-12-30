@@ -299,8 +299,12 @@
 
       // --- Demo mode flow ----------------------------------------------
       "demo.loadingFixture": "Loading the committed fixture snapshot…",
+      "demo.cardsHeading": "Example actions",
+      "demo.cardsExplain": "These cards show what your role allows in the example. You can read the details here, but you cannot submit an action in this demo.",
+      "demo.communityCardsExplain": "This card shows the charter task before completion. The receipt below shows the same task after completion. You cannot submit an action in this demo.",
+      "demo.communityReceiptContext": "This fictional receipt shows the outcome of the charter task above. The open card shows the earlier step. Nothing was submitted here.",
       "demo.receiptContext": "This is a fictional demonstration receipt for a previously completed task; it is not tied to any card above.",
-      "demo.syncedDetail": "Fixture snapshot generated at {when}. Deadlines above are read relative to that snapshot moment, because fixture data does not move with the clock.",
+      "demo.syncedDetail": "Fixture snapshot generated at {when}. Deadlines are relative to this snapshot, not today.",
       "demo.loadFailed": "The fixture files could not be loaded ({error}). Make sure the page is served from the web/ directory — see the README.",
 
       // --- Live mode flow ----------------------------------------------

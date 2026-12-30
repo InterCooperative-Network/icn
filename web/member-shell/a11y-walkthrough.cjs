@@ -58,6 +58,19 @@ const { mkdirSync, writeFileSync } = require('node:fs');
 
     log('url_has_no_credential', !/token=|jwt=|credential=|bearer/i.test(page.url()));
     log('honesty_banner', ((await page.textContent('#honesty-banner').catch(() => '')) || '').trim());
+    const demoLink = new globalThis.URL(await page.locator('#nav-demo').getAttribute('href'), URL);
+    log('demo_pack_preserved', demoLink.searchParams.get('mode') === 'demo' &&
+      demoLink.searchParams.get('set') === (process.env.MSHELL_SET || null));
+    log('demo_read_only', (await page.locator('#cards-section > .explain').innerText()).includes('cannot submit') &&
+      await page.locator('#cards-list button').count() === 0);
+    if (process.env.MSHELL_SET === 'community') {
+      const task = require('./fixtures/community-action-cards.json').cards[0];
+      const receipt = require('./fixtures/community-completion-receipt.json');
+      const caption = await page.locator('#receipts-list').innerText();
+      log('community_story', task.domain_id === receipt.domain_id && task.source_id === receipt.item_id &&
+        receipt.transition === 'completed' && caption.includes('charter task above') &&
+        !caption.includes('not tied to any card'));
+    }
     log('standing_visible', await page.isVisible('#standing-section').catch(() => false));
     log('memberships_count', await page.locator('#domains-list > li').count().catch(() => -1));
     log('roles_count', await page.locator('#roles-list > li').count().catch(() => -1));
@@ -176,6 +189,10 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     // reproduction command can never be mistaken for a fresh pass after the
     // member-shell markup regresses.
     const failures = [];
+    if (!report.steps.demo_pack_preserved || !report.steps.demo_read_only ||
+        (process.env.MSHELL_SET === 'community' && !report.steps.community_story)) {
+      failures.push('demo: preserve the fixture pack and describe the read-only action and receipt accurately');
+    }
     if (!report.steps.rtl_preview_described) {
       failures.push('language: RTL preview must describe the English fallback and preserve lang=en');
     }
@@ -193,7 +210,7 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     }
     if (!fits360) failures.push('mobile (360px): horizontal scroll present');
     for (const row of report.mobile) {
-      if (!row.fits || !row.languageOK || !row.focusOK) {
+      if (!row.fits || !row.languageOK || !row.focusOK || !row.summariesOK) {
         failures.push('mobile layout: ' + JSON.stringify(row));
       }
     }

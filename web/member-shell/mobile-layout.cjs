@@ -62,8 +62,17 @@ module.exports = async function mobileLayouts(browser, url, fontSize = 16) {
                 notice.scrollWidth <= notice.clientWidth && notice.scrollHeight <= notice.clientHeight));
             const focusOK = select.matches(':focus-visible') && style.outlineStyle !== 'none' &&
               ring > 0 && box.left >= ring && box.right + ring <= width && box.height >= 44;
+            const summaries = Array.from(document.querySelectorAll('main summary'))
+              .filter(control => control.getClientRects().length);
+            const names = summaries.map(control => control.getAttribute('aria-label') || control.innerText);
+            const summariesOK = summaries.length > 0 && new Set(names).size === names.length &&
+              summaries.every((control, i) => {
+                const rect = control.getBoundingClientRect();
+                return rect.height >= 44 && rect.width >= 44 &&
+                  names[i].trim().startsWith(control.innerText.trim());
+              });
             const fits = root.clientWidth === width && root.scrollWidth <= root.clientWidth;
-            return { client: root.clientWidth, scroll: root.scrollWidth, fits, languageOK, focusOK, labelFits, requiredWidth, availableWidth: box.width };
+            return { summariesOK, client: root.clientWidth, scroll: root.scrollWidth, fits, languageOK, focusOK, labelFits, requiredWidth, availableWidth: box.width };
           }, { lang, width, fontSize });
           rows.push({ fontSize, lang, expanded, width, ...result });
         }
