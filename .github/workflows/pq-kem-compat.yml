@@ -48,3 +48,12 @@ jobs:
           cargo test --locked --test expanded | tee "$RUNNER_TEMP/expanded.log"
           grep -Fx 'test expanded_768_known_answer_and_both_directions ... ok' "$RUNNER_TEMP/expanded.log"
           git diff --exit-code -- ../../icn/Cargo.toml ../../icn/Cargo.lock ../../icn/crates/icn-crypto-pq
+      - name: Verify expanded import, stored bytes, legacy reopen and pair binding
+        working-directory: tools/pq-kem-compat
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --test stored_import -- --format pretty | tee "$RUNNER_TEMP/import.log"
+          grep -Fx 'test expanded_import_preserves_v4_fields_and_legacy_reopen ... ok' "$RUNNER_TEMP/import.log"
+          grep -Fx 'test expanded_import_distinguishes_absent_partial_and_mismatched_fields ... ok' "$RUNNER_TEMP/import.log"
+          git diff --exit-code -- ../../icn/Cargo.toml ../../icn/Cargo.lock ../../icn/crates/icn-crypto-pq
