@@ -38,19 +38,31 @@ Do not add it to a shared template or an image: consent belongs to the operator 
 
 ## Checking a node (read-only)
 
-The effective value is `false` unless the node's `icn.toml` contains `accept_tasks = true` inside
-`[compute]`. To see whether a configuration file grants consent, without printing anything else:
+Use Python 3.11 or newer from the repository root to read just the consent result.
+Use the file intended for the node you administer. Keep the file private.
 
 ```sh
-grep -nE '^\s*accept_tasks\s*=\s*true\s*$' /path/to/icn.toml || echo "no consent configured"
+python3 scripts/check-provider-consent.py /path/to/icn.toml
 ```
 
-Only the boolean `true` or `false` is accepted. `"true"` or `1` is a configuration error.
+- **ON** lets other identities use this node's resources, subject to scheduling and
+  eligibility checks. This can increase CPU use and electricity costs. The setting applies
+  across contexts and makes no promise of payment.
+- **OFF** means this file leaves peer provision disabled. Choosing OFF does not prevent
+  submitting work to other providers. The node's own identity retains its local exemption.
+- **Unknown** means the file could not be read or parsed, or the setting had the wrong
+  type. Resolve the problem before drawing a conclusion. Only a boolean is valid.
+
+Exit 0 means the file setting was read (ON or OFF). Exit 2 means unknown. This checks
+neither the full daemon configuration nor the state of a running node.
 
 ## Revoking consent
 
-Set `accept_tasks = false` (or remove the line) and restart the daemon. Tasks already executing are
-not rewritten; no further peer task is claimed. There is no live toggle in this version.
+Set `accept_tasks = false` under `[compute]` or remove the key. Coordinate a restart of
+`icnd` with the operator and verify the intended configuration was loaded. Until then,
+the old setting may still be active. There is no live toggle. After the change takes
+effect the node stops claiming new peer tasks. Check outstanding work and receipts
+separately. Changing this flag does not establish cancellation or settlement.
 
 ## What this does not do
 
