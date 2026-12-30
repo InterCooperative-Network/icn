@@ -13,7 +13,7 @@ APPS = ("examples/mobile-app", "sdk/react-native/examples/CoopWallet")
 class MobileRetirement(unittest.TestCase):
     def test_launcher_stops_before_install(self):
         launcher = ROOT / "scripts/start-mobile-app.sh"
-        for args in ([], ["--help"], ["--android"]):
+        for args in ([], ["--help"], ["-h"], ["--android"], ["--ios"], ["--web"]):
             with self.subTest(args=args):
                 result = subprocess.run(
                     ["/bin/bash", str(launcher), *args],
@@ -65,7 +65,8 @@ class MobileRetirement(unittest.TestCase):
                 self.assertEqual(text.count("<details>"), text.count("</details>"))
                 visible = re.sub(r"<details>.*?</details>", "", text, flags=re.S)
                 self.assertIn("EXAMPLE_RETIREMENT.md", visible)
-                self.assertNotRegex(visible, r"(?i)TestFlight|Play Console|build and test on device"
+                self.assertNotRegex(visible, r"(?i)npm\s+(?:run\s+)?start\b|expo\s+start\b|start-mobile-app\.sh"
+                                    r"|TestFlight|Play Console|build and test on device"
                                     r"|createMobileClient|CoopWallet app →|scanning in CoopWallet")
 
     def test_backend_summaries_do_not_recommend_launch_or_claim_enrollment(self):
@@ -73,7 +74,8 @@ class MobileRetirement(unittest.TestCase):
             with self.subTest(script=name):
                 script = (ROOT / "scripts" / name).read_text()
                 current = re.sub(r"(?ms)^: <<'RETIRED_MOBILE_GUIDANCE'$.*?^RETIRED_MOBILE_GUIDANCE$", "", script)
-                self.assertIn("docs/mobile/EXAMPLE_RETIREMENT.md", current)
+                self.assertRegex(current, r'(?m)^\s*echo "Mobile examples retired\.[^"\n]*'
+                                 r'docs/mobile/EXAMPLE_RETIREMENT\.md[^"\n]*"\s*$')
                 self.assertNotRegex(current, r"npm start|Users can create identities through SDIS"
                                     r"|SDIS enrollment system is operational|To run .*mobile app")
 

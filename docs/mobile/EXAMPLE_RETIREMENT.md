@@ -9,9 +9,18 @@ feature lists and test instructions are superseded. Do not use them for real
 accounts, credentials, votes or transfers. The launcher exits before installation.
 
 For a phone layout rehearsal, use the [Member Shell](../../web/member-shell/README.md).
-Serve the web directory as documented there and choose the fixture view
-at `/member-shell/?mode=demo`. The demo uses fictional records. It cannot
-sign, pay or enroll a person. The [React Native SDK](../../sdk/react-native/src/index.ts)
+From the repository root, serve the fixtures on this computer only.
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web
+```
+
+Open <http://127.0.0.1:8000/member-shell/?mode=demo> on the same computer.
+Use the browser's phone emulation. If asked for credentials, stop and check
+the address. Stay in Demo mode and use fictional records only. Find your
+organization, a possible action and its evidence. Stop the server with Ctrl+C
+when finished. The demo cannot sign, pay or enroll a person. The
+[React Native SDK](../../sdk/react-native/src/index.ts)
 and TypeScript client have their own maintenance and test obligations.
 
 ## What must survive
