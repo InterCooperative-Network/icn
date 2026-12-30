@@ -18,7 +18,8 @@ wasm = ["icn-compute/wasm"]
 sled = { workspace = true }
 # Web framework
 actix = "0.13"
-actix-web = "4"
+# HTTP/1.x only: no listener negotiates HTTP/2, and the `http2` feature pulls h2 0.3 (RUSTSEC-2026-0258).
+actix-web = { version = "4", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "cookies", "unicode", "compat", "ws"] }
 actix-cors = "0.7"
 actix-web-prom = "0.10"
 actix-web-actors = "4"
@@ -113,7 +114,7 @@ reqwest = { workspace = true }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 
 [dev-dependencies]
-awc = "3"
+actix-codec = "0.5"
 futures = "0.3"
 reqwest = { workspace = true }
 tempfile = "3"
@@ -124,7 +125,7 @@ blake3 = "1.8"
 rand_core = { version = "0.6", features = ["getrandom"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 prometheus = "0.14"
-actix-http = "3"
+actix-http = { version = "3", features = ["ws"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[bench]]
