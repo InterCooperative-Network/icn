@@ -1082,3 +1082,27 @@ jobs:
         env:
           PILOT_DETERMINISTIC: "1"
         run: ./scripts/pilot_chain_demo.sh
+
+  pq-encrypted-reopen:
+    name: PQ encrypted identity reopen
+    needs: [changes]
+    if: needs.changes.outputs.has_rust == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-build-tools
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Check both encrypted identity paths with post-quantum enabled
+        working-directory: ./icn
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p icn-identity --features post-quantum --test pq_encrypted_reopen \
+            | tee "$RUNNER_TEMP/pq-reopen.txt"
+          grep -Fx 'test fresh_identity_keeps_pq_keys ... ok' "$RUNNER_TEMP/pq-reopen.txt"
+          grep -Fx 'test sdis_identity_keeps_pq_keys ... ok' "$RUNNER_TEMP/pq-reopen.txt"
