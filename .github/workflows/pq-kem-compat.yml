@@ -1,0 +1,50 @@
+name: ML-KEM expanded provider comparison
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pq-kem-compat.yml'
+      - 'tools/pq-kem-compat/**'
+      - 'icn/crates/icn-crypto-pq/**'
+permissions:
+  contents: read
+jobs:
+  expanded:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Resolve only the standalone test graph and check the provider pin
+        working-directory: tools/pq-kem-compat
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp ../../icn/Cargo.lock Cargo.lock
+          cargo tree --edges normal,dev
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          def packages(path):
+              return tomllib.loads(Path(path).read_text())["package"]
+
+          original = packages("../../icn/Cargo.lock")
+          resolved = packages("Cargo.lock")
+          candidate = [p for p in resolved if p["name"] == "libcrux-ml-kem"]
+          assert len(candidate) == 1 and candidate[0]["version"] == "0.0.13"
+          assert candidate[0]["checksum"] == "39c44bacc9330cc97492ab535ac35edcb65085509e6643a9d17366eaf91f2949"
+          for name in ["pqcrypto-mlkem", "pqcrypto-traits", "pqcrypto-internals"]:
+              pins = {p["checksum"] for p in original if p["name"] == name}
+              assert pins and pins == {p["checksum"] for p in resolved if p["name"] == name}
+          PY
+          sha256sum Cargo.lock
+      - name: Check expanded ML-KEM-768 bytes and both providers
+        working-directory: tools/pq-kem-compat
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --test expanded | tee "$RUNNER_TEMP/expanded.log"
+          grep -Fx 'test expanded_768_known_answer_and_both_directions ... ok' "$RUNNER_TEMP/expanded.log"
+          git diff --exit-code -- ../../icn/Cargo.toml ../../icn/Cargo.lock ../../icn/crates/icn-crypto-pq
