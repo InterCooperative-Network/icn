@@ -87,7 +87,7 @@ tempfile = "3.24"
 # inherited independently of stdin — and a passphrase test blocks forever on the
 # developer's own terminal. Already in the lock file via other crates.
 libc = "0.2"
-actix-web = "4"
+actix-web = { version = "4", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "http2", "unicode", "compat", "ws"] }
 actix-web-httpauth = "0.8"
 actix-rt = "2"
 icn-governance-actor = { path = "../../apps/governance" }
