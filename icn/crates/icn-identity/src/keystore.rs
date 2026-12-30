@@ -1395,6 +1395,9 @@ impl KeyStore for AgeKeyStore {
 }
 
 #[cfg(test)]
+mod pq_compat;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
