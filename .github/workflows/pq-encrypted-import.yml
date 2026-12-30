@@ -65,17 +65,39 @@ jobs:
           test "$(wc -l < "$RUNNER_TEMP/provider.dep")" -eq 1
           sed -i "/^\[dev-dependencies\]$/r $RUNNER_TEMP/provider.dep" "$identity/Cargo.toml"
           cargo tree -p icn-identity --features post-quantum --edges normal,dev > /dev/null
-          graph > "$RUNNER_TEMP/after.tree"
-          diff -u "$RUNNER_TEMP/before.tree" "$RUNNER_TEMP/after.tree"
-          python3 - <<'PY'
+          python3 - "$GITHUB_WORKSPACE/store/icn/Cargo.lock" <<'PY'
           from pathlib import Path
+          import sys
           import tomllib
-          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+
+          # Re-resolution can move two existing proc-macro dependencies even
+          # when their original versions are still present. In the scratch lock
+          # retain those exact package records from the immutable source.
+          def records(path):
+              return path.read_text().split("[[package]]")
+
+          original = records(Path(sys.argv[1]))
+          scratch = Path("Cargo.lock")
+          resolved = records(scratch)
+          for name in ("prost-derive", "data-encoding-macro-internal"):
+              prefix = f'\nname = "{name}"\n'
+              (before,) = [s for s in original if s.startswith(prefix)]
+              (i,) = [i for i, s in enumerate(resolved) if s.startswith(prefix)]
+              old = tomllib.loads(before)
+              new = tomllib.loads(resolved[i])
+              for key in ("version", "source", "checksum"):
+                  if new[key] != old[key]:
+                      raise SystemExit(f"unexpected package change for {name}")
+              resolved[i] = before
+          scratch.write_text("[[package]]".join(resolved))
+          packages = tomllib.loads(scratch.read_text())["package"]
           providers = [p for p in packages if p["name"] == "libcrux-ml-kem"]
           checksum = "39c44bacc9330cc97492ab535ac35edcb65085509e6643a9d17366eaf91f2949"
           if [(p["version"], p["checksum"]) for p in providers] != [("0.0.13", checksum)]:
               raise SystemExit("unexpected ML-KEM provider pin")
           PY
+          graph > "$RUNNER_TEMP/after.tree"
+          diff -u "$RUNNER_TEMP/before.tree" "$RUNNER_TEMP/after.tree"
           cargo test --locked -p icn-identity --features post-quantum --lib --no-run
       - name: Require fresh and SDIS encrypted reopen with public-only import checks
         shell: bash
