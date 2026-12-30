@@ -136,8 +136,8 @@ log "  gateway healthy"
 
 # --- [2/8] mint a real JWT for the node DID -----------------------------------
 log "[2/8] mint a real JWT (icnctl auth token)"
-"$ICNCTL" --data-dir "$OUT/data" auth token --gateway "$GW" --coop-id default \
-  --scopes 'governance:read,governance:write,ledger:read,ledger:write,coop:read,coop:write,treasury:read,treasury:write' \
+"$ICNCTL" --data-dir "$OUT/data" auth token --gateway "$GW" --coop-id "$DOMAIN" \
+  --scopes 'governance:read,governance:write,ledger:read,ledger:write,coop:read,coop:write,treasury:read,treasury:write,settlements:read' \
   >"$OUT/auth.log" 2>&1 || { cat "$OUT/auth.log"; fatal "auth token failed"; }
 TOKEN="$(grep -Eo 'eyJ[A-Za-z0-9_.-]+' "$OUT/auth.log" | head -1)"
 [ -n "$TOKEN" ] || { cat "$OUT/auth.log"; fatal "failed to mint JWT"; }

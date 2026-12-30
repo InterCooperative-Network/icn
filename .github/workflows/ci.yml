@@ -46,6 +46,7 @@ jobs:
       docs_only: ${{ steps.filter.outputs.touches_docs == 'true' && steps.outside.outputs.outside_docs == 'false' }}
       has_rust: ${{ steps.filter.outputs.has_rust }}
       member_shell_relevant: ${{ steps.filter.outputs.member_shell_relevant }}
+      receipt_demo: ${{ steps.filter.outputs.receipt_demo }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v4
@@ -71,6 +72,13 @@ jobs:
               - 'icn/**/*.rs'
               - 'icn/**/Cargo.toml'
               - 'icn/Cargo.lock'
+            receipt_demo:
+              - 'scripts/local_economic_receipt_chain_demo.sh'
+              - 'scripts/local_receipt_chain_13of13_rehearsal.sh'
+              - 'scripts/tests/live/test_economic_receipt_chain_demo.py'
+              - 'icn/crates/icn-gateway/src/api/receipts.rs'
+              - 'icn/crates/icn-gateway/src/receipt_store.rs'
+              - 'icn/bins/icnctl/src/main.rs'
             # Member Shell relevance is a POSITIVE filter, deliberately not derived
             # from docs_only, which answers a different question. Covers
             # the surface, its drivers/fixtures, the borrowed pilot-ui organizer
@@ -803,6 +811,12 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
         run: cargo build --release
         working-directory: ./icn
+
+      - name: Test live economic receipt authorization and provenance
+        if: needs.changes.outputs.receipt_demo == 'true'
+        run: |
+          python3 -m pip install jsonschema
+          python3 scripts/tests/live/test_economic_receipt_chain_demo.py -v
 
       - name: Upload binaries
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
