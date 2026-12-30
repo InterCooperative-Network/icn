@@ -1,0 +1,105 @@
+name: PQ encrypted store and expanded import
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pq-encrypted-import.yml'
+      - 'tools/pq-encrypted-import/**'
+permissions:
+  contents: read
+
+jobs:
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: harness
+          sparse-checkout: tools/pq-encrypted-import
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: store
+          ref: 2365a29a2f2a66d30ccb15f7252413d1349a3e6f
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: provider
+          ref: 7bd3d7df56fcef468cc3da0145b1593a86e6b59d
+          sparse-checkout: |
+            tools/pq-kem-compat
+            icn/crates/icn-crypto-pq/tests/fixtures
+          persist-credentials: false
+      - uses: ./store/.github/actions/install-build-tools
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Stage test-only module and verify provider and production graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C store rev-parse HEAD)" = 2365a29a2f2a66d30ccb15f7252413d1349a3e6f
+          test "$(git -C provider rev-parse HEAD)" = 7bd3d7df56fcef468cc3da0145b1593a86e6b59d
+          provider="$GITHUB_WORKSPACE/provider/tools/pq-kem-compat"
+          harness="$GITHUB_WORKSPACE/harness/tools/pq-encrypted-import"
+          mkdir "$RUNNER_TEMP/combined"
+          cp -R store/icn "$RUNNER_TEMP/combined/icn"
+          cd "$RUNNER_TEMP/combined/icn"
+          graph() {
+            cargo tree --locked -p icn-identity --features post-quantum \
+              --edges normal,build --format '{p} {f}' --charset ascii
+          }
+          graph > "$RUNNER_TEMP/before.tree"
+
+          # Use Rust module privacy to test both private interfaces in place.
+          # Only the disposable copy gains declarations and a dev dependency.
+          identity=crates/icn-identity
+          cp "$provider/tests/stored_import.rs" "$identity/src/stored_import.rs"
+          cp "$harness/encrypted_store.rs" "$identity/src/encrypted_store.rs"
+          printf '\n#[cfg(all(test, feature = "post-quantum"))]\nmod stored_import;\n' >> "$identity/src/lib.rs"
+          printf '\n#[path = "encrypted_store.rs"]\nmod encrypted_store;\n' >> "$identity/src/stored_import.rs"
+
+          # The pinned adapter target has a manifest-relative include_str! for
+          # its public ACVP tests. Mirror that fixture for compilation only.
+          fixture=icn/crates/icn-crypto-pq/tests/fixtures/legacy_pq_acvp.json
+          install -D -m 0644 "$GITHUB_WORKSPACE/provider/$fixture" "$fixture"
+          grep '^libcrux-ml-kem = ' "$provider/Cargo.toml" > "$RUNNER_TEMP/provider.dep"
+          test "$(wc -l < "$RUNNER_TEMP/provider.dep")" -eq 1
+          sed -i "/^\[dev-dependencies\]$/r $RUNNER_TEMP/provider.dep" "$identity/Cargo.toml"
+          cargo tree -p icn-identity --features post-quantum --edges normal,dev > /dev/null
+          graph > "$RUNNER_TEMP/after.tree"
+          cmp "$RUNNER_TEMP/before.tree" "$RUNNER_TEMP/after.tree"
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          providers = [p for p in packages if p["name"] == "libcrux-ml-kem"]
+          checksum = "39c44bacc9330cc97492ab535ac35edcb65085509e6643a9d17366eaf91f2949"
+          if [(p["version"], p["checksum"]) for p in providers] != [("0.0.13", checksum)]:
+              raise SystemExit("unexpected ML-KEM provider pin")
+          PY
+          cargo test --locked -p icn-identity --features post-quantum --lib --no-run
+      - name: Require fresh and SDIS encrypted reopen with public-only import checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          test "$(stat -f -c %T /dev/shm)" = tmpfs
+          TMPDIR="$(mktemp -d /dev/shm/icn-compat.XXXXXXXX)"
+          export TMPDIR
+          trap 'rm -rf -- "${TMPDIR:?}"' EXIT
+          cd "$RUNNER_TEMP/combined/icn"
+          fresh=stored_import::encrypted_store::fresh_encrypted_store_imports_expanded_kem
+          sdis=stored_import::encrypted_store::sdis_encrypted_store_imports_expanded_kem
+          # Allow only fixed test statuses out of the runner process, including on failure.
+          cargo test --locked --offline -p icn-identity --features post-quantum --lib \
+            -- --exact "$fresh" "$sdis" --test-threads=1 --format pretty 2>&1 |
+            awk -v f="$fresh" -v s="$sdis" '
+              $0 == "test " f " ... ok" { fresh++ }
+              $0 == "test " s " ... ok" { sdis++ }
+              END {
+                print f, fresh == 1 ? "PASS" : "MISSING OR FAILED"
+                print s, sdis == 1 ? "PASS" : "MISSING OR FAILED"
+                if (fresh != 1 || sdis != 1) exit 1
+              }'
+          git -C "$GITHUB_WORKSPACE/store" diff --exit-code -- icn
+          git -C "$GITHUB_WORKSPACE/provider" diff --exit-code -- tools/pq-kem-compat
