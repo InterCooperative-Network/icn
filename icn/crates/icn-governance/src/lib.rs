@@ -79,12 +79,14 @@ pub mod steward;
 #[allow(missing_docs)]
 pub mod steward_store;
 pub mod store;
+pub mod subject_membership;
 pub mod subject_recognition;
 pub mod suspension;
 pub mod tally;
 pub mod verify;
 pub mod vote;
 pub mod vote_principal;
+pub mod voting_process;
 
 // Action items for meeting/task tracking
 pub mod action_item;
@@ -177,6 +179,10 @@ pub use steward::{
 };
 pub use steward_store::{InMemoryStewardStore, StewardStore, StewardStoreBackend};
 pub use store::{GovernanceStore, InMemoryGovernanceStore, PaginatedResult};
+pub use subject_membership::{
+    AdmissionBasisHash, AdmissionHash, SubjectAdmissionError, SubjectAdmissionPolicy,
+    SubjectAdmissionV1,
+};
 pub use suspension::{StandingRefusal, SuspensionStanding};
 pub use tally::{
     compute_detailed_tally_with_delegations, compute_tally_with_delegations, DelegatedTallyResult,
@@ -186,6 +192,10 @@ pub use vote::{Vote, VoteChoice};
 pub use vote_principal::{
     acts_for, distinct_principals, effective_votes, ensure_has_not_voted, prior_act_for,
     DelegationResolution, DelegationStep, VotingPrincipal,
+};
+pub use voting_process::{
+    DecisionRuleRefV1, SubjectElectorateEntryV1, VotingProcessSnapshotError,
+    VotingProcessSnapshotV1,
 };
 
 // Protocol governance types (Phase 20)

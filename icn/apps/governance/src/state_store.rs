@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use icn_governance::{
     ActorModelError, Delegation, DelegationId, DomainPolicyId, GovernanceDomain,
-    GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId, Timestamp,
-    Vote,
+    GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId,
+    SubjectAdmissionV1, Timestamp, Vote, VotingProcessSnapshotV1,
 };
-use icn_identity::Did;
+use icn_identity::{authority_log::SubjectId, Did};
 use icn_store::{CompareAndPut, Store};
 
 use crate::close_journal::CloseJournalEntry;
@@ -83,6 +83,55 @@ pub trait GovernanceStateStore: Send + Sync {
 
     /// Return all proposals in the store.
     fn list_proposals(&self) -> Result<Vec<Proposal>>;
+
+    // --- Subject-mode admission and process snapshots ---
+
+    /// Load the immutable admission fact for one Subject in one domain.
+    ///
+    /// **Default impl FAILS CLOSED**: absence and an unwired persistence
+    /// boundary are different security states.
+    fn get_subject_admission(
+        &self,
+        _domain_id: &GovernanceDomainId,
+        _subject: &SubjectId,
+    ) -> Result<Option<SubjectAdmissionV1>> {
+        anyhow::bail!("subject-admission persistence not implemented by this GovernanceStateStore")
+    }
+
+    /// Atomically create an immutable Subject admission record.
+    ///
+    /// An exact replay is idempotent. A different record under the same
+    /// `(domain, Subject)` key is refused. Implementations that cannot perform
+    /// the create atomically must fail closed.
+    fn create_subject_admission(&self, _admission: &SubjectAdmissionV1) -> Result<()> {
+        anyhow::bail!(
+            "this GovernanceStateStore cannot create a subject admission atomically; refusing"
+        )
+    }
+
+    /// Load the immutable Subject-mode process snapshot for a proposal.
+    ///
+    /// **Default impl FAILS CLOSED** so callers cannot confuse an unwired
+    /// backend with a missing snapshot.
+    fn get_voting_process_snapshot(
+        &self,
+        _proposal_id: &ProposalId,
+    ) -> Result<Option<VotingProcessSnapshotV1>> {
+        anyhow::bail!(
+            "voting-process snapshot persistence not implemented by this GovernanceStateStore"
+        )
+    }
+
+    /// Atomically create an immutable Subject-mode process snapshot.
+    ///
+    /// An exact replay is idempotent. A different snapshot under the same
+    /// proposal id is refused. Implementations that cannot perform the create
+    /// atomically must fail closed.
+    fn create_voting_process_snapshot(&self, _snapshot: &VotingProcessSnapshotV1) -> Result<()> {
+        anyhow::bail!(
+            "this GovernanceStateStore cannot create a voting-process snapshot atomically; refusing"
+        )
+    }
 
     // --- Votes ---
 
@@ -256,6 +305,14 @@ fn proposal_key(id: &ProposalId) -> Vec<u8> {
 
 fn proposal_key_prefix() -> &'static [u8] {
     b"gov:proposal:"
+}
+
+fn subject_admission_key(domain_id: &GovernanceDomainId, subject: &SubjectId) -> Vec<u8> {
+    format!("gov:subject-admission:{}:{subject}", domain_id.0).into_bytes()
+}
+
+fn voting_process_snapshot_key(proposal_id: &ProposalId) -> Vec<u8> {
+    format!("gov:voting-process:{}", proposal_id.0).into_bytes()
 }
 
 fn vote_key(proposal_id: &ProposalId, voter: &Did) -> Vec<u8> {
@@ -737,6 +794,121 @@ impl GovernanceStateStore for SledGovernanceStateStore {
         rows.into_iter()
             .map(|(_k, v)| Ok(serde_json::from_slice::<Proposal>(&v)?))
             .collect()
+    }
+
+    // --- Subject-mode admission and process snapshots ---
+
+    fn get_subject_admission(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectAdmissionV1>> {
+        load_json(
+            self.store.as_ref(),
+            &subject_admission_key(domain_id, subject),
+        )
+    }
+
+    fn create_subject_admission(&self, admission: &SubjectAdmissionV1) -> Result<()> {
+        let domain = self.get_domain(admission.domain_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing governance domain '{}' for subject admission",
+                admission.domain_id().0
+            )
+        })?;
+        if domain.human_actor_model() != HumanActorModel::ContextSubjectV1 {
+            anyhow::bail!(
+                "governance domain '{}' is not ContextSubjectV1; refusing subject admission",
+                admission.domain_id().0
+            );
+        }
+
+        let key = subject_admission_key(admission.domain_id(), admission.subject());
+        let bytes = serde_json::to_vec(admission)?;
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { current } if current.as_deref() == Some(bytes.as_slice()) => {
+                Ok(())
+            }
+            CompareAndPut::Conflict { .. } => anyhow::bail!(
+                "different subject admission already exists for domain '{}' and subject {}",
+                admission.domain_id().0,
+                admission.subject()
+            ),
+        }
+    }
+
+    fn get_voting_process_snapshot(
+        &self,
+        proposal_id: &ProposalId,
+    ) -> Result<Option<VotingProcessSnapshotV1>> {
+        load_json(
+            self.store.as_ref(),
+            &voting_process_snapshot_key(proposal_id),
+        )
+    }
+
+    fn create_voting_process_snapshot(&self, snapshot: &VotingProcessSnapshotV1) -> Result<()> {
+        let domain = self.get_domain(snapshot.domain_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing governance domain '{}' for voting-process snapshot",
+                snapshot.domain_id().0
+            )
+        })?;
+        if domain.human_actor_model() != HumanActorModel::ContextSubjectV1 {
+            anyhow::bail!(
+                "governance domain '{}' is not ContextSubjectV1; refusing voting-process snapshot",
+                snapshot.domain_id().0
+            );
+        }
+
+        let proposal = self.get_proposal(snapshot.proposal_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing proposal '{}' for voting-process snapshot",
+                snapshot.proposal_id().0
+            )
+        })?;
+        if proposal.domain_id != *snapshot.domain_id() {
+            anyhow::bail!(
+                "proposal '{}' belongs to domain '{}', not snapshot domain '{}'",
+                snapshot.proposal_id().0,
+                proposal.domain_id.0,
+                snapshot.domain_id().0
+            );
+        }
+
+        for entry in snapshot.electorate() {
+            let stored = self
+                .get_subject_admission(snapshot.domain_id(), entry.subject())?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing subject admission for domain '{}' and subject {}",
+                        snapshot.domain_id().0,
+                        entry.subject()
+                    )
+                })?;
+            if stored.admission_hash() != entry.admission_hash()
+                || stored.recognition_hash() != entry.recognition_hash()
+            {
+                anyhow::bail!(
+                    "stored subject admission for {} does not match the frozen electorate",
+                    entry.subject()
+                );
+            }
+        }
+
+        let key = voting_process_snapshot_key(snapshot.proposal_id());
+        let bytes = serde_json::to_vec(snapshot)?;
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { current } if current.as_deref() == Some(bytes.as_slice()) => {
+                Ok(())
+            }
+            CompareAndPut::Conflict { .. } => anyhow::bail!(
+                "different voting-process snapshot already exists for proposal '{}'",
+                snapshot.proposal_id().0
+            ),
+        }
     }
 
     // --- Votes ---
