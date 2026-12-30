@@ -654,7 +654,7 @@
     // selector). It is not a valid BCP-47 language tag, so the document `lang`
     // attribute emits the valid private-use form `en-x-ploc` (via htmlLang) to
     // keep the HTML lang valid for assistive tech and axe `html-lang-valid`.
-    "qps-ploc": { name: "Pseudo-locale (test)", dir: "ltr", pseudo: true, htmlLang: "en-x-ploc" },
+    "qps-ploc": { name: "Pseudo (test)", dir: "ltr", pseudo: true, htmlLang: "en-x-ploc" },
     // `ar` demonstrates the dir=rtl switch + the translation-pending fallback.
     // Its catalog is intentionally empty, so member text falls back to English.
     // The document `lang` therefore stays `en` (htmlLang override) so screen
@@ -662,7 +662,7 @@
     // English, not as Arabic — RTL layout is shown via `dir` without
     // mislabeling the fallback prose. When real `ar` strings are added to
     // MESSAGES.ar, drop the htmlLang override so `lang` becomes `ar`.
-    ar: { name: "العربية (English preview)", dir: "rtl", htmlLang: "en", noticeKey: "nav.language.rtlPreview" }
+    ar: { name: "العربية (EN)", dir: "rtl", htmlLang: "en", noticeKey: "nav.language.rtlPreview" }
   };
 
   // Empty (no translations) catalogs for locales declared in LOCALES but not

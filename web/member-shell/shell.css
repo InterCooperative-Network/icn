@@ -200,8 +200,9 @@ summary:focus-visible {
 
 .card-list h3 { margin-top: 0; }
 
-/* The export summary can contain long evidence labels in ordinary prose. */
-#evidence-export-body li { overflow-wrap: anywhere; }
+/* Long words in attendance, membership and evidence text must reflow
+   even when the user enlarges the browser's default font. */
+main { overflow-wrap: anywhere; }
 
 dl.kv { margin: 0.75rem 0; }
 dl.kv dt { font-weight: 600; margin-top: 0.5rem; }

@@ -118,7 +118,19 @@ const { mkdirSync, writeFileSync } = require('node:fs');
 
     await page.setViewportSize({ width: 360, height: 740 });
     await page.waitForTimeout(150);
-    report.mobile = await mobileLayouts(browser, URL);
+    // Exercise the user's default font setting separately from the zoom screenshot.
+    report.mobile = await mobileLayouts(browser, URL, 16);
+    for (const fontSize of [24, 32]) {
+      const enlarged = await chromium.launch({
+        headless: true, args: [`--blink-settings=defaultFontSize=${fontSize}`]
+      });
+      try {
+        report.mobile.push(...await mobileLayouts(enlarged, URL, fontSize));
+      } finally {
+        await enlarged.close();
+      }
+    }
+    log('mobile_layout_cases', report.mobile.length);
     const fits360 = await page.evaluate(() => document.documentElement.scrollWidth <= 360);
     log('mobile_no_horizontal_scroll', fits360 && report.mobile.every(row => row.fits));
     await page.screenshot({ path: `${OUT}/03-mobile-360.png`, fullPage: true });

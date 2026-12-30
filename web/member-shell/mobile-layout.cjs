@@ -1,6 +1,6 @@
 /* Playwright check for one fixture set. CI runs a11y-walkthrough.cjs for
  * default, community and process-evidence. Keep this out of the live shell. */
-module.exports = async function mobileLayouts(browser, url) {
+module.exports = async function mobileLayouts(browser, url, fontSize = 16) {
   const context = await browser.newContext({
     viewport: { width: 320, height: 740 }, isMobile: true, hasTouch: true, reducedMotion: 'reduce'
   });
@@ -23,18 +23,32 @@ module.exports = async function mobileLayouts(browser, url) {
         }, expanded);
         for (const width of [320, 360, 375, 412]) {
           await page.setViewportSize({ width, height: 740 });
-          const result = await page.evaluate(({ lang, width }) => {
+          const result = await page.evaluate(({ lang, width, fontSize }) => {
             // On mobile, innerWidth can grow to match overflowing content.
             const root = document.documentElement;
             const select = document.querySelector('#language-select');
             const style = getComputedStyle(select);
+            // A silently ignored browser flag or a fixed-size override must fail.
+            const rootSize = parseFloat(getComputedStyle(root).fontSize);
+            const selectSize = parseFloat(style.fontSize);
+            if (rootSize !== fontSize || selectSize < fontSize) {
+              throw new Error(`Expected ${fontSize}px text, got root ${rootSize}px and select ${selectSize}px`);
+            }
             const ring = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
             const box = select.getBoundingClientRect();
             // Measure this option with the browser's own arrow, font and padding.
+            const option = select.selectedOptions[0];
+            if (!option?.label.trim()) throw new Error(`Missing language label for ${lang}`);
             const probe = select.cloneNode(false);
             probe.removeAttribute('id');
-            probe.append(select.selectedOptions[0].cloneNode(true));
+            probe.append(option.cloneNode(true));
             probe.style.cssText = 'position:fixed;visibility:hidden;inline-size:max-content;max-inline-size:none';
+            // Preserve text metrics and insets even when styled by the original ID.
+            for (const key of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch',
+              'letterSpacing', 'wordSpacing', 'textTransform', 'textIndent', 'paddingInlineStart',
+              'paddingInlineEnd', 'borderInlineStartWidth', 'borderInlineEndWidth', 'appearance']) {
+              probe.style[key] = style[key];
+            }
             select.after(probe);
             const requiredWidth = probe.getBoundingClientRect().width;
             probe.remove();
@@ -50,8 +64,8 @@ module.exports = async function mobileLayouts(browser, url) {
               ring > 0 && box.left >= ring && box.right + ring <= width && box.height >= 44;
             const fits = root.clientWidth === width && root.scrollWidth <= root.clientWidth;
             return { client: root.clientWidth, scroll: root.scrollWidth, fits, languageOK, focusOK, labelFits, requiredWidth, availableWidth: box.width };
-          }, { lang, width });
-          rows.push({ lang, expanded, width, ...result });
+          }, { lang, width, fontSize });
+          rows.push({ fontSize, lang, expanded, width, ...result });
         }
       }
     }
