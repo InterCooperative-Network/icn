@@ -7,6 +7,9 @@
 //! - v3: Added DID Document and multi-device support
 //! - v4: Added SDIS Anchor and KeyBundle with hybrid signatures
 
+#[cfg(unix)]
+mod atomic;
+
 use crate::anchor::Anchor;
 use crate::keybundle::KeyBundle;
 #[cfg(feature = "post-quantum")]
@@ -348,7 +351,7 @@ impl AgeKeyStore {
         self.current_keybundle_version = 1;
 
         // Save to disk
-        self.save_v4(passphrase)?;
+        self.save_v4(passphrase, false)?;
 
         info!(
             "Initialized SDIS for identity: {}",
@@ -376,7 +379,7 @@ impl AgeKeyStore {
         self.current_keybundle_version = new_version;
 
         // Save to disk
-        self.save_v4(passphrase)?;
+        self.save_v4(passphrase, false)?;
 
         info!("Rotated to KeyBundle v{}", new_version);
 
@@ -467,7 +470,7 @@ impl AgeKeyStore {
         self.identity_bundle = Some(upgraded_bundle);
 
         // Save to disk
-        self.save_v4(passphrase)?;
+        self.save_v4(passphrase, false)?;
 
         info!(
             "Successfully upgraded identity {} to post-quantum security",
@@ -478,7 +481,7 @@ impl AgeKeyStore {
     }
 
     /// Save keystore in v4 format
-    fn save_v4(&self, passphrase: &[u8]) -> Result<()> {
+    fn save_v4(&self, passphrase: &[u8], create_only: bool) -> Result<()> {
         let identity_bundle = self
             .identity_bundle
             .as_ref()
@@ -561,144 +564,27 @@ impl AgeKeyStore {
             is_hybrid: identity_bundle.has_pq_signing_keys(),
         };
 
-        Self::encrypt_and_save_v4(&self.path, &stored, passphrase)
+        Self::encrypt_and_save_v4(&self.path, &stored, passphrase, create_only)
     }
 
-    /// Encrypt and save v4 key material
-    /// Mode every filesystem keystore this crate writes must end up with.
-    ///
-    /// Matches the sibling TPM-sealed backend in this crate, which already sets
-    /// `0o600` at creation.
-    #[cfg(unix)]
-    const KEYSTORE_FILE_MODE: u32 = 0o600;
-
-    /// Write encrypted keystore bytes to `path` with owner-only permissions.
-    ///
-    /// The one place this crate turns keystore ciphertext into a file (#2748).
-    /// Every `encrypt_and_save*` variant goes through here, so the rule is a
-    /// property of the owner rather than something three call sites each have to
-    /// remember — and a fourth keystore format would inherit it by construction.
-    ///
-    /// # Why the mode is set at creation
-    ///
-    /// `std::fs::write` is `File::create` plus a write, and `File::create`
-    /// requests `0o666`, which the kernel masks with the process umask. The mode
-    /// was therefore an inherited ambient property, not a decision this code
-    /// made: under the common `umask 0002` a new keystore landed at `0664`.
-    /// Passing `mode` replaces that requested `0o666`, so the umask has nothing
-    /// permissive left to mask off and the file is never *momentarily* readable
-    /// the way a write-then-`chmod` sequence would leave it.
-    ///
-    /// `mode` is still only a *request* — the kernel applies `mode & !umask` —
-    /// so an unusual umask can clear owner bits as well, and `umask 0777` would
-    /// otherwise leave a mode-000 keystore the node cannot reopen. A file this
-    /// call creates is therefore normalised to exactly the target mode while it
-    /// is still empty. The two cases are told apart with `create_new`, which is
-    /// race-free, rather than by a prior `exists()` check.
-    ///
-    /// # Existing files, and why nothing is truncated on open
-    ///
-    /// `OpenOptionsExt::mode` applies only when the call actually creates the
-    /// file; on an existing one it is ignored. Since the callers rewrite a
-    /// keystore's contents as part of normal operation, a pre-existing file is
-    /// tightened here before any new bytes are written, so fresh key material
-    /// never exists while group or other bits are set.
-    ///
-    /// The open deliberately does **not** use `truncate(true)`. Truncating at
-    /// open would destroy the existing ciphertext before permissions are known
-    /// to be safe: a subsequent `set_permissions` failure would then return an
-    /// error having already emptied the operator's only keystore. The order is
-    /// therefore open (no truncate) -> harden -> `set_len(0)` -> write, so every
-    /// failure before the truncation leaves the previous keystore byte-intact.
-    ///
-    /// `set_len(0)` is load-bearing precisely because the open no longer
-    /// truncates: without it a shorter ciphertext would leave a tail of the
-    /// previous one behind.
-    ///
-    /// For a pre-existing file only group and other bits are cleared
-    /// (`existing & 0o7700`); owner and special bits are preserved, so an
-    /// operator who hardened a keystore beyond `0600` keeps that. This is
-    /// deliberately not a migration — it touches only files this code was
-    /// already rewriting. A permissive keystore that is never rewritten is left
-    /// exactly as it is.
-    fn write_keystore_file(path: &Path, contents: &[u8]) -> Result<()> {
+    fn write_keystore_file(path: &Path, contents: &[u8], create_only: bool) -> Result<()> {
         #[cfg(unix)]
         {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-            // `create_new` distinguishes the two cases without a TOCTOU race,
-            // and the distinction matters: a file this call creates must be
-            // normalised to exactly the target mode, while one that already
-            // existed must keep an owner mode the operator may have hardened.
-            //
-            // No `truncate(true)` on either path: nothing is destroyed until the
-            // permissions are known to be safe.
-            let (mut file, created) = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(Self::KEYSTORE_FILE_MODE)
-                .open(path)
-            {
-                Ok(file) => (file, true),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(path)
-                        .context("Failed to open keystore file")?,
-                    false,
-                ),
-                Err(e) => return Err(e).context("Failed to create keystore file"),
-            };
-
-            let existing = file
-                .metadata()
-                .context("Failed to inspect keystore file")?
-                .permissions()
-                .mode()
-                & 0o7777;
-
-            if created {
-                // `mode` is a *request*: the kernel applies `mode & !umask`, so a
-                // hostile or unusual umask can clear owner bits too and leave a
-                // keystore its own node cannot reopen (a `umask 0777` yields
-                // mode 000). Normalise unconditionally — the file is empty at
-                // this point, so there is no window in which contents exist at
-                // the wrong mode.
-                if existing != Self::KEYSTORE_FILE_MODE {
-                    file.set_permissions(std::fs::Permissions::from_mode(Self::KEYSTORE_FILE_MODE))
-                        .context("Failed to set keystore file permissions")?;
-                }
-            } else if existing & 0o077 != 0 {
-                // Pre-existing file: clear only group and other bits. Owner and
-                // special bits are preserved, so a keystore hardened beyond the
-                // target keeps that.
-                file.set_permissions(std::fs::Permissions::from_mode(existing & 0o7700))
-                    .context("Failed to restrict keystore file permissions")?;
-            }
-
-            // Past this point the previous keystore is gone, so it is the last
-            // step before the new bytes land.
-            file.set_len(0)
-                .context("Failed to truncate keystore file before rewrite")?;
-            file.write_all(contents)
-                .context("Failed to write keystore file")?;
-            file.sync_all()
-                .context("Failed to flush keystore file to disk")?;
-
-            Ok(())
+            atomic::publish(path, contents, create_only)
         }
-
         #[cfg(not(unix))]
         {
-            // Non-Unix targets have no umask and no portable mode to request, so
-            // there is nothing to tighten here; access control is the platform
-            // ACL's job. Behaviour is unchanged from before #2748.
+            let _ = create_only;
             std::fs::write(path, contents).context("Failed to write keystore file")
         }
     }
 
-    fn encrypt_and_save_v4(path: &Path, stored: &StoredKeyV4, passphrase: &[u8]) -> Result<()> {
+    fn encrypt_and_save_v4(
+        path: &Path,
+        stored: &StoredKeyV4,
+        passphrase: &[u8],
+        create_only: bool,
+    ) -> Result<()> {
         let json = Zeroizing::new(serde_json::to_vec(stored)?);
 
         let encryptor = age::Encryptor::with_user_passphrase(SecretString::new(
@@ -720,7 +606,7 @@ impl AgeKeyStore {
             .map(|_| ())
             .context("Failed to finalize encryption")?;
 
-        Self::write_keystore_file(path, &encrypted)?;
+        Self::write_keystore_file(path, &encrypted, create_only)?;
 
         Ok(())
     }
@@ -859,7 +745,7 @@ impl AgeKeyStore {
             rotation_chain: rotation_chain.clone(),
         };
 
-        Self::encrypt_and_save_v3(&self.path, &stored_v3, passphrase)?;
+        Self::encrypt_and_save_v3(&self.path, &stored_v3, passphrase, false)?;
 
         // Update in-memory state
         self.did_document = Some(did_document);
@@ -938,7 +824,7 @@ impl AgeKeyStore {
                 rotation_chain: Vec::new(),
             };
 
-            Self::encrypt_and_save_v3(&path, &stored_v3, passphrase)?;
+            Self::encrypt_and_save_v3(&path, &stored_v3, passphrase, true)?;
             info!("Saved encrypted v3 keystore (multi-device) to {:?}", path);
         }
 
@@ -955,7 +841,7 @@ impl AgeKeyStore {
         // V4 already supports identities without an SDIS anchor. Write once,
         // before returning the new identity, without upgrading existing files.
         #[cfg(feature = "post-quantum")]
-        store.save_v4(passphrase)?;
+        store.save_v4(passphrase, true)?;
         Ok(store)
     }
 
@@ -1007,7 +893,7 @@ impl AgeKeyStore {
             .context("Failed to finalize encryption")?;
 
         // Write to file
-        Self::write_keystore_file(path, &encrypted)?;
+        Self::write_keystore_file(path, &encrypted, false)?;
 
         // json is automatically zeroized when dropped here
         Ok(())
@@ -1045,7 +931,12 @@ impl AgeKeyStore {
     }
 
     /// Encrypt and save v3 key material
-    fn encrypt_and_save_v3(path: &Path, stored: &StoredKeyV3, passphrase: &[u8]) -> Result<()> {
+    fn encrypt_and_save_v3(
+        path: &Path,
+        stored: &StoredKeyV3,
+        passphrase: &[u8],
+        create_only: bool,
+    ) -> Result<()> {
         // Serialize key material - use Zeroizing to ensure plaintext is cleared
         let json = Zeroizing::new(serde_json::to_vec(stored)?);
 
@@ -1071,7 +962,7 @@ impl AgeKeyStore {
             .context("Failed to finalize encryption")?;
 
         // Write to file
-        Self::write_keystore_file(path, &encrypted)?;
+        Self::write_keystore_file(path, &encrypted, create_only)?;
 
         // json is automatically zeroized when dropped here
         Ok(())
@@ -1328,7 +1219,7 @@ impl KeyStore for AgeKeyStore {
             rotation_chain: Vec::new(),
         };
 
-        Self::encrypt_and_save_v3(&self.path, &stored_v3, passphrase)
+        Self::encrypt_and_save_v3(&self.path, &stored_v3, passphrase, false)
             .context("Failed to save upgraded v3 keystore")?;
 
         info!("✅ Successfully migrated to v3 keystore (multi-device support enabled)");
@@ -1604,10 +1495,9 @@ mod tests {
             );
         }
 
-        /// The write is in place: no temporary or sibling file ever holds
-        /// keystore bytes at a looser mode.
+        /// Successful publication leaves no temporary sibling behind.
         #[test]
-        fn writing_a_keystore_creates_no_sibling_files() {
+        fn writing_a_keystore_leaves_no_sibling_files() {
             let dir = tempdir().unwrap();
             let path = dir.path().join("identity.age");
 
@@ -1624,12 +1514,7 @@ mod tests {
             );
         }
 
-        /// Removing `truncate(true)` from the open means `set_len(0)` is the only
-        /// thing clearing the previous contents.
-        ///
-        /// If it were ever dropped, a ciphertext shorter than its predecessor
-        /// would leave a tail of the old one behind — a silently corrupt
-        /// keystore. This fails against exactly that mistake.
+        /// Replacement must not retain a stale ciphertext tail.
         #[test]
         fn rewriting_over_a_longer_file_leaves_no_trailing_bytes() {
             let dir = tempdir().unwrap();
@@ -1653,23 +1538,7 @@ mod tests {
                 .expect("a rewritten keystore must still decrypt");
         }
 
-        /// A write that cannot even be opened must leave the previous keystore
-        /// intact.
-        ///
-        /// **Scope of this claim, stated precisely: this test does _not_ prove
-        /// that permission hardening precedes destructive truncation.** A `0400`
-        /// file fails the write-open before any truncation could occur, so this
-        /// passes against a `truncate(true)` implementation too. The only failure
-        /// that would discriminate the ordering is `set_permissions` itself
-        /// failing on an already-open file, and forcing `fchmod` to fail needs
-        /// privileges or a filesystem fixture a unit test should not assume —
-        /// and this repository has no existing seam for it. That ordering is
-        /// established by reading `write_keystore_file`, where `set_len(0)` sits
-        /// after the hardening, not by this test.
-        ///
-        /// What it does carry: a generic non-destructive-failure regression, so
-        /// a future refactor cannot make a refused write cost the operator their
-        /// keystore.
+        /// A refused write must preserve the existing ciphertext and mode.
         #[test]
         fn a_failed_write_does_not_destroy_the_existing_keystore() {
             let dir = tempdir().unwrap();
