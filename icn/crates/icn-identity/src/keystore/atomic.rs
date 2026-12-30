@@ -29,7 +29,11 @@ fn existing(path: &Path) -> Result<Option<Metadata>> {
     }
 }
 
-fn stage(path: &Path, create_only: bool, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+fn stage(
+    path: &Path,
+    create_only: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -55,7 +59,8 @@ fn stage(path: &Path, create_only: bool, write: impl FnOnce(&mut File) -> Result
     } else {
         0o600
     };
-    tmp.as_file().set_permissions(Permissions::from_mode(mode))?;
+    tmp.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
     write(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
     let ready = tmp.as_file().metadata()?;
