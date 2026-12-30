@@ -70,6 +70,62 @@ fn edit(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Use only the pre-edit control for verification and encapsulation.
+// Only the reopened, edited store may sign or decapsulate.
+#[cfg(feature = "post-quantum")]
+fn operations(before: &AgeKeyStore, after: &AgeKeyStore, sdis: bool) -> Result<()> {
+    use icn_crypto_pq::{HybridKemKeypair, HybridPublicKey};
+    use icn_identity::HybridSignatureOrClassical;
+    use zeroize::Zeroizing;
+
+    let message: &[u8] = if sdis {
+        b"mixed-ci/sdis/sign"
+    } else {
+        b"mixed-ci/fresh/sign"
+    };
+    let original = before.get_keypair()?;
+    let public = HybridPublicKey::new(
+        *original.verifying_key(),
+        original.pq_public_key().context("missing original ML-DSA")?,
+    );
+    let signature = matches!(
+        after.get_keypair()?.sign_hybrid(message),
+        Ok(HybridSignatureOrClassical::Hybrid(sig)) if sig.verify(message, &public)
+    );
+
+    let recipient = before
+        .get_identity_bundle()?
+        .hybrid_kem_public_key()?
+        .context("missing original hybrid recipient")?;
+    let context = b"mixed-ci/kem";
+    let (sent, ciphertext) = HybridKemKeypair::encapsulate(&recipient, context)?;
+    let sent = Zeroizing::new(sent);
+    let agreement = match after.get_identity_bundle()?.hybrid_kem_keypair()? {
+        Some(reopened) => reopened
+            .decapsulate(&ciphertext, context)
+            .is_ok_and(|value| *Zeroizing::new(value) == *sent),
+        None => false,
+    };
+
+    let bundle = if sdis {
+        let control = before.get_current_keybundle()?.public_bundle();
+        let challenge = b"mixed-ci/sdis/bundle";
+        let ok = after
+            .get_current_keybundle()
+            .is_ok_and(|current| control.verify(challenge, &current.sign(challenge)));
+        if ok {
+            "pass"
+        } else {
+            "fail"
+        }
+    } else {
+        "na"
+    };
+    println!("OPERATIONS sdis={sdis} signature={signature} agreement={agreement} bundle={bundle}");
+    ensure!(signature && agreement && bundle != "fail", "operation failed");
+    Ok(())
+}
+
 #[cfg(feature = "post-quantum")]
 fn verify(dir: &Path, sdis: bool) -> Result<()> {
     let first = dir.join("original.age");
@@ -116,13 +172,16 @@ fn verify(dir: &Path, sdis: bool) -> Result<()> {
                 && x.x25519_public() == y.x25519_public()
                 && x.pq_public_bytes() == y.pq_public_bytes()
         });
+    let lane = env::var("MIXED_LANE")?;
+    ensure!(matches!(lane.as_str(), "baseline" | "repair" | "combined"));
+    if lane == "combined" {
+        operations(&before, &after, sdis)?;
+    }
     before.lock();
     after.lock();
     ensure!(fs::read(first)? == original && fs::read(last)? == edited);
-    let lane = env::var("MIXED_LANE")?;
-    ensure!(matches!(lane.as_str(), "baseline" | "repair"));
     println!("MIXED sdis={sdis} updated={changed} document={document} identity={identity} dsa={dsa} kem={mlkem} anchor={anchor} bundles={bundles}");
-    ensure!(changed || lane == "baseline", "repair must actually update");
+    ensure!(changed || lane == "baseline", "successful document update required");
     ensure!(document && identity && dsa && mlkem && anchor && bundles, "identity changed");
     Ok(())
 }

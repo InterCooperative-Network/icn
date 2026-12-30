@@ -19,6 +19,8 @@ jobs:
             revision: 47f7a50e35a7aa40c5ef312d34b99bf39d28dd0d
           - lane: repair
             revision: b940903115fec77290c0041b197eb0953588b088
+          - lane: combined
+            revision: 0eeea02e38328bb878432adc77429aa8fefef11c
     env:
       MIXED_LANE: ${{ matrix.lane }}
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -68,12 +70,17 @@ jobs:
             echo "MIXED_PHASE=$mode"
             MIXED_PHASE="$mode" cargo test --locked --offline -p icn-identity --no-default-features \
               --test mixed_pq_store "$@" -- --ignored --format pretty --test-threads=1 --show-output 2>&1 |
-              awk -v mode="$mode" '
+              awk -v mode="$mode" -v lane="$MIXED_LANE" '
                 /^test mixed_fresh \.\.\. ok$/ { fresh++; print }
                 /^test mixed_sdis \.\.\. ok$/ { sdis++; print }
                 /^test mixed_(fresh|sdis) \.\.\. FAILED$/ { print }
                 /^MIXED sdis=(true|false) updated=(true|false) document=(true|false) identity=(true|false) dsa=(true|false) kem=(true|false) anchor=(true|false) bundles=(true|false)$/ { print; rows++ }
-                END { if (fresh != 1 || sdis != 1 || (mode == "verify" && rows != 2)) exit 1 }'
+                /^OPERATIONS sdis=false signature=true agreement=true bundle=na$/ { print; fresh_ops++ }
+                /^OPERATIONS sdis=true signature=true agreement=true bundle=pass$/ { print; sdis_ops++ }
+                END {
+                  if (fresh != 1 || sdis != 1 || (mode == "verify" && rows != 2)) exit 1
+                  if (mode == "verify" && lane == "combined" && (fresh_ops != 1 || sdis_ops != 1)) exit 1
+                }'
           }
           phase write --features post-quantum
           phase edit
