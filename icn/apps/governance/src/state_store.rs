@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use icn_governance::member_vote_action::{verify_member_vote_action, VerifiedMemberVoteActionV1};
 use icn_governance::subject_recognition::SubjectRecognitionV1;
+use icn_governance::subject_vote_set::SubjectVoteSetV1;
 use icn_governance::{
     ActorModelError, Delegation, DelegationId, DomainPolicyId, GovernanceDomain,
     GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId,
@@ -190,6 +191,12 @@ pub trait GovernanceStateStore: Send + Sync {
         anyhow::bail!(
             "this GovernanceStateStore cannot create a subject ballot atomically; refusing"
         )
+    }
+
+    /// Derive the current verified Subject vote set for one frozen process.
+    /// This is a read-only tally and does not close the process.
+    fn get_subject_vote_set(&self, _proposal_id: &ProposalId) -> Result<SubjectVoteSetV1> {
+        anyhow::bail!("subject vote-set derivation not implemented by this GovernanceStateStore")
     }
 
     // --- Votes ---
@@ -1342,6 +1349,22 @@ impl GovernanceStateStore for SledGovernanceStateStore {
                 }
             }
         }
+    }
+
+    fn get_subject_vote_set(&self, proposal_id: &ProposalId) -> Result<SubjectVoteSetV1> {
+        let snapshot = self.verified_subject_snapshot(proposal_id)?;
+        let mut verified = Vec::new();
+        for entry in snapshot.electorate() {
+            let key = subject_ballot_key(snapshot.process_hash(), entry.subject());
+            if let Some(bytes) = self.store.get(&key)? {
+                verified.push(self.verify_stored_subject_ballot(
+                    &snapshot,
+                    entry.subject(),
+                    &bytes,
+                )?);
+            }
+        }
+        Ok(SubjectVoteSetV1::from_verified(&snapshot, verified)?)
     }
 
     // --- Votes ---

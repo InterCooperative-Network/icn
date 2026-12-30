@@ -375,6 +375,25 @@ fn concurrent_distinct_subject_ballots_have_exactly_one_winner() {
 }
 
 #[test]
+fn stored_subject_ballots_derive_a_verified_vote_set() {
+    let (state, admitted, frozen) = seeded_ballot_state();
+    let signed = signed_ballot(&frozen, &admitted, VoteChoice::Against, "count me");
+    let ballot = state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &signed)
+        .unwrap();
+
+    let vote_set = state
+        .get_subject_vote_set(&ProposalId::new(PROPOSAL))
+        .unwrap();
+
+    assert_eq!(vote_set.process_hash(), frozen.process_hash());
+    assert_eq!(vote_set.for_votes(), 0);
+    assert_eq!(vote_set.against_votes(), 1);
+    assert_eq!(vote_set.abstain_votes(), 0);
+    assert_eq!(vote_set.ballots()[0].action_id(), &ballot.action_id());
+}
+
+#[test]
 fn snapshot_refuses_a_caller_chosen_proposal_commitment() {
     let state = SledGovernanceStateStore::new(Arc::new(SledStore::temporary().unwrap()));
     seed(&state);

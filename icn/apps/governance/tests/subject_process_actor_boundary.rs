@@ -185,10 +185,17 @@ async fn actor_boundary_verifies_and_persists_one_subject_ballot() {
         .await
         .unwrap()
         .unwrap();
+    let vote_set = handle
+        .get_subject_vote_set(frozen.proposal_id())
+        .await
+        .unwrap();
 
     assert_eq!(cast.action_id(), loaded.action_id());
     assert_eq!(loaded.choice(), VoteChoice::For);
     assert_eq!(loaded.comment(), Some("actor-bound ballot"));
+    assert_eq!(vote_set.for_votes(), 1);
+    assert_eq!(vote_set.total_votes(), 1);
+    assert_eq!(vote_set.ballots()[0].action_id(), &cast.action_id());
     handle.shutdown().await;
 }
 

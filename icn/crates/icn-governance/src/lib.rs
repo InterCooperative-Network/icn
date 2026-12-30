@@ -83,6 +83,7 @@ pub mod steward_store;
 pub mod store;
 pub mod subject_membership;
 pub mod subject_recognition;
+pub mod subject_vote_set;
 pub mod suspension;
 pub mod tally;
 pub mod verify;

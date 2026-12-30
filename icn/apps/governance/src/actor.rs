@@ -27,6 +27,7 @@ use icn_governance::subject_membership::{
     AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
 };
 use icn_governance::subject_recognition::SubjectRecognitionV1;
+use icn_governance::subject_vote_set::SubjectVoteSetV1;
 use icn_governance::voting_process::{
     DecisionRuleRefV1, SubjectElectorateEntryV1, VotingProcessSnapshotV1,
 };
@@ -680,6 +681,16 @@ impl GovernanceHandle {
             .await
             .store
             .get_subject_ballot(proposal_id, subject)
+    }
+
+    /// Derive the current verified Subject vote set without closing or
+    /// evaluating the process.
+    pub async fn get_subject_vote_set(&self, proposal_id: &ProposalId) -> Result<SubjectVoteSetV1> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_vote_set(proposal_id)
     }
 
     /// Create a new delegation (persists to store and publishes gossip)

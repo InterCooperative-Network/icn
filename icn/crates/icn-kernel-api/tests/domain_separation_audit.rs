@@ -469,6 +469,7 @@ const REGISTRY: &[Domain] = &[
     d(b"icn:gov:semantic-proposal:treasury-spend:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/semantic_proposal.rs"]),
     d(b"icn:gov:subject-admission:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/subject_membership.rs"]),
     d(b"icn:gov:subject-recognition:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/subject_recognition.rs", "icn/crates/icn-governance/tests/reference/subject_recognition_reference.py"]),
+    d(b"icn:gov:subject-vote-set:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/subject_vote_set.rs"]),
     d(b"icn:gov:voting-process-snapshot:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/voting_process.rs"]),
     d(b"icn:governance-proof:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/proof.rs"]),
     d(b"icn:naming:delete:v1", SignatureMessage, U32LeLen, Production, &["icn/crates/icn-naming/src/lib.rs"]),

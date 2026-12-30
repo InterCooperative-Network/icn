@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use ed25519_dalek::SigningKey;
+use icn_governance::subject_vote_set::SUBJECT_VOTE_SET_TAG;
 use icn_governance::voting_process::VOTING_PROCESS_SNAPSHOT_TAG;
 use icn_governance::{
     ProposalPayload, SemanticProposalCommitmentV1, TreasuryProposalOperation,
@@ -179,6 +180,7 @@ fn commitment_tags_are_prefix_free_from_the_process_tag() {
         SEMANTIC_PROPOSAL_COMMITMENT_TAG,
         SEMANTIC_EFFECT_COMMITMENT_TAG,
         VOTING_PROCESS_SNAPSHOT_TAG,
+        SUBJECT_VOTE_SET_TAG,
     ]));
 }
 
