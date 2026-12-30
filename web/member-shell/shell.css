@@ -176,6 +176,7 @@ button:disabled {
 }
 
 /* Focus visibility — every interactive element. */
+main:focus-visible,
 a:focus-visible,
 button:focus-visible,
 input:focus-visible,
