@@ -66,7 +66,7 @@ jobs:
           sed -i "/^\[dev-dependencies\]$/r $RUNNER_TEMP/provider.dep" "$identity/Cargo.toml"
           cargo tree -p icn-identity --features post-quantum --edges normal,dev > /dev/null
           graph > "$RUNNER_TEMP/after.tree"
-          cmp "$RUNNER_TEMP/before.tree" "$RUNNER_TEMP/after.tree"
+          diff -u "$RUNNER_TEMP/before.tree" "$RUNNER_TEMP/after.tree"
           python3 - <<'PY'
           from pathlib import Path
           import tomllib
