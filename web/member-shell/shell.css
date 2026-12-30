@@ -124,6 +124,9 @@ a { color: var(--accent); }
   font-weight: 600;
 }
 .language-nav select {
+  /* A long option must not set a minimum width for the whole page. */
+  min-inline-size: 0;
+  max-inline-size: 100%;
   font-size: 1rem;
   min-height: 2.75rem;
   padding: 0.5rem 0.6rem;
@@ -196,6 +199,9 @@ summary:focus-visible {
 }
 
 .card-list h3 { margin-top: 0; }
+
+/* The export summary can contain long evidence labels in ordinary prose. */
+#evidence-export-body li { overflow-wrap: anywhere; }
 
 dl.kv { margin: 0.75rem 0; }
 dl.kv dt { font-weight: 600; margin-top: 0.5rem; }

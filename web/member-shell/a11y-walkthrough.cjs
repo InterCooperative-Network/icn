@@ -24,6 +24,7 @@
  *     node web/member-shell/a11y-walkthrough.cjs http://127.0.0.1:8099 ./out
  */
 const { chromium } = require('playwright');
+const mobileLayouts = require('./mobile-layout.cjs');
 const { AxeBuilder } = require('@axe-core/playwright');
 const { mkdirSync, writeFileSync } = require('node:fs');
 
@@ -117,7 +118,9 @@ const { mkdirSync, writeFileSync } = require('node:fs');
 
     await page.setViewportSize({ width: 360, height: 740 });
     await page.waitForTimeout(150);
-    log('mobile_no_horizontal_scroll', await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 2));
+    report.mobile = await mobileLayouts(browser, URL);
+    const fits360 = await page.evaluate(() => document.documentElement.scrollWidth <= 360);
+    log('mobile_no_horizontal_scroll', fits360 && report.mobile.every(row => row.fits));
     await page.screenshot({ path: `${OUT}/03-mobile-360.png`, fullPage: true });
 
     const rmCtx = await browser.newContext({ viewport: { width: 1280, height: 1024 }, reducedMotion: 'reduce' });
@@ -176,8 +179,11 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     if (report.steps.standing_visible !== true) {
       failures.push('standing pane not visible');
     }
-    if (report.steps.mobile_no_horizontal_scroll !== true) {
-      failures.push('mobile (360px): horizontal scroll present');
+    if (!fits360) failures.push('mobile (360px): horizontal scroll present');
+    for (const row of report.mobile) {
+      if (!row.fits || !row.languageOK || !row.focusOK) {
+        failures.push('mobile layout: ' + JSON.stringify(row));
+      }
     }
     if (report.steps.reduced_motion_standing_visible !== true) {
       failures.push('reduced-motion: standing pane not visible');
