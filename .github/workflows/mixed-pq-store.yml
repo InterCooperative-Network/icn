@@ -1,0 +1,81 @@
+name: Mixed PQ encrypted store
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mixed-pq-store.yml'
+      - 'tools/mixed-3103/**'
+permissions:
+  contents: read
+jobs:
+  mixed:
+    name: Mixed PQ ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: baseline
+            revision: 47f7a50e35a7aa40c5ef312d34b99bf39d28dd0d
+          - lane: repair
+            revision: b940903115fec77290c0041b197eb0953588b088
+    env:
+      MIXED_LANE: ${{ matrix.lane }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: harness
+          sparse-checkout: tools/mixed-3103
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.revision }}
+          path: subject
+          persist-credentials: false
+      - uses: ./subject/.github/actions/install-build-tools
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Pin subject and harness, compile both feature modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C subject rev-parse HEAD)" = "${{ matrix.revision }}"
+          test "$(git -C harness rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          src=harness/tools/mixed-3103/mixed_pq_store.rs
+          dst=subject/icn/crates/icn-identity/tests/mixed_pq_store.rs
+          test ! -e "$dst"
+          cp "$src" "$dst"
+          cmp "$src" "$dst"
+          sha256sum "$src"
+          cd subject/icn
+          cargo test --locked -p icn-identity --no-default-features --test mixed_pq_store --features post-quantum --no-run
+          cargo test --locked -p icn-identity --no-default-features --test mixed_pq_store --no-run
+      - name: PQ write, classical document update, PQ verification
+        working-directory: subject/icn
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          test "$(stat -f -c %T /dev/shm)" = tmpfs
+          MIXED_DIR="$(mktemp -d /dev/shm/mixed-3103.XXXXXXXX)"
+          export MIXED_DIR
+          trap 'rm -rf -- "${MIXED_DIR:?}"' EXIT
+          phase() {
+            local mode=$1
+            shift
+            echo "MIXED_PHASE=$mode"
+            MIXED_PHASE="$mode" cargo test --locked --offline -p icn-identity --no-default-features \
+              --test mixed_pq_store "$@" -- --ignored --format pretty --test-threads=1 --show-output 2>&1 |
+              awk -v mode="$mode" '
+                /^test mixed_fresh \.\.\. ok$/ { fresh++; print }
+                /^test mixed_sdis \.\.\. ok$/ { sdis++; print }
+                /^test mixed_(fresh|sdis) \.\.\. FAILED$/ { print }
+                /^MIXED sdis=(true|false) updated=(true|false) document=(true|false) identity=(true|false) dsa=(true|false) kem=(true|false) anchor=(true|false) bundles=(true|false)$/ { print; rows++ }
+                END { if (fresh != 1 || sdis != 1 || (mode == "verify" && rows != 2)) exit 1 }'
+          }
+          phase write --features post-quantum
+          phase edit
+          phase verify --features post-quantum
+          git diff --exit-code -- Cargo.lock crates/icn-identity/Cargo.toml crates/icn-identity/src
