@@ -17,7 +17,13 @@ use crate::replication_emission::{self, Eligibility};
 use crate::replication_sequence::GovernanceSequenceCounter;
 use crate::state_store::{GovernanceStateStore, SledGovernanceStateStore};
 use icn_gossip::GossipActor;
-use icn_identity::Did;
+use icn_identity::{authority_log::SubjectId, subject_context::SubjectContextGenesisV1, Did};
+
+use icn_governance::subject_membership::{
+    AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
+};
+use icn_governance::subject_recognition::SubjectRecognitionV1;
+use icn_governance::voting_process::VotingProcessSnapshotV1;
 
 use icn_governance::{
     check_execution_gate, DecisionOutcome, Delegation, DelegationId, GovernanceConfig,
@@ -538,6 +544,86 @@ impl GovernanceHandle {
     /// Get a specific proposal
     pub async fn get_proposal(&self, id: &ProposalId) -> Result<Option<Proposal>> {
         self.inner.read().await.load_proposal(id)
+    }
+
+    /// Persist recognition evidence through the actor's serialized write path.
+    pub async fn create_subject_recognition(
+        &self,
+        recognition: SubjectRecognitionV1,
+        genesis: SubjectContextGenesisV1,
+    ) -> Result<()> {
+        self.inner
+            .write()
+            .await
+            .store
+            .create_subject_recognition(&recognition, &genesis)
+    }
+
+    /// Load and re-verify durable Subject recognition evidence.
+    pub async fn get_subject_recognition(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectRecognitionV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_recognition(domain_id, subject)
+    }
+
+    /// Authorize and persist one admission through the serialized actor.
+    ///
+    /// The handle deliberately does not accept a prebuilt admission. Admission
+    /// facts are deserializable, so treating possession of one as proof that an
+    /// institution policy ran would create an authorization bypass.
+    pub async fn admit_subject<P: SubjectAdmissionPolicy>(
+        &self,
+        recognition: &SubjectRecognitionV1,
+        basis: AdmissionBasisHash,
+        policy: &P,
+    ) -> Result<SubjectAdmissionV1> {
+        let actor = self.inner.write().await;
+        let admission = SubjectAdmissionV1::admit(recognition, basis, policy)?;
+        actor.store.create_subject_admission(&admission)?;
+        Ok(admission)
+    }
+
+    /// Load one immutable Subject admission fact.
+    pub async fn get_subject_admission(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectAdmissionV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_admission(domain_id, subject)
+    }
+
+    /// Persist frozen Subject-mode process inputs through the serialized actor.
+    pub async fn create_voting_process_snapshot(
+        &self,
+        snapshot: VotingProcessSnapshotV1,
+    ) -> Result<()> {
+        self.inner
+            .write()
+            .await
+            .store
+            .create_voting_process_snapshot(&snapshot)
+    }
+
+    /// Load one immutable Subject-mode process snapshot.
+    pub async fn get_voting_process_snapshot(
+        &self,
+        proposal_id: &ProposalId,
+    ) -> Result<Option<VotingProcessSnapshotV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_voting_process_snapshot(proposal_id)
     }
 
     /// Create a new delegation (persists to store and publishes gossip)
