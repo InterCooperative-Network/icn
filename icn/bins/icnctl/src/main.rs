@@ -456,9 +456,13 @@ enum ReceiptCommands {
         #[arg(short, long, default_value = "http://localhost:8080")]
         gateway: String,
 
-        /// Cooperative ID for ledger queries
+        /// Cooperative ID for an additional ledger query (also requires ledger:read)
         #[arg(short, long)]
         coop_id: Option<String>,
+
+        /// Bearer for the owning cooperative with settlements:read (ICN_TOKEN preferred)
+        #[arg(short, long, env = "ICN_TOKEN", hide_env_values = true)]
+        token: String,
 
         /// Output as JSON
         #[arg(long)]
@@ -474,6 +478,10 @@ enum ReceiptCommands {
         #[arg(short, long, default_value = "http://localhost:8080")]
         gateway: String,
 
+        /// Bearer for the owning cooperative with settlements:read (ICN_TOKEN preferred)
+        #[arg(short, long, env = "ICN_TOKEN", hide_env_values = true)]
+        token: String,
+
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -487,6 +495,10 @@ enum ReceiptCommands {
         /// Gateway API URL
         #[arg(short, long, default_value = "http://localhost:8080")]
         gateway: String,
+
+        /// Bearer for the owning cooperative with settlements:read (ICN_TOKEN preferred)
+        #[arg(short, long, env = "ICN_TOKEN", hide_env_values = true)]
+        token: String,
 
         /// Output as JSON
         #[arg(long)]
@@ -14886,12 +14898,52 @@ fn handle_appliance_command(cmd: ApplianceCommands) -> Result<()> {
     Ok(())
 }
 
+/// Only send the receipt bearer to the selected gateway. A redirect is not a
+/// successful read, and a hidden receipt has the same error as a missing one.
+async fn receipt_get<T: serde::de::DeserializeOwned>(
+    gateway: &str,
+    path: &str,
+    token: &str,
+) -> Result<T> {
+    if token.trim().is_empty() || token.chars().any(char::is_whitespace) {
+        bail!("A nonempty bearer is required via --token or ICN_TOKEN");
+    }
+    let base = reqwest::Url::parse(gateway).context("Invalid gateway URL")?;
+    let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(base.scheme() == "https" || (base.scheme() == "http" && local))
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        bail!("Use a trusted HTTPS or loopback gateway without credentials, query or fragment");
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let response = client
+        .get(format!("{}/v1/{path}", gateway.trim_end_matches('/')))
+        .bearer_auth(token)
+        .send()
+        .await
+        .context("Receipt gateway transport error")?;
+    match response.status().as_u16() {
+        200 => response.json().await.context("Invalid gateway response"),
+        401 => bail!("Gateway authentication required (HTTP 401)"),
+        403 => bail!("Gateway access denied (HTTP 403)"),
+        404 => bail!("Requested resource not found (HTTP 404)"),
+        code => bail!("Gateway returned HTTP {code}"),
+    }
+}
+
 /// Handle receipt chain queries via Gateway API
 async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
     match cmd {
         ReceiptCommands::Chain {
             decision_hash,
             gateway,
+            token,
             coop_id,
             json,
         } => {
@@ -14902,44 +14954,37 @@ async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
                 bail!("Invalid decision hash: expected 64 hex characters");
             }
 
-            let client = reqwest::Client::new();
-
-            // Query full receipt chain (governance + economic + execution truth)
-            let chain_url = format!("{}/v1/receipts/chain/{}", gateway, decision_hash);
-            let chain_resp = client
-                .get(&chain_url)
-                .send()
-                .await
-                .context("Failed to connect to gateway")?;
-
-            if !chain_resp.status().is_success() {
-                if chain_resp.status().as_u16() == 404 {
-                    println!(
-                        "No receipts found for decision hash: {}",
-                        &decision_hash[..16]
-                    );
-                    return Ok(());
-                }
-                bail!("Gateway returned error: {}", chain_resp.status());
+            if let Some(coop) = &coop_id {
+                icn_gateway::validation::validate_coop_id(coop)
+                    .map_err(|e| anyhow::anyhow!("Invalid cooperative ID: {e}"))?;
+            }
+            let path = format!("receipts/chain/{decision_hash}");
+            let chain: ReceiptChainResponse = receipt_get(&gateway, &path, &token).await?;
+            if !chain.decision_hash.eq_ignore_ascii_case(&decision_hash) {
+                bail!("Gateway returned a different decision");
             }
 
-            let chain: ReceiptChainResponse = chain_resp
-                .json()
-                .await
-                .context("Failed to parse receipt chain response")?;
-
-            // Query ledger entries if coop_id provided
+            // An explicitly requested ledger read must succeed independently.
             let ledger_data = if let Some(ref coop) = coop_id {
-                let ledger_url = format!(
-                    "{}/v1/ledger/{}/entries/by-decision?decision_hash={}",
-                    gateway, coop, decision_hash
-                );
-                match client.get(&ledger_url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        resp.json::<serde_json::Value>().await.ok()
+                // Compare only after an authorized chain read. The ledger target
+                // always comes from the validated, explicit cooperative ID.
+                if let Some(governance) = &chain.governance {
+                    let domain = governance.domain_id.as_str();
+                    if domain.strip_prefix("coop:").unwrap_or(domain) != coop.as_str() {
+                        bail!("Ledger cooperative does not match the receipt domain");
                     }
-                    _ => None,
                 }
+                let path =
+                    format!("ledger/{coop}/entries/by-decision?decision_hash={decision_hash}");
+                let ledger: icn_gateway::models::TransactionHistoryResponse =
+                    receipt_get(&gateway, &path, &token).await?;
+                for row in &ledger.transactions {
+                    let linked = row.decision_hash.as_deref().unwrap_or_default();
+                    if !linked.eq_ignore_ascii_case(&decision_hash) {
+                        bail!("Ledger entry does not match the requested decision");
+                    }
+                }
+                Some(ledger)
             } else {
                 None
             };
@@ -14949,7 +14994,7 @@ async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
                 let mut output = serde_json::to_value(&chain)
                     .context("Failed to serialize receipt chain response")?;
                 if let Some(ledger) = ledger_data {
-                    output["ledgerEntries"] = ledger;
+                    output["ledgerEntries"] = serde_json::to_value(ledger)?;
                 }
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
@@ -15005,17 +15050,9 @@ async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
 
                 // Ledger entries
                 if let Some(ledger) = ledger_data {
-                    if let Some(entries) = ledger.get("entries").and_then(|e| e.as_array()) {
-                        println!("Ledger Entries: {}", entries.len());
-                        for entry in entries {
-                            let from = entry.get("from").and_then(|f| f.as_str()).unwrap_or("—");
-                            let to = entry.get("to").and_then(|t| t.as_str()).unwrap_or("—");
-                            let amount =
-                                entry.get("amount").and_then(|a| a.as_str()).unwrap_or("0");
-                            let currency =
-                                entry.get("currency").and_then(|c| c.as_str()).unwrap_or("");
-                            println!("  • {} → {} : {} {}", from, to, amount, currency);
-                        }
+                    println!("Ledger Entries: {}", ledger.transactions.len());
+                    for entry in ledger.transactions {
+                        println!("  • {} ({} accounts)", entry.id, entry.accounts.len());
                     }
                 }
 
@@ -15027,25 +15064,19 @@ async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
         ReceiptCommands::Allocation {
             hash,
             gateway,
+            token,
             json,
         } => {
             if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
                 bail!("Invalid hash: expected 64 hex characters");
             }
 
-            let client = reqwest::Client::new();
-            let url = format!("{}/v1/receipts/allocations/{}", gateway, hash);
-            let resp = client
-                .get(&url)
-                .send()
-                .await
-                .context("Failed to connect to gateway")?;
-
-            if !resp.status().is_success() {
-                bail!("Receipt not found or gateway error: {}", resp.status());
+            let path = format!("receipts/allocations/{hash}");
+            let data: icn_gateway::api::receipts::AllocationReceiptResponse =
+                receipt_get(&gateway, &path, &token).await?;
+            if !data.canonical_hash.eq_ignore_ascii_case(&hash) {
+                bail!("Gateway returned a different receipt");
             }
-
-            let data: serde_json::Value = resp.json().await.context("Failed to parse response")?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
@@ -15058,25 +15089,19 @@ async fn handle_receipt_command(cmd: ReceiptCommands) -> Result<()> {
         ReceiptCommands::Intent {
             hash,
             gateway,
+            token,
             json,
         } => {
             if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
                 bail!("Invalid hash: expected 64 hex characters");
             }
 
-            let client = reqwest::Client::new();
-            let url = format!("{}/v1/receipts/intents/{}", gateway, hash);
-            let resp = client
-                .get(&url)
-                .send()
-                .await
-                .context("Failed to connect to gateway")?;
-
-            if !resp.status().is_success() {
-                bail!("Intent not found or gateway error: {}", resp.status());
+            let path = format!("receipts/intents/{hash}");
+            let data: icn_gateway::api::receipts::SettlementIntentResponse =
+                receipt_get(&gateway, &path, &token).await?;
+            if !data.canonical_hash.eq_ignore_ascii_case(&hash) {
+                bail!("Gateway returned a different receipt");
             }
-
-            let data: serde_json::Value = resp.json().await.context("Failed to parse response")?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&data)?);

@@ -77,6 +77,11 @@ jobs:
               - 'scripts/local_economic_receipt_chain_demo.sh'
               - 'scripts/local_receipt_chain_13of13_rehearsal.sh'
               - 'scripts/tests/live/test_economic_receipt_chain_demo.py'
+              - 'scripts/tests/live/test_receipt_wire.py'
+              - 'scripts/tests/live/test_receipt_clients.py'
+              - 'scripts/pilot_receipt_chain_demo.sh'
+              - 'demo/scripts/lib-governance-receipts.sh'
+              - 'icn/crates/icn-gateway/src/coop.rs'
               - 'icn/crates/icn-gateway/src/api/receipts.rs'
               - 'icn/crates/icn-gateway/src/receipt_store.rs'
               - 'icn/bins/icnctl/src/main.rs'
@@ -817,7 +822,9 @@ jobs:
         if: needs.changes.outputs.receipt_demo == 'true'
         run: |
           python3 -m pip install jsonschema
+          ICNCTL="$PWD/icn/target/release/icnctl" python3 scripts/tests/live/test_receipt_clients.py -v
           python3 scripts/tests/live/test_economic_receipt_chain_demo.py -v
+          python3 scripts/tests/live/test_receipt_wire.py -v
 
       - name: Upload binaries
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'

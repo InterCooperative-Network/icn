@@ -7,9 +7,11 @@ use actix_web::{get, web, HttpRequest, HttpResponse, ResponseError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::coop::CoopManager;
 use crate::ledger_mgr::LedgerManager;
 use crate::middleware::{get_claims, require_scope};
 use crate::receipt_store::ReceiptStore;
+use icn_governance::GovernanceDecisionReceipt;
 use icn_kernel_api::economics::SettlementIntent;
 use icn_kernel_api::execution::{ExecutionRecord, ExecutionStatus};
 use icn_kernel_api::receipts::{AllocationReceipt, CanonicalReceipt, Hash};
@@ -31,8 +33,8 @@ pub struct ChainQuery {
     /// Optional cooperative/domain ID for forced-accept chains where no governance
     /// receipt is stored in the backend.
     ///
-    /// For normal voted decisions, `domain_id` is derived from the stored governance
-    /// receipt and this parameter is ignored.
+    /// For voted decisions, use the authenticated cooperative's ledger
+    /// after verifying the stored governance receipt. The hint is ignored.
     ///
     /// For forced-accept decisions (no stored receipt), providing this parameter
     /// enables journal cross-reference. Without it, `journal_entries` is empty.
@@ -198,7 +200,7 @@ pub struct ReceiptChainResponse {
     /// Journal entries whose ProvenanceRef::Governance.decision_hash matches.
     /// Sourced from the shared kernel-ledger service (where governed treasury
     /// entries are written), falling back to the per-domain LedgerManager when
-    /// the kernel service is not wired and governance.domain_id resolves a ledger.
+    /// the kernel service is not wired and the cooperative ledger is available.
     pub journal_entries: Vec<JournalEntryProvenanceResponse>,
     /// Structural chain completeness (receipt-link integrity only).
     pub structural_complete: bool,
@@ -244,14 +246,44 @@ fn parse_hash(hex_str: &str) -> Result<Hash, Box<HttpResponse>> {
     Ok(hash)
 }
 
-/// Require the receipt read capability and return the caller's cooperative namespace.
-fn authorize_receipt_read(req: &HttpRequest) -> Result<String, Box<HttpResponse>> {
+struct ReceiptTenant {
+    coop_id: String,
+    governance_domain: Option<String>,
+}
+
+impl ReceiptTenant {
+    fn owns(&self, parents: &[GovernanceDecisionReceipt]) -> bool {
+        // Repeated evidence is fine, but never select a convenient parent
+        // when the index returns conflicting cooperative ownership.
+        !parents.is_empty()
+            && parents.iter().all(|receipt| {
+                receipt.domain_id == self.coop_id
+                    || self.governance_domain.as_ref() == Some(&receipt.domain_id)
+            })
+    }
+}
+
+/// Check capability first, then fetch at most one binding per request, even
+/// for a list. Only prefixed domains need a configured actor.
+async fn authorize_receipt_read(req: &HttpRequest) -> Result<ReceiptTenant, Box<HttpResponse>> {
     require_scope(req, "settlements:read").map_err(|error| Box::new(error.error_response()))?;
-    get_claims(req).map(|claims| claims.coop_id).ok_or_else(|| {
+    let claims = get_claims(req).ok_or_else(|| {
         Box::new(
             crate::error::GatewayError::AuthenticationFailed("No claims found".to_string())
                 .error_response(),
         )
+    })?;
+    let coop_id = claims.coop_id;
+    if crate::validation::validate_coop_id(&coop_id).is_err() {
+        return Err(Box::new(receipt_not_found()));
+    }
+    let governance_domain = match req.app_data::<web::Data<Arc<CoopManager>>>() {
+        Some(manager) => manager.receipt_governance_domain(&coop_id).await,
+        None => None,
+    };
+    Ok(ReceiptTenant {
+        coop_id,
+        governance_domain,
     })
 }
 
@@ -262,12 +294,10 @@ fn authorize_receipt_read(req: &HttpRequest) -> Result<String, Box<HttpResponse>
 fn decision_belongs_to_coop(
     receipt_store: &ReceiptStore,
     decision_hash: &Hash,
-    coop_id: &str,
+    tenant: &ReceiptTenant,
 ) -> Result<bool, String> {
-    Ok(receipt_store
-        .list_governance_by_decision(decision_hash)?
-        .iter()
-        .any(|receipt| receipt.domain_id == coop_id))
+    let receipts = receipt_store.list_governance_by_decision(decision_hash)?;
+    Ok(tenant.owns(&receipts))
 }
 
 fn receipt_not_found() -> HttpResponse {
@@ -323,8 +353,8 @@ pub async fn get_allocation(
     receipt_store: web::Data<Arc<ReceiptStore>>,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let coop_id = match authorize_receipt_read(&http_req) {
-        Ok(coop_id) => coop_id,
+    let tenant = match authorize_receipt_read(&http_req).await {
+        Ok(tenant) => tenant,
         Err(response) => return *response,
     };
     let hash_hex = path.into_inner();
@@ -337,7 +367,7 @@ pub async fn get_allocation(
         Ok(Some(receipt)) => match decision_belongs_to_coop(
             receipt_store.get_ref().as_ref(),
             &receipt.decision_hash,
-            &coop_id,
+            &tenant,
         ) {
             Ok(true) => HttpResponse::Ok().json(AllocationReceiptResponse::from(&receipt)),
             Ok(false) => receipt_not_found(),
@@ -357,8 +387,8 @@ pub async fn get_intent(
     receipt_store: web::Data<Arc<ReceiptStore>>,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let coop_id = match authorize_receipt_read(&http_req) {
-        Ok(coop_id) => coop_id,
+    let tenant = match authorize_receipt_read(&http_req).await {
+        Ok(tenant) => tenant,
         Err(response) => return *response,
     };
     let hash_hex = path.into_inner();
@@ -371,7 +401,7 @@ pub async fn get_intent(
         Ok(Some(intent)) => match decision_belongs_to_coop(
             receipt_store.get_ref().as_ref(),
             &intent.decision_hash,
-            &coop_id,
+            &tenant,
         ) {
             Ok(true) => HttpResponse::Ok().json(SettlementIntentResponse::from(&intent)),
             Ok(false) => receipt_not_found(),
@@ -394,8 +424,8 @@ pub async fn get_chain(
     receipt_store: web::Data<Arc<ReceiptStore>>,
     query: web::Query<ByDecisionQuery>,
 ) -> HttpResponse {
-    let coop_id = match authorize_receipt_read(&http_req) {
-        Ok(coop_id) => coop_id,
+    let tenant = match authorize_receipt_read(&http_req).await {
+        Ok(tenant) => tenant,
         Err(response) => return *response,
     };
     let hex = match &query.decision_hash {
@@ -412,7 +442,7 @@ pub async fn get_chain(
         Err(resp) => return *resp,
     };
 
-    match decision_belongs_to_coop(receipt_store.get_ref().as_ref(), &hash, &coop_id) {
+    match decision_belongs_to_coop(receipt_store.get_ref().as_ref(), &hash, &tenant) {
         Ok(true) => {}
         Ok(false) => return receipt_not_found(),
         Err(e) => {
@@ -444,8 +474,8 @@ pub async fn get_chain(
 /// Journal entries come from the shared kernel-ledger service when it is wired
 /// (the authoritative store for governed treasury entries), needing no domain_id.
 /// When that service is absent, the endpoint falls back to the per-domain
-/// `LedgerManager`: for normal voted decisions the domain_id comes from the stored
-/// governance receipt; for forced-accept decisions (no stored governance receipt)
+/// `LedgerManager`. Voted decisions use the authenticated cooperative's ledger
+/// after verifying the governance domain. For forced-accept decisions
 /// the caller may supply `?domain_id=<id>` as a hint, and without it (and without
 /// the kernel service) `journal_entries` remains empty.
 ///
@@ -461,8 +491,8 @@ pub async fn get_full_chain(
     path: web::Path<String>,
     query: web::Query<ChainQuery>,
 ) -> HttpResponse {
-    let coop_id = match authorize_receipt_read(&http_req) {
-        Ok(coop_id) => coop_id,
+    let tenant = match authorize_receipt_read(&http_req).await {
+        Ok(tenant) => tenant,
         Err(response) => return *response,
     };
     let hash_hex = path.into_inner();
@@ -473,9 +503,10 @@ pub async fn get_full_chain(
 
     // Fetch governance receipt
     let governance = match receipt_store.list_governance_by_decision(&hash) {
-        Ok(receipts) => receipts
-            .into_iter()
-            .find(|receipt| receipt.domain_id == coop_id),
+        // Only an absent parent can use the forced-accept journal path.
+        Ok(receipts) if receipts.is_empty() => None,
+        Ok(receipts) if tenant.owns(&receipts) => receipts.into_iter().next(),
+        Ok(_) => return receipt_not_found(),
         Err(e) => {
             return HttpResponse::InternalServerError().json(serde_json::json!({
                 "error": e
@@ -514,26 +545,20 @@ pub async fn get_full_chain(
     // governance -> treasury -> journal chain and needs no domain_id hint.
     //
     // Fallback: the per-domain LedgerManager, used for forced-accept and test
-    // contexts where the kernel ledger service is not wired. domain_id is
-    // derived from the governance receipt when present; for forced-accept
-    // decisions (no stored receipt) the caller may supply it as a query param.
+    // contexts where the kernel ledger service is not wired. Never pass the
+    // signed governance domain or an arbitrary hint as a ledger namespace.
     let mut journal_entries = if governance.is_some() {
         query_journal_entries_via_decision_service(&ledger_service, &normalized_decision_hash).await
     } else {
         Vec::new()
     };
     if journal_entries.is_empty() {
-        let receipt_domain_id = governance.as_ref().map(|g| g.domain_id.as_str());
-        let authorized_hint = query
-            .domain_id
-            .as_deref()
-            .filter(|domain_id| *domain_id == coop_id);
-        journal_entries = query_journal_entries_for_decision(
-            &ledger_mgr,
-            receipt_domain_id.or(authorized_hint),
-            &normalized_decision_hash,
-        )
-        .await;
+        let coop_id = tenant.coop_id.as_str();
+        let ledger_id = (governance.is_some() || query.domain_id.as_deref() == Some(coop_id))
+            .then_some(coop_id);
+        journal_entries =
+            query_journal_entries_for_decision(&ledger_mgr, ledger_id, &normalized_decision_hash)
+                .await;
     }
 
     // Forced-accept decisions have no governance receipt. In that case, only a
@@ -579,8 +604,7 @@ pub async fn get_full_chain(
 /// Query ledger journal entries whose `ProvenanceRef::Governance.decision_hash` matches
 /// the supplied hex-encoded decision hash.
 ///
-/// `domain_id` is the resolved cooperative domain — governance receipt domain_id
-/// takes precedence over any query parameter hint; callers resolve this before calling.
+/// `domain_id` is the authenticated cooperative's ledger key, resolved by the caller.
 /// Returns an empty vec when no domain_id is available or LedgerManager is unavailable.
 async fn query_journal_entries_for_decision(
     ledger_mgr: &Option<web::Data<Arc<LedgerManager>>>,
@@ -677,8 +701,8 @@ pub async fn list_allocations(
     receipt_store: web::Data<Arc<ReceiptStore>>,
     query: web::Query<ByDecisionQuery>,
 ) -> HttpResponse {
-    let coop_id = match authorize_receipt_read(&http_req) {
-        Ok(coop_id) => coop_id,
+    let tenant = match authorize_receipt_read(&http_req).await {
+        Ok(tenant) => tenant,
         Err(response) => return *response,
     };
     let result = match &query.decision_hash {
@@ -697,7 +721,7 @@ pub async fn list_allocations(
                     match decision_belongs_to_coop(
                         receipt_store.get_ref().as_ref(),
                         &allocation.decision_hash,
-                        &coop_id,
+                        &tenant,
                     ) {
                         Ok(true) => Some(Ok(allocation)),
                         Ok(false) => None,
@@ -732,8 +756,8 @@ pub async fn list_intents(
     receipt_store: web::Data<Arc<ReceiptStore>>,
     query: web::Query<ByDecisionQuery>,
 ) -> HttpResponse {
-    let coop_id = match authorize_receipt_read(&http_req) {
-        Ok(coop_id) => coop_id,
+    let tenant = match authorize_receipt_read(&http_req).await {
+        Ok(tenant) => tenant,
         Err(response) => return *response,
     };
     let result = match &query.decision_hash {
@@ -752,7 +776,7 @@ pub async fn list_intents(
                     match decision_belongs_to_coop(
                         receipt_store.get_ref().as_ref(),
                         &intent.decision_hash,
-                        &coop_id,
+                        &tenant,
                     ) {
                         Ok(true) => Some(Ok(intent)),
                         Ok(false) => None,
@@ -811,6 +835,167 @@ mod tests {
         store
             .put_test_governance_receipt_for_domain(proposal_id, domain_id)
             .expect("governance receipt")
+    }
+
+    // Exercise the actual gateway -> CoopHandle lookup with a deterministic
+    // actor reply. The normal gateway projection omits governance_domain.
+    fn domain_manager(id: &str, domain: Option<&str>) -> Arc<CoopManager> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut record = icn_coop::Cooperative::new_with_id(
+            id.to_owned(),
+            "Food cooperative".into(),
+            icn_coop::CoopType::Worker,
+        );
+        record.governance_domain = domain.map(str::to_owned);
+        actix_web::rt::spawn(async move {
+            while let Some(icn_coop::CoopMessage::GetCooperative { reply, .. }) = rx.recv().await {
+                let _ = reply.send(Ok(record.clone()));
+            }
+        });
+        Arc::new(CoopManager::with_handle(icn_coop::CoopHandle::new(tx)))
+    }
+
+    #[actix_web::test]
+    async fn prefixed_domain_requires_a_matching_persisted_cooperative() {
+        for (id, domain) in [
+            ("food", None),
+            ("other", Some("coop:food")),
+            ("food", Some("coop:other")),
+            ("food", Some("coop:coop:food")),
+            ("food", Some("community:food")),
+            ("food", Some("other")),
+        ] {
+            let manager = domain_manager(id, domain);
+            assert_eq!(manager.receipt_governance_domain("food").await, None);
+        }
+        let manager = CoopManager::new();
+        assert_eq!(manager.receipt_governance_domain("food").await, None);
+    }
+
+    #[actix_web::test]
+    async fn prefixed_governance_reads_are_scoped_on_all_receipt_routes() {
+        use actix_web::http::StatusCode;
+        use icn_identity::KeyPair;
+        use icn_ledger::entry::JournalEntryBuilder;
+
+        let db = sled::Config::new().temporary(true).open().expect("db");
+        let store = Arc::new(ReceiptStore::new(db));
+        let exec: Arc<dyn Store> = Arc::new(SledStore::temporary().expect("exec"));
+        let hash = put_governance_receipt(&store, "vote", "coop:food");
+        let tenant = ReceiptTenant {
+            coop_id: "food".to_owned(),
+            governance_domain: Some("coop:food".to_owned()),
+        };
+        let mut parents = store.list_governance_by_decision(&hash).expect("parents");
+        parents.extend(store.list_governance_by_decision(&hash).expect("replay"));
+        assert!(tenant.owns(&parents));
+        parents[1].domain_id = "coop:other".to_owned();
+        assert!(!tenant.owns(&parents));
+
+        let intent = SettlementIntent::new("r", hash, "treasury", "member", 10, "HOURS");
+        let intent_hex = hex::encode(intent.canonical_hash());
+        let allocation = AllocationReceipt::new(hash, ScopeLevel::Org).add_intent(intent);
+        let allocation_hex = hex::encode(
+            store
+                .put_allocation_with_intents(&allocation)
+                .expect("allocation"),
+        );
+        let decision = hex::encode(hash);
+
+        // Voted chains must look in the authenticated ledger, even if a
+        // different hint is supplied. Preserve the original receipt domain.
+        let manager = Arc::new(LedgerManager::new());
+        let author = KeyPair::generate().expect("keypair").did().clone();
+        let entry = JournalEntryBuilder::new(author.clone())
+            .debit(author, "credits".to_owned(), 5)
+            .credit(
+                KeyPair::generate().expect("keypair").did().clone(),
+                "credits".to_owned(),
+                5,
+            )
+            .with_governance_provenance("gov:coop:food:vote:receipt", &decision)
+            .build()
+            .expect("entry");
+        manager
+            .get_ledger(&"food".to_owned())
+            .await
+            .expect("ledger")
+            .write()
+            .await
+            .append_entry(entry)
+            .await
+            .expect("append");
+
+        for bound in [true, false] {
+            let coop = domain_manager("food", bound.then_some("coop:food"));
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(coop))
+                    .app_data(web::Data::new(store.clone()))
+                    .app_data(web::Data::new(exec.clone()))
+                    .app_data(web::Data::new(manager.clone()))
+                    .service(web::scope("/v1/receipts").configure(configure)),
+            )
+            .await;
+            for caller in ["food", "other"] {
+                let visible = bound && caller == "food";
+                for path in [
+                    format!("allocations/{allocation_hex}"),
+                    format!("intents/{intent_hex}"),
+                    format!("chain?decision_hash={decision}"),
+                    format!("chain/{decision}?domain_id={caller}"),
+                ] {
+                    let req = test::TestRequest::get()
+                        .uri(&format!("/v1/receipts/{path}"))
+                        .to_request();
+                    req.extensions_mut()
+                        .insert(receipt_claims(caller, &["settlements:read"]));
+                    let resp = test::call_service(&app, req).await;
+                    if visible {
+                        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+                        let body: serde_json::Value = test::read_body_json(resp).await;
+                        assert_eq!(body["decisionHash"], decision);
+                    } else {
+                        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+                    }
+                }
+                for path in ["allocations", "intents"] {
+                    for query in [String::new(), format!("?decision_hash={decision}")] {
+                        let req = test::TestRequest::get()
+                            .uri(&format!("/v1/receipts/{path}{query}"))
+                            .to_request();
+                        req.extensions_mut()
+                            .insert(receipt_claims(caller, &["settlements:read"]));
+                        let resp = test::call_service(&app, req).await;
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        let rows: Vec<serde_json::Value> = test::read_body_json(resp).await;
+                        assert_eq!(rows.len(), if visible { 1 } else { 0 });
+                        if visible {
+                            assert_eq!(rows[0]["decisionHash"], decision);
+                        }
+                    }
+                }
+            }
+            if bound {
+                let req = test::TestRequest::get()
+                    .uri(&format!("/v1/receipts/chain/{decision}?domain_id=other"))
+                    .to_request();
+                req.extensions_mut()
+                    .insert(receipt_claims("food", &["settlements:read"]));
+                let chain: ReceiptChainResponse = test::call_and_read_body_json(&app, req).await;
+                assert_eq!(chain.governance.expect("parent").domain_id, "coop:food");
+                assert_eq!(chain.journal_entries.len(), 1);
+                assert_eq!(chain.journal_entries[0].decision_hash, decision);
+
+                let req = test::TestRequest::get()
+                    .uri(&format!("/v1/receipts/chain/{decision}"))
+                    .to_request();
+                req.extensions_mut()
+                    .insert(receipt_claims("food", &["ledger:read"]));
+                let resp = test::call_service(&app, req).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            }
+        }
     }
 
     #[actix_web::test]
