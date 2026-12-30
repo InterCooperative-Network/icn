@@ -276,7 +276,8 @@
       "complete.confirmedSeeReceipts": "{confirmed}. {receipt} — see your Receipts below.",
       "complete.syncDetail": "Your latest action produced a receipt. Records were last refreshed at {time}.",
       "complete.receiptReadFailed": "Your completion was accepted and recorded. The receipt could not be retrieved right now ({error}). Do not redo the task — refresh your Receipts later or ask your steward.",
-      "complete.rejected": "Rejected with reason: {error} Nothing was recorded. You can try again or contact your steward.",
+      "complete.rejected": "The node declined this request. {error} Check the task before trying again.",
+      "complete.unverified": "We cannot confirm whether this task was recorded as complete. Do not submit it again. Check your Receipts or ask your steward to verify the task.",
       "complete.receiptContext": "You marked a task complete.",
 
       // --- Receipts render ---------------------------------------------

@@ -831,9 +831,16 @@
             cancelBtn.disabled = false;
           });
       }).catch(function (err) {
-        // The completion itself was refused — the gateway's answer, rendered
-        // plainly, never a silent failure. Nothing was recorded.
         if (flowSeq !== liveLoadSeq) { return; }
+        // A lost response, invalid success body or server error may follow
+        // a committed write. Only explicit refusals reopen this form.
+        if (!err || [400, 401, 403, 404, 422].indexOf(err.status) === -1) {
+          statusChip.textContent = "⚠ " + t(SYNC.REVIEW);
+          statusChip.className = "chip warn";
+          statusLine.textContent = t("complete.unverified");
+          actions.hidden = true;
+          return;
+        }
         statusLine.textContent = t("complete.rejected", { error: err.message });
         statusChip.textContent = "⚠ " + t(LIFECYCLE.OPEN);
         statusChip.className = "chip warn";
