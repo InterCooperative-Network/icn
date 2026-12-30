@@ -2,9 +2,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use ed25519_dalek::SigningKey;
+use icn_governance::member_vote_action::sign_member_vote_action;
 use icn_governance::subject_membership::{
     AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
 };
@@ -15,6 +16,7 @@ use icn_governance::voting_process::{
 use icn_governance::{
     GovernanceConfig, GovernanceDomain, GovernanceDomainId, HumanActorModel, MembershipConfig,
     Proposal, ProposalId, ProposalPayload, SemanticProposalCommitmentV1, TreasuryProposalOperation,
+    VoteChoice,
 };
 use icn_governance_actor::{GovernanceStateStore, SledGovernanceStateStore};
 use icn_identity::authority_log::{ContinuityRoot, PrincipalKey};
@@ -22,7 +24,7 @@ use icn_identity::subject_context::{
     incept_subject_context_v1, ContextSalt, SubjectContextDescriptor, SubjectContextGenesisV1,
 };
 use icn_identity::Did;
-use icn_store::SledStore;
+use icn_store::{SledStore, Store};
 
 const DOMAIN: &str = "coop.example.governance";
 const PROPOSAL: &str = "proposal-r136";
@@ -128,6 +130,248 @@ fn seed(state: &SledGovernanceStateStore) {
     state
         .create_subject_recognition(&recognition(), &genesis())
         .unwrap();
+}
+
+fn ballot_snapshot(admission: &SubjectAdmissionV1) -> VotingProcessSnapshotV1 {
+    let commitment = SemanticProposalCommitmentV1::from_payload(&proposal().payload).unwrap();
+    VotingProcessSnapshotV1::new(
+        GovernanceDomainId::new(DOMAIN),
+        ProposalId::new(PROPOSAL),
+        *commitment.proposal_hash(),
+        DecisionRuleRefV1::new(1, [0x41; 32]).unwrap(),
+        vec![SubjectElectorateEntryV1::new(admission, 1).unwrap()],
+        commitment.ordered_effect_hashes().to_vec(),
+    )
+    .unwrap()
+}
+
+fn seeded_ballot_state() -> (
+    SledGovernanceStateStore,
+    SubjectAdmissionV1,
+    VotingProcessSnapshotV1,
+) {
+    let state = SledGovernanceStateStore::new(Arc::new(SledStore::temporary().unwrap()));
+    seed(&state);
+    let admitted = admission(0x51);
+    state.create_subject_admission(&admitted).unwrap();
+    let frozen = ballot_snapshot(&admitted);
+    state.create_voting_process_snapshot(&frozen).unwrap();
+    (state, admitted, frozen)
+}
+
+fn signed_ballot(
+    frozen: &VotingProcessSnapshotV1,
+    admitted: &SubjectAdmissionV1,
+    choice: VoteChoice,
+    comment: &str,
+) -> icn_identity::device_authority::SignedDeviceAct {
+    let device_key = SigningKey::from_bytes(&seq(0x40));
+    let device = PrincipalKey::try_from_verifying_key(device_key.verifying_key()).unwrap();
+    sign_member_vote_action(
+        frozen,
+        *admitted.subject(),
+        device,
+        &device_key,
+        choice,
+        Some(comment.into()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn first_verified_subject_ballot_is_persisted_and_reloaded() {
+    let (state, admitted, frozen) = seeded_ballot_state();
+    let signed = signed_ballot(&frozen, &admitted, VoteChoice::For, "bounded alpha ballot");
+
+    let created = state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &signed)
+        .unwrap();
+    let reloaded = state
+        .get_subject_ballot(&ProposalId::new(PROPOSAL), admitted.subject())
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(created.action_id(), reloaded.action_id());
+    assert_eq!(reloaded.subject(), admitted.subject());
+    assert_eq!(reloaded.process_hash(), frozen.process_hash());
+    assert_eq!(reloaded.choice(), VoteChoice::For);
+    assert_eq!(reloaded.comment(), Some("bounded alpha ballot"));
+}
+
+#[test]
+fn exact_subject_ballot_replay_is_idempotent() {
+    let (state, admitted, frozen) = seeded_ballot_state();
+    let signed = signed_ballot(&frozen, &admitted, VoteChoice::For, "same action");
+
+    let first = state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &signed)
+        .unwrap();
+    let replay = state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &signed)
+        .unwrap();
+
+    assert_eq!(replay.action_id(), first.action_id());
+    assert_eq!(replay.choice(), VoteChoice::For);
+    assert_eq!(replay.comment(), Some("same action"));
+}
+
+#[test]
+fn distinct_second_subject_ballot_conflicts_without_mutation() {
+    let (state, admitted, frozen) = seeded_ballot_state();
+    let first = signed_ballot(&frozen, &admitted, VoteChoice::For, "first ballot");
+    let second = signed_ballot(
+        &frozen,
+        &admitted,
+        VoteChoice::Against,
+        "replacement attempt",
+    );
+    let first_verified = state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &first)
+        .unwrap();
+
+    let err = state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &second)
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("different subject ballot already exists"));
+
+    let retained = state
+        .get_subject_ballot(&ProposalId::new(PROPOSAL), admitted.subject())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.action_id(), first_verified.action_id());
+    assert_eq!(retained.choice(), VoteChoice::For);
+    assert_eq!(retained.comment(), Some("first ballot"));
+}
+
+#[test]
+fn subject_ballot_survives_restart_and_is_reverified() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("governance");
+    let admitted = admission(0x51);
+    let frozen = ballot_snapshot(&admitted);
+    let signed = signed_ballot(&frozen, &admitted, VoteChoice::Abstain, "restart proof");
+    let expected_action_id;
+
+    {
+        let state = SledGovernanceStateStore::new(Arc::new(SledStore::open(&path).unwrap()));
+        seed(&state);
+        state.create_subject_admission(&admitted).unwrap();
+        state.create_voting_process_snapshot(&frozen).unwrap();
+        expected_action_id = state
+            .create_subject_ballot(&ProposalId::new(PROPOSAL), &signed)
+            .unwrap()
+            .action_id();
+    }
+
+    let reopened = SledGovernanceStateStore::new(Arc::new(SledStore::open(&path).unwrap()));
+    let loaded = reopened
+        .get_subject_ballot(&ProposalId::new(PROPOSAL), admitted.subject())
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.action_id(), expected_action_id);
+    assert_eq!(loaded.choice(), VoteChoice::Abstain);
+    assert_eq!(loaded.comment(), Some("restart proof"));
+}
+
+#[test]
+fn corrupt_subject_ballot_evidence_fails_closed_on_read() {
+    let raw = Arc::new(SledStore::temporary().unwrap());
+    let state = SledGovernanceStateStore::new(raw.clone());
+    seed(&state);
+    let admitted = admission(0x51);
+    state.create_subject_admission(&admitted).unwrap();
+    let frozen = ballot_snapshot(&admitted);
+    state.create_voting_process_snapshot(&frozen).unwrap();
+    let signed = signed_ballot(&frozen, &admitted, VoteChoice::For, "tamper target");
+    state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &signed)
+        .unwrap();
+
+    let mut key = b"gov:subject-ballot:v1:".to_vec();
+    key.extend_from_slice(frozen.process_hash());
+    key.extend_from_slice(admitted.subject().as_bytes());
+    let mut bytes = raw.get(&key).unwrap().unwrap();
+    let last = bytes.last_mut().unwrap();
+    *last ^= 0x01;
+    raw.put(&key, &bytes).unwrap();
+
+    assert!(state
+        .get_subject_ballot(&ProposalId::new(PROPOSAL), admitted.subject())
+        .is_err());
+}
+
+#[test]
+fn ballot_read_refuses_a_snapshot_detached_from_the_stored_proposal() {
+    let raw = Arc::new(SledStore::temporary().unwrap());
+    let state = SledGovernanceStateStore::new(raw.clone());
+    seed(&state);
+    let admitted = admission(0x51);
+    state.create_subject_admission(&admitted).unwrap();
+    let frozen = ballot_snapshot(&admitted);
+    state.create_voting_process_snapshot(&frozen).unwrap();
+    let signed = signed_ballot(&frozen, &admitted, VoteChoice::For, "bound proposal");
+    state
+        .create_subject_ballot(&ProposalId::new(PROPOSAL), &signed)
+        .unwrap();
+
+    let mut changed = proposal();
+    if let ProposalPayload::Treasury {
+        operation: TreasuryProposalOperation::Spend { amount, .. },
+    } = &mut changed.payload
+    {
+        *amount = 999;
+    } else {
+        unreachable!("fixture is a treasury spend");
+    }
+    raw.put(
+        format!("gov:proposal:{PROPOSAL}").as_bytes(),
+        &serde_json::to_vec(&changed).unwrap(),
+    )
+    .unwrap();
+
+    let err = state
+        .get_subject_ballot(&ProposalId::new(PROPOSAL), admitted.subject())
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("does not match the stored proposal"));
+}
+
+#[test]
+fn concurrent_distinct_subject_ballots_have_exactly_one_winner() {
+    let (state, admitted, frozen) = seeded_ballot_state();
+    let state = Arc::new(state);
+    let barrier = Arc::new(Barrier::new(3));
+    let first = signed_ballot(&frozen, &admitted, VoteChoice::For, "concurrent first");
+    let second = signed_ballot(&frozen, &admitted, VoteChoice::Against, "concurrent second");
+    let proposal_id = ProposalId::new(PROPOSAL);
+
+    let run = |signed| {
+        let state = state.clone();
+        let barrier = barrier.clone();
+        let proposal_id = proposal_id.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            state
+                .create_subject_ballot(&proposal_id, &signed)
+                .map(|verified| verified.action_id())
+        })
+    };
+    let first_thread = run(first);
+    let second_thread = run(second);
+    barrier.wait();
+    let first_result = first_thread.join().unwrap();
+    let second_result = second_thread.join().unwrap();
+
+    assert_ne!(first_result.is_ok(), second_result.is_ok());
+    let winner = first_result.or(second_result).unwrap();
+    let retained = state
+        .get_subject_ballot(&proposal_id, admitted.subject())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.action_id(), winner);
 }
 
 #[test]

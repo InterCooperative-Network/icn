@@ -17,8 +17,12 @@ use crate::replication_emission::{self, Eligibility};
 use crate::replication_sequence::GovernanceSequenceCounter;
 use crate::state_store::{GovernanceStateStore, SledGovernanceStateStore};
 use icn_gossip::GossipActor;
-use icn_identity::{authority_log::SubjectId, subject_context::SubjectContextGenesisV1, Did};
+use icn_identity::{
+    authority_log::SubjectId, device_authority::SignedDeviceAct,
+    subject_context::SubjectContextGenesisV1, Did,
+};
 
+use icn_governance::member_vote_action::VerifiedMemberVoteActionV1;
 use icn_governance::subject_membership::{
     AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
 };
@@ -646,6 +650,36 @@ impl GovernanceHandle {
             .await
             .store
             .get_voting_process_snapshot(proposal_id)
+    }
+
+    /// Verify and atomically persist one immutable Subject ballot.
+    ///
+    /// The store reconstructs authority from durable facts and performs N4/N5
+    /// verification itself; the actor never accepts caller-supplied verified
+    /// evidence.
+    pub async fn cast_subject_ballot(
+        &self,
+        proposal_id: &ProposalId,
+        signed: &SignedDeviceAct,
+    ) -> Result<VerifiedMemberVoteActionV1> {
+        self.inner
+            .write()
+            .await
+            .store
+            .create_subject_ballot(proposal_id, signed)
+    }
+
+    /// Load and re-verify one immutable Subject ballot.
+    pub async fn get_subject_ballot(
+        &self,
+        proposal_id: &ProposalId,
+        subject: &SubjectId,
+    ) -> Result<Option<VerifiedMemberVoteActionV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_ballot(proposal_id, subject)
     }
 
     /// Create a new delegation (persists to store and publishes gossip)

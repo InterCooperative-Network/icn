@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use icn_gossip::{AccessControl, GossipActor, Topic};
+use icn_governance::member_vote_action::sign_member_vote_action;
 use icn_governance::subject_membership::{
     AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
 };
@@ -17,7 +18,7 @@ use icn_governance::subject_recognition::SubjectRecognitionV1;
 use icn_governance::voting_process::{DecisionRuleRefV1, SubjectElectorateEntryV1};
 use icn_governance::{
     GovernanceConfig, GovernanceDomain, GovernanceDomainId, HumanActorModel, MembershipConfig,
-    Proposal, ProposalId, ProposalPayload, TreasuryProposalOperation,
+    Proposal, ProposalId, ProposalPayload, TreasuryProposalOperation, VoteChoice,
 };
 use icn_governance_actor::actor::{GovernanceActor, GovernanceHandle};
 use icn_governance_actor::state_store::{GovernanceStateStore, SledGovernanceStateStore};
@@ -133,6 +134,62 @@ async fn spawn(node: &Did, store: Arc<SledStore>) -> GovernanceHandle {
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn actor_boundary_verifies_and_persists_one_subject_ballot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = IdentityBundle::generate().unwrap().did().clone();
+    let store = Arc::new(SledStore::open(tmp.path()).unwrap());
+    seed(store.clone(), &node);
+    let handle = spawn(&node, store).await;
+    let recognized = recognition();
+    handle
+        .create_subject_recognition(recognized.clone(), genesis())
+        .await
+        .unwrap();
+    let admitted = handle
+        .admit_subject(
+            &recognized,
+            AdmissionBasisHash::from_bytes(seq(0x51)),
+            &Permit(seq(0x51)),
+        )
+        .await
+        .unwrap();
+    let frozen = handle
+        .freeze_subject_process(
+            &ProposalId("alpha-subject-actor-proposal".into()),
+            DecisionRuleRefV1::new(1, seq(0x61)).unwrap(),
+            vec![SubjectElectorateEntryV1::new(&admitted, 1).unwrap()],
+        )
+        .await
+        .unwrap();
+    let device_key = SigningKey::from_bytes(&seq(0x40));
+    let device = PrincipalKey::try_from_verifying_key(device_key.verifying_key()).unwrap();
+    let signed = sign_member_vote_action(
+        &frozen,
+        *admitted.subject(),
+        device,
+        &device_key,
+        VoteChoice::For,
+        Some("actor-bound ballot".into()),
+    )
+    .unwrap();
+
+    let cast = handle
+        .cast_subject_ballot(frozen.proposal_id(), &signed)
+        .await
+        .unwrap();
+    let loaded = handle
+        .get_subject_ballot(frozen.proposal_id(), admitted.subject())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(cast.action_id(), loaded.action_id());
+    assert_eq!(loaded.choice(), VoteChoice::For);
+    assert_eq!(loaded.comment(), Some("actor-bound ballot"));
+    handle.shutdown().await;
 }
 
 fn seed(store: Arc<SledStore>, node: &Did) {
