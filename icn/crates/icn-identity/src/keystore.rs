@@ -731,6 +731,10 @@ impl AgeKeyStore {
         );
 
         update_fn(&mut did_document)?;
+        anyhow::ensure!(
+            did_document.id.as_str() == did,
+            "Document edit cannot change the keystore DID"
+        );
         if let Some(event) = rotation_event {
             rotation_chain.push(event);
         }
