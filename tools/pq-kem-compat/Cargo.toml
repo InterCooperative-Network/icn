@@ -1,0 +1,15 @@
+[package]
+name = "icn-kem-provider-comparison"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Deliberately independent. No ICN workspace target depends on this comparison.
+[workspace]
+resolver = "2"
+
+[dev-dependencies]
+icn-crypto-pq = { path = "../../icn/crates/icn-crypto-pq" }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
+hex = "0.4"
+serde_json = "1"
