@@ -77,7 +77,7 @@ impl GovernanceProfile {
     /// Rules:
     /// - 1 member = 1 vote (equal weight)
     /// - Quorum: configurable percentage of eligible voters
-    /// - Approval: configurable percentage of votes cast
+    /// - Approval: strictly above the configured share of deciding votes
     pub fn cooperative_default() -> Self {
         Self {
             id: GovernanceProfileId::builtin("cooperative_default"),
@@ -106,19 +106,19 @@ impl GovernanceProfile {
         thresholds: ProposalThresholds,
         eligible_voter_count: usize,
     ) -> Result<DecisionOutcome> {
-        // Check quorum: did enough people vote?
-        let total_votes = tally.total_votes();
-        let quorum_required =
-            (eligible_voter_count * thresholds.quorum_percentage as usize).div_ceil(100);
-
-        if total_votes < quorum_required {
+        // Abstention establishes presence, not a vote against. Compare exact
+        // shares without rounding percentages or overflowing a usize product.
+        let yes = tally.for_votes as u128;
+        let deciding = yes + tally.against_votes as u128;
+        let present = deciding + tally.abstain_votes as u128;
+        if eligible_voter_count == 0
+            || present * 100 < eligible_voter_count as u128 * thresholds.quorum_percentage as u128
+        {
             return Ok(DecisionOutcome::NoQuorum);
         }
 
-        // Check approval: did enough vote "for"?
-        let approval_required = (total_votes * thresholds.approval_percentage as usize) / 100;
-
-        if tally.for_votes > approval_required {
+        // Strict approval rejects ties and an empty deciding electorate.
+        if yes * 100 > deciding * thresholds.approval_percentage as u128 {
             Ok(DecisionOutcome::Accepted)
         } else {
             Ok(DecisionOutcome::Rejected)
@@ -274,6 +274,37 @@ mod tests {
 
         // With >50% requirement, exactly 50% should be rejected
         assert_eq!(outcome, DecisionOutcome::Rejected);
+    }
+
+    #[test]
+    fn majority_counts_abstentions_only_for_quorum() {
+        let profile = GovernanceProfile::cooperative_default();
+        let decide = |votes, eligible| {
+            profile
+                .evaluate_with_thresholds(&votes, ProposalThresholds::new(75, 50), eligible)
+                .unwrap()
+        };
+        assert_eq!(
+            decide(VoteTally::new(1, 0, 2), 4),
+            DecisionOutcome::Accepted
+        );
+        assert_eq!(
+            decide(VoteTally::new(1, 1, 1), 4),
+            DecisionOutcome::Rejected
+        );
+        assert_eq!(
+            decide(VoteTally::new(0, 0, 3), 4),
+            DecisionOutcome::Rejected
+        );
+        assert_eq!(
+            decide(VoteTally::new(1, 0, 1), 4),
+            DecisionOutcome::NoQuorum
+        );
+        assert_eq!(decide(VoteTally::empty(), 0), DecisionOutcome::NoQuorum);
+        assert_eq!(
+            decide(VoteTally::new(usize::MAX, 0, 0), usize::MAX),
+            DecisionOutcome::Accepted
+        );
     }
 
     // ========== Consent Mode Tests ==========

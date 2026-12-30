@@ -4628,43 +4628,26 @@ impl GovernanceManager {
                 MembershipSource::TrustThreshold(_) => tally.total_votes().max(1),
             };
 
-            let quorum_percentage = if total_members > 0 {
-                let total_votes = tally.total_votes();
-                let percentage = total_votes
-                    .checked_mul(100)
-                    .and_then(|v| v.checked_div(total_members));
-
-                match percentage {
-                    Some(p) => p.min(100) as u8,
-                    None => {
-                        tracing::error!(
-                            proposal_id = %proposal_id.0,
-                            total_votes = total_votes,
-                            total_members = total_members,
-                            "Integer overflow in quorum calculation"
-                        );
-                        anyhow::bail!(
-                            "Integer overflow calculating quorum for proposal '{}': \
-                             {} votes * 100 overflowed. This indicates corrupted vote data.",
-                            proposal_id.0,
-                            total_votes
-                        );
-                    }
-                }
-            } else {
-                0
-            };
-
+            // Use the same evaluator and domain fallback as actor closure.
+            // A standalone manager has no protocol-parameter resolver.
+            let result = icn_governance::GovernanceProfile::cooperative_default()
+                .evaluate_with_mode(
+                    &tally,
+                    domain.config.thresholds_for_proposal(&proposal.payload),
+                    total_members,
+                    domain.config.params.decision_mode,
+                )?;
             let now = icn_time::current_timestamp_secs();
-
-            let final_state = if quorum_percentage < domain.config.params.quorum_percentage {
-                ProposalState::NoQuorum { closed_at: now }
-            } else if tally.approval_percentage()
-                >= domain.config.params.approval_threshold_percentage
-            {
-                ProposalState::Accepted { closed_at: now }
-            } else {
-                ProposalState::Rejected { closed_at: now }
+            let final_state = match result {
+                icn_governance::DecisionOutcome::NoQuorum => {
+                    ProposalState::NoQuorum { closed_at: now }
+                }
+                icn_governance::DecisionOutcome::Accepted => {
+                    ProposalState::Accepted { closed_at: now }
+                }
+                icn_governance::DecisionOutcome::Rejected => {
+                    ProposalState::Rejected { closed_at: now }
+                }
             };
 
             let outcome = match &final_state {

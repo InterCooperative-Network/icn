@@ -7043,6 +7043,23 @@ mod tests {
         (mgr, proposal_id)
     }
 
+    #[tokio::test]
+    async fn freeze_without_ballots_cannot_use_zero_ordinary_thresholds() {
+        let (mgr, id) = setup_freeze_proposal_with_store(
+            "freeze-quorum",
+            test_did(1),
+            test_did(2),
+            GovernanceParams::new(0, 0, 86_400),
+        )
+        .await;
+        mgr.close_proposal(id.clone()).await.unwrap();
+        let proposal = mgr.get_proposal(&id).await.unwrap().unwrap();
+        assert!(matches!(
+            proposal.state,
+            icn_governance::ProposalState::NoQuorum { .. }
+        ));
+    }
+
     /// Proves: when `close_proposal` finalises a `FreezeMember` proposal as
     /// `Accepted`, the `on_proposal_accepted` hook fires and delivers the
     /// correct member DID, reason, and duration.
@@ -7061,7 +7078,7 @@ mod tests {
         let member_did = test_did(1);
         let target_did = test_did(2);
 
-        // GovernanceParams(quorum=0, approval=0) → any close is Accepted
+        // A freeze must meet its own quorum and approval thresholds.
         let (mgr, proposal_id) = setup_freeze_proposal_with_store(
             "alpha",
             member_did.clone(),
@@ -7069,6 +7086,15 @@ mod tests {
             GovernanceParams::new(0, 0, 86_400),
         )
         .await;
+
+        mgr.cast_vote(
+            proposal_id.clone(),
+            member_did.clone(),
+            VoteChoice::For,
+            None,
+        )
+        .await
+        .unwrap();
 
         let ctx = GovernanceContext {
             manager: mgr,
@@ -7178,6 +7204,15 @@ mod tests {
         mgr.open_proposal(proposal_id.clone(), 86_400)
             .await
             .unwrap();
+
+        mgr.cast_vote(
+            proposal_id.clone(),
+            member_did.clone(),
+            VoteChoice::For,
+            None,
+        )
+        .await
+        .unwrap();
 
         // The evidence hook simulates a downstream dispatcher reporting back
         // with a state_change_hash after successful side-effects.
@@ -7620,7 +7655,7 @@ mod tests {
         let member_did = test_did(3);
         let target_did = test_did(4);
 
-        // approval=100 and one "Against" vote → Rejected
+        // One "Against" vote reaches quorum but cannot approve the freeze.
         let (mgr, proposal_id) = setup_freeze_proposal(
             "beta",
             member_did.clone(),
