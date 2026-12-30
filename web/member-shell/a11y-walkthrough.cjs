@@ -71,7 +71,8 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     log('pending_publish_count', await page.locator('#pending-publish-list > li').count().catch(() => -1));
     log('pending_publish_origin', ((await page.textContent('#pending-publish-origin').catch(() => '')) || '').trim());
     log('pending_publish_no_did_leak', !/did:icn:/i.test(ppText));
-    log('pending_publish_boundary_present', /evidence presented for review|not authorization/i.test(ppText));
+    log('pending_publish_boundary_present', await page.locator('#pending-publish-section .boundary').evaluateAll(nodes =>
+      nodes.some(node => node.getClientRects().length > 0 && /not authorization/i.test(node.innerText))));
     const bodyText = (await page.textContent('body')) || '';
     log('evidence_language_present', /evidence|receipt|provenance|proves|Show evidence/i.test(bodyText));
     log('receipt_show_evidence_control', await page.locator('text=/Show evidence detail/i').count().catch(() => 0));
@@ -141,6 +142,16 @@ const { mkdirSync, writeFileSync } = require('node:fs');
       log('skip_continuation', await rmPage.locator('main :focus').count() === 1);
     }
 
+    // Confirm that assistive technology gets the actual language of the prose.
+    await rmPage.goto(URL + '&lang=ar', { waitUntil: 'networkidle' });
+    log('rtl_preview_described', await rmPage.evaluate(() => {
+      const select = document.querySelector('#language-select');
+      const notice = document.getElementById('language-notice');
+      return document.documentElement.lang === 'en' && document.documentElement.dir === 'rtl' &&
+        select?.value === 'ar' && select.getAttribute('aria-describedby') === 'language-notice' &&
+        !!notice?.getClientRects().length && notice.innerText.includes('remains in English');
+    }));
+
     writeFileSync(`${OUT}/walkthrough-report.json`, JSON.stringify(report, null, 2));
 
     // Fail closed on a regression: a regenerated run must NOT exit 0 / print
@@ -150,6 +161,9 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     // reproduction command can never be mistaken for a fresh pass after the
     // member-shell markup regresses.
     const failures = [];
+    if (!report.steps.rtl_preview_described) {
+      failures.push('language: RTL preview must describe the English fallback and preserve lang=en');
+    }
     if (!report.steps.skip_first || !report.steps.skip_target || !report.steps.skip_continuation) {
       failures.push('keyboard: skip link must visibly focus main and continue inside it');
     }
@@ -176,6 +190,9 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     const ppExpected = SET === '';
     if (ppExpected && report.steps.pending_publish_visible !== true) {
       failures.push('pending-publish review-preview panel not visible in demo mode');
+    }
+    if (ppExpected && report.steps.pending_publish_boundary_present !== true) {
+      failures.push('pending-publish preview must distinguish evidence from authorization');
     }
     if (ppExpected && report.steps.pending_publish_no_did_leak !== true) {
       failures.push('pending-publish panel leaked a did:icn: identifier');

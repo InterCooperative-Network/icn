@@ -101,6 +101,34 @@ For each of the twelve categories above, the reviewer marks one of:
 
 A surface is **organizer-ready / member-facing / pilot-ready** only when every category is **Pass** or **Pass with documented follow-ups** or **N/A with reason**. A single **Blocked** category gates the surface out of those tracks until resolved.
 
+### 4.1 Organizational alpha acceptance
+
+Accessible participation is a release requirement for organizational alpha
+([program #2689](https://github.com/InterCooperative-Network/icn/issues/2689)).
+A PR may merge for experimentation while alpha acceptance remains blocked.
+
+On the same candidate revision and deployment profile, demonstrate both a
+governance decision and a bounded economic action. For each, a human member
+must be able to identify standing, understand consequences, request help
+privately, decline without committing, then complete a separate affirmative
+trial and verify its outcome. Interrupt and resume the flow. A stale decision
+must require fresh review. An uncertain payment must not invite duplicate
+submission. Reading or acknowledging evidence never authorizes action.
+
+The organizer records the revision, profile, task, input method, expected
+and observed outcome and a sanitized evidence link for each trial. Use
+[the human test plan](../pilots/organizer-facilitator-walkthrough-human-at-test-plan.md)
+and record screen reader, keyboard and alternative input, actual 200% browser
+zoom, contrast, reduced motion, language comprehension and constrained
+connectivity results. Do not collect diagnoses, credentials or participant names.
+
+The release reviewer records all twelve outcomes per journey and links the
+human rehearsal and automated reports in the acceptance record. Missing,
+stale, unsupported or failed required trials block acceptance. Only Pass or
+a justified N/A is acceptable at release. Neither journey can be waived.
+Retest affected paths after changes. CI, fixtures and delivery receipts alone
+cannot close [#2041](https://github.com/InterCooperative-Network/icn/issues/2041).
+
 ## 5. PR-review checklist (copy into the PR body)
 
 Reviewers and authors should copy the following block into the PR body when the PR introduces or changes a surface in §2 scope. Mark each line. Replace `<reason>` and `<issue>` with concrete text.
@@ -160,7 +188,7 @@ This gate explicitly does **not**:
 - [`../architecture/ARCHITECTURE_DUE_DILIGENCE.md`](../architecture/ARCHITECTURE_DUE_DILIGENCE.md) — upstream reflex; participation-access half is the principle this gate operationalizes
 - [`./ACCESSIBILITY_BASELINE.md`](ACCESSIBILITY_BASELINE.md) — surface-floor doc; this gate runs against the floor at PR time
 - [`../design-language/accessibility.md`](../design-language/accessibility.md) — component-level WCAG rules; tools and review checklist in §6 / §7 of that doc are useful complements to this gate
-- [`../adr/ADR-0028-accessibility-baseline-for-member-interfaces.md`](../adr/ADR-0028-accessibility-baseline-for-member-interfaces.md) — binding decision
+- [`../adr/ADR-0028-accessibility-baseline-for-member-interfaces.md`](../adr/ADR-0028-accessibility-baseline-for-member-interfaces.md) — proposed ADR
 - [`../pilots/no-cli-organizer-member-rehearsal-workflow.md`](../pilots/no-cli-organizer-member-rehearsal-workflow.md) §5 — release-blocking accessibility framing for the no-CLI organizer / member rehearsal workflow
 - [`../contracts/rehearsal-evidence-export.md`](../contracts/rehearsal-evidence-export.md) — repo-safe evidence export contract; §3.11 of this gate sits over its rendering surfaces
 - [icn#1731](https://github.com/InterCooperative-Network/icn/issues/1731) — issue this doc closes

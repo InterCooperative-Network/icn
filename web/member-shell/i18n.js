@@ -43,6 +43,7 @@
       // Language selector
       "nav.language.label": "Language",
       "nav.language.choose": "Choose language",
+      "nav.language.rtlPreview": "Arabic translation is pending. This preview changes the layout to right-to-left. The text remains in English.",
 
       // Demo launcher section
 
@@ -660,7 +661,7 @@
     // English, not as Arabic — RTL layout is shown via `dir` without
     // mislabeling the fallback prose. When real `ar` strings are added to
     // MESSAGES.ar, drop the htmlLang override so `lang` becomes `ar`.
-    ar: { name: "العربية (translations pending — RTL demo)", dir: "rtl", htmlLang: "en" }
+    ar: { name: "العربية (translations pending — RTL demo)", dir: "rtl", htmlLang: "en", noticeKey: "nav.language.rtlPreview" }
   };
 
   // Empty (no translations) catalogs for locales declared in LOCALES but not
