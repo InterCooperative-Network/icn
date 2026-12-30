@@ -30,9 +30,18 @@ module.exports = async function mobileLayouts(browser, url) {
             const style = getComputedStyle(select);
             const ring = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
             const box = select.getBoundingClientRect();
+            // Measure this option with the browser's own arrow, font and padding.
+            const probe = select.cloneNode(false);
+            probe.removeAttribute('id');
+            probe.append(select.selectedOptions[0].cloneNode(true));
+            probe.style.cssText = 'position:fixed;visibility:hidden;inline-size:max-content;max-inline-size:none';
+            select.after(probe);
+            const requiredWidth = probe.getBoundingClientRect().width;
+            probe.remove();
+            const labelFits = requiredWidth <= box.width + 0.5;
             const notice = document.getElementById('language-notice');
             const rtl = lang === 'ar';
-            const languageOK = select.value === lang && root.dir === (rtl ? 'rtl' : 'ltr') &&
+            const languageOK = labelFits && select.value === lang && root.dir === (rtl ? 'rtl' : 'ltr') &&
               root.lang === (lang === 'qps-ploc' ? 'en-x-ploc' : 'en') &&
               (!rtl || (select.getAttribute('aria-describedby') === notice?.id &&
                 notice?.getClientRects().length > 0 && notice.innerText.includes('remains in English') &&
@@ -40,7 +49,7 @@ module.exports = async function mobileLayouts(browser, url) {
             const focusOK = select.matches(':focus-visible') && style.outlineStyle !== 'none' &&
               ring > 0 && box.left >= ring && box.right + ring <= width && box.height >= 44;
             const fits = root.clientWidth === width && root.scrollWidth <= root.clientWidth;
-            return { client: root.clientWidth, scroll: root.scrollWidth, fits, languageOK, focusOK };
+            return { client: root.clientWidth, scroll: root.scrollWidth, fits, languageOK, focusOK, labelFits, requiredWidth, availableWidth: box.width };
           }, { lang, width });
           rows.push({ lang, expanded, width, ...result });
         }
