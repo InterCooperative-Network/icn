@@ -491,6 +491,17 @@ jobs:
           cache-on-failure: true
           prefix-key: "v1-rust-ci"
 
+      - name: Compare ML-DSA verifiers and check post-quantum V4 identity fields
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
+        working-directory: ./icn
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p icn-crypto-pq --test legacy_pq_interop | tee "$RUNNER_TEMP/pq-interop.txt"
+          grep -Fx 'test stored_ml_dsa_65_verifier_parity ... ok' "$RUNNER_TEMP/pq-interop.txt"
+          cargo test --locked -p icn-identity --lib --features post-quantum keystore::pq_compat | tee "$RUNNER_TEMP/pq-v4.txt"
+          grep -Fx 'test keystore::pq_compat::legacy_v4_identity_and_bundle_keep_distinct_expanded_fields ... ok' "$RUNNER_TEMP/pq-v4.txt"
+
       - name: Run unit tests (parallel)
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.has_rust == 'true'
         run: cargo test --workspace --lib
