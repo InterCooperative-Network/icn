@@ -351,3 +351,33 @@ assistive-technology gate (#2041).**
 - No private-record (ScopedVault) surface.
 - Demo mode signs nothing and proves no runtime behavior; live mode is a
   local dev rehearsal, not a pilot, not production, not a live federation.
+
+## Organizational alpha participation audit
+
+Baseline ff8a1584. Apply the [12-category gate](../../docs/design/ORGANIZER_MEMBER_ACCESSIBILITY_GATE.md)
+to each changed journey. ADR-0028 remains proposed. A CI pass covers only
+the tested browser states. Keep #2041 open pending human evidence.
+
+### Rehearsal and evidence
+
+Use synthetic members. Join, check standing, find a proposal, request clarification,
+review consequences, vote, verify the receipt and explain any economic effect.
+Record unsupported steps as blocked. Repeat after interruption and reconnect.
+Capture revision, fixture, browser, input method, task, expected and observed
+result, blocker and retest owner. Exclude identities, diagnoses and raw session data.
+
+| Review owner | Evidence required before claiming participation | Current gap |
+|---|---|---|
+| Member client | Default, community and process-evidence reports with keyboard skip, plus organizer review and cancel | Browser runs cannot prove human usability |
+| Human testers (#2041) | Screen reader, keyboard, switch or voice, 200% zoom, contrast, reduced motion and low-end device at 2 Mbps | Human validation outstanding |
+| Language and public site (#1740) | Review real translations, plain wording, diagram alternatives and offline fallback | RTL fallback and pseudo-locales do not demonstrate comprehension |
+| Decision clients including Today | Show owner, deadline, authority, consequences and supersession. Acknowledge without granting permission. Reject stale approval | Cross-client equivalence unverified |
+| Ledger | Interrupt after recording and before balance refresh. Explain uncertainty, suppress duplicate submission, reconcile to one outcome | Requires recovery evidence |
+| Compute | Explain resource bounds and withdrawal before consent. Verify decline, pause and revocation independently of receipt | Requires provider-side evidence |
+| Organizers | Exercise private accommodation requests, asynchronous participation and scoped delegation without exposing need publicly | Rehearsal owed |
+
+Future clients including Play and Learn should offer equivalent text and
+interactive paths to the same records. Test local presentation preferences
+without a profile first. Keep optional settings separate from membership,
+authority and public receipts. Machine summaries must preserve access to
+the original decision and cannot authorize action.
