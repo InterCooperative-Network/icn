@@ -1106,3 +1106,15 @@ jobs:
             | tee "$RUNNER_TEMP/pq-reopen.txt"
           grep -Fx 'test fresh_identity_keeps_pq_keys ... ok' "$RUNNER_TEMP/pq-reopen.txt"
           grep -Fx 'test sdis_identity_keeps_pq_keys ... ok' "$RUNNER_TEMP/pq-reopen.txt"
+      - name: Exercise Unix publication and owner-only modes
+        working-directory: ./icn
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p icn-identity --features post-quantum --lib \
+            keystore::atomic::tests keystore::tests::owner_only_keystore_files \
+            | tee "$RUNNER_TEMP/keystore-publication.txt"
+          for case in partial_write_keeps_original_identity competing_creator_wins_without_being_overwritten replacement_keeps_open_reader_and_refuses_aliases; do
+            grep -Fx "test keystore::atomic::tests::$case ... ok" "$RUNNER_TEMP/keystore-publication.txt"
+          done
+          grep -F 'overwriting_does_not_weaken_a_stricter_owner_mode ... ok' "$RUNNER_TEMP/keystore-publication.txt"
