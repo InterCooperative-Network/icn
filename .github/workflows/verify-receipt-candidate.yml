@@ -6,7 +6,7 @@ permissions:
   contents: read
 concurrency:
   group: receipt-validation-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   rust:
     name: Receipt ${{ matrix.lane }}
@@ -44,6 +44,14 @@ jobs:
           cargo test --locked -p icn-gateway --lib api::receipts::tests | tee "$RUNNER_TEMP/gateway.log"
           grep -F 'prefixed_domain_requires_a_matching_persisted_cooperative ... ok' "$RUNNER_TEMP/gateway.log"
           grep -F 'prefixed_governance_reads_are_scoped_on_all_receipt_routes ... ok' "$RUNNER_TEMP/gateway.log"
+      - name: Verify architecture constraints
+        if: matrix.lane == 'gateway'
+        working-directory: icn
+        run: |
+          set -eo pipefail
+          cargo test --locked -p icn-core --lib meaning_firewall::tests | tee "$RUNNER_TEMP/architecture.log"
+          grep -F 'strict_gateway_governance_total_refs ... ok' "$RUNNER_TEMP/architecture.log"
+          grep -F 'strict_shell_import_violations ... ok' "$RUNNER_TEMP/architecture.log"
       - name: Build CLI and daemon
         if: matrix.lane == 'cli'
         working-directory: icn

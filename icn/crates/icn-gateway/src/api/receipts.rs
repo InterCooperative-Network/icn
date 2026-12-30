@@ -11,7 +11,6 @@ use crate::coop::CoopManager;
 use crate::ledger_mgr::LedgerManager;
 use crate::middleware::{get_claims, require_scope};
 use crate::receipt_store::ReceiptStore;
-use icn_governance::GovernanceDecisionReceipt;
 use icn_kernel_api::economics::SettlementIntent;
 use icn_kernel_api::execution::{ExecutionRecord, ExecutionStatus};
 use icn_kernel_api::receipts::{AllocationReceipt, CanonicalReceipt, Hash};
@@ -252,14 +251,10 @@ struct ReceiptTenant {
 }
 
 impl ReceiptTenant {
-    fn owns(&self, parents: &[GovernanceDecisionReceipt]) -> bool {
-        // Repeated evidence is fine, but never select a convenient parent
-        // when the index returns conflicting cooperative ownership.
-        !parents.is_empty()
-            && parents.iter().all(|receipt| {
-                receipt.domain_id == self.coop_id
-                    || self.governance_domain.as_ref() == Some(&receipt.domain_id)
-            })
+    fn owns<'a>(&self, mut domains: impl Iterator<Item = &'a str>) -> bool {
+        // Require at least one parent and reject conflicting ownership.
+        let owns = |d: &str| d == self.coop_id || self.governance_domain.as_deref() == Some(d);
+        domains.next().is_some_and(owns) && domains.all(owns)
     }
 }
 
@@ -297,7 +292,7 @@ fn decision_belongs_to_coop(
     tenant: &ReceiptTenant,
 ) -> Result<bool, String> {
     let receipts = receipt_store.list_governance_by_decision(decision_hash)?;
-    Ok(tenant.owns(&receipts))
+    Ok(tenant.owns(receipts.iter().map(|r| r.domain_id.as_str())))
 }
 
 fn receipt_not_found() -> HttpResponse {
@@ -505,7 +500,9 @@ pub async fn get_full_chain(
     let governance = match receipt_store.list_governance_by_decision(&hash) {
         // Only an absent parent can use the forced-accept journal path.
         Ok(receipts) if receipts.is_empty() => None,
-        Ok(receipts) if tenant.owns(&receipts) => receipts.into_iter().next(),
+        Ok(receipts) if tenant.owns(receipts.iter().map(|r| r.domain_id.as_str())) => {
+            receipts.into_iter().next()
+        }
         Ok(_) => return receipt_not_found(),
         Err(e) => {
             return HttpResponse::InternalServerError().json(serde_json::json!({
@@ -888,9 +885,9 @@ mod tests {
         };
         let mut parents = store.list_governance_by_decision(&hash).expect("parents");
         parents.extend(store.list_governance_by_decision(&hash).expect("replay"));
-        assert!(tenant.owns(&parents));
+        assert!(tenant.owns(parents.iter().map(|r| r.domain_id.as_str())));
         parents[1].domain_id = "coop:other".to_owned();
-        assert!(!tenant.owns(&parents));
+        assert!(!tenant.owns(parents.iter().map(|r| r.domain_id.as_str())));
 
         let intent = SettlementIntent::new("r", hash, "treasury", "member", 10, "HOURS");
         let intent_hex = hex::encode(intent.canonical_hash());
