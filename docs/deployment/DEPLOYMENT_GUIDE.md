@@ -43,6 +43,9 @@ curl http://localhost:8080/v1/health
 - Grafana (monitoring): http://localhost:3001 (admin/admin)
 - Prometheus: http://localhost:9091
 
+<details>
+<summary>Retired example client configuration</summary>
+
 **Mobile App Configuration:**
 Update your mobile app's `client.ts`:
 ```typescript
@@ -52,6 +55,8 @@ const client = createMobileClient({
   storage,
 });
 ```
+
+</details>
 
 ---
 
@@ -392,6 +397,12 @@ curl -X POST http://localhost:8080/v1/auth/register \
   }'
 ```
 
+For a phone layout check, use the [Member Shell fixtures](../../web/member-shell/README.md).
+This exercise uses fictional data and cannot verify the gateway.
+
+<details>
+<summary>Retired on-device test</summary>
+
 ### 3. Mobile App Test
 
 Update mobile app to point to your server:
@@ -405,6 +416,8 @@ const client = createMobileClient({
 ```
 
 Build and test on device.
+
+</details>
 
 ---
 
@@ -578,8 +591,17 @@ server {
 - [ ] Firewall configured
 - [ ] Monitoring setup (Grafana/Prometheus)
 - [ ] Backup strategy implemented
+
+The two [retired examples](../mobile/EXAMPLE_RETIREMENT.md) have no release steps.
+
+<details>
+<summary>Retired app distribution checklist</summary>
+
 - [ ] Mobile app configured with production URL
 - [ ] Mobile app submitted to TestFlight/Play Console
+
+</details>
+
 - [ ] Test users can register and transact
 - [ ] WebSocket real-time updates working
 - [ ] Trust graph displaying correctly

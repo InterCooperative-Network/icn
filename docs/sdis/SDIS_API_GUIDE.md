@@ -437,7 +437,15 @@ echo "Ephemeral DID: $EPHEMERAL"
 
 ## Next Steps
 
+1. **QR approval** — Retain the [camera and manual confirmation requirements](../mobile/EXAMPLE_RETIREMENT.md) for future clients.
+
+<details>
+<summary>Retired example integration task</summary>
+
 1. **Mobile App Integration**: Implement QR scanning in CoopWallet
+
+</details>
+
 2. **Pilot UI**: Add enrollment wizard to web interface
 3. **Steward Dashboard**: Tools for stewards to vouch for new members
 4. **Recovery UX**: User-friendly recovery flow
