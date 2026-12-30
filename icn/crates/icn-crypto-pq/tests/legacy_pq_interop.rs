@@ -69,3 +69,64 @@ fn legacy_ml_kem_768_expanded_read_and_public_decapsulation_vector() -> anyhow::
     assert!(MlKemKeypair::from_bytes(&[0; 64], &ek).is_err());
     Ok(())
 }
+
+// The proposed verification boundary only gets the published key, message
+// and signature. It cannot depend on the original signing seed being present.
+fn verify_with_rustcrypto(pk: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    use ml_dsa::{KeyInit, VerifyingKey};
+
+    let Ok(key) = VerifyingKey::<MlDsa65>::new_from_slice(pk) else {
+        return false;
+    };
+    let Ok(signature) = Signature::<MlDsa65>::try_from(signature) else {
+        return false;
+    };
+    key.verify(message, &signature).is_ok()
+}
+
+#[test]
+fn stored_ml_dsa_65_verifier_parity() -> anyhow::Result<()> {
+    use icn_crypto_pq::MlDsaPublicKey;
+
+    let vectors: Value = serde_json::from_str(VECTORS)?;
+    let case = &vectors["dsa"];
+    assert_eq!(case["tcId"], 26);
+    let sk = field(case, "sk", 4032)?;
+    let pk = field(case, "pk", 1952)?;
+    let legacy = MlDsaKeypair::from_bytes(&sk, &pk)?;
+
+    // Exercise ICN's domain-separated path as well as the public ACVP pair.
+    // Reopen both through the existing expanded-key API before signing.
+    let derived = MlDsaKeypair::from_seed(&[42; 32])?;
+    let encoded = derived.secret_key_bytes();
+    let restored = MlDsaKeypair::from_bytes(encoded, derived.public_key().as_bytes())?;
+    let legacy_pk = legacy.public_key().as_bytes();
+    assert_ne!(legacy_pk, restored.public_key().as_bytes());
+
+    for (signer, other) in [(&legacy, &restored), (&restored, &legacy)] {
+        let public_bytes = serde_json::to_vec(signer.public_key())?;
+        let key: MlDsaPublicKey = serde_json::from_slice(&public_bytes)?;
+        assert_eq!(key.as_bytes(), signer.public_key().as_bytes());
+
+        let messages: [&[u8]; 3] = [b"", b"ICN public verifier fixture", b"\x00\xff\x00"];
+        for message in messages {
+            let signed = signer.sign(message)?;
+            let sig: MlDsaSignature = serde_json::from_slice(&serde_json::to_vec(&signed)?)?;
+            assert_eq!(sig.as_bytes(), signed.as_bytes());
+            assert_eq!(sig.as_bytes().len(), 3309);
+
+            for (public, payload, expected) in [
+                (&key, message, true),
+                (&key, b"other payload".as_slice(), false),
+                (other.public_key(), message, false),
+            ] {
+                let current = MlDsaKeypair::verify(public, payload, &sig);
+                let pk = public.as_bytes();
+                let candidate = verify_with_rustcrypto(pk, payload, sig.as_bytes());
+                assert_eq!(current, expected, "existing provider");
+                assert_eq!(candidate, expected, "candidate verifier");
+            }
+        }
+    }
+    Ok(())
+}
