@@ -24,6 +24,7 @@
  *     node web/member-shell/a11y-walkthrough.cjs http://127.0.0.1:8099 ./out
  */
 const { chromium } = require('playwright');
+const mobileLayouts = require('./mobile-layout.cjs');
 const { AxeBuilder } = require('@axe-core/playwright');
 const { mkdirSync, writeFileSync } = require('node:fs');
 
@@ -57,6 +58,19 @@ const { mkdirSync, writeFileSync } = require('node:fs');
 
     log('url_has_no_credential', !/token=|jwt=|credential=|bearer/i.test(page.url()));
     log('honesty_banner', ((await page.textContent('#honesty-banner').catch(() => '')) || '').trim());
+    const demoLink = new globalThis.URL(await page.locator('#nav-demo').getAttribute('href'), URL);
+    log('demo_pack_preserved', demoLink.searchParams.get('mode') === 'demo' &&
+      demoLink.searchParams.get('set') === (process.env.MSHELL_SET || null));
+    log('demo_read_only', (await page.locator('#cards-section > .explain').innerText()).includes('cannot submit') &&
+      await page.locator('#cards-list button').count() === 0);
+    if (process.env.MSHELL_SET === 'community') {
+      const task = require('./fixtures/community-action-cards.json').cards[0];
+      const receipt = require('./fixtures/community-completion-receipt.json');
+      const caption = await page.locator('#receipts-list').innerText();
+      log('community_story', task.domain_id === receipt.domain_id && task.source_id === receipt.item_id &&
+        receipt.transition === 'completed' && caption.includes('charter task above') &&
+        !caption.includes('not tied to any card'));
+    }
     log('standing_visible', await page.isVisible('#standing-section').catch(() => false));
     log('memberships_count', await page.locator('#domains-list > li').count().catch(() => -1));
     log('roles_count', await page.locator('#roles-list > li').count().catch(() => -1));
@@ -117,7 +131,21 @@ const { mkdirSync, writeFileSync } = require('node:fs');
 
     await page.setViewportSize({ width: 360, height: 740 });
     await page.waitForTimeout(150);
-    log('mobile_no_horizontal_scroll', await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 2));
+    // Exercise the user's default font setting separately from the zoom screenshot.
+    report.mobile = await mobileLayouts(browser, URL, 16);
+    for (const fontSize of [24, 32]) {
+      const enlarged = await chromium.launch({
+        headless: true, args: [`--blink-settings=defaultFontSize=${fontSize}`]
+      });
+      try {
+        report.mobile.push(...await mobileLayouts(enlarged, URL, fontSize));
+      } finally {
+        await enlarged.close();
+      }
+    }
+    log('mobile_layout_cases', report.mobile.length);
+    const fits360 = await page.evaluate(() => document.documentElement.scrollWidth <= 360);
+    log('mobile_no_horizontal_scroll', fits360 && report.mobile.every(row => row.fits));
     await page.screenshot({ path: `${OUT}/03-mobile-360.png`, fullPage: true });
 
     const rmCtx = await browser.newContext({ viewport: { width: 1280, height: 1024 }, reducedMotion: 'reduce' });
@@ -161,6 +189,10 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     // reproduction command can never be mistaken for a fresh pass after the
     // member-shell markup regresses.
     const failures = [];
+    if (!report.steps.demo_pack_preserved || !report.steps.demo_read_only ||
+        (process.env.MSHELL_SET === 'community' && !report.steps.community_story)) {
+      failures.push('demo: preserve the fixture pack and describe the read-only action and receipt accurately');
+    }
     if (!report.steps.rtl_preview_described) {
       failures.push('language: RTL preview must describe the English fallback and preserve lang=en');
     }
@@ -176,8 +208,11 @@ const { mkdirSync, writeFileSync } = require('node:fs');
     if (report.steps.standing_visible !== true) {
       failures.push('standing pane not visible');
     }
-    if (report.steps.mobile_no_horizontal_scroll !== true) {
-      failures.push('mobile (360px): horizontal scroll present');
+    if (!fits360) failures.push('mobile (360px): horizontal scroll present');
+    for (const row of report.mobile) {
+      if (!row.fits || !row.languageOK || !row.focusOK || !row.summariesOK) {
+        failures.push('mobile layout: ' + JSON.stringify(row));
+      }
     }
     if (report.steps.reduced_motion_standing_visible !== true) {
       failures.push('reduced-motion: standing pane not visible');

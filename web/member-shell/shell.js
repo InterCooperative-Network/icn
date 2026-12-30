@@ -309,6 +309,18 @@
   function hide(id) { byId(id).hidden = true; }
   function clear(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
 
+  // Repeated disclosure labels need context in a list of controls. Keep
+  // the visible wording first and use the same heading the member sees.
+  function cardSummary(item, key) {
+    var text = t(key);
+    var heading = item.querySelector("h3");
+    var attrs = { text: text };
+    if (heading && heading.textContent) {
+      attrs["aria-label"] = text + " — " + heading.textContent;
+    }
+    return el("summary", attrs);
+  }
+
   function kvRow(dl, term, value) {
     dl.appendChild(el("dt", { text: term }));
     if (typeof value === "string") {
@@ -395,7 +407,7 @@
         li.appendChild(el("h3", { text: d.domain_name || d.domain_id }));
         li.appendChild(el("p", { text: membershipPlain(d) }));
         var details = el("details");
-        details.appendChild(el("summary", { text: t("standing.showTechnical") }));
+        details.appendChild(cardSummary(li, "standing.showTechnical"));
         var dl = el("dl", { class: "kv" });
         kvRow(dl, t("standing.kv.domainId"), d.domain_id || "");
         kvRow(dl, t("standing.kv.membershipSource"), d.membership_source || "");
@@ -432,7 +444,7 @@
             : t("standing.heldSince", { start: fmtAbs(r.start_date) })
         }));
         var details = el("details");
-        details.appendChild(el("summary", { text: t("standing.showTechnical") }));
+        details.appendChild(cardSummary(li, "standing.showTechnical"));
         var dl = el("dl", { class: "kv" });
         kvRow(dl, t("standing.kv.roleAssignmentId"), r.role_assignment_id || "");
         kvRow(dl, t("standing.kv.structureId"), r.structure_id || "");
@@ -568,7 +580,7 @@
       var rel = fmtRel(card.deadline, anchorSec);
       var dd = el("span", { text: rel + " " });
       var det = el("details");
-      det.appendChild(el("summary", { text: t("card.exactTime") }));
+      det.appendChild(cardSummary(li, "card.exactTime"));
       det.appendChild(el("p", { text: t("card.localTime", { time: fmtAbs(card.deadline) }) }));
       var wrap = el("span");
       wrap.appendChild(dd);
@@ -592,7 +604,7 @@
 
     // Technical identifiers live under "details", never as primary surface.
     var details = el("details");
-    details.appendChild(el("summary", { text: t("card.showTechnical") }));
+    details.appendChild(cardSummary(li, "card.showTechnical"));
     var tdl = el("dl", { class: "kv" });
     kvRow(tdl, t("card.kv.cardId"), card.id || "");
     kvRow(tdl, t("card.kv.underlyingRecordId"), card.source_id || "");
@@ -708,7 +720,7 @@
 
     // Technical identifiers under "details", never the primary surface.
     var details = el("details");
-    details.appendChild(el("summary", { text: t("pp.showTechnical") }));
+    details.appendChild(cardSummary(li, "pp.showTechnical"));
     var tdl = el("dl", { class: "kv" });
     kvRow(tdl, t("pp.kv.rowId"), row.id || "");
     kvRow(tdl, t("pp.kv.provenance"),
@@ -910,7 +922,7 @@
     }));
 
     var details = el("details");
-    details.appendChild(el("summary", { text: t("receipt.showEvidence") }));
+    details.appendChild(cardSummary(li, "receipt.showEvidence"));
     var dl = el("dl", { class: "kv" });
     // "ActionItemCompletionReceipt" is a record class name — not translated.
     kvRow(dl, t("receipt.kv.recordClass"), "ActionItemCompletionReceipt");
@@ -1115,7 +1127,7 @@
     }
 
     var details = el("details");
-    details.appendChild(el("summary", { text: t("receipt.showEvidence") }));
+    details.appendChild(cardSummary(li, "receipt.showEvidence"));
     var dl = el("dl", { class: "kv" });
     // Record class names are not translated (they are wire identifiers).
     kvRow(dl, t("receipt.kv.recordClass"), PROCESS_RECEIPT_CLASS[kind] || String(kind));
@@ -1375,7 +1387,9 @@
       renderIdentity(state.standing);
       renderStanding(state.standing);
       renderCards(state.cards, state.standing, anchor);
-      addReceipt(results[2], t("demo.receiptContext"));
+      // The community walkthrough shows both stages of the same charter
+      // task. The default pack uses a separate, previously completed task.
+      addReceipt(results[2], t(SET === "community" ? "demo.communityReceiptContext" : "demo.receiptContext"));
       if (results[3]) { renderPendingPublish(results[3]); }
 
       setSyncChip(t(SYNC.SYNCED), "ok",
@@ -2416,6 +2430,15 @@
 
     var banner = byId("honesty-banner");
     if (MODE === "demo") {
+      byId("cards-h").textContent = t("demo.cardsHeading");
+      byId("cards-section").querySelector(".explain").textContent =
+        t(SET === "community" ? "demo.communityCardsExplain" : "demo.cardsExplain");
+      // Revisiting the current demo must not switch organizations or
+      // discard the evidence story. Preserve only known fixture packs.
+      if (SET === "community" || SET === "process-evidence") {
+        byId("nav-demo").setAttribute("href", "?mode=demo&set=" + SET +
+          (langParam ? "&lang=" + encodeURIComponent(langParam) : ""));
+      }
       banner.textContent = t("banner.demo");
       banner.className = "banner demo";
       byId("nav-demo").setAttribute("aria-current", "true");

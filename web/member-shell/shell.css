@@ -84,8 +84,8 @@ h3 { font-size: 1.05rem; }
    marked with an accent rule. Uses existing tokens only (no new colors). */
 .explain.boundary {
   color: var(--ink);
-  border-left: 3px solid var(--accent);
-  padding-left: 0.6rem;
+  border-inline-start: 3px solid var(--accent);
+  padding-inline-start: 0.6rem;
   font-weight: 600;
 }
 
@@ -124,6 +124,9 @@ a { color: var(--accent); }
   font-weight: 600;
 }
 .language-nav select {
+  /* A long option must not set a minimum width for the whole page. */
+  min-inline-size: 0;
+  max-inline-size: 100%;
   font-size: 1rem;
   min-height: 2.75rem;
   padding: 0.5rem 0.6rem;
@@ -197,6 +200,10 @@ summary:focus-visible {
 
 .card-list h3 { margin-top: 0; }
 
+/* Long words in attendance, membership and evidence text must reflow
+   even when the user enlarges the browser's default font. */
+main { overflow-wrap: anywhere; }
+
 dl.kv { margin: 0.75rem 0; }
 dl.kv dt { font-weight: 600; margin-top: 0.5rem; }
 /* Long unbreakable values (ids, 64-hex digests/hashes) must wrap so a mobile
@@ -226,8 +233,9 @@ summary {
   cursor: pointer;
   font-weight: 600;
   color: var(--accent);
-  padding: 0.5rem 0; /* enlarge hit area toward 44px */
-  min-height: 1.75rem;
+  padding: 0.5rem 0;
+  min-height: max(44px, 2.75rem);
+  scroll-margin-block: 0.5rem; /* leave room for the focus outline */
 }
 
 code {

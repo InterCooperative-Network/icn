@@ -299,8 +299,12 @@
 
       // --- Demo mode flow ----------------------------------------------
       "demo.loadingFixture": "Loading the committed fixture snapshot…",
+      "demo.cardsHeading": "Example actions",
+      "demo.cardsExplain": "These cards show what your role allows in the example. You can read the details here, but you cannot submit an action in this demo.",
+      "demo.communityCardsExplain": "This card shows the charter task before completion. The receipt below shows the same task after completion. You cannot submit an action in this demo.",
+      "demo.communityReceiptContext": "This fictional receipt shows the outcome of the charter task above. The open card shows the earlier step. Nothing was submitted here.",
       "demo.receiptContext": "This is a fictional demonstration receipt for a previously completed task; it is not tied to any card above.",
-      "demo.syncedDetail": "Fixture snapshot generated at {when}. Deadlines above are read relative to that snapshot moment, because fixture data does not move with the clock.",
+      "demo.syncedDetail": "Fixture snapshot generated at {when}. Deadlines are relative to this snapshot, not today.",
       "demo.loadFailed": "The fixture files could not be loaded ({error}). Make sure the page is served from the web/ directory — see the README.",
 
       // --- Live mode flow ----------------------------------------------
@@ -654,7 +658,7 @@
     // selector). It is not a valid BCP-47 language tag, so the document `lang`
     // attribute emits the valid private-use form `en-x-ploc` (via htmlLang) to
     // keep the HTML lang valid for assistive tech and axe `html-lang-valid`.
-    "qps-ploc": { name: "Pseudo-locale (i18n coverage test)", dir: "ltr", pseudo: true, htmlLang: "en-x-ploc" },
+    "qps-ploc": { name: "Pseudo (test)", dir: "ltr", pseudo: true, htmlLang: "en-x-ploc" },
     // `ar` demonstrates the dir=rtl switch + the translation-pending fallback.
     // Its catalog is intentionally empty, so member text falls back to English.
     // The document `lang` therefore stays `en` (htmlLang override) so screen
@@ -662,7 +666,7 @@
     // English, not as Arabic — RTL layout is shown via `dir` without
     // mislabeling the fallback prose. When real `ar` strings are added to
     // MESSAGES.ar, drop the htmlLang override so `lang` becomes `ar`.
-    ar: { name: "العربية (translations pending — RTL demo)", dir: "rtl", htmlLang: "en", noticeKey: "nav.language.rtlPreview" }
+    ar: { name: "العربية (EN)", dir: "rtl", htmlLang: "en", noticeKey: "nav.language.rtlPreview" }
   };
 
   // Empty (no translations) catalogs for locales declared in LOCALES but not
