@@ -4,11 +4,9 @@
 # ----------------------------------------------------------------------------
 # Faithful LIVE-DAEMON proof of a complete governed coordination receipt chain.
 #
-# Companion to scripts/local_audit_verify_auth_demo.sh. Where that script proves
-# only the `icnctl audit verify --token` AUTH boundary (no-token -> 401,
-# with-token -> reaches the verifier) against a registry-only decision, THIS
-# script drives the full governed lifecycle over the REAL icnd gateway HTTP
-# path so the verifier runs against a complete provenance chain:
+# The companion local_audit_verify_auth_demo.sh passes --check-auth to
+# exercise both the anonymous and authenticated paths on this voted decision.
+# A registry record alone cannot establish ownership of an economic receipt.
 #
 #   dev-gated member-standing bootstrap (POST /v1/commons/dev/bootstrap-standing)
 #     -> create governed allocation/contribution proposal (POST /v1/gov/proposals)
@@ -21,7 +19,7 @@
 # test reconstruction: governance receipt + allocation/contribution receipt +
 # intent are written through GovernanceManager.with_receipt_store on the close
 # path; the execution record + journal entry are produced by the daemon
-# actor/event-bus/executor path. `icnctl audit verify` (13 checks) then confirms
+# actor/event-bus/executor path. `icnctl audit verify` then confirms
 # every artifact is present and provenance-linked to the same decision hash.
 #
 # Cautious framing: coordination / allocation / contribution receipts,
@@ -30,7 +28,7 @@
 # ephemeral temp dir on loopback and is torn down on exit. No external network,
 # no NYCN production infrastructure.
 #
-# Usage:   ./scripts/local_economic_receipt_chain_demo.sh
+# Usage:   ./scripts/local_economic_receipt_chain_demo.sh [--check-auth]
 # Env:
 #   ICND        path to icnd   (default: <workspace>/icn/target/{release,debug}/icnd)
 #   ICNCTL      path to icnctl (default: <workspace>/icn/target/{release,debug}/icnctl)
@@ -202,11 +200,21 @@ print("")' "$OUT/close.json" "$OUT/proof.json")"
   || fatal "no 64-hex decision_hash after close (got '$DHASH'); close outcome may not be Accepted"
 log "  decision_hash = $DHASH"
 
+if [ "${1:-}" = "--check-auth" ]; then
+  # The CLI falls back to ICN_TOKEN. Remove it for the anonymous control.
+  if env -u ICN_TOKEN "$ICNCTL" audit verify "$DHASH" --gateway "$GW" >"$OUT/anonymous.log" 2>&1; then
+    fatal "anonymous audit unexpectedly succeeded"
+  fi
+  grep -Eq 'Gateway returned error: 401([^0-9]|$)' "$OUT/anonymous.log" \
+    || fatal "anonymous audit did not return HTTP 401"
+  log "CONFIRMED: no-token request is rejected with 401"
+fi
+
 # --- [7/8] authenticated audit verify of the FULL chain -----------------------
 # Acceptance dispatch (executor -> execution record + ledger journal) runs on the
 # daemon actor/event-bus path asynchronously, so we poll a bounded window for the
 # chain to settle before asserting — mirroring the in-process proof's bounded
-# wait (demo_member_standing_receipt_chain.rs). Assertions are unchanged: all 13
+# wait (demo_member_standing_receipt_chain.rs). Assertions are unchanged: all audit
 # checks must still pass; we only allow the async pipeline time to complete.
 log "[7/8] icnctl audit verify --token (poll up to ~25s for async settlement)"
 VERIFY_RC=1; VERIFIED=""
@@ -228,6 +236,16 @@ VERIFIED="$(jget summary.verified <"$OUT/verify.json")"
 PASSED="$(jget summary.passed <"$OUT/verify.json")"
 TOTAL="$(jget summary.total <"$OUT/verify.json")"
 if [ "$VERIFY_RC" -eq 0 ] && [ "$VERIFIED" = "True" ]; then
+  if [ "${1:-}" = "--check-auth" ]; then
+    # Require the human-readable verifier as well as the JSON evidence above.
+    env -u ICN_TOKEN "$ICNCTL" audit verify "$DHASH" --gateway "$GW" --token "$TOKEN" \
+      >"$OUT/authenticated.log" 2>&1 || fatal "explicit-token audit failed"
+    grep -q '^Receipt Chain Audit:' "$OUT/authenticated.log" \
+      || fatal "explicit-token audit did not run the verifier"
+    grep -q '^Result: VERIFIED ' "$OUT/authenticated.log" \
+      || fatal "explicit-token audit did not verify the chain"
+    cat "$OUT/authenticated.log"
+  fi
   log "RESULT: PASS — governed allocation produced a complete, audit-verified coordination receipt chain over the live gateway path ($PASSED/$TOTAL checks)."
   echo "RESULT: PASS (full coordination receipt chain audit-verified: $PASSED/$TOTAL)"
   exit 0

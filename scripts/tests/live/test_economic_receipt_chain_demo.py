@@ -67,8 +67,10 @@ class ReceiptDemo(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIsNotNone(re.search(r"decision_hash = [0-9a-f]{64}", result.stdout))
         self.assertTrue(message in result.stdout, "Unexpected audit error")
-        self.assertTrue("FATAL: audit verify did NOT report a complete chain" in result.stdout)
-        self.assertFalse("RESULT: PASS" in result.stdout)
+        if "FATAL: audit verify did NOT report a complete chain" not in result.stdout:
+            self.fail("Denied request did not fail at the audit boundary")
+        if "RESULT: PASS" in result.stdout:
+            self.fail("Denied request reported a pass")
 
     def test_matching_coop_without_read_is_forbidden(self):
         self.check_denial(",settlements:read", "", "Gateway returned error: 403")
@@ -77,6 +79,16 @@ class ReceiptDemo(unittest.TestCase):
         # icnctl maps HTTP 404 to this same message for absent and hidden chains.
         self.check_denial('--coop-id "$DOMAIN"', '--coop-id default',
                           "No receipt chain found for decision hash:")
+
+    def test_auth_companion_rejects_anonymous_and_verifies_explicit_token(self):
+        companion = self.demo.with_name("local_audit_verify_auth_demo.sh")
+        shutil.copyfile(DEMO.with_name(companion.name), companion)
+        result = self.run_script(companion)
+        self.assertEqual(result.returncode, 0, "Authentication proof failed")
+        for marker in ("no-token request is rejected with 401", "Receipt Chain Audit:",
+                       "Result: VERIFIED ", "RESULT: PASS (audit-verify authentication only)"):
+            if marker not in result.stdout:
+                self.fail(f"Missing authentication proof: {marker}")
 
     def test_real_rehearsal_and_all_verifier_checks(self):
         # Keep evidence private and fresh, including on repeated runs.

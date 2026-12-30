@@ -73,6 +73,7 @@ jobs:
               - 'icn/**/Cargo.toml'
               - 'icn/Cargo.lock'
             receipt_demo:
+              - 'scripts/local_audit_verify_auth_demo.sh'
               - 'scripts/local_economic_receipt_chain_demo.sh'
               - 'scripts/local_receipt_chain_13of13_rehearsal.sh'
               - 'scripts/tests/live/test_economic_receipt_chain_demo.py'
