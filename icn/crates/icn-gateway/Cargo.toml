@@ -23,7 +23,7 @@ actix-cors = "0.7"
 actix-web-prom = "0.10"
 actix-web-actors = "4"
 actix-web-httpauth = "0.8"
-actix-files = "0.6"
+actix-files = "0.7.10"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
