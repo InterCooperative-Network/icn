@@ -1,5 +1,10 @@
 # ICN Deployment Guide
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../mobile/EXAMPLE_RETIREMENT.md).
+
 **Status:** Reference guide (validate against current runtime and CI before deployment)
 
 > This guide captures deployment patterns that may vary by environment and release.
@@ -154,6 +159,9 @@ kubectl port-forward -n icn svc/icn-gateway 8080:8080
 
 ## 📱 Mobile App Deployment
 
+<details>
+<summary>Retired CoopWallet build and distribution instructions</summary>
+
 ### iOS (TestFlight)
 
 1. **Build the app:**
@@ -201,6 +209,8 @@ kubectl port-forward -n icn svc/icn-gateway 8080:8080
    - Upload to Play Console
    - Create internal/beta test track
    - Add testers via email list
+
+</details>
 
 ---
 

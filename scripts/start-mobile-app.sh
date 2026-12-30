@@ -1,4 +1,10 @@
 #!/bin/bash
+# Preserve the historical launcher below without running its install or server.
+printf '%s\n' 'CoopWallet is retired. Use the Member Shell fixture demo.' \
+  'See docs/mobile/EXAMPLE_RETIREMENT.md for preserved features and limits.' >&2
+exit 2
+
+: <<'HISTORICAL_COOPWALLET_LAUNCHER'
 # Start CoopWallet Mobile App
 # This script starts the Expo development server
 
@@ -37,3 +43,4 @@ echo "========================================="
 echo ""
 
 npm start
+HISTORICAL_COOPWALLET_LAUNCHER

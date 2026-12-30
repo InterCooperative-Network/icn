@@ -1,5 +1,10 @@
 # SDIS Quick Start Guide
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../mobile/EXAMPLE_RETIREMENT.md).
+
 > Snapshot guidance: this document contains both currently wired endpoints and forward-looking flows.
 > Verify live behavior against `icn/crates/icn-gateway/src/api/sdis/mod.rs` and `docs/sdis/SDIS_STATUS.md`.
 
