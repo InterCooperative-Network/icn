@@ -1109,6 +1109,7 @@ jobs:
           grep -Fx 'test sdis_identity_keeps_pq_keys ... ok' "$RUNNER_TEMP/pq-reopen.txt"
           grep -Fx 'test fresh_document_update_keeps_keys ... ok' "$RUNNER_TEMP/pq-reopen.txt"
           grep -Fx 'test sdis_document_update_keeps_keys ... ok' "$RUNNER_TEMP/pq-reopen.txt"
+          grep -Fx 'test rejected_document_edits_leave_state_intact ... ok' "$RUNNER_TEMP/pq-reopen.txt"
       - name: Exercise Unix publication and owner-only modes
         working-directory: ./icn
         shell: bash

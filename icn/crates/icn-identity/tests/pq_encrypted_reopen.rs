@@ -103,3 +103,49 @@ fn check_document_update(sdis: bool) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rejected_document_edits_leave_state_intact() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("synthetic.age");
+    let passphrase = b"disposable-only";
+    let mut store = AgeKeyStore::init(&path, passphrase)?;
+    let original = store.get_did_document()?.clone();
+    let encrypted = fs::read(&path)?;
+    let other = icn_identity::KeyPair::generate()?;
+    let result = store.update_did_document(
+        |doc| {
+            doc.id = other.did().clone();
+            Ok(())
+        },
+        None,
+        passphrase,
+    );
+    ensure!(result.is_err());
+    ensure!(store.get_did_document()?.id == original.id);
+    ensure!(fs::read(&path)? == encrypted);
+
+    let edit = |doc: &mut icn_identity::DidDocument| {
+        doc.version += 1;
+        Ok(())
+    };
+    let wrong = store.update_did_document(edit, None, b"wrong");
+    ensure!(wrong.is_err());
+    ensure!(store.get_did_document()?.version == original.version);
+    ensure!(fs::read(&path)? == encrypted);
+
+    let mut writer = AgeKeyStore::open(&path)?;
+    writer.unlock(passphrase)?;
+    writer.update_did_document(edit, None, passphrase)?;
+    let committed = fs::read(&path)?;
+    ensure!(committed != encrypted);
+    let stale = store.update_did_document(edit, None, passphrase);
+    ensure!(stale.is_err());
+    ensure!(store.get_did_document()?.version == original.version);
+    ensure!(fs::read(&path)? == committed);
+    store.lock();
+    store.unlock(passphrase)?;
+    ensure!(store.get_did_document()?.id == original.id);
+    ensure!(store.get_did_document()?.version == original.version + 1);
+    Ok(())
+}
