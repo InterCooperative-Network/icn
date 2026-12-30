@@ -834,8 +834,7 @@ mod tests {
             .expect("governance receipt")
     }
 
-    // Exercise the actual gateway -> CoopHandle lookup with a deterministic
-    // actor reply. The normal gateway projection omits governance_domain.
+    // Simulate inconsistent replies that the real store cannot produce by key.
     fn domain_manager(id: &str, domain: Option<&str>) -> Arc<CoopManager> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut record = icn_coop::Cooperative::new_with_id(
@@ -872,6 +871,7 @@ mod tests {
     #[actix_web::test]
     async fn prefixed_governance_reads_are_scoped_on_all_receipt_routes() {
         use actix_web::http::StatusCode;
+        use icn_coop::{CoopActor, CoopHandle, CoopStore, CoopType, Cooperative};
         use icn_identity::KeyPair;
         use icn_ledger::entry::JournalEntryBuilder;
 
@@ -923,8 +923,22 @@ mod tests {
             .await
             .expect("append");
 
-        for bound in [true, false] {
-            let coop = domain_manager("food", bound.then_some("coop:food"));
+        // Exercise the real actor and stored records. A plain cooperative
+        // with the same ID but no governance binding must remain invisible.
+        let bound_food = Cooperative::new_with_domain(
+            "food".into(),
+            "Food cooperative".into(),
+            CoopType::Worker,
+            "district".into(),
+            3,
+        );
+        let plain_food = Cooperative::new_with_id("food".into(), "Food".into(), CoopType::Worker);
+        for (bound, record) in [(true, bound_food), (false, plain_food)] {
+            let db = sled::Config::new().temporary(true).open().expect("coop db");
+            let coops = CoopStore::new(Arc::new(db));
+            coops.save_cooperative(&record).expect("save cooperative");
+            let handle = CoopHandle::new(CoopActor::spawn(coops, None));
+            let coop = Arc::new(CoopManager::with_handle(handle));
             let app = test::init_service(
                 App::new()
                     .app_data(web::Data::new(coop))
