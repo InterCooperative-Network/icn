@@ -13,6 +13,7 @@ on:
 jobs:
   build:
     name: Test and package TypeScript SDK
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'sdk-v')
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -36,6 +37,12 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: node scripts/set-release-version.cjs "$VERSION"
+
+      - name: Set version from SDK release tag
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/set-release-version.cjs --release-tag "$RELEASE_TAG"
 
       - name: Run tests
         run: npm test
@@ -90,7 +97,7 @@ jobs:
 
   publish:
     name: Publish tested TypeScript SDK artifact
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'sdk-v')
     needs: build
     runs-on: ubuntu-latest
     environment: npm-publish

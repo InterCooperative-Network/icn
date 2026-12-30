@@ -2,8 +2,25 @@
 
 const { spawnSync } = require('child_process');
 
-const version = process.argv[2];
 const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
+const args = process.argv.slice(2);
+let version;
+
+if (args[0] === '--release-tag') {
+  const tag = args[1];
+  if (
+    args.length !== 2 ||
+    typeof tag !== 'string' ||
+    !tag.startsWith('sdk-v') ||
+    !semverPattern.test(tag.slice('sdk-v'.length))
+  ) {
+    console.error('Invalid SDK release tag: expected sdk-v followed by canonical SemVer');
+    process.exit(2);
+  }
+  version = tag.slice('sdk-v'.length);
+} else if (args.length === 1) {
+  version = args[0];
+}
 
 if (
   typeof version !== 'string' ||

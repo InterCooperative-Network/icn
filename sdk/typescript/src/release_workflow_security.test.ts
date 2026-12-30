@@ -46,6 +46,18 @@ describe('npm publication workflow security boundaries', () => {
     expect(versionStep?.run).toContain('set-release-version.cjs');
   });
 
+  test('release publication derives its package version only from an SDK tag', () => {
+    const build = workflow.jobs.build;
+    const releaseVersionStep = (build.steps ?? [])
+      .find(step => step.name === 'Set version from SDK release tag');
+
+    expect(build.if).toContain("startsWith(github.event.release.tag_name, 'sdk-v')");
+    expect(releaseVersionStep?.env?.RELEASE_TAG)
+      .toBe('${{ github.event.release.tag_name }}');
+    expect(releaseVersionStep?.run)
+      .toContain('set-release-version.cjs --release-tag "$RELEASE_TAG"');
+  });
+
   test('publishes only the tested immutable artifact after digest verification', () => {
     const build = workflow.jobs.build;
     const publish = workflow.jobs.publish;
@@ -64,7 +76,8 @@ describe('npm publication workflow security boundaries', () => {
     const publish = workflow.jobs.publish;
     const dryRun = workflow.jobs['manual-dry-run'];
 
-    expect(publish.if).toBe("github.event_name == 'release'");
+    expect(publish.if).toContain("github.event_name == 'release'");
+    expect(publish.if).toContain("startsWith(github.event.release.tag_name, 'sdk-v')");
     expect(publish.environment).toBe('npm-publish');
     expect(publish.permissions?.['id-token']).toBe('write');
     expect(dryRun.if).toBe("github.event_name == 'workflow_dispatch'");
