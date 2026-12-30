@@ -594,8 +594,20 @@ async fn query_journal_entries_for_decision(
         _ => return Vec::new(),
     };
 
-    let entries = match mgr.get_history(&domain_id, None, 0, 100).await {
-        Ok(e) => e,
+    // Query the decision-hash index rather than a single chronological ledger
+    // page. The index resolves and re-verifies live journal entries, so a match
+    // remains discoverable regardless of where it falls in ledger history while
+    // preserving the endpoint's existing 100-entry response bound.
+    let ledger = match mgr.get_ledger(&domain_id).await {
+        Ok(ledger) => ledger,
+        Err(_) => return Vec::new(),
+    };
+    let entries = match ledger
+        .read()
+        .await
+        .get_entries_by_decision_hash(decision_hash_hex, 0, 100)
+    {
+        Ok((entries, _total)) => entries,
         Err(_) => return Vec::new(),
     };
 
@@ -1186,6 +1198,75 @@ mod tests {
             "correct domain_id hint must surface the journal entry"
         );
         assert_eq!(resp.journal_entries[0].decision_hash, decision_hash_hex);
+    }
+
+    /// Forced-accept ownership evidence remains visible after the first ledger page.
+    #[actix_web::test]
+    async fn forced_accept_with_matching_entry_after_first_page_is_visible() {
+        let db = sled::Config::new().temporary(true).open().expect("temp db");
+        let receipt_store = Arc::new(ReceiptStore::new(db));
+        let execution_store: Arc<dyn Store> =
+            Arc::new(SledStore::temporary().expect("temp exec db"));
+
+        let decision_hash_hex = "d4".repeat(32);
+        let unrelated_hash_hex = "ef".repeat(32);
+        let mgr = Arc::new(LedgerManager::new());
+        {
+            use icn_identity::KeyPair;
+            use icn_ledger::entry::JournalEntryBuilder;
+            let ledger_arc = mgr
+                .get_ledger(&"test-domain".to_string())
+                .await
+                .expect("get ledger");
+            let author = KeyPair::generate().expect("keypair").did().clone();
+            let counterparty = KeyPair::generate().expect("keypair").did().clone();
+            let mut ledger = ledger_arc.write().await;
+
+            for index in 0..100 {
+                let mut entry = JournalEntryBuilder::new(author.clone())
+                    .debit(author.clone(), "credits".to_string(), 1)
+                    .credit(counterparty.clone(), "credits".to_string(), 1)
+                    .with_governance_provenance(
+                        format!("gov:test-domain:filler-{index:03}:receipt"),
+                        &unrelated_hash_hex,
+                    )
+                    .build()
+                    .expect("filler entry");
+                entry.timestamp = index;
+                entry.compute_hash().expect("rehash filler entry");
+                ledger.append_entry(entry).await.expect("append filler");
+            }
+
+            let mut matching_entry = JournalEntryBuilder::new(author.clone())
+                .debit(author, "credits".to_string(), 5)
+                .credit(counterparty, "credits".to_string(), 5)
+                .with_governance_provenance(
+                    "gov:test-domain:forced-page-two:receipt",
+                    &decision_hash_hex,
+                )
+                .build()
+                .expect("matching entry");
+            matching_entry.timestamp = 100;
+            matching_entry
+                .compute_hash()
+                .expect("rehash matching entry");
+            ledger
+                .append_entry(matching_entry)
+                .await
+                .expect("append matching entry");
+        }
+
+        let app = build_chain_app(receipt_store, execution_store, Some(mgr)).await;
+        let uri = format!("/v1/receipts/chain/{decision_hash_hex}?domain_id=test-domain");
+        let req = test::TestRequest::get().uri(&uri).to_request();
+        req.extensions_mut()
+            .insert(receipt_claims("test-domain", &["settlements:read"]));
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let body: ReceiptChainResponse = test::read_body_json(resp).await;
+        assert_eq!(body.journal_entries.len(), 1);
+        assert_eq!(body.journal_entries[0].decision_hash, decision_hash_hex);
     }
 
     /// Forced-accept chain with a wrong domain_id hint fails closed.
