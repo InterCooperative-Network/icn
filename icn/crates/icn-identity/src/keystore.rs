@@ -564,7 +564,7 @@ impl AgeKeyStore {
             is_hybrid: identity_bundle.has_pq_signing_keys(),
         };
 
-        Self::encrypt_and_save_v4(&self.path, &stored, passphrase, create_only)
+        Self::encrypt_and_save_record(&self.path, &stored, passphrase, create_only)
     }
 
     fn write_keystore_file(path: &Path, contents: &[u8], create_only: bool) -> Result<()> {
@@ -579,9 +579,9 @@ impl AgeKeyStore {
         }
     }
 
-    fn encrypt_and_save_v4(
+    fn encrypt_and_save_record(
         path: &Path,
-        stored: &StoredKeyV4,
+        stored: &impl Serialize,
         passphrase: &[u8],
         create_only: bool,
     ) -> Result<()> {
@@ -613,6 +613,11 @@ impl AgeKeyStore {
 
     /// Decrypt and load v4 key material
     fn decrypt_and_load_v4(path: &Path, passphrase: &[u8]) -> Result<StoredKeyV4> {
+        let decrypted = Self::decrypt_record(path, passphrase)?;
+        serde_json::from_slice(&decrypted).context("Failed to parse v4 key material")
+    }
+
+    fn decrypt_record(path: &Path, passphrase: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         // Read encrypted file
         let encrypted = std::fs::read(path).context("Failed to read keystore file")?;
 
@@ -628,18 +633,14 @@ impl AgeKeyStore {
         let identity =
             age::scrypt::Identity::new(SecretString::new(passphrase_str.into_boxed_str()));
 
-        let mut decrypted = Vec::new();
+        let mut decrypted = Zeroizing::new(Vec::new());
         let mut reader = decryptor
             .decrypt(std::iter::once(&identity as &dyn age::Identity))
             .context("Failed to decrypt (wrong passphrase?)")?;
 
-        std::io::copy(&mut reader, &mut decrypted).context("Failed to read decrypted data")?;
+        std::io::copy(&mut reader, &mut *decrypted).context("Failed to read decrypted data")?;
 
-        // Deserialize
-        let stored: StoredKeyV4 =
-            serde_json::from_slice(&decrypted).context("Failed to parse v4 key material")?;
-
-        Ok(stored)
+        Ok(decrypted)
     }
 
     /// Update the DID document and save to disk
@@ -697,59 +698,48 @@ impl AgeKeyStore {
             .ok_or_else(|| anyhow::anyhow!("DID document not available"))?
             .clone();
 
-        let device_id = self
-            .device_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Device ID not available"))?
-            .clone();
+        // Re-read the encrypted record before applying the edit. Only the two
+        // public fields below may change. In particular, a classical build must
+        // preserve opaque V4 material it cannot reconstruct from IdentityBundle.
+        use serde_json::value::{to_raw_value, RawValue};
+        use std::collections::BTreeMap;
 
-        // Apply update
+        let bytes = Self::decrypt_record(&self.path, passphrase)?;
+        let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(&bytes)?;
+        let field = |name: &str| {
+            fields
+                .get(name)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("Missing keystore field {name}"))
+        };
+        let version: u8 = serde_json::from_str(field("version")?.get())?;
+        anyhow::ensure!(matches!(version, 3 | 4), "Unsupported keystore version");
+        let did: &str = serde_json::from_str(field("did")?.get())?;
+        let device: &str = serde_json::from_str(field("device_id")?.get())?;
+        anyhow::ensure!(
+            did == identity_bundle.did().as_str() && device == self.get_device_id()?,
+            "Keystore identity changed"
+        );
+        let current: DidDocument = serde_json::from_str(field("did_document")?.get())?;
+        let mut rotation_chain: Vec<RotationEvent> =
+            serde_json::from_str(field("rotation_chain")?.get())?;
+        anyhow::ensure!(
+            serde_json::to_value(&current)? == serde_json::to_value(&did_document)?
+                && serde_json::to_value(&rotation_chain)?
+                    == serde_json::to_value(&self.rotation_chain)?,
+            "Keystore changed since unlock"
+        );
+
         update_fn(&mut did_document)?;
-
-        // Append rotation event if provided
-        let mut rotation_chain = self.rotation_chain.clone();
         if let Some(event) = rotation_event {
             rotation_chain.push(event);
         }
-
-        // Extract secret and public bytes from DidKey (only works for software keys)
-        let did_key = identity_bundle.did_key();
-        let (secret_bytes, public_bytes) = match did_key {
-            crate::DidKey::Software {
-                secret_bytes,
-                verifying_key,
-                ..
-            } => (Zeroizing::new(**secret_bytes), verifying_key.to_bytes()),
-            crate::DidKey::Hardware { backend_type, .. } => {
-                anyhow::bail!(
-                    "Cannot save hardware-backed keystore to v3 format (backend: {backend_type}). \
-                     Hardware keys should be managed by their backend."
-                )
-            }
-        };
-
-        // Save to disk
-        let stored_v3 = StoredKeyV3 {
-            version: 3,
-            secret_bytes,
-            public_bytes,
-            did: identity_bundle.did().as_str().to_string(),
-            tls_cert_der: identity_bundle.tls_cert().as_ref().to_vec(),
-            tls_key_der: Zeroizing::new(identity_bundle.tls_key_der_bytes().to_vec()),
-            tls_binding_sig: identity_bundle.binding_info().tls_binding_sig.clone(),
-            created_at: identity_bundle.binding_info().created_at,
-            x25519_secret: Zeroizing::new(identity_bundle.x25519_secret_bytes().to_vec()),
-            x25519_public: *identity_bundle.x25519_public_bytes(),
-            did_document: did_document.clone(),
-            device_id: device_id.clone(),
-            rotation_chain: rotation_chain.clone(),
-        };
-
-        Self::encrypt_and_save_v3(&self.path, &stored_v3, passphrase, false)?;
-
-        // Update in-memory state
+        let document = to_raw_value(&did_document)?;
+        let chain = to_raw_value(&rotation_chain)?;
+        fields.insert("did_document", &document);
+        fields.insert("rotation_chain", &chain);
+        Self::encrypt_and_save_record(&self.path, &fields, passphrase, false)?;
         self.did_document = Some(did_document);
-        self.device_id = Some(device_id);
         self.rotation_chain = rotation_chain;
 
         Ok(())
