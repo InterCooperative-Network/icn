@@ -49,3 +49,57 @@ fn check_reopen(sdis: bool) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn fresh_document_update_keeps_keys() -> Result<()> {
+    check_document_update(false)
+}
+
+#[test]
+fn sdis_document_update_keeps_keys() -> Result<()> {
+    check_document_update(true)
+}
+
+fn check_document_update(sdis: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("synthetic.age");
+    let passphrase = b"disposable-only";
+    let mut store = AgeKeyStore::init(&path, passphrase)?;
+    if sdis {
+        store.init_sdis(Anchor::genesis("rewrite"), passphrase)?;
+    }
+    let before = store.get_keypair()?;
+    let signing = before.pq_public_key().context("missing initial ML-DSA")?;
+    let kem = store
+        .get_identity_bundle()?
+        .kem_pq_public_bytes()
+        .context("missing initial ML-KEM")?
+        .to_vec();
+    let version = store.get_did_document()?.version;
+    let bundle_version = store.get_current_keybundle_version();
+    store.update_did_document(
+        |doc| {
+            doc.version += 1;
+            Ok(())
+        },
+        None,
+        passphrase,
+    )?;
+    store.lock();
+    drop(store);
+
+    let mut reader = AgeKeyStore::open(&path)?;
+    reader.unlock(passphrase)?;
+    ensure!(reader.get_did_document()?.version == version + 1);
+    let after = reader.get_keypair()?;
+    ensure!(after.did() == before.did());
+    ensure!(reader.has_sdis() == sdis, "SDIS status changed");
+    ensure!(reader.get_current_keybundle_version() == bundle_version);
+    let restored = after.pq_public_key().context("ML-DSA lost after update")?;
+    ensure!(restored.as_bytes() == signing.as_bytes());
+    ensure!(
+        reader.get_identity_bundle()?.kem_pq_public_bytes() == Some(kem.as_slice()),
+        "ML-KEM lost or changed after update"
+    );
+    Ok(())
+}
