@@ -2492,6 +2492,12 @@
   function wireLanguageSelector(activeLocale) {
     var select = byId("language-select");
     if (!select) { return; }
+    var activeMeta = I18N.localeMeta(activeLocale);
+    if (activeMeta && activeMeta.noticeKey) {
+      var notice = el("p", { id: "language-notice", text: t(activeMeta.noticeKey) });
+      select.insertAdjacentElement("afterend", notice);
+      select.setAttribute("aria-describedby", notice.id);
+    }
     I18N.availableLocales().forEach(function (loc) {
       var meta = I18N.localeMeta(loc) || { name: loc };
       var opt = el("option", { value: loc, text: meta.name });

@@ -83,6 +83,8 @@ What could break? Edge cases or known limitations?
 
 ## Organizer / member accessibility gate (required when an organizer/member-facing surface changes)
 
+- [ ] For organizational alpha, link both §4.1 human trials and their candidate revision/profile, or explicitly record alpha as blocked.
+
 If this PR changes an organizer/member-facing UI, rehearsal surface, action-card surface, preview/review surface, evidence/receipt/provenance review surface, or member-facing governance flow, run the gate at [`docs/design/ORGANIZER_MEMBER_ACCESSIBILITY_GATE.md`](../docs/design/ORGANIZER_MEMBER_ACCESSIBILITY_GATE.md) and:
 - [ ] Attach or link the completed §5 checklist (one outcome per category: **Pass** / **Pass with documented follow-ups** / **Blocked** / **N/A with reason**)
 - [ ] State the surface-readiness conclusion (organizer-ready / member-facing / pilot-ready / steward-only-experimental)
