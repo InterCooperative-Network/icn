@@ -1,0 +1,12 @@
+{
+  "fixture_notice": "Fictional, fixture-only demo data. Not a real institution, not a real vote. Nothing here is live, signed, sent, or recorded.",
+  "institution": {
+    "domain_id": "coop.juniper-row-tool-cooperative-example-not-live",
+    "name": "Juniper Row Tool Cooperative (fictional)",
+    "kind": "cooperative"
+  },
+  "rule": {
+    "kind": "simple_majority_of_votes_cast",
+    "quorum": { "numerator": 1, "denominator": 2 }
+  }
+}

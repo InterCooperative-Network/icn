@@ -1,0 +1,98 @@
+{
+  "format": "icn.ia-r0-requirement-export.v0-rehearsal",
+  "synthetic": true,
+  "banner": "synthetic rehearsal; no human voted",
+  "provenance": {
+    "generator": "web/member-shell/fixtures/requirement-evidence/build-spec-fixture.cjs (a spec fixture, NOT the producer export)",
+    "run_mode": "spec fixture, pre-producer; outcomes are placeholders from Rust templates, not run results",
+    "declared_base": "s47-accepted-ia-r0 (declared constant, not measured)",
+    "hash_family": "SHA-256 over u32be(len(domain)) || domain || bytes; NOT the BLAKE3 canonical-encoding family; owner decision OD-C1 pending",
+    "layout_status": "rehearsal-local, non-normative; owner decision OD-C2 pending",
+    "text_limit": "printable ASCII only (0x20..0x7E); not a solution for real text (NFC, bidi and homoglyphs are unsolved)"
+  },
+  "requirement": {
+    "layout_version": 1,
+    "domain": "icn.rehearsal.requirement.v0",
+    "bytes_hex": "010010726573657276652d636170616369747900000000000000040005756e6974737171717171717171717171717171717171717171717171717171717171717171000d50696e6e656420766563746f720027466978656420726571756972656d656e7420666f722074686520656e636f64696e672070696e2e",
+    "asserted_rh_hex": "3464823ff90bb5275a2b69b375eb6be9c249ebd1139e64700018b8f6949727c4"
+  },
+  "context": {
+    "context_id_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "institution_label": "synthetic-consumer-coop",
+    "domain_label": "synthetic-consumer-domain"
+  },
+  "operation": {
+    "operation_id_hex": "0909090909090909090909090909090909090909090909090909090909090909",
+    "pool_revision_before": 0,
+    "pool_revision_after": 1
+  },
+  "kernel": {
+    "request_params_hash_hex": "3464823ff90bb5275a2b69b375eb6be9c249ebd1139e64700018b8f6949727c4",
+    "request_commitment_hex": "56f429daa1f12c57da9517c36f6edbb84ef8e54057d841c487c3a6b3308fdf6b",
+    "effect_commitment_hex": "9add422b728b6c39a8cba4c5cfacceee0977e9bf75dda787705710ba4e55a96a",
+    "decoded_request": {
+      "quantity": 4,
+      "unit": "units",
+      "pool_id_hex": "7171717171717171717171717171717171717171717171717171717171717171",
+      "policy_hash_hex": "7272727272727272727272727272727272727272727272727272727272727272"
+    }
+  },
+  "outcomes": [
+    {
+      "name": "reservation of the committed requirement",
+      "kind": "accepted",
+      "detail_code": "",
+      "message": "reservation recorded; pool revision 0 -> 1",
+      "state_changed": true
+    },
+    {
+      "name": "stale pool revision",
+      "kind": "refused_by_kernel",
+      "detail_code": "StalePool",
+      "message": "stale pool revision: expected 0, actual 1",
+      "state_changed": false
+    },
+    {
+      "name": "capacity too small",
+      "kind": "refused_by_kernel",
+      "detail_code": "Insufficient",
+      "message": "insufficient capacity: requested 4, available 2",
+      "state_changed": false
+    },
+    {
+      "name": "pool not found",
+      "kind": "refused_by_kernel",
+      "detail_code": "PoolNotFound",
+      "message": "resource pool not found",
+      "state_changed": false
+    },
+    {
+      "name": "holder: displayed quantity differs from the committed one",
+      "kind": "refused_by_holder",
+      "detail_code": "QuantityMismatch",
+      "message": "QuantityMismatch { bytes: 5, committed: 4 }",
+      "state_changed": false
+    },
+    {
+      "name": "holder: displayed pool differs from the committed one",
+      "kind": "refused_by_holder",
+      "detail_code": "PoolMismatch",
+      "message": "PoolMismatch",
+      "state_changed": false
+    },
+    {
+      "name": "holder: displayed context differs from the committed one",
+      "kind": "refused_by_holder",
+      "detail_code": "ContextMismatch",
+      "message": "ContextMismatch",
+      "state_changed": false
+    }
+  ],
+  "limits": [
+    "no person saw, understood or approved this requirement; every voter in the rehearsal is synthetic",
+    "dishonest-holder limit: a holder that shows one requirement and signs another is not stopped by the kernel, which takes what was signed (t_ia_09)",
+    "hash agreement shows binding between bytes and record, not comprehension by anyone",
+    "no device custody, enrollment, E-pin, app identity or receipt is represented",
+    "the printable-ASCII restriction is not a solution for real text"
+  ]
+}

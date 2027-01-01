@@ -1,0 +1,23 @@
+{
+  "fixture_notice": "Three fictional personas. Each persona's standing is read from its own fixture file when you switch to it; the persona label does not decide eligibility, the standing read does.",
+  "personas": [
+    {
+      "id": "member",
+      "label": "Avery (fictional)",
+      "description": "A fictional person on the co-op's member list.",
+      "standing_fixture": "fixtures/decision-walkthrough/standing-member.json"
+    },
+    {
+      "id": "not-a-member",
+      "label": "Blake (fictional)",
+      "description": "A fictional person who belongs to a different co-op.",
+      "standing_fixture": "fixtures/decision-walkthrough/standing-nonmember.json"
+    },
+    {
+      "id": "standing-unavailable",
+      "label": "Casey (fictional)",
+      "description": "A fictional person whose standing read fails in this demo.",
+      "standing_fixture": "fixtures/decision-walkthrough/standing-unavailable.json"
+    }
+  ]
+}
