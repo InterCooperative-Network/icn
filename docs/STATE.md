@@ -1,10 +1,28 @@
 ---
 Status: descriptive
 Canonical: yes
-Last Reviewed: 2026-07-28
+Last Reviewed: 2026-12-31
 ---
 
 # ICN State (living doc)
+
+<!-- [sync edit] 2026-12-31 (catch-up for the 2026-09-15 → 2026-12-24 window; branch
+     `docs/state-refresh-20261231`; docs only). The rendered `## Current status` section is
+     re-snapshotted and the 2026-07-27 snapshot is relabeled historical with its text
+     unchanged. Evidence: `git log` and source at `main` `ff8a1584`, plus live issue state
+     read on 2026-12-31. No build, appliance run or two-node run was performed for this
+     edit, so it adds no runtime witness.
+
+     TECHNICAL ALPHA LADDER (#2694), rungs on `main`: GEN-A context-bound inception (#2797),
+     N1-D durable authority facts (#2800) with fail-closed startup rehydration (#2843),
+     GEN-B Subject recognition (#2860, rehearsal-only basis), the legacy-rail firewall for
+     Subject-mode domains (`86d26728`), and N4-A delegated device authority (#2807).
+     Recognition confers no membership or voting authority. Subject voting is not enabled.
+
+     CORRECTION: the 2026-07-27 snapshot lists #2447 as an open lane. It closed 2026-07-22.
+
+     UNCHANGED: every human gate below, the two-node proof (not executed), and the
+     restoration blockers (#2466, #2746/#2786). Refs #2689 #2694. No close keywords. -->
 
 <!-- [sync edit] 2026-07-28 (merge-train addendum to the 2026-07-27 block below; branch
      `docs/truth-sync-20260727`; docs/ops-state-only). The 2026-07-27 block was written
@@ -1691,7 +1709,37 @@ Last Reviewed: 2026-07-28
      Aligned crate list, merged PRs, and metrics to verified repo state.
      Phase model unchanged — phase classification is governance territory (PR C). -->
 
-## Current status (2026-07-27 snapshot)
+## Current status (2026-12-31 snapshot)
+
+**Current phase:** Phase 2 — Pilot Launch (in progress, partner-bound). NYCN is the intended first partner, not a committed pilot. This snapshot was reconciled at `main` `ff8a1584` (2026-12-24). Read git and GitHub for anything later.
+
+**Organizational Technical Alpha (#2689, #2694).** Five rungs of the semantic ladder are on `main`:
+
+| Rung | Landed | Limit |
+|---|---|---|
+| GEN-A context-bound Subject inception | #2797 | library only |
+| N1-D durable authority facts, rehydrated at startup | #2800, #2843 | fails closed on unreadable state |
+| GEN-B Subject recognition | #2860 | bootstrap-rehearsal basis only; `is_production_grade` is always false |
+| Legacy-rail firewall for Subject-mode domains | `86d26728` | supported sequential write paths; single-writer storage is assumed |
+| N4-A delegated device authority | #2807 | library only |
+
+Subject voting, tally, `GovernanceDecisionReceiptV4`, its propagation through the economic chain, and the offline evidence bundle (#2465) are **not** on `main`. All seventeen exit criteria in #2689 section 10 remain open. The rung-by-rung plan is [`ICN-Technical-Alpha-Control-Plan.md`](strategy/ICN-Technical-Alpha-Control-Plan.md), whose own snapshot is 2026-09-13.
+
+**Governance durability (November to December).** A close is journaled before it creates authority, and recovery completes a durable decision without replacing it (#2954, #2969, #2972, #2993). There is one institutional effect per proposal and kind (#2955) and one mandate per proposal (#2973). The actor enforces proposal validity, vote validity and voting deadlines (#2931, #2977). Unreadable evidence is reported as unavailable, never as empty (#3020). Suspension is enforced on the supported writes and closes, and those actions are refused when standing cannot be read (#3003, #3004, #3007).
+
+**Gateway authority.** The invite route that minted a session for a caller-chosen DID is no longer mounted (#2821). That contains #2589 and does not solve it: a redemption that proves possession of the DID does not exist. Caller-asserted steward registration, affiliation status and personhood anchor status are retired (#2994, #2995, #2996). Production token issuance is still open (#2080).
+
+**Appliance and restoration.** ADR-0086 is accepted and the Alpha profile is frozen at `860c6f6c`. The retained assembled-image witness is still the 2026-07-26 single-node run. Independent restoration stays blocked: `icnctl backup` omits `/etc/icn/icnd.env` (#2466), and a restored ledger cannot be shown to be complete (#2746, #2786). **No two-node appliance proof has been executed.**
+
+**Architecture.** B1 (removing `icn-core → icn-ledger`) remains a design no-go and composition-root consolidation is its prerequisite. B2 has not begun. Community topic ownership (#2457) is undecided.
+
+**Open human gates (the project's primary gates):** the organizer presentation, pilot formalization and first operator rehearsal (#1703, #1746; partner-side nycn#41/#52), and the member-shell human assistive-technology pass (#2041).
+
+**Open software lanes (selected):** trusted issuance (#2080); first-token bootstrap authority (#2757); invite redemption (#2589); anchor key rotation (#2448); RPC credential lifetime (#2445); `Did` equality (#2627); backup exclusion (#2778); recurring assembled-image smoke (#2398); provider-boundary slice 3 (#2393).
+
+**Non-claims:** no production readiness, no formal pilot, no organizer acceptance, no human-accessibility sign-off, no live federation, no two-node proof, no signed appliance, no independent appliance restoration, and no claim that kernel/app separation is complete.
+
+## Historical: Current status (2026-07-27 snapshot)
 
 **Current phase:** Phase 2 — Pilot Launch (in progress, partner-bound). This snapshot is refreshed per truth-sync, not per commit, so it does not pin a `main` SHA — read git for the current head, and the newest-first `[sync edit]` blocks above for exact per-merge SHAs (this file is append-only; the comment blocks ARE the per-PR record). The architecture and deployment facts below were reconciled through the 2026-07-28 merge train recorded in the newest block.
 
