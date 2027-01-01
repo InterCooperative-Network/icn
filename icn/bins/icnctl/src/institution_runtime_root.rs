@@ -2037,7 +2037,7 @@ fn provision_runtime_root_inner(
         genesis_authority_did: genesis_authority_did.as_str().to_string(),
         node_did: node_did.as_str().to_string(),
         currency: currency.to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: icn_time::utc::UtcTimestamp::now().to_rfc3339(),
     };
 
     // (11) Verify every claim the receipt is about to make, through handles

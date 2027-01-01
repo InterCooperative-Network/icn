@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use icn_time::utc::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -31,7 +31,7 @@ pub enum MemberType {
 pub struct Member {
     pub id: MemberId,
     pub member_type: MemberType,
-    pub joined_at: DateTime<Utc>,
+    pub joined_at: UtcTimestamp,
     pub voting_weight: u32,
     pub active: bool,
 }
@@ -61,8 +61,8 @@ pub struct Community {
     pub name: String,
     pub community_type: CommunityType,
     pub status: CommunityStatus,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
 
     pub governance_domain: String,
     pub members: HashMap<MemberId, Member>,
@@ -79,7 +79,7 @@ impl Community {
         community_type: CommunityType,
         governance_domain: String,
     ) -> Self {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         Self {
             id,
             name,
@@ -281,7 +281,7 @@ mod tests {
                 Member {
                     id: format!("member-{i}"),
                     member_type: MemberType::Individual(format!("did:icn:{i}")),
-                    joined_at: Utc::now(),
+                    joined_at: UtcTimestamp::now(),
                     voting_weight: 1,
                     active: true,
                 },
@@ -307,7 +307,7 @@ mod tests {
                 Member {
                     id: format!("active-{i}"),
                     member_type: MemberType::Individual(format!("did:icn:active{i}")),
-                    joined_at: Utc::now(),
+                    joined_at: UtcTimestamp::now(),
                     voting_weight: 1,
                     active: true,
                 },
@@ -321,7 +321,7 @@ mod tests {
                 Member {
                     id: format!("inactive-{i}"),
                     member_type: MemberType::Individual(format!("did:icn:inactive{i}")),
-                    joined_at: Utc::now(),
+                    joined_at: UtcTimestamp::now(),
                     voting_weight: 1,
                     active: false,
                 },
@@ -357,7 +357,7 @@ mod tests {
                 Member {
                     id: format!("member-{i}"),
                     member_type: MemberType::Cooperative(format!("coop-{i}")),
-                    joined_at: Utc::now(),
+                    joined_at: UtcTimestamp::now(),
                     voting_weight: 1,
                     active: true,
                 },
@@ -382,7 +382,7 @@ mod tests {
             Member {
                 id: "founder".to_string(),
                 member_type: MemberType::Individual("did:icn:founder".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 3,
                 active: true,
             },
@@ -392,7 +392,7 @@ mod tests {
             Member {
                 id: "large-coop".to_string(),
                 member_type: MemberType::Cooperative("coop-large".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 5,
                 active: true,
             },
@@ -402,7 +402,7 @@ mod tests {
             Member {
                 id: "small-coop".to_string(),
                 member_type: MemberType::Cooperative("coop-small".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 2,
                 active: true,
             },
@@ -426,7 +426,7 @@ mod tests {
             Member {
                 id: "active".to_string(),
                 member_type: MemberType::Individual("did:icn:active".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 5,
                 active: true,
             },
@@ -438,7 +438,7 @@ mod tests {
             Member {
                 id: "inactive".to_string(),
                 member_type: MemberType::Individual("did:icn:inactive".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 10,
                 active: false,
             },
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn test_member_creation() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let member = Member {
             id: "member-1".to_string(),
             member_type: MemberType::Individual("did:icn:test".to_string()),

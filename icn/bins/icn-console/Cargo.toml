@@ -38,9 +38,6 @@ urlencoding = "2"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# Time
-chrono = "0.4"
-
 # Password input
 rpassword = "7"
 

@@ -36,7 +36,7 @@ rand_core = { workspace = true }
 x25519-dalek.workspace = true
 tar = "0.4"
 walkdir = "2.4"
-chrono = "0.4"
+icn-time.workspace = true
 tempfile = "3.24"
 reqwest = { workspace = true, features = ["blocking"] }
 uuid = { version = "1.20", features = ["v4"] }

@@ -11,7 +11,6 @@
 
 use crate::error::ComputeError;
 use crate::types::{ComputeTask, TaskPriority};
-use chrono::{Datelike, Timelike};
 use icn_identity::Did;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -552,8 +551,6 @@ impl PolicyManager {
         policy: &CoopSchedulingPolicy,
         task: &ComputeTask,
     ) -> Result<Option<String>, ComputeError> {
-        use chrono::Datelike;
-
         for rule in &policy.rules {
             if let SchedulingRule::TimeWindow {
                 allowed_hours,
@@ -562,9 +559,9 @@ impl PolicyManager {
             } = rule
             {
                 if priorities.contains(&task.priority) {
-                    let now = chrono::Utc::now();
+                    let now = icn_time::utc::UtcTimestamp::now().utc();
 
-                    if !allowed_hours.contains(&(now.hour() as u8)) {
+                    if !allowed_hours.contains(&now.hour()) {
                         return Ok(Some(format!(
                             "Task not allowed at hour {} (allowed: {:?})",
                             now.hour(),
@@ -572,11 +569,12 @@ impl PolicyManager {
                         )));
                     }
 
-                    let weekday = now.weekday().num_days_from_sunday() as u8;
+                    let weekday = now.weekday().number_days_from_sunday();
                     if !allowed_days.contains(&weekday) {
+                        let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
                         return Ok(Some(format!(
                             "Task not allowed on {} (allowed days: {:?})",
-                            now.weekday(),
+                            names[usize::from(weekday)],
                             allowed_days
                         )));
                     }
@@ -815,12 +813,15 @@ impl UsageTracker {
     }
 
     fn should_reset_monthly(last_reset: u64, now: u64) -> bool {
-        use chrono::DateTime;
+        use icn_time::utc::UtcTimestamp;
 
-        let last = DateTime::from_timestamp((last_reset / 1000) as i64, 0).unwrap_or_default();
-        let current = DateTime::from_timestamp((now / 1000) as i64, 0).unwrap_or_default();
-
-        last.month() != current.month() || last.year() != current.year()
+        let month = |millis: u64| {
+            let t = UtcTimestamp::from_timestamp((millis / 1000) as i64)
+                .unwrap_or(UtcTimestamp::EPOCH)
+                .utc();
+            (t.year(), t.month())
+        };
+        month(last_reset) != month(now)
     }
 }
 
@@ -1914,6 +1915,15 @@ mod tests {
             pool.try_add_participant(high_trust).is_ok(),
             "trust 0.7 should be accepted by 0.5 threshold"
         );
+    }
+
+    #[test]
+    fn monthly_reset_uses_utc_calendar_boundaries() {
+        let march = 1_709_251_200_000;
+        assert!(!UsageTracker::should_reset_monthly(march - 2, march - 1));
+        assert!(UsageTracker::should_reset_monthly(march - 1, march));
+        assert!(UsageTracker::should_reset_monthly(0, 31_536_000_000));
+        assert!(!UsageTracker::should_reset_monthly(0, u64::MAX));
     }
 
     #[test]

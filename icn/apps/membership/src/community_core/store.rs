@@ -72,8 +72,8 @@ impl CommunityStore {
 mod tests {
     use super::*;
     use crate::community_core::types::{CommunityType, Member, MemberType};
-    use chrono::Utc;
     use icn_store::SledStore;
+    use icn_time::utc::UtcTimestamp;
 
     fn create_test_store() -> CommunityStore {
         let store: Arc<dyn Store> = Arc::new(SledStore::temporary().unwrap());
@@ -286,7 +286,7 @@ mod tests {
             Member {
                 id: "member-1".to_string(),
                 member_type: MemberType::Individual("did:icn:alice".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 1,
                 active: true,
             },
@@ -296,7 +296,7 @@ mod tests {
             Member {
                 id: "member-2".to_string(),
                 member_type: MemberType::Cooperative("coop:workers".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 5,
                 active: true,
             },

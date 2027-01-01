@@ -485,7 +485,7 @@ impl CoopActor {
         }
 
         // Update timestamp
-        coop.updated_at = chrono::Utc::now();
+        coop.updated_at = icn_time::utc::UtcTimestamp::now();
 
         // Save and announce
         self.store.save_cooperative(&coop)?;

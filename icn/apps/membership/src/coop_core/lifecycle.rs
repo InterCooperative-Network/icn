@@ -1,8 +1,8 @@
 use super::error::{CoopError, Result};
 use super::types::{AssetDistributionPlan, CoopStatus, Cooperative, FormationRequest};
-use chrono::Utc;
 use icn_governance::charter::FounderSignature;
 use icn_identity::Did;
+use icn_time::utc::UtcTimestamp;
 use tracing::{debug, info, warn};
 
 /// Derive a deterministic treasury anchor from coop ID.
@@ -94,7 +94,7 @@ impl LifecycleManager {
 
         coop.domain_id = Some(domain_id);
         coop.status = CoopStatus::Forming;
-        coop.updated_at = Utc::now();
+        coop.updated_at = UtcTimestamp::now();
 
         Ok(coop)
     }
@@ -124,7 +124,7 @@ impl LifecycleManager {
 
         coop.status = CoopStatus::Active;
         coop.charter_hash = Some(charter_hash);
-        coop.updated_at = Utc::now();
+        coop.updated_at = UtcTimestamp::now();
 
         Ok((coop, treasury_id))
     }
@@ -142,7 +142,7 @@ impl LifecycleManager {
         coop.status = CoopStatus::Suspended;
         coop.metadata
             .insert("suspension_reason".to_string(), reason);
-        coop.updated_at = Utc::now();
+        coop.updated_at = UtcTimestamp::now();
 
         Ok(coop)
     }
@@ -159,7 +159,7 @@ impl LifecycleManager {
 
         coop.status = CoopStatus::Active;
         coop.metadata.remove("suspension_reason");
-        coop.updated_at = Utc::now();
+        coop.updated_at = UtcTimestamp::now();
 
         Ok(coop)
     }
@@ -184,7 +184,7 @@ impl LifecycleManager {
         coop.status = CoopStatus::Dissolving;
         coop.metadata
             .insert("dissolution_initiator".to_string(), initiator.to_string());
-        coop.updated_at = Utc::now();
+        coop.updated_at = UtcTimestamp::now();
 
         Ok(coop)
     }
@@ -200,7 +200,7 @@ impl LifecycleManager {
         info!("Completing dissolution of cooperative: {}", coop.id);
 
         coop.status = CoopStatus::Dissolved;
-        coop.updated_at = Utc::now();
+        coop.updated_at = UtcTimestamp::now();
 
         Ok(coop)
     }
@@ -354,7 +354,7 @@ impl LifecycleManager {
 
         let proposal_id = coop.dissolution_proposal_id.clone();
         coop.status = CoopStatus::Dissolved;
-        coop.updated_at = Utc::now();
+        coop.updated_at = UtcTimestamp::now();
 
         events.push(LifecycleEvent::Dissolved {
             coop_id: coop.id.clone(),

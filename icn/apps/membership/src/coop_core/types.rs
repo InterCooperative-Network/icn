@@ -1,6 +1,6 @@
-use chrono::{DateTime, Utc};
 use icn_governance::charter::CharterId;
 use icn_identity::Did;
+use icn_time::utc::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -237,8 +237,8 @@ pub struct Cooperative {
     pub status: CoopStatus,
     pub domain_id: Option<String>,
     pub charter_hash: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub metadata: HashMap<String, String>,
 
     // === Fields from icn-cooperative for richer governance ===
@@ -355,7 +355,7 @@ pub struct Member {
     pub coop_id: String,
     pub role: MemberRole,
     pub status: MemberStatus,
-    pub joined_at: DateTime<Utc>,
+    pub joined_at: UtcTimestamp,
     pub shares: u64,
     pub metadata: HashMap<String, String>,
 
@@ -425,7 +425,7 @@ pub struct MembershipApplication {
     /// Statement explaining why they want to join
     pub statement: String,
     /// When the application was submitted
-    pub submitted_at: DateTime<Utc>,
+    pub submitted_at: UtcTimestamp,
 }
 
 impl MembershipApplication {
@@ -437,7 +437,7 @@ impl MembershipApplication {
             role,
             capital_contribution: 0,
             statement,
-            submitted_at: Utc::now(),
+            submitted_at: UtcTimestamp::now(),
         }
     }
 
@@ -455,7 +455,7 @@ impl MembershipApplication {
 impl Cooperative {
     /// Create a new cooperative with explicit ID
     pub fn new_with_id(id: String, name: String, coop_type: CoopType) -> Self {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         Self {
             id,
             name,
@@ -500,7 +500,7 @@ impl Cooperative {
         domain_id: String,
         min_members: usize,
     ) -> Self {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let governance_domain = Some(format!("coop:{id}"));
         Self {
             id,
@@ -612,7 +612,7 @@ impl Cooperative {
             return Err("Cooperative already has a treasury DID assigned".to_string());
         }
         self.treasury_did = Some(treasury_did);
-        self.updated_at = Utc::now();
+        self.updated_at = UtcTimestamp::now();
         Ok(())
     }
 
@@ -640,7 +640,7 @@ impl Cooperative {
         }
         self.founding_signatures
             .push(StoredFounderSignature::from_governance(signature));
-        self.updated_at = Utc::now();
+        self.updated_at = UtcTimestamp::now();
 
         // Check if we have enough signatures to ratify
         if self.founding_signatures.len() >= self.min_founders {
@@ -671,7 +671,7 @@ impl Cooperative {
     ) {
         self.dissolution_plan = Some(plan);
         self.dissolution_proposal_id = proposal_id;
-        self.updated_at = Utc::now();
+        self.updated_at = UtcTimestamp::now();
     }
 
     pub fn can_transition_to(&self, new_status: &CoopStatus) -> bool {
@@ -690,7 +690,7 @@ impl Cooperative {
     /// Add a membership tier
     pub fn add_tier(&mut self, tier: MembershipTier) {
         self.tiers.push(tier);
-        self.updated_at = Utc::now();
+        self.updated_at = UtcTimestamp::now();
     }
 
     /// Find a tier by name
@@ -701,13 +701,13 @@ impl Cooperative {
     /// Add capital to the pool
     pub fn add_capital(&mut self, amount: u64) {
         self.capital_pool = self.capital_pool.saturating_add(amount);
-        self.updated_at = Utc::now();
+        self.updated_at = UtcTimestamp::now();
     }
 
     /// Remove capital from the pool (e.g., for member exit)
     pub fn remove_capital(&mut self, amount: u64) {
         self.capital_pool = self.capital_pool.saturating_sub(amount);
-        self.updated_at = Utc::now();
+        self.updated_at = UtcTimestamp::now();
     }
 }
 
@@ -718,7 +718,7 @@ impl Member {
             coop_id,
             role,
             status: MemberStatus::Pending,
-            joined_at: Utc::now(),
+            joined_at: UtcTimestamp::now(),
             shares: 0,
             metadata: HashMap::new(),
             tier: None,

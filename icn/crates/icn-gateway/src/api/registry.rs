@@ -528,7 +528,7 @@ pub async fn create_meeting(
     let now = icn_time::current_timestamp_secs();
     let meeting_id = format!(
         "mtg-{}-{}",
-        chrono::Utc::now().format("%Y-%m-%d"),
+        icn_time::utc::UtcTimestamp::now().utc().date(),
         &uuid::Uuid::new_v4().to_string()[..8]
     );
 

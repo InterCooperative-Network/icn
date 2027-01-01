@@ -7,7 +7,7 @@ pub struct ResourceAllocation {
     pub pool_name: String,
     pub member_id: String,
     pub amount: u64,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<icn_time::utc::UtcTimestamp>,
 }
 
 pub struct ResourceManager;
@@ -33,7 +33,7 @@ impl ResourceManager {
             unit,
         };
         community.resource_pools.insert(name, pool);
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         Ok(())
     }
 
@@ -51,7 +51,7 @@ impl ResourceManager {
         }
 
         pool.allocated += amount;
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         Ok(())
     }
 
@@ -67,7 +67,7 @@ impl ResourceManager {
             .ok_or_else(|| CommunityError::NotFound(format!("Resource pool: {pool_name}")))?;
 
         pool.allocated = pool.allocated.saturating_sub(amount);
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         Ok(())
     }
 }
@@ -82,7 +82,7 @@ impl Default for ResourceManager {
 mod tests {
     use super::*;
     use crate::types::{CommunityStatus, CommunityType};
-    use chrono::Utc;
+    use icn_time::utc::UtcTimestamp;
 
     fn create_test_community() -> Community {
         Community::new(
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn test_resource_allocation_with_expiration() {
-        let expiry = Utc::now() + chrono::Duration::hours(24);
+        let expiry = UtcTimestamp::now() + icn_time::utc::Duration::hours(24);
         let allocation = ResourceAllocation {
             pool_name: "storage".to_string(),
             member_id: "member-2".to_string(),

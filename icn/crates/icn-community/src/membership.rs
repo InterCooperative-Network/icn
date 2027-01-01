@@ -32,12 +32,12 @@ impl MembershipManager {
         let member = Member {
             id: member_id.clone(),
             member_type,
-            joined_at: chrono::Utc::now(),
+            joined_at: icn_time::utc::UtcTimestamp::now(),
             voting_weight,
             active: true,
         };
         community.members.insert(member_id, member);
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         Ok(())
     }
 
@@ -47,7 +47,7 @@ impl MembershipManager {
             .get_mut(member_id)
             .ok_or_else(|| CommunityError::MemberNotFound(member_id.to_string()))?;
         member.active = false;
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         Ok(())
     }
 }
