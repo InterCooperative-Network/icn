@@ -730,7 +730,7 @@ category = "status"
 status = "living"
 title = "ICN State (living doc)"
 description = "Living snapshot of repo layout, decisions, constraints, and current engineering status"
-last_updated = "2026-09-15"
+last_updated = "2026-12-31"
 owner = "matt"
 audiences = ["developers", "agents"]
 truth_class = "descriptive"
@@ -739,7 +739,7 @@ canonical = "yes"
 freshness = "current"
 domain_tags = ["status", "project"]
 recommended_action = "keep"
-last_reviewed = "2026-07-28"
+last_reviewed = "2026-12-31"
 
 [docs."docs/DOCUMENTATION_CONTROL_SYSTEM.md"]
 category = "reference"
