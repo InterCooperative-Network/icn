@@ -339,7 +339,7 @@ async fn test_suspended_member_cannot_create_delegation() {
     )
     .await;
 
-    // ── Auth: actor (domain creator + sole voter), target, bystander ─────────
+    // ── Auth: actor (domain creator), target, bystander ──────────────────────
     let actor_bundle = IdentityBundle::generate().expect("actor IdentityBundle");
     let actor_did_str = actor_bundle.did().to_string();
     let actor_token = get_jwt(&app, &actor_did_str, &actor_bundle).await;
@@ -372,7 +372,7 @@ async fn test_suspended_member_cannot_create_delegation() {
             domain_id_gov.clone(),
             "Delegation Gate Test Cooperative".to_string(),
             "cooperative".to_string(),
-            // 1% quorum/approval so the actor's single vote out of 3 passes.
+            // Ordinary thresholds only. The freeze below has its own.
             GovernanceParams::new(1, 1, 86_400),
             MembershipConfig {
                 source: MembershipSource::StaticList(vec![
@@ -425,16 +425,29 @@ async fn test_suspended_member_cannot_create_delegation() {
     .await;
     assert_eq!(open_resp.status().as_u16(), 200, "open freeze proposal");
 
-    let vote_resp = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("/v1/gov/proposals/{freeze_id}/vote"))
-            .insert_header(("Authorization", format!("Bearer {actor_token}")))
-            .set_json(json!({ "choice": "for" }))
-            .to_request(),
-    )
-    .await;
-    assert_eq!(vote_resp.status().as_u16(), 200, "vote on freeze proposal");
+    // A freeze uses the emergency thresholds (67% quorum, 75% approval), not the
+    // domain's ordinary ones, so all three members take part: two approve and the
+    // target abstains, which counts for quorum only.
+    for (voter, token, choice) in [
+        ("actor", &actor_token, "for"),
+        ("bystander", &bystander_token, "for"),
+        ("target", &target_token, "abstain"),
+    ] {
+        let vote_resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/v1/gov/proposals/{freeze_id}/vote"))
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .set_json(json!({ "choice": choice }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            vote_resp.status().as_u16(),
+            200,
+            "{voter} votes {choice} on freeze proposal"
+        );
+    }
 
     let close_resp = test::call_service(
         &app,
@@ -672,16 +685,29 @@ async fn test_suspended_member_cannot_create_blanket_delegation() {
     .await;
     assert_eq!(open_resp.status().as_u16(), 200, "open freeze proposal");
 
-    let vote_resp = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("/v1/gov/proposals/{freeze_id}/vote"))
-            .insert_header(("Authorization", format!("Bearer {actor_token}")))
-            .set_json(json!({ "choice": "for" }))
-            .to_request(),
-    )
-    .await;
-    assert_eq!(vote_resp.status().as_u16(), 200, "vote on freeze proposal");
+    // A freeze uses the emergency thresholds (67% quorum, 75% approval), not the
+    // domain's ordinary ones, so all three members take part: two approve and the
+    // target abstains, which counts for quorum only.
+    for (voter, token, choice) in [
+        ("actor", &actor_token, "for"),
+        ("bystander", &bystander_token, "for"),
+        ("target", &target_token, "abstain"),
+    ] {
+        let vote_resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!("/v1/gov/proposals/{freeze_id}/vote"))
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .set_json(json!({ "choice": choice }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            vote_resp.status().as_u16(),
+            200,
+            "{voter} votes {choice} on freeze proposal"
+        );
+    }
 
     let close_resp = test::call_service(
         &app,
