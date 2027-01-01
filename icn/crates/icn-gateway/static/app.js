@@ -982,6 +982,13 @@ function escapeHtml(text) {
 // Proposal Detail View
 // ============================================================================
 
+// Encode a value for a quoted string argument in an inline handler. Plain
+// encodeURIComponent keeps the apostrophe, which would end the string and let
+// the rest of the value run as code. Handlers decode with decodeURIComponent.
+function encodeHandlerArg(value) {
+    return encodeURIComponent(String(value)).replace(/'/g, '%27');
+}
+
 // Safe DOM-id key from arbitrary string (URL-encode, then replace % with _)
 function domKey(s) {
     return encodeURIComponent(String(s)).replace(/%/g, '_');
@@ -1194,7 +1201,7 @@ function renderProposalVotes(votes, proposalId, proposalState) {
     }
 
     if (canVote) {
-        const pid = encodeURIComponent(String(proposalId));
+        const pid = encodeHandlerArg(proposalId);
         html += `
             <div class="proposal-actions" style="margin-top:1rem;">
                 <button class="btn-vote for" data-vote="for" onclick="castVoteAndReload('${pid}', 'for')">Vote For</button>
@@ -1300,7 +1307,7 @@ function renderProposalDiscussion(discussion, proposalId) {
 
     // Comment form
     const key = domKey(proposalId);
-    const pidEncoded = encodeURIComponent(String(proposalId));
+    const pidEncoded = encodeHandlerArg(proposalId);
     html += `
         <div class="comment-form">
             <textarea id="comment-input-${key}" placeholder="Add a comment..." aria-label="Add a comment"></textarea>
@@ -1315,8 +1322,8 @@ function renderComment(comment, depth, childMap, proposalId) {
     const authorName = getNameSync(comment.author);
     const dateStr = formatDateSafe(comment.created_at);
     const escapedContent = escapeHtml(comment.content);
-    const commentIdEnc = encodeURIComponent(String(comment.id));
-    const pidEnc = encodeURIComponent(String(proposalId));
+    const commentIdEnc = encodeHandlerArg(comment.id);
+    const pidEnc = encodeHandlerArg(proposalId);
 
     let reactionsHtml = '';
     if (comment.reactions && typeof comment.reactions === 'object') {
@@ -1324,7 +1331,7 @@ function renderComment(comment, depth, childMap, proposalId) {
         if (entries.length > 0) {
             reactionsHtml = '<div class="comment-reactions">';
             entries.forEach(([emoji, count]) => {
-                const emojiEnc = encodeURIComponent(emoji);
+                const emojiEnc = encodeHandlerArg(emoji);
                 reactionsHtml += `<span class="comment-reaction" onclick="toggleReaction('${commentIdEnc}', '${emojiEnc}')" title="${escapeHtml(emoji)}">${escapeHtml(emoji)} ${count}</span>`;
             });
             reactionsHtml += '</div>';
@@ -1380,7 +1387,7 @@ function renderProposalSidebar(proposal, votes, discussion) {
 
     // Proof link for closed proposals
     if (stateKey === 'Accepted' || stateKey === 'Rejected' || stateKey === 'Closed') {
-        const pidEnc = encodeURIComponent(String(proposal.id));
+        const pidEnc = encodeHandlerArg(proposal.id);
         html += `<div style="margin-top:1rem;"><button class="btn btn-secondary btn-small" onclick="viewProposalProof('${pidEnc}')">View Outcome Proof</button></div>`;
     }
 

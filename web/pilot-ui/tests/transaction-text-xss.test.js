@@ -73,6 +73,29 @@ describe.each(appPaths)('member-supplied text in %s', (appPath) => {
     expectText(item, '.notification-message', PAYLOAD);
   });
 
+  test('a reaction with an apostrophe stays one string argument', () => {
+    const encode = load(source, ['encodeHandlerArg'], 'encodeHandlerArg', {});
+    const render = load(
+      source, ['escapeHtml', 'encodeHandlerArg', 'domKey', 'renderComment'], 'renderComment',
+      { ...plain, getNameSync: () => 'peer', formatDateSafe: () => 'd', truncateDid: (d) => d }
+    );
+    const emoji = "'*x()*'";
+    const box = document.createElement('div');
+    box.innerHTML = render(
+      { id: "c'1", author: 'a', content: 'hi', created_at: 0, reactions: { [emoji]: 1 } }, 0, {}, "p'1"
+    );
+    const calls = [];
+    const x = jest.fn();
+    for (const el of box.querySelectorAll('[onclick]')) {
+      const record = (...args) => calls.push(args.map(decodeURIComponent));
+      Function('toggleReaction', 'startReply', 'x', el.getAttribute('onclick'))(record, record, x);
+    }
+    expect(x).not.toHaveBeenCalled();
+    expect(calls).toContainEqual(["c'1", emoji]);
+    expect(calls).toContainEqual(["p'1", "c'1"]);
+    expect(decodeURIComponent(encode(emoji))).toBe(emoji);
+  });
+
   test('no HTML sink interpolates these fields unescaped', () => {
     expect(source).not.toMatch(/>\$\{(tx\.memo|description|notification\.(title|message)|emoji)\b/);
     expect(source).not.toMatch(/>[^<`]*\$\{tx\.currency\}[^<`]*<\//);
