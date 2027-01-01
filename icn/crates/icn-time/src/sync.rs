@@ -133,7 +133,8 @@ impl ClockSync {
 
         // Compute median time from responses
         let median_time = self.compute_median(&responses)?;
-        let now = Self::system_time_millis();
+        // A clock error must not become a "1970" reading and a bogus offset.
+        let now = crate::try_current_timestamp_millis()?;
 
         // Validate timestamps before i64 conversion to prevent overflow
         // This guards against malicious time servers returning extreme values
@@ -272,12 +273,16 @@ impl ClockSync {
     }
 
     /// Get current network time (local time adjusted by offset)
+    ///
+    /// Returns an error, rather than a clamped value, if the system clock is
+    /// unusable or the offset puts network time outside `0..=i64::MAX`
+    /// milliseconds since UNIX epoch.
     pub fn network_time(&self) -> Result<u64> {
         if self.last_sync.is_none() {
             return Err(TimeError::NotSynchronized);
         }
 
-        let now = Self::system_time_millis();
+        let now = crate::try_current_timestamp_millis()?;
 
         // Validate timestamp before i64 cast (guards against system clock corruption)
         if now > MAX_REASONABLE_TIMESTAMP_MS {
@@ -291,11 +296,15 @@ impl ClockSync {
         // Apply signed offset: network_time = local_time - offset
         // - If offset > 0 (local ahead): subtract offset to get network time
         // - If offset < 0 (local behind): subtract negative = add to get network time
-        // SAFETY: now is validated to be <= i64::MAX, and offset_millis was validated
-        // during sync(), so the subtraction cannot overflow.
-        let network_time = (now as i64 - self.offset_millis).max(0) as u64;
-
-        Ok(network_time)
+        // The subtraction can overflow even with an offset from sync(): a server median
+        // of i64::MAX leaves no room for the local clock to advance.
+        (now as i64)
+            .checked_sub(self.offset_millis)
+            .and_then(|network_time| u64::try_from(network_time).ok())
+            .ok_or(TimeError::NetworkTimeOutOfRange {
+                local_millis: now,
+                offset_millis: self.offset_millis,
+            })
     }
 
     /// Validate a timestamp against network time
@@ -306,11 +315,12 @@ impl ClockSync {
 
         let skew = timestamp_millis.abs_diff(network_time);
 
-        let max_skew_millis = self.max_clock_skew.as_millis() as u64;
+        // A limit beyond u64::MAX milliseconds admits every possible skew.
+        let max_skew_millis = u64::try_from(self.max_clock_skew.as_millis()).unwrap_or(u64::MAX);
 
         if skew > max_skew_millis {
             icn_obs::metrics::scalability::timestamp_validation_rejected_inc();
-            return Err(TimeError::TimestampOutOfRange(skew as i64, max_skew_millis));
+            return Err(TimeError::TimestampOutOfRange(skew, max_skew_millis));
         }
 
         icn_obs::metrics::scalability::timestamp_validation_accepted_inc();
@@ -322,11 +332,6 @@ impl ClockSync {
         self.last_sync
             .map(|t| t.elapsed() < Duration::from_secs(600))
             .unwrap_or(false)
-    }
-
-    /// Get system time as milliseconds since epoch
-    fn system_time_millis() -> u64 {
-        crate::current_timestamp_millis()
     }
 }
 

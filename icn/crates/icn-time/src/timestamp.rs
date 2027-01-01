@@ -63,7 +63,8 @@ pub fn try_current_timestamp_secs() -> Result<u64, TimeError> {
 
 /// Get current timestamp in milliseconds since UNIX epoch.
 ///
-/// Returns 0 if system time is somehow before UNIX epoch (should never happen).
+/// Returns 0 if system time is somehow before UNIX epoch, or too large for a
+/// `u64` millisecond count (should never happen).
 /// A warning is logged when this fallback is used, as it may break replay detection.
 ///
 /// For explicit error handling, use [`try_current_timestamp_millis`] instead.
@@ -89,7 +90,8 @@ pub fn current_timestamp_millis() -> u64 {
 
 /// Get current timestamp in milliseconds since UNIX epoch (fallible).
 ///
-/// Returns an error if system time is before UNIX epoch.
+/// Returns an error if system time is before UNIX epoch, or too large for a
+/// `u64` millisecond count.
 ///
 /// # Example
 ///
@@ -101,10 +103,16 @@ pub fn current_timestamp_millis() -> u64 {
 /// ```
 #[inline]
 pub fn try_current_timestamp_millis() -> Result<u64, TimeError> {
-    SystemTime::now()
+    millis_since_epoch(SystemTime::now())
+}
+
+/// Convert a system time to milliseconds since UNIX epoch, without clamping or
+/// truncating times that do not fit.
+fn millis_since_epoch(time: SystemTime) -> Result<u64, TimeError> {
+    let elapsed = time
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .map_err(|_| TimeError::SystemClockError)
+        .map_err(|_| TimeError::SystemClockError)?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| TimeError::SystemClockOverflow)
 }
 
 /// Get current timestamp in nanoseconds since UNIX epoch.
@@ -156,6 +164,23 @@ pub fn try_current_timestamp_nanos() -> Result<u128, TimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_millis_since_epoch_boundaries() {
+        let max = UNIX_EPOCH + Duration::from_millis(u64::MAX);
+
+        assert_eq!(millis_since_epoch(UNIX_EPOCH).unwrap(), 0);
+        assert_eq!(millis_since_epoch(max).unwrap(), u64::MAX);
+        assert!(matches!(
+            millis_since_epoch(UNIX_EPOCH - Duration::from_millis(1)),
+            Err(TimeError::SystemClockError)
+        ));
+        assert!(matches!(
+            millis_since_epoch(max + Duration::from_millis(1)),
+            Err(TimeError::SystemClockOverflow)
+        ));
+    }
 
     #[test]
     fn test_current_timestamp_secs() {
