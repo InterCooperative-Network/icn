@@ -206,9 +206,9 @@ use crate::types::{AccountBalances, ContentHash, JournalEntry, QuarantineReason}
 use anyhow::{Context, Result};
 use icn_gossip::GossipHandle;
 use icn_identity::Did;
-use icn_store::Store;
+use icn_store::{CompareAndWrite, Expectation, Mutation, Store};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::SystemTime;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -285,10 +285,38 @@ pub const DEFAULT_MIN_TRUST_FOR_ENTRY: f64 = 0.1;
 /// Key for storing journal version in storage
 const JOURNAL_VERSION_KEY: &str = "ledger:journal_version";
 
+type StoreWriteGuard = tokio::sync::Mutex<()>;
+
+/// One in-process writer guard per concrete store allocation.
+///
+/// Sled's path lock excludes a second process/store opener. This registry
+/// covers the remaining library-level case: several `Ledger` values built
+/// from clones of one `Arc<dyn Store>`. Weak values avoid extending a store's
+/// lifetime, and dead entries are discarded whenever a new ledger opens.
+static STORE_WRITE_GUARDS: LazyLock<Mutex<HashMap<usize, Weak<StoreWriteGuard>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn write_guard_for_store(store: &Arc<dyn Store>) -> Arc<StoreWriteGuard> {
+    let identity = Arc::as_ptr(store) as *const () as usize;
+    let mut guards = STORE_WRITE_GUARDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guards.retain(|_, guard| guard.strong_count() > 0);
+    if let Some(guard) = guards.get(&identity).and_then(Weak::upgrade) {
+        return guard;
+    }
+    let guard = Arc::new(StoreWriteGuard::new(()));
+    guards.insert(identity, Arc::downgrade(&guard));
+    guard
+}
+
 /// Ledger manager for double-entry mutual credit accounting
 pub struct Ledger {
     /// Storage backend
     pub(crate) store: Arc<dyn Store>,
+
+    /// Serializes writers that share this exact in-process store allocation.
+    store_write_guard: Arc<StoreWriteGuard>,
 
     /// Cached balances (in-memory for fast queries)
     pub(crate) cached_balances: HashMap<Did, AccountBalances>,
@@ -378,6 +406,7 @@ impl Ledger {
     pub fn new(store: Arc<dyn Store>) -> Result<Self> {
         let quarantine = QuarantineStore::new(store.clone());
         let freeze_manager = FreezeManager::with_store(store.clone())?;
+        let store_write_guard = write_guard_for_store(&store);
 
         // Load journal version from storage (or default to 0)
         let journal_version = Self::load_journal_version_from_store(&store)?;
@@ -387,6 +416,7 @@ impl Ledger {
 
         let mut ledger = Ledger {
             store,
+            store_write_guard,
             cached_balances: HashMap::new(),
             cleared_volume_index: HashMap::new(),
             gossip: None,
@@ -452,6 +482,19 @@ impl Ledger {
     fn save_journal_version(&self) -> Result<()> {
         let bytes = serde_json::to_vec(&self.journal_version)?;
         self.store.put(JOURNAL_VERSION_KEY.as_bytes(), &bytes)?;
+        Ok(())
+    }
+
+    /// Refresh every projection read by entry validation from persisted state.
+    /// The caller holds `store_write_guard`, so another `Ledger` sharing this
+    /// store cannot interleave a write between the reload and its commit.
+    fn reload_projection_state(&mut self) -> Result<()> {
+        let journal_version = Self::load_journal_version_from_store(&self.store)?;
+        self.cached_balances.clear();
+        self.cleared_volume_index.clear();
+        self.load_cached_balances()?;
+        self.load_cleared_volume_index()?;
+        self.journal_version = journal_version;
         Ok(())
     }
 
@@ -1141,14 +1184,25 @@ impl Ledger {
     {
         use crate::fx::FxError;
 
+        match &prepared.entry.provenance {
+            crate::types::ProvenanceRef::SystemGenerated { reason } if reason == "fx-transfer" => {}
+            _ => {
+                return Err(FxError::InvalidAmount(
+                    "Prepared FX transfer carries non-FX provenance".to_string(),
+                ));
+            }
+        }
+
         // Check if prepared transfer is still valid (includes safety margin)
         prepared.validate_expiry()?;
 
         let now = crate::current_timestamp_secs();
 
-        // Append the entry to the ledger
+        // FX changes two currencies and several projections. Commit the
+        // journal row and every derived row together so a crash or a second
+        // Ledger over the same store cannot expose a torn transfer.
         let hash = self
-            .append_entry(prepared.entry)
+            .append_fx_entry_atomically(prepared.entry)
             .await
             .map_err(|e| FxError::InvalidAmount(format!("Failed to append entry: {e}")))?;
 
@@ -1179,6 +1233,337 @@ impl Ledger {
         }
 
         Ok((hash, prepared.details))
+    }
+
+    /// Append an FX entry with its balance, cleared-volume and version rows in
+    /// one optimistic multi-key commit.
+    ///
+    /// The journal is authoritative, but an FX transfer is not safe to expose
+    /// until all projections that validation reads name the same commit. The
+    /// stored journal version fences stale `Ledger` instances: a conflicting
+    /// writer reloads the projections, revalidates, and retries. A duplicate
+    /// journal identity is ambiguous without the operation identity owned by
+    /// ADR-0091, so it is refused rather than reported as an idempotent success.
+    async fn append_fx_entry_atomically(&mut self, entry: JournalEntry) -> Result<ContentHash> {
+        const MAX_COMMIT_RETRIES: usize = 16;
+
+        let store_write_guard = self.store_write_guard.clone().lock_owned().await;
+
+        let hash = entry
+            .id
+            .as_ref()
+            .context("Entry must have a computed hash before appending")?
+            .clone();
+        let journal_key = format!("{}{}", JOURNAL_PREFIX, hash.to_hex()).into_bytes();
+
+        // Refuse a known identity before policy hooks can create side effects.
+        // The atomic expectation below closes the race after this read.
+        if self.store.get(&journal_key)?.is_some() {
+            anyhow::bail!("Journal entry {hash} is already committed");
+        }
+
+        if self.trust_service.is_some() {
+            let trust_score = self.get_trust_score(&entry.author);
+            if trust_score < self.min_trust_for_entry {
+                icn_obs::metrics::ledger::entries_rejected_low_trust_inc();
+                anyhow::bail!(
+                    "Entry author {} has insufficient trust score ({:.3} < {:.3})",
+                    entry.author,
+                    trust_score,
+                    self.min_trust_for_entry
+                );
+            }
+        }
+
+        if let Some(ref hook) = self.validation_hook {
+            if let Err(error) = hook(&entry) {
+                let quarantine_item = QuarantineItem {
+                    entry_id: hash.clone(),
+                    reason: QuarantineReason::CharterViolation,
+                    author: entry.author.clone(),
+                    observed_at: icn_time::current_timestamp_secs(),
+                    metadata: Some(error.to_string()),
+                };
+                self.quarantine.add(entry.clone(), quarantine_item)?;
+                anyhow::bail!("Entry failed validation: {error}");
+            }
+        }
+
+        if !entry.parents.is_empty() {
+            let missing = entry
+                .parents
+                .iter()
+                .filter(|parent| self.get_entry(parent).map_or(true, |found| found.is_none()))
+                .count();
+            if missing > 0 {
+                icn_obs::metrics::ledger::entries_rejected_missing_parents_inc();
+                anyhow::bail!(
+                    "Entry {hash} references {missing} missing parent entries; ensure parents are committed first"
+                );
+            }
+        }
+
+        let journal_value = serde_json::to_vec(&entry)?;
+        let timestamp_key = format!(
+            "{}{:020}:{}",
+            JOURNAL_TS_PREFIX,
+            entry.timestamp,
+            hash.to_hex()
+        )
+        .into_bytes();
+        let timestamp_value = hash.as_bytes().to_vec();
+
+        for attempt in 0..MAX_COMMIT_RETRIES {
+            let version_bytes = self.store.get(JOURNAL_VERSION_KEY.as_bytes())?;
+            let version = match version_bytes.as_deref() {
+                Some(bytes) => serde_json::from_slice::<u64>(bytes)?,
+                None => 0,
+            };
+
+            // Refresh every validation projection from the store. This is an
+            // optimistic snapshot: exact row and version expectations below
+            // reject it if another writer commits while it is being built.
+            self.cached_balances.clear();
+            self.cleared_volume_index.clear();
+            self.load_cached_balances()?;
+            self.load_cleared_volume_index()?;
+            self.journal_version = version;
+            self.validate_entry(&entry)?;
+
+            let previous_balances = self.cached_balances.clone();
+            let mut next_balances = self.cached_balances.clone();
+            let mut next_volumes = self.cleared_volume_index.clone();
+            for delta in &entry.accounts {
+                next_balances
+                    .entry(delta.account_id.clone())
+                    .or_insert_with(|| AccountBalances::new(delta.account_id.clone()))
+                    .apply_delta(delta)?;
+                if let Some(credit) = delta.credit {
+                    let key = (delta.account_id.clone(), delta.currency.clone());
+                    let current = next_volumes.get(&key).copied().unwrap_or(0);
+                    let updated = current.checked_add(credit).ok_or_else(|| {
+                        LedgerError::ArithmeticOverflow(format!(
+                            "overflow updating cleared volume: {current} + {credit} for {} {}",
+                            delta.account_id, delta.currency
+                        ))
+                    })?;
+                    next_volumes.insert(key, updated);
+                }
+            }
+            let next_version = version.checked_add(1).ok_or_else(|| {
+                LedgerError::ArithmeticOverflow("journal version overflow".to_string())
+            })?;
+            let next_version_bytes = serde_json::to_vec(&next_version)?;
+
+            let mut expected_rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![
+                (journal_key.clone(), None),
+                (timestamp_key.clone(), None),
+                (
+                    JOURNAL_VERSION_KEY.as_bytes().to_vec(),
+                    version_bytes.clone(),
+                ),
+            ];
+            let mut write_rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![
+                (journal_key.clone(), Some(journal_value.clone())),
+                (timestamp_key.clone(), Some(timestamp_value.clone())),
+                (
+                    JOURNAL_VERSION_KEY.as_bytes().to_vec(),
+                    Some(next_version_bytes),
+                ),
+            ];
+
+            let mut seen_balances = std::collections::HashSet::new();
+            let mut seen_volumes = std::collections::HashSet::new();
+            for delta in &entry.accounts {
+                if seen_balances.insert(delta.account_id.clone()) {
+                    let (stored_did, balances) = next_balances
+                        .get_key_value(&delta.account_id)
+                        .context("updated balance row must exist")?;
+                    let key = format!("{}{}", BALANCE_PREFIX, serde_json::to_string(stored_did)?)
+                        .into_bytes();
+                    expected_rows.push((key.clone(), self.store.get(&key)?));
+                    write_rows.push((key, Some(serde_json::to_vec(balances)?)));
+                }
+
+                let volume_identity = (delta.account_id.clone(), delta.currency.clone());
+                if delta.credit.is_some() && seen_volumes.insert(volume_identity.clone()) {
+                    let (stored_key, volume) = next_volumes
+                        .get_key_value(&volume_identity)
+                        .context("updated cleared-volume row must exist")?;
+                    let key = format!("{CLEARED_VOLUME_PREFIX}{}:{}", stored_key.0, stored_key.1)
+                        .into_bytes();
+                    expected_rows.push((key.clone(), self.store.get(&key)?));
+                    write_rows.push((key, Some(serde_json::to_vec(volume)?)));
+                }
+            }
+
+            let expectations: Vec<_> = expected_rows
+                .iter()
+                .map(|(key, value)| Expectation {
+                    key,
+                    value: value.as_deref(),
+                })
+                .collect();
+            let mutations: Vec<_> = write_rows
+                .iter()
+                .map(|(key, value)| Mutation {
+                    key,
+                    value: value.as_deref(),
+                })
+                .collect();
+
+            match self.store.compare_and_write(&expectations, &mutations)? {
+                CompareAndWrite::Applied => {
+                    self.cached_balances = next_balances;
+                    self.cleared_volume_index = next_volumes;
+                    self.journal_version = next_version;
+
+                    self.finish_fx_append(&entry, &hash, &previous_balances)?;
+                    drop(store_write_guard);
+                    if let Some(gossip) = &self.gossip {
+                        self.publish_to_gossip(gossip, &entry).await?;
+                    }
+                    return Ok(hash);
+                }
+                CompareAndWrite::Conflict { key, .. }
+                    if key == journal_key || key == timestamp_key =>
+                {
+                    anyhow::bail!("Journal entry {hash} is already committed");
+                }
+                CompareAndWrite::Conflict { .. } if attempt + 1 < MAX_COMMIT_RETRIES => {
+                    continue;
+                }
+                CompareAndWrite::Conflict { .. } => {
+                    anyhow::bail!(
+                        "FX commit conflicted {MAX_COMMIT_RETRIES} times; retry the operation"
+                    );
+                }
+            }
+        }
+
+        unreachable!("the bounded FX commit loop always returns")
+    }
+
+    fn finish_fx_append(
+        &mut self,
+        entry: &JournalEntry,
+        hash: &ContentHash,
+        previous_balances: &HashMap<Did, AccountBalances>,
+    ) -> Result<()> {
+        if let Some(ref membership_store) = self.membership_store {
+            let unique_dids: std::collections::HashSet<_> = entry
+                .accounts
+                .iter()
+                .map(|delta| &delta.account_id)
+                .collect();
+            for did in unique_dids {
+                if let Err(error) = membership_store.register_if_new(did, entry.timestamp) {
+                    warn!(account = %did, error = %error, "Failed to register new member");
+                }
+            }
+        }
+
+        if let Some(ref dynamic_manager) = self.dynamic_limit_manager {
+            let unique_pairs: std::collections::HashSet<_> = entry
+                .accounts
+                .iter()
+                .map(|delta| (&delta.account_id, delta.currency.as_str()))
+                .collect();
+            for (did, currency) in unique_pairs {
+                let trust_score = self.get_trust_score(did).clamp(0.0, 1.0);
+                let cleared_volume = self
+                    .cleared_volume_index
+                    .get(&(did.clone(), currency.to_string()))
+                    .copied()
+                    .unwrap_or(0);
+                if let Err(error) =
+                    dynamic_manager.record_activity(did, currency, trust_score, cleared_volume)
+                {
+                    warn!(account = %did, currency, error = ?error, "Failed to record activity for dynamic limits");
+                }
+            }
+        }
+
+        if let Some(ref progressive_manager) = self.progressive_limit_manager {
+            for delta in &entry.accounts {
+                if let Err(error) = progressive_manager.record_change(
+                    delta.account_id.as_str(),
+                    &delta.currency,
+                    delta.net_change_saturating(),
+                ) {
+                    warn!(account = %delta.account_id, currency = %delta.currency, error = %error, "Failed to record velocity change");
+                }
+            }
+        }
+
+        let mut transfers = Vec::new();
+        let mut debits: HashMap<String, Vec<(&Did, i64)>> = HashMap::new();
+        let mut credits: HashMap<String, Vec<(&Did, i64)>> = HashMap::new();
+        for delta in &entry.accounts {
+            if let Some(amount) = delta.debit {
+                debits
+                    .entry(delta.currency.clone())
+                    .or_default()
+                    .push((&delta.account_id, amount));
+            }
+            if let Some(amount) = delta.credit {
+                credits
+                    .entry(delta.currency.clone())
+                    .or_default()
+                    .push((&delta.account_id, amount));
+            }
+        }
+        for (currency, currency_debits) in &debits {
+            if let Some(currency_credits) = credits.get(currency) {
+                for (from, amount) in currency_debits {
+                    if let Some((to, _)) =
+                        currency_credits.iter().find(|(_, credit)| credit == amount)
+                    {
+                        transfers.push(Transfer {
+                            from: from.to_string(),
+                            to: to.to_string(),
+                            amount: *amount,
+                            currency: currency.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(ref emitter) = self.event_emitter {
+            let changes = entry
+                .accounts
+                .iter()
+                .map(|delta| {
+                    let old_balance = previous_balances
+                        .get(&delta.account_id)
+                        .map(|balances| balances.get(&delta.currency))
+                        .unwrap_or(0);
+                    let new_balance = self.get_balance(&delta.account_id, &delta.currency);
+                    BalanceChanged {
+                        account: delta.account_id.to_string(),
+                        currency: delta.currency.clone(),
+                        old_balance,
+                        new_balance,
+                        change: new_balance - old_balance,
+                        entry_hash: hash.to_hex(),
+                        timestamp: entry.timestamp,
+                        domain_id: self.domain_id.clone(),
+                    }
+                })
+                .collect();
+            emitter.emit_transaction_created(
+                hash.clone(),
+                &entry.author,
+                transfers,
+                entry.timestamp,
+                self.domain_id.clone(),
+            );
+            emitter.emit_batch_balance_changed(hash, changes, entry.timestamp);
+        }
+
+        self.fork_detector.index_entry(entry);
+        Ok(())
     }
 
     /// Execute a cross-currency transfer in one step
@@ -1413,6 +1798,9 @@ impl Ledger {
         entry: JournalEntry,
         broadcast: bool,
     ) -> Result<ContentHash> {
+        let store_write_guard = self.store_write_guard.clone().lock_owned().await;
+        self.reload_projection_state()?;
+
         // Validate the entry has a hash
         let hash = entry
             .id
@@ -1771,6 +2159,7 @@ impl Ledger {
         // Increment and persist journal version for snapshot isolation (M7 fix)
         self.journal_version += 1;
         self.save_journal_version()?;
+        drop(store_write_guard);
 
         info!(
             entry_hash = %hash,
