@@ -471,6 +471,7 @@ const REGISTRY: &[Domain] = &[
     d(b"icn:routing-proof:v1", Blake3, Raw, Production, &["icn/crates/icn-kernel-api/src/proofs.rs"]),
     d(b"icn:svc-response:v1", SignatureMessage, U32LeLen, Production, &["icn/crates/icn-gossip/src/service_discovery.rs"]),
     d(b"icn:sync-degraded-status:v1", Blake3, Raw, Production, &["icn/crates/icn-kernel-api/src/proofs.rs"]),
+    d(b"icn:treasury-request:v1\0", Sha256, Raw, Production, &["icn/crates/icn-core/src/services/ledger_service.rs"]),
     d(b"icn:treasury:", Blake3, Raw, Production, &["icn/apps/membership/src/coop_core/lifecycle.rs", "icn/crates/icn-coop/src/lifecycle.rs"]),
     d(b"icn:vote-hash:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/proof.rs"]),
     d(b"member_reload:", Sha256, Raw, TestOnly, &["icn/crates/icn-core/tests/federated_two_node_pilot.rs"]),
