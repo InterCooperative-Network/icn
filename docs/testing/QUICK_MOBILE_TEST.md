@@ -1,5 +1,13 @@
 # Quick Mobile App Testing Guide
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../mobile/EXAMPLE_RETIREMENT.md).
+
+<details>
+<summary>Historical instructions for the retired app</summary>
+
 ## ✅ Status: Ready for Testing
 
 **Gateway**: http://${ICN_GATEWAY_HOST}:30080
@@ -121,3 +129,5 @@ Open: http://${ICN_GATEWAY_HOST}:30300
 ---
 
 **All systems green! Happy testing! 🎉**
+
+</details>

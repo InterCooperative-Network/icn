@@ -136,6 +136,11 @@ echo "=================================================="
 echo "Test Summary"
 echo "=================================================="
 echo ""
+echo "See the individual endpoint results above. These probes cannot establish enrollment or authenticated access."
+echo "Mobile examples retired. See docs/mobile/EXAMPLE_RETIREMENT.md for the Member Shell fixture demo."
+
+# Preserve old console guidance as inert text.
+: <<'RETIRED_MOBILE_GUIDANCE'
 echo "✅ Core endpoints are accessible"
 echo "✅ SDIS enrollment system is operational"
 echo "✅ Authentication flow structure is correct"
@@ -149,3 +154,4 @@ echo "To run the mobile app:"
 echo "cd /home/matt/projects/icn/sdk/react-native/examples/CoopWallet"
 echo "npm start"
 echo ""
+RETIRED_MOBILE_GUIDANCE

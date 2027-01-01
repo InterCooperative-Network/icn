@@ -1,5 +1,13 @@
 # ICN Mobile App
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../../docs/mobile/EXAMPLE_RETIREMENT.md).
+
+<details>
+<summary>Historical instructions for the retired app</summary>
+
 A complete mobile application for the Intercooperative Network (ICN), built with React Native and Expo.
 
 ## Features
@@ -131,6 +139,8 @@ expo build:android
 ```bash
 expo start -c
 ```
+
+</details>
 
 ## License
 

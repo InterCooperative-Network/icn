@@ -1,5 +1,13 @@
 # Coop Wallet
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../../../../docs/mobile/EXAMPLE_RETIREMENT.md).
+
+<details>
+<summary>Historical instructions for the retired app</summary>
+
 Example React Native app demonstrating the ICN mobile SDK.
 
 > **Identity model.** "Coop Wallet" is this example app's brand name only. The app
@@ -206,6 +214,8 @@ On Android emulator, secure storage may not work. Use a physical device or set u
 ### WebSocket connection issues
 
 Check that your gateway URL is correct and accessible from your device/emulator.
+
+</details>
 
 ## License
 

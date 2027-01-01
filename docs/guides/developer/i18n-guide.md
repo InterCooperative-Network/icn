@@ -1,5 +1,10 @@
 # Internationalization (i18n) Migration Guide
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../../mobile/EXAMPLE_RETIREMENT.md).
+
 This guide explains how to add internationalization to ICN components across Rust, React Native, and web platforms.
 
 ## Overview

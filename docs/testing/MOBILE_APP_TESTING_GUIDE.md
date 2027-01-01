@@ -1,5 +1,13 @@
 # CoopWallet Mobile App - Testing Instructions
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../mobile/EXAMPLE_RETIREMENT.md).
+
+<details>
+<summary>Historical instructions for the retired app</summary>
+
 ## Prerequisites ✅
 
 - ✅ Node.js v20.19.4 (installed)
@@ -291,3 +299,5 @@ ssh ubuntu@${ICN_K3S_CONTROL} "sudo kubectl -n icn get pods"
 **Status**: Ready to test! 🚀
 
 Start with: `/home/matt/projects/icn/scripts/start-mobile-app.sh`
+
+</details>

@@ -1,5 +1,10 @@
 # ICN Deployment Guide
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../mobile/EXAMPLE_RETIREMENT.md).
+
 **Status:** Reference guide (validate against current runtime and CI before deployment)
 
 > This guide captures deployment patterns that may vary by environment and release.
@@ -38,6 +43,9 @@ curl http://localhost:8080/v1/health
 - Grafana (monitoring): http://localhost:3001 (admin/admin)
 - Prometheus: http://localhost:9091
 
+<details>
+<summary>Retired example client configuration</summary>
+
 **Mobile App Configuration:**
 Update your mobile app's `client.ts`:
 ```typescript
@@ -47,6 +55,8 @@ const client = createMobileClient({
   storage,
 });
 ```
+
+</details>
 
 ---
 
@@ -154,6 +164,9 @@ kubectl port-forward -n icn svc/icn-gateway 8080:8080
 
 ## 📱 Mobile App Deployment
 
+<details>
+<summary>Retired CoopWallet build and distribution instructions</summary>
+
 ### iOS (TestFlight)
 
 1. **Build the app:**
@@ -201,6 +214,8 @@ kubectl port-forward -n icn svc/icn-gateway 8080:8080
    - Upload to Play Console
    - Create internal/beta test track
    - Add testers via email list
+
+</details>
 
 ---
 
@@ -382,6 +397,12 @@ curl -X POST http://localhost:8080/v1/auth/register \
   }'
 ```
 
+For a phone layout check, use the [Member Shell fixtures](../../web/member-shell/README.md).
+This exercise uses fictional data and cannot verify the gateway.
+
+<details>
+<summary>Retired on-device test</summary>
+
 ### 3. Mobile App Test
 
 Update mobile app to point to your server:
@@ -395,6 +416,8 @@ const client = createMobileClient({
 ```
 
 Build and test on device.
+
+</details>
 
 ---
 
@@ -568,8 +591,17 @@ server {
 - [ ] Firewall configured
 - [ ] Monitoring setup (Grafana/Prometheus)
 - [ ] Backup strategy implemented
+
+The two [retired examples](../mobile/EXAMPLE_RETIREMENT.md) have no release steps.
+
+<details>
+<summary>Retired app distribution checklist</summary>
+
 - [ ] Mobile app configured with production URL
 - [ ] Mobile app submitted to TestFlight/Play Console
+
+</details>
+
 - [ ] Test users can register and transact
 - [ ] WebSocket real-time updates working
 - [ ] Trust graph displaying correctly

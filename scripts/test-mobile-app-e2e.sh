@@ -274,6 +274,11 @@ case "$enrollment_result" in
         ;;
 esac
 echo ""
+echo "The gateway results above do not verify a mobile client."
+echo "Mobile examples retired. See docs/mobile/EXAMPLE_RETIREMENT.md for the Member Shell fixture demo."
+
+# Preserve old console guidance as inert text.
+: <<'RETIRED_MOBILE_GUIDANCE'
 echo "To run CoopWallet mobile app:"
 echo "  cd /home/matt/projects/icn/sdk/react-native/examples/CoopWallet"
 echo "  npm start"
@@ -281,6 +286,8 @@ echo ""
 echo "The app is configured to connect to: $GATEWAY"
 echo "Users can create identities through SDIS enrollment or import existing DIDs"
 echo ""
+
+RETIRED_MOBILE_GUIDANCE
 
 # Cleanup
 rm -rf "$TEST_DATA_DIR"

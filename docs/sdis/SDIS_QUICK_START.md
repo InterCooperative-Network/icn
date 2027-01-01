@@ -1,5 +1,10 @@
 # SDIS Quick Start Guide
 
+> **Retired in place — mobile examples only.** The standalone Expo app and
+> CoopWallet are historical references. Skip their installation and launch steps
+> below. Use the [Member Shell fixture demo](../../web/member-shell/README.md) for a phone
+> walkthrough. See [preserved functionality and limits](../mobile/EXAMPLE_RETIREMENT.md).
+
 > Snapshot guidance: this document contains both currently wired endpoints and forward-looking flows.
 > Verify live behavior against `icn/crates/icn-gateway/src/api/sdis/mod.rs` and `docs/sdis/SDIS_STATUS.md`.
 
@@ -90,7 +95,15 @@ SDIS (Secure Distributed Identity System) enables secure multi-device identity m
 
 Stewards review and vouch for identity enrollments. Access the dashboard at:
 - **Web**: `http://<gateway-host>:30030/steward-dashboard.html`
+
+Use the web route above only where configured. The Member Shell fixture cannot vouch for a person.
+
+<details>
+<summary>Retired mobile dashboard reference</summary>
+
 - **Mobile**: CoopWallet app → Home → Steward Dashboard
+
+</details>
 
 ### Reviewing Enrollments
 
