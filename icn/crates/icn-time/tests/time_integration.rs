@@ -4,7 +4,7 @@
 //! timestamp validation, and freshness checking.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use icn_time::{ClockSync, RoughTimeServer, TimeError, MAX_CLOCK_SKEW};
+use icn_time::{ClockSync, RoughTimeServer, TimeError, MAX_CLOCK_SKEW, MIN_SERVERS};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Helper to get current unix timestamp in milliseconds
@@ -372,16 +372,125 @@ fn test_timestamp_zero() {
     assert!(result.is_err());
 }
 
-#[test]
-fn test_very_large_offset() {
+/// A `ClockSync` in the synchronized state with the given offset.
+fn synced_with_offset(offset_millis: i64) -> ClockSync {
     let mut clock = ClockSync::new();
-    clock.offset_millis = i64::MAX / 2;
+    clock.offset_millis = offset_millis;
     clock.last_sync = Some(Instant::now());
+    clock
+}
 
-    // Should handle large offsets without panic
-    let result = clock.network_time();
-    // May return 0 due to .max(0) protection
-    assert!(result.is_ok());
+#[test]
+fn test_network_time_before_epoch_is_an_error() {
+    // Applying these offsets lands before the UNIX epoch. Clamping to 0 would
+    // report 1970 as the network time.
+    for offset in [i64::MAX, i64::MAX / 2, now_millis() as i64 + 60_000] {
+        let clock = synced_with_offset(offset);
+        assert!(
+            matches!(
+                clock.network_time(),
+                Err(TimeError::NetworkTimeOutOfRange { offset_millis, .. }) if offset_millis == offset
+            ),
+            "offset {offset} must be rejected"
+        );
+        assert!(
+            clock.validate_timestamp(0).is_err(),
+            "offset {offset} must not make the epoch look current"
+        );
+    }
+}
+
+#[test]
+fn test_network_time_above_max_is_an_error() {
+    // `local - offset` exceeds i64::MAX.
+    for offset in [i64::MIN, -i64::MAX, now_millis() as i64 - i64::MAX - 1] {
+        let clock = synced_with_offset(offset);
+        assert!(
+            matches!(
+                clock.network_time(),
+                Err(TimeError::NetworkTimeOutOfRange { offset_millis, .. }) if offset_millis == offset
+            ),
+            "offset {offset} must be rejected"
+        );
+    }
+}
+
+/// Sync against local servers that all report `server_millis`.
+async fn sync_with_servers_reporting(server_millis: u64) -> (ClockSync, Result<(), TimeError>) {
+    let mut servers = Vec::new();
+    for _ in 0..MIN_SERVERS {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        servers.push(RoughTimeServer {
+            addr: socket.local_addr().unwrap().to_string(),
+            public_key: None,
+        });
+        tokio::spawn(async move {
+            let mut nonce = [0u8; 32];
+            let (_, peer) = socket.recv_from(&mut nonce).await.unwrap();
+            let reply = server_millis.to_be_bytes();
+            socket.send_to(&reply, peer).await.unwrap();
+        });
+    }
+    let mut clock = ClockSync::with_servers(servers, MAX_CLOCK_SKEW);
+    let result = clock.sync().await;
+    (clock, result)
+}
+
+#[tokio::test]
+async fn test_sync_with_servers_at_epoch() {
+    let (clock, result) = sync_with_servers_reporting(0).await;
+    result.unwrap();
+
+    // Network time starts at the epoch and advances with the local clock.
+    assert!(clock.network_time().unwrap() < 60_000);
+}
+
+#[tokio::test]
+async fn test_sync_with_servers_at_max() {
+    let (clock, result) = sync_with_servers_reporting(i64::MAX as u64).await;
+    result.unwrap();
+
+    // Once the local clock advances, network time no longer fits.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(matches!(
+        clock.network_time(),
+        Err(TimeError::NetworkTimeOutOfRange { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_sync_rejects_servers_above_max() {
+    let above_max = i64::MAX as u64 + 1;
+    let (clock, result) = sync_with_servers_reporting(above_max).await;
+
+    assert!(matches!(result, Err(TimeError::InvalidTimestamp(t)) if t == above_max));
+    assert!(clock.last_sync.is_none());
+}
+
+#[test]
+fn test_validate_timestamp_max_reports_exact_skew() {
+    let clock = synced_with_offset(0);
+    let before = now_millis();
+    let result = clock.validate_timestamp(u64::MAX);
+    let after = now_millis();
+
+    match result {
+        Err(TimeError::TimestampOutOfRange(skew, max)) => {
+            assert!((u64::MAX - after..=u64::MAX - before).contains(&skew));
+            assert_eq!(max, 300_000);
+        }
+        other => panic!("Expected TimestampOutOfRange error, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_validate_timestamp_skew_limit_is_not_truncated() {
+    // 2^64 ms truncates to 0 as a u64, which would reject every timestamp.
+    let mut clock = synced_with_offset(0);
+    clock.max_clock_skew = Duration::from_millis(u64::MAX) + Duration::from_millis(1);
+
+    assert!(clock.validate_timestamp(0).is_ok());
+    assert!(clock.validate_timestamp(u64::MAX).is_ok());
 }
 
 #[test]

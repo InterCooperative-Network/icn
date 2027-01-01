@@ -4,8 +4,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum TimeError {
-    #[error("Timestamp out of acceptable range: {0}s skew (max: {1}s)")]
-    TimestampOutOfRange(i64, u64),
+    #[error("Timestamp out of acceptable range: {0}ms skew (max: {1}ms)")]
+    TimestampOutOfRange(u64, u64),
 
     #[error("Clock sync failed: {0}")]
     SyncFailed(String),
@@ -27,6 +27,15 @@ pub enum TimeError {
 
     #[error("System clock error: time before UNIX epoch")]
     SystemClockError,
+
+    #[error("System clock error: time too large for a millisecond timestamp")]
+    SystemClockOverflow,
+
+    #[error("Network time out of range: local clock {local_millis}ms, offset {offset_millis}ms")]
+    NetworkTimeOutOfRange {
+        local_millis: u64,
+        offset_millis: i64,
+    },
 
     #[error("Invalid timestamp: {0}ms exceeds safe range for offset calculation")]
     InvalidTimestamp(u64),
