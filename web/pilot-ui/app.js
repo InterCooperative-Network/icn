@@ -2222,7 +2222,7 @@ function renderComment(comment, depth, childMap, proposalId) {
             reactionsHtml = '<div class="comment-reactions">';
             entries.forEach(([emoji, count]) => {
                 const emojiEnc = encodeURIComponent(emoji);
-                reactionsHtml += `<span class="comment-reaction" onclick="toggleReaction('${commentIdEnc}', '${emojiEnc}')" title="${escapeHtml(emoji)}">${emoji} ${count}</span>`;
+                reactionsHtml += `<span class="comment-reaction" onclick="toggleReaction('${commentIdEnc}', '${emojiEnc}')" title="${escapeHtml(emoji)}">${escapeHtml(emoji)} ${count}</span>`;
             });
             reactionsHtml += '</div>';
         }
@@ -2958,7 +2958,7 @@ function renderTransactionList(transactions) {
                 </div>
                 <div class="transaction-amount">
                     <div class="transaction-value ${isReceived ? 'positive' : ''}">${tx.amount}</div>
-                    <div class="transaction-currency">${tx.currency}</div>
+                    <div class="transaction-currency">${escapeHtml(tx.currency)}</div>
                 </div>
             </div>
         `;
@@ -4347,7 +4347,7 @@ function createServiceHistoryItem(tx, type) {
 
     item.innerHTML = `
         <div class="service-history-details">
-            <div class="service-history-description">${description}</div>
+            <div class="service-history-description">${escapeHtml(description)}</div>
             <div class="service-history-date">${formatDate(tx.timestamp)} • ${getNameHtml(peer)}</div>
         </div>
         <div class="service-history-hours">${tx.amount}h</div>
@@ -4796,8 +4796,8 @@ function createNotificationItem(notification) {
     item.innerHTML = `
         <div class="notification-icon">${icon}</div>
         <div class="notification-content">
-            <div class="notification-title">${notification.title}</div>
-            <div class="notification-message">${notification.message}</div>
+            <div class="notification-title">${escapeHtml(notification.title)}</div>
+            <div class="notification-message">${escapeHtml(notification.message)}</div>
             <div class="notification-time">${timeAgo}</div>
         </div>
     `;
@@ -5161,7 +5161,7 @@ function initializeTransactionPagination() {
                             ${isIncoming ? 'From' : 'To'}:
                             <span class="did">${getNameHtml(isIncoming ? tx.from : tx.to)}</span>
                         </div>
-                        <div class="transaction-memo">${tx.memo || 'No description'}</div>
+                        <div class="transaction-memo">${escapeHtml(tx.memo || 'No description')}</div>
                         <div class="transaction-date">${formatDate(tx.timestamp)}</div>
                     </div>
                     <div class="transaction-amount ${isIncoming ? 'positive' : 'negative'}">
@@ -7358,8 +7358,8 @@ function renderFilteredTransactions(transactions) {
                 <div class="transaction-arrow">→</div>
                 <div class="transaction-to">${getNameHtml(tx.to)}</div>
             </div>
-            <div class="transaction-amount">${tx.amount} ${tx.currency}</div>
-            <div class="transaction-memo">${tx.memo || '—'}</div>
+            <div class="transaction-amount">${tx.amount} ${escapeHtml(tx.currency)}</div>
+            <div class="transaction-memo">${escapeHtml(tx.memo || '—')}</div>
             <div class="transaction-date">${formatDateTime(tx.timestamp)}</div>
         </div>
     `).join('');
