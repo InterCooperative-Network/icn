@@ -17,7 +17,20 @@ use crate::replication_emission::{self, Eligibility};
 use crate::replication_sequence::GovernanceSequenceCounter;
 use crate::state_store::{GovernanceStateStore, SledGovernanceStateStore};
 use icn_gossip::GossipActor;
-use icn_identity::Did;
+use icn_identity::{
+    authority_log::SubjectId, device_authority::SignedDeviceAct,
+    subject_context::SubjectContextGenesisV1, Did,
+};
+
+use icn_governance::member_vote_action::VerifiedMemberVoteActionV1;
+use icn_governance::subject_membership::{
+    AdmissionBasisHash, SubjectAdmissionPolicy, SubjectAdmissionV1,
+};
+use icn_governance::subject_recognition::SubjectRecognitionV1;
+use icn_governance::subject_vote_set::SubjectVoteSetV1;
+use icn_governance::voting_process::{
+    DecisionRuleRefV1, SubjectElectorateEntryV1, VotingProcessSnapshotV1,
+};
 
 use icn_governance::{
     check_execution_gate, DecisionOutcome, Delegation, DelegationId, GovernanceConfig,
@@ -25,7 +38,8 @@ use icn_governance::{
     GovernanceParams, GovernanceProfile, GovernanceProfileId, MembershipAction, MembershipConfig,
     MembershipResolver, MembershipSource, PaginatedResult, ParameterChange, Proposal, ProposalId,
     ProposalOutcome, ProposalPayload, ProposalScope, ProposalState, ProtocolParameter,
-    ProtocolParameterStore, TallySnapshot, Timestamp, Vote, VoteChoice, VoteTally, VotingPrincipal,
+    ProtocolParameterStore, SemanticProposalCommitmentV1, TallySnapshot, Timestamp, Vote,
+    VoteChoice, VoteTally, VotingPrincipal,
 };
 
 use icn_kernel_api::events::{EmitAck, EventEmitter, SystemEvent};
@@ -538,6 +552,145 @@ impl GovernanceHandle {
     /// Get a specific proposal
     pub async fn get_proposal(&self, id: &ProposalId) -> Result<Option<Proposal>> {
         self.inner.read().await.load_proposal(id)
+    }
+
+    /// Persist recognition evidence through the actor's serialized write path.
+    pub async fn create_subject_recognition(
+        &self,
+        recognition: SubjectRecognitionV1,
+        genesis: SubjectContextGenesisV1,
+    ) -> Result<()> {
+        self.inner
+            .write()
+            .await
+            .store
+            .create_subject_recognition(&recognition, &genesis)
+    }
+
+    /// Load and re-verify durable Subject recognition evidence.
+    pub async fn get_subject_recognition(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectRecognitionV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_recognition(domain_id, subject)
+    }
+
+    /// Authorize and persist one admission through the serialized actor.
+    ///
+    /// The handle deliberately does not accept a prebuilt admission. Admission
+    /// facts are deserializable, so treating possession of one as proof that an
+    /// institution policy ran would create an authorization bypass.
+    pub async fn admit_subject<P: SubjectAdmissionPolicy>(
+        &self,
+        recognition: &SubjectRecognitionV1,
+        basis: AdmissionBasisHash,
+        policy: &P,
+    ) -> Result<SubjectAdmissionV1> {
+        let actor = self.inner.write().await;
+        let admission = SubjectAdmissionV1::admit(recognition, basis, policy)?;
+        actor.store.create_subject_admission(&admission)?;
+        Ok(admission)
+    }
+
+    /// Load one immutable Subject admission fact.
+    pub async fn get_subject_admission(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectAdmissionV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_admission(domain_id, subject)
+    }
+
+    /// Derive and persist frozen Subject-mode process inputs.
+    ///
+    /// Proposal and effect hashes are always recomputed from the stored typed
+    /// proposal. Callers choose the rule and admitted electorate, but cannot
+    /// substitute unrelated action commitments.
+    pub async fn freeze_subject_process(
+        &self,
+        proposal_id: &ProposalId,
+        decision_rule: DecisionRuleRefV1,
+        electorate: Vec<SubjectElectorateEntryV1>,
+    ) -> Result<VotingProcessSnapshotV1> {
+        let actor = self.inner.write().await;
+        let proposal = actor.store.get_proposal(proposal_id)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing proposal '{}' for voting-process snapshot",
+                proposal_id.0
+            )
+        })?;
+        let commitment = SemanticProposalCommitmentV1::from_payload(&proposal.payload)?;
+        let snapshot = VotingProcessSnapshotV1::new(
+            proposal.domain_id,
+            proposal.id,
+            *commitment.proposal_hash(),
+            decision_rule,
+            electorate,
+            commitment.ordered_effect_hashes().to_vec(),
+        )?;
+        actor.store.create_voting_process_snapshot(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Load one immutable Subject-mode process snapshot.
+    pub async fn get_voting_process_snapshot(
+        &self,
+        proposal_id: &ProposalId,
+    ) -> Result<Option<VotingProcessSnapshotV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_voting_process_snapshot(proposal_id)
+    }
+
+    /// Verify and atomically persist one immutable Subject ballot.
+    ///
+    /// The store reconstructs authority from durable facts and performs N4/N5
+    /// verification itself; the actor never accepts caller-supplied verified
+    /// evidence.
+    pub async fn cast_subject_ballot(
+        &self,
+        proposal_id: &ProposalId,
+        signed: &SignedDeviceAct,
+    ) -> Result<VerifiedMemberVoteActionV1> {
+        self.inner
+            .write()
+            .await
+            .store
+            .create_subject_ballot(proposal_id, signed)
+    }
+
+    /// Load and re-verify one immutable Subject ballot.
+    pub async fn get_subject_ballot(
+        &self,
+        proposal_id: &ProposalId,
+        subject: &SubjectId,
+    ) -> Result<Option<VerifiedMemberVoteActionV1>> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_ballot(proposal_id, subject)
+    }
+
+    /// Derive the current verified Subject vote set without closing or
+    /// evaluating the process.
+    pub async fn get_subject_vote_set(&self, proposal_id: &ProposalId) -> Result<SubjectVoteSetV1> {
+        self.inner
+            .read()
+            .await
+            .store
+            .get_subject_vote_set(proposal_id)
     }
 
     /// Create a new delegation (persists to store and publishes gossip)

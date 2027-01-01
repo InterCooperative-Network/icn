@@ -298,6 +298,13 @@ const NOT_REGISTERED: &[(&str, &str, &str)] = &[
         "never leads a preimage: the binding is the LP-framed payload of an `icn.n4.device-act` \
          act, so it is hashed and signed only after that act's own domain (N4-D)",
     ),
+    (
+        "icn.n5.member-vote-action",
+        "icn/crates/icn-governance/src/member_vote_action.rs",
+        "never leads a preimage: the member vote is the LP-framed payload of an \
+         `icn.n4.device-act` act, so it is hashed and signed only after that act's own domain \
+         (N5-A over N4-A)",
+    ),
 ];
 
 const CANONICAL_RS: &str = "icn/crates/icn-kernel-api/src/canonical.rs";
@@ -458,7 +465,12 @@ const REGISTRY: &[Domain] = &[
     d(b"icn:gov:rehearsal_plan:v1", Blake3, Raw, Production, &["icn/apps/governance/src/rehearsal_workspace.rs"]),
     d(b"icn:gov:rehearsal_review_decision:v1", Blake3, Raw, Production, &["icn/apps/governance/src/rehearsal_workspace.rs"]),
     d(b"icn:gov:rehearsal_workflow_evidence:v1", Blake3, Raw, Production, &["icn/apps/governance/src/rehearsal_workspace.rs"]),
+    d(b"icn:gov:semantic-effect:treasury-spend:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/semantic_proposal.rs"]),
+    d(b"icn:gov:semantic-proposal:treasury-spend:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/semantic_proposal.rs"]),
+    d(b"icn:gov:subject-admission:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/subject_membership.rs"]),
     d(b"icn:gov:subject-recognition:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/subject_recognition.rs", "icn/crates/icn-governance/tests/reference/subject_recognition_reference.py"]),
+    d(b"icn:gov:subject-vote-set:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/subject_vote_set.rs"]),
+    d(b"icn:gov:voting-process-snapshot:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/voting_process.rs"]),
     d(b"icn:governance-proof:v1", Blake3, Raw, Production, &["icn/crates/icn-governance/src/proof.rs"]),
     d(b"icn:naming:delete:v1", SignatureMessage, U32LeLen, Production, &["icn/crates/icn-naming/src/lib.rs"]),
     d(b"icn:naming:register:v1", SignatureMessage, U32LeLen, Production, &["icn/crates/icn-naming/src/lib.rs"]),

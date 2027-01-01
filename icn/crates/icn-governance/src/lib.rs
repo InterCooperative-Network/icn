@@ -52,6 +52,7 @@ pub mod handle;
 pub mod institutional_domain;
 #[allow(missing_docs)]
 pub mod invariant_gate;
+pub mod member_vote_action;
 pub mod membership;
 #[allow(missing_docs)]
 pub mod message;
@@ -74,17 +75,21 @@ pub mod replication;
 pub mod resolver;
 #[allow(missing_docs)]
 pub mod sdis;
+pub mod semantic_proposal;
 #[allow(missing_docs)]
 pub mod steward;
 #[allow(missing_docs)]
 pub mod steward_store;
 pub mod store;
+pub mod subject_membership;
 pub mod subject_recognition;
+pub mod subject_vote_set;
 pub mod suspension;
 pub mod tally;
 pub mod verify;
 pub mod vote;
 pub mod vote_principal;
+pub mod voting_process;
 
 // Action items for meeting/task tracking
 pub mod action_item;
@@ -171,12 +176,20 @@ pub use sdis::{
     AttestationType, InstitutionalAuthority, JurisdictionTier, RevocationTarget, SdisProposal,
     SdisVotingRequirements, StewardPenalty, StewardStats, ThresholdOp, ThresholdType,
 };
+pub use semantic_proposal::{
+    SemanticProposalCommitmentError, SemanticProposalCommitmentV1, SEMANTIC_EFFECT_COMMITMENT_TAG,
+    SEMANTIC_PROPOSAL_COMMITMENT_TAG,
+};
 pub use steward::{
     AttestationType as StewardAttestationType, ContactMethod, DisputeOutcome, StewardAttestation,
     StewardContact, StewardId, StewardRecord, StewardStatus,
 };
 pub use steward_store::{InMemoryStewardStore, StewardStore, StewardStoreBackend};
 pub use store::{GovernanceStore, InMemoryGovernanceStore, PaginatedResult};
+pub use subject_membership::{
+    AdmissionBasisHash, AdmissionHash, SubjectAdmissionError, SubjectAdmissionPolicy,
+    SubjectAdmissionV1,
+};
 pub use suspension::{StandingRefusal, SuspensionStanding};
 pub use tally::{
     compute_detailed_tally_with_delegations, compute_tally_with_delegations, DelegatedTallyResult,
@@ -186,6 +199,10 @@ pub use vote::{Vote, VoteChoice};
 pub use vote_principal::{
     acts_for, distinct_principals, effective_votes, ensure_has_not_voted, prior_act_for,
     DelegationResolution, DelegationStep, VotingPrincipal,
+};
+pub use voting_process::{
+    DecisionRuleRefV1, SubjectElectorateEntryV1, VotingProcessSnapshotError,
+    VotingProcessSnapshotV1,
 };
 
 // Protocol governance types (Phase 20)

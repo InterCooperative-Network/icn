@@ -120,6 +120,14 @@ impl RecognitionBasisHash {
 pub struct RecognitionHash([u8; 32]);
 
 impl RecognitionHash {
+    /// Wrap raw recognition-hash bytes.
+    ///
+    /// This creates a typed reference only. It does not prove that a matching recognition fact
+    /// exists; consumers that need that proof must load and verify the fact itself.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The raw bytes.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0

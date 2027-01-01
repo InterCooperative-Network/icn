@@ -7,12 +7,23 @@
 use anyhow::Result;
 use std::sync::Arc;
 
+use icn_governance::member_vote_action::{verify_member_vote_action, VerifiedMemberVoteActionV1};
+use icn_governance::subject_recognition::SubjectRecognitionV1;
+use icn_governance::subject_vote_set::SubjectVoteSetV1;
 use icn_governance::{
     ActorModelError, Delegation, DelegationId, DomainPolicyId, GovernanceDomain,
-    GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId, Timestamp,
-    Vote,
+    GovernanceDomainId, HumanActorModel, InstitutionalDomain, Proposal, ProposalId,
+    SemanticProposalCommitmentV1, SubjectAdmissionV1, Timestamp, Vote, VotingProcessSnapshotV1,
 };
-use icn_identity::Did;
+use icn_identity::{
+    authority_log::{
+        AuthorityBody, AuthorityStore, SignedAuthorityEvent, SubjectId, WitnessSignature,
+    },
+    device_authority::SignedDeviceAct,
+    evidence_bundle::EvidenceBundle,
+    subject_context::{ContextSalt, SubjectContextGenesisV1, SubjectContextKind},
+    Did,
+};
 use icn_store::{CompareAndPut, Store};
 
 use crate::close_journal::CloseJournalEntry;
@@ -83,6 +94,110 @@ pub trait GovernanceStateStore: Send + Sync {
 
     /// Return all proposals in the store.
     fn list_proposals(&self) -> Result<Vec<Proposal>>;
+
+    // --- Subject-mode recognition, admission, and process snapshots ---
+
+    /// Load a recognition only after re-verifying its persisted GEN-A genesis
+    /// evidence. **Default impl FAILS CLOSED**.
+    fn get_subject_recognition(
+        &self,
+        _domain_id: &GovernanceDomainId,
+        _subject: &SubjectId,
+    ) -> Result<Option<SubjectRecognitionV1>> {
+        anyhow::bail!(
+            "subject-recognition persistence not implemented by this GovernanceStateStore"
+        )
+    }
+
+    /// Atomically create recognition evidence after verifying that `genesis`
+    /// derives the exact recognition. Exact replay is idempotent; all other
+    /// second writes are refused.
+    fn create_subject_recognition(
+        &self,
+        _recognition: &SubjectRecognitionV1,
+        _genesis: &SubjectContextGenesisV1,
+    ) -> Result<()> {
+        anyhow::bail!(
+            "this GovernanceStateStore cannot create subject recognition atomically; refusing"
+        )
+    }
+
+    /// Load the immutable admission fact for one Subject in one domain.
+    ///
+    /// **Default impl FAILS CLOSED**: absence and an unwired persistence
+    /// boundary are different security states.
+    fn get_subject_admission(
+        &self,
+        _domain_id: &GovernanceDomainId,
+        _subject: &SubjectId,
+    ) -> Result<Option<SubjectAdmissionV1>> {
+        anyhow::bail!("subject-admission persistence not implemented by this GovernanceStateStore")
+    }
+
+    /// Atomically create an immutable Subject admission record.
+    ///
+    /// Matching durable recognition evidence must already exist. An exact
+    /// replay is idempotent. A different record under the same `(domain,
+    /// Subject)` key is refused. Implementations that cannot perform the
+    /// create atomically must fail closed.
+    fn create_subject_admission(&self, _admission: &SubjectAdmissionV1) -> Result<()> {
+        anyhow::bail!(
+            "this GovernanceStateStore cannot create a subject admission atomically; refusing"
+        )
+    }
+
+    /// Load the immutable Subject-mode process snapshot for a proposal.
+    ///
+    /// **Default impl FAILS CLOSED** so callers cannot confuse an unwired
+    /// backend with a missing snapshot.
+    fn get_voting_process_snapshot(
+        &self,
+        _proposal_id: &ProposalId,
+    ) -> Result<Option<VotingProcessSnapshotV1>> {
+        anyhow::bail!(
+            "voting-process snapshot persistence not implemented by this GovernanceStateStore"
+        )
+    }
+
+    /// Atomically create an immutable Subject-mode process snapshot.
+    ///
+    /// An exact replay is idempotent. A different snapshot under the same
+    /// proposal id is refused. Implementations that cannot perform the create
+    /// atomically must fail closed.
+    fn create_voting_process_snapshot(&self, _snapshot: &VotingProcessSnapshotV1) -> Result<()> {
+        anyhow::bail!(
+            "this GovernanceStateStore cannot create a voting-process snapshot atomically; refusing"
+        )
+    }
+
+    /// Load one immutable Subject ballot only after re-admitting its retained
+    /// N1 facts and re-verifying the device action against the stored process.
+    fn get_subject_ballot(
+        &self,
+        _proposal_id: &ProposalId,
+        _subject: &SubjectId,
+    ) -> Result<Option<VerifiedMemberVoteActionV1>> {
+        anyhow::bail!("subject-ballot persistence not implemented by this GovernanceStateStore")
+    }
+
+    /// Verify and atomically create one immutable Subject ballot slot.
+    /// Exact action replay is idempotent; a distinct action in the same
+    /// `(process_hash, SubjectId)` slot is refused.
+    fn create_subject_ballot(
+        &self,
+        _proposal_id: &ProposalId,
+        _signed: &SignedDeviceAct,
+    ) -> Result<VerifiedMemberVoteActionV1> {
+        anyhow::bail!(
+            "this GovernanceStateStore cannot create a subject ballot atomically; refusing"
+        )
+    }
+
+    /// Derive the current verified Subject vote set for one frozen process.
+    /// This is a read-only tally and does not close the process.
+    fn get_subject_vote_set(&self, _proposal_id: &ProposalId) -> Result<SubjectVoteSetV1> {
+        anyhow::bail!("subject vote-set derivation not implemented by this GovernanceStateStore")
+    }
 
     // --- Votes ---
 
@@ -258,6 +373,26 @@ fn proposal_key_prefix() -> &'static [u8] {
     b"gov:proposal:"
 }
 
+fn subject_admission_key(domain_id: &GovernanceDomainId, subject: &SubjectId) -> Vec<u8> {
+    format!("gov:subject-admission:{}:{subject}", domain_id.0).into_bytes()
+}
+
+fn subject_recognition_key(domain_id: &GovernanceDomainId, subject: &SubjectId) -> Vec<u8> {
+    format!("gov:subject-recognition:{}:{subject}", domain_id.0).into_bytes()
+}
+
+fn voting_process_snapshot_key(proposal_id: &ProposalId) -> Vec<u8> {
+    format!("gov:voting-process:{}", proposal_id.0).into_bytes()
+}
+
+fn subject_ballot_key(process_hash: &[u8; 32], subject: &SubjectId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(22 + 32 + 32);
+    key.extend_from_slice(b"gov:subject-ballot:v1:");
+    key.extend_from_slice(process_hash);
+    key.extend_from_slice(subject.as_bytes());
+    key
+}
+
 fn vote_key(proposal_id: &ProposalId, voter: &Did) -> Vec<u8> {
     format!("gov:vote:{}:{}", proposal_id.0, voter).into_bytes()
 }
@@ -295,6 +430,124 @@ pub(crate) fn load_json<T: for<'a> serde::Deserialize<'a>>(
     match store.get(key)? {
         Some(v) => Ok(Some(serde_json::from_slice::<T>(&v)?)),
         None => Ok(None),
+    }
+}
+
+/// Private durable wire for GEN-B recognition evidence.
+///
+/// `SubjectRecognitionV1` deliberately has no public serde/wire form. The
+/// store persists its GEN-A proof bundle instead, then derives and verifies the
+/// recognition again on every read.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSubjectRecognitionWire {
+    genesis_version: u16,
+    context_kind: u8,
+    context_id: String,
+    context_salt: [u8; 32],
+    inception_body_bytes: Vec<u8>,
+    inception_witness: Vec<u8>,
+    authorize_body_bytes: Vec<u8>,
+    authorize_witness: Vec<u8>,
+    recognition_hash: [u8; 32],
+}
+
+impl StoredSubjectRecognitionWire {
+    fn verified(
+        recognition: &SubjectRecognitionV1,
+        genesis: &SubjectContextGenesisV1,
+    ) -> Result<Self> {
+        recognition.verify_against_genesis(genesis)?;
+        Ok(Self {
+            genesis_version: genesis.version,
+            context_kind: genesis.context_kind.tag(),
+            context_id: genesis.context_id.clone(),
+            context_salt: *genesis.context_salt.as_bytes(),
+            inception_body_bytes: genesis.inception_body_bytes.clone(),
+            inception_witness: genesis.inception_witness.as_bytes().to_vec(),
+            authorize_body_bytes: genesis.authorize_body_bytes.clone(),
+            authorize_witness: genesis.authorize_witness.as_bytes().to_vec(),
+            recognition_hash: *recognition.recognition_hash().as_bytes(),
+        })
+    }
+
+    fn genesis(&self) -> Result<SubjectContextGenesisV1> {
+        let inception_witness: [u8; 64] =
+            self.inception_witness
+                .clone()
+                .try_into()
+                .map_err(|v: Vec<u8>| {
+                    anyhow::anyhow!(
+                        "stored subject recognition has {}-byte inception witness, expected 64",
+                        v.len()
+                    )
+                })?;
+        let authorize_witness: [u8; 64] =
+            self.authorize_witness
+                .clone()
+                .try_into()
+                .map_err(|v: Vec<u8>| {
+                    anyhow::anyhow!(
+                        "stored subject recognition has {}-byte authorize witness, expected 64",
+                        v.len()
+                    )
+                })?;
+        Ok(SubjectContextGenesisV1 {
+            version: self.genesis_version,
+            context_kind: SubjectContextKind::GovernanceDomainV1,
+            context_id: self.context_id.clone(),
+            context_salt: ContextSalt::from_bytes(self.context_salt),
+            inception_body_bytes: self.inception_body_bytes.clone(),
+            inception_witness: WitnessSignature::from_bytes(inception_witness),
+            authorize_body_bytes: self.authorize_body_bytes.clone(),
+            authorize_witness: WitnessSignature::from_bytes(authorize_witness),
+        })
+    }
+
+    fn derive(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<SubjectRecognitionV1> {
+        if self.context_kind != SubjectContextKind::GovernanceDomainV1.tag() {
+            anyhow::bail!(
+                "stored subject recognition has unsupported context-kind tag {:#04x}",
+                self.context_kind
+            );
+        }
+        let genesis = self.genesis()?;
+        let recognition = SubjectRecognitionV1::recognize_bootstrap_rehearsal(domain_id, &genesis)?;
+        if recognition.subject() != subject {
+            anyhow::bail!(
+                "stored subject recognition derives subject {}, not key subject {}",
+                recognition.subject(),
+                subject
+            );
+        }
+        if recognition.recognition_hash().as_bytes() != &self.recognition_hash {
+            anyhow::bail!("stored subject recognition hash does not match its GEN-A evidence");
+        }
+        Ok(recognition)
+    }
+
+    fn authority_store(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<AuthorityStore> {
+        self.derive(domain_id, subject)?;
+        let genesis = self.genesis()?;
+        let inception = AuthorityBody::decode(&genesis.inception_body_bytes)?;
+        let authorize = AuthorityBody::decode(&genesis.authorize_body_bytes)?;
+        let mut authority = AuthorityStore::new();
+        authority.ingest(&SignedAuthorityEvent::new(
+            inception,
+            genesis.inception_witness,
+        ))?;
+        authority.ingest(&SignedAuthorityEvent::new(
+            authorize,
+            genesis.authorize_witness,
+        ))?;
+        Ok(authority)
     }
 }
 
@@ -341,6 +594,128 @@ impl SledGovernanceStateStore {
     /// Wrap an existing `Arc<dyn Store>`.
     pub fn new(store: Arc<dyn Store>) -> Self {
         Self { store }
+    }
+
+    fn subject_authority(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<AuthorityStore> {
+        let bytes = self
+            .store
+            .get(&subject_recognition_key(domain_id, subject))?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing subject recognition for domain '{}' and subject {}",
+                    domain_id.0,
+                    subject
+                )
+            })?;
+        let wire: StoredSubjectRecognitionWire = serde_json::from_slice(&bytes)?;
+        wire.authority_store(domain_id, subject)
+    }
+
+    fn verified_subject_snapshot(
+        &self,
+        proposal_id: &ProposalId,
+    ) -> Result<VotingProcessSnapshotV1> {
+        let snapshot = self
+            .get_voting_process_snapshot(proposal_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!("missing voting-process snapshot for '{proposal_id}'")
+            })?;
+        let domain = self.get_domain(snapshot.domain_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing governance domain '{}' for voting-process snapshot",
+                snapshot.domain_id().0
+            )
+        })?;
+        if domain.human_actor_model() != HumanActorModel::ContextSubjectV1 {
+            anyhow::bail!(
+                "governance domain '{}' is not ContextSubjectV1; refusing subject ballot",
+                snapshot.domain_id().0
+            );
+        }
+        let proposal = self.get_proposal(snapshot.proposal_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing proposal '{}' for voting-process snapshot",
+                snapshot.proposal_id().0
+            )
+        })?;
+        if proposal.domain_id != *snapshot.domain_id() {
+            anyhow::bail!(
+                "proposal '{}' belongs to domain '{}', not snapshot domain '{}'",
+                snapshot.proposal_id().0,
+                proposal.domain_id.0,
+                snapshot.domain_id().0
+            );
+        }
+        let commitment = SemanticProposalCommitmentV1::from_payload(&proposal.payload)?;
+        if commitment.proposal_hash() != snapshot.proposal_commitment_hash()
+            || commitment.ordered_effect_hashes() != snapshot.ordered_effect_hashes()
+        {
+            anyhow::bail!(
+                "voting-process commitment does not match the stored proposal '{}'",
+                snapshot.proposal_id().0
+            );
+        }
+        for entry in snapshot.electorate() {
+            let admission = self
+                .get_subject_admission(snapshot.domain_id(), entry.subject())?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing subject admission for domain '{}' and subject {}",
+                        snapshot.domain_id().0,
+                        entry.subject()
+                    )
+                })?;
+            if admission.admission_hash() != entry.admission_hash()
+                || admission.recognition_hash() != entry.recognition_hash()
+            {
+                anyhow::bail!(
+                    "stored subject admission for {} does not match the frozen electorate",
+                    entry.subject()
+                );
+            }
+            let recognition = self
+                .get_subject_recognition(snapshot.domain_id(), entry.subject())?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing subject recognition for domain '{}' and subject {}",
+                        snapshot.domain_id().0,
+                        entry.subject()
+                    )
+                })?;
+            if recognition.recognition_hash() != entry.recognition_hash() {
+                anyhow::bail!(
+                    "stored subject recognition for {} does not match the frozen electorate",
+                    entry.subject()
+                );
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn verify_stored_subject_ballot(
+        &self,
+        snapshot: &VotingProcessSnapshotV1,
+        expected_subject: &SubjectId,
+        bytes: &[u8],
+    ) -> Result<VerifiedMemberVoteActionV1> {
+        let bundle = EvidenceBundle::decode(bytes)?;
+        if bundle.subject() != *expected_subject {
+            anyhow::bail!(
+                "stored subject ballot names subject {}, not slot subject {}",
+                bundle.subject(),
+                expected_subject
+            );
+        }
+        let authority = bundle.admit()?;
+        Ok(verify_member_vote_action(
+            bundle.act(),
+            snapshot,
+            &authority,
+        )?)
     }
 
     /// Raw KV access to the inner store, for this module's own tests that
@@ -737,6 +1112,259 @@ impl GovernanceStateStore for SledGovernanceStateStore {
         rows.into_iter()
             .map(|(_k, v)| Ok(serde_json::from_slice::<Proposal>(&v)?))
             .collect()
+    }
+
+    // --- Subject-mode recognition, admission, and process snapshots ---
+
+    fn get_subject_recognition(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectRecognitionV1>> {
+        let key = subject_recognition_key(domain_id, subject);
+        match self.store.get(&key)? {
+            Some(bytes) => {
+                let wire: StoredSubjectRecognitionWire = serde_json::from_slice(&bytes)?;
+                Ok(Some(wire.derive(domain_id, subject)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn create_subject_recognition(
+        &self,
+        recognition: &SubjectRecognitionV1,
+        genesis: &SubjectContextGenesisV1,
+    ) -> Result<()> {
+        let domain = self.get_domain(recognition.domain_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing governance domain '{}' for subject recognition",
+                recognition.domain_id().0
+            )
+        })?;
+        if domain.human_actor_model() != HumanActorModel::ContextSubjectV1 {
+            anyhow::bail!(
+                "governance domain '{}' is not ContextSubjectV1; refusing subject recognition",
+                recognition.domain_id().0
+            );
+        }
+
+        let wire = StoredSubjectRecognitionWire::verified(recognition, genesis)?;
+        let bytes = serde_json::to_vec(&wire)?;
+        let key = subject_recognition_key(recognition.domain_id(), recognition.subject());
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { current } if current.as_deref() == Some(bytes.as_slice()) => {
+                Ok(())
+            }
+            CompareAndPut::Conflict { .. } => anyhow::bail!(
+                "different subject recognition already exists for domain '{}' and subject {}",
+                recognition.domain_id().0,
+                recognition.subject()
+            ),
+        }
+    }
+
+    fn get_subject_admission(
+        &self,
+        domain_id: &GovernanceDomainId,
+        subject: &SubjectId,
+    ) -> Result<Option<SubjectAdmissionV1>> {
+        load_json(
+            self.store.as_ref(),
+            &subject_admission_key(domain_id, subject),
+        )
+    }
+
+    fn create_subject_admission(&self, admission: &SubjectAdmissionV1) -> Result<()> {
+        let domain = self.get_domain(admission.domain_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing governance domain '{}' for subject admission",
+                admission.domain_id().0
+            )
+        })?;
+        if domain.human_actor_model() != HumanActorModel::ContextSubjectV1 {
+            anyhow::bail!(
+                "governance domain '{}' is not ContextSubjectV1; refusing subject admission",
+                admission.domain_id().0
+            );
+        }
+
+        let recognition = self
+            .get_subject_recognition(admission.domain_id(), admission.subject())?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing subject recognition for domain '{}' and subject {}",
+                    admission.domain_id().0,
+                    admission.subject()
+                )
+            })?;
+        if recognition.recognition_hash() != admission.recognition_hash() {
+            anyhow::bail!(
+                "stored subject recognition for {} does not match the admission",
+                admission.subject()
+            );
+        }
+
+        let key = subject_admission_key(admission.domain_id(), admission.subject());
+        let bytes = serde_json::to_vec(admission)?;
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { current } if current.as_deref() == Some(bytes.as_slice()) => {
+                Ok(())
+            }
+            CompareAndPut::Conflict { .. } => anyhow::bail!(
+                "different subject admission already exists for domain '{}' and subject {}",
+                admission.domain_id().0,
+                admission.subject()
+            ),
+        }
+    }
+
+    fn get_voting_process_snapshot(
+        &self,
+        proposal_id: &ProposalId,
+    ) -> Result<Option<VotingProcessSnapshotV1>> {
+        load_json(
+            self.store.as_ref(),
+            &voting_process_snapshot_key(proposal_id),
+        )
+    }
+
+    fn create_voting_process_snapshot(&self, snapshot: &VotingProcessSnapshotV1) -> Result<()> {
+        let domain = self.get_domain(snapshot.domain_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing governance domain '{}' for voting-process snapshot",
+                snapshot.domain_id().0
+            )
+        })?;
+        if domain.human_actor_model() != HumanActorModel::ContextSubjectV1 {
+            anyhow::bail!(
+                "governance domain '{}' is not ContextSubjectV1; refusing voting-process snapshot",
+                snapshot.domain_id().0
+            );
+        }
+
+        let proposal = self.get_proposal(snapshot.proposal_id())?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing proposal '{}' for voting-process snapshot",
+                snapshot.proposal_id().0
+            )
+        })?;
+        if proposal.domain_id != *snapshot.domain_id() {
+            anyhow::bail!(
+                "proposal '{}' belongs to domain '{}', not snapshot domain '{}'",
+                snapshot.proposal_id().0,
+                proposal.domain_id.0,
+                snapshot.domain_id().0
+            );
+        }
+
+        let commitment = SemanticProposalCommitmentV1::from_payload(&proposal.payload)?;
+        if commitment.proposal_hash() != snapshot.proposal_commitment_hash()
+            || commitment.ordered_effect_hashes() != snapshot.ordered_effect_hashes()
+        {
+            anyhow::bail!(
+                "voting-process commitment does not match the stored proposal '{}'",
+                snapshot.proposal_id().0
+            );
+        }
+
+        for entry in snapshot.electorate() {
+            let stored = self
+                .get_subject_admission(snapshot.domain_id(), entry.subject())?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing subject admission for domain '{}' and subject {}",
+                        snapshot.domain_id().0,
+                        entry.subject()
+                    )
+                })?;
+            if stored.admission_hash() != entry.admission_hash()
+                || stored.recognition_hash() != entry.recognition_hash()
+            {
+                anyhow::bail!(
+                    "stored subject admission for {} does not match the frozen electorate",
+                    entry.subject()
+                );
+            }
+        }
+
+        let key = voting_process_snapshot_key(snapshot.proposal_id());
+        let bytes = serde_json::to_vec(snapshot)?;
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { current } if current.as_deref() == Some(bytes.as_slice()) => {
+                Ok(())
+            }
+            CompareAndPut::Conflict { .. } => anyhow::bail!(
+                "different voting-process snapshot already exists for proposal '{}'",
+                snapshot.proposal_id().0
+            ),
+        }
+    }
+
+    fn get_subject_ballot(
+        &self,
+        proposal_id: &ProposalId,
+        subject: &SubjectId,
+    ) -> Result<Option<VerifiedMemberVoteActionV1>> {
+        let snapshot = self.verified_subject_snapshot(proposal_id)?;
+        let key = subject_ballot_key(snapshot.process_hash(), subject);
+        match self.store.get(&key)? {
+            Some(bytes) => Ok(Some(
+                self.verify_stored_subject_ballot(&snapshot, subject, &bytes)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    fn create_subject_ballot(
+        &self,
+        proposal_id: &ProposalId,
+        signed: &SignedDeviceAct,
+    ) -> Result<VerifiedMemberVoteActionV1> {
+        let snapshot = self.verified_subject_snapshot(proposal_id)?;
+        let authority = self.subject_authority(snapshot.domain_id(), &signed.act.subject)?;
+        let verified = verify_member_vote_action(signed, &snapshot, &authority)?;
+        let bundle = EvidenceBundle::assemble(&authority, signed)?;
+        let bytes = bundle.canonical_bytes();
+        let key = subject_ballot_key(verified.process_hash(), verified.subject());
+        match self.store.compare_and_put(&key, None, &bytes)? {
+            CompareAndPut::Applied => Ok(verified),
+            CompareAndPut::Conflict { current } => {
+                let current = current.ok_or_else(|| {
+                    anyhow::anyhow!("subject-ballot compare-and-put conflict omitted current row")
+                })?;
+                let stored =
+                    self.verify_stored_subject_ballot(&snapshot, verified.subject(), &current)?;
+                if stored.action_id() == verified.action_id() {
+                    Ok(stored)
+                } else {
+                    anyhow::bail!(
+                        "different subject ballot already exists for process {} and subject {}",
+                        hex::encode(verified.process_hash()),
+                        verified.subject()
+                    )
+                }
+            }
+        }
+    }
+
+    fn get_subject_vote_set(&self, proposal_id: &ProposalId) -> Result<SubjectVoteSetV1> {
+        let snapshot = self.verified_subject_snapshot(proposal_id)?;
+        let mut verified = Vec::new();
+        for entry in snapshot.electorate() {
+            let key = subject_ballot_key(snapshot.process_hash(), entry.subject());
+            if let Some(bytes) = self.store.get(&key)? {
+                verified.push(self.verify_stored_subject_ballot(
+                    &snapshot,
+                    entry.subject(),
+                    &bytes,
+                )?);
+            }
+        }
+        Ok(SubjectVoteSetV1::from_verified(&snapshot, verified)?)
     }
 
     // --- Votes ---
