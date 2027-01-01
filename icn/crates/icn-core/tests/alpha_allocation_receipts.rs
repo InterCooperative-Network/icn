@@ -1,6 +1,5 @@
-//! Reproduce the current shared receipt at the dispatcher boundary. One
-//! funded envelope does not demonstrate that either option was reserved.
-//! Replace the collision assertions when option evidence has an agreed home.
+//! A funded envelope cannot be used as evidence of an option reservation.
+//! A distinct child must fail closed, never charge the envelope again.
 use anyhow::{ensure, Context, Result};
 use icn_core::services::LedgerServiceImpl;
 use icn_core::supervisor::effect_dispatcher::EffectDispatcher;
@@ -65,6 +64,7 @@ async fn dispatch(
     receipt: &str,
     amount: i64,
     expected_rows: usize,
+    first_succeeds: bool,
 ) -> Result<String> {
     let store = Arc::new(SledStore::open(dir.path().join("ledger"))?);
     let index = Arc::new(SledStore::open(dir.path().join("receipt-index"))?);
@@ -103,7 +103,20 @@ async fn dispatch(
         .accounts
         .iter()
         .any(|d| &d.account_id != treasury && d.credit == Some(amount)));
-    for row in results {
+    for (position, row) in results.into_iter().enumerate() {
+        if position > 0 || !first_succeeds {
+            assert!(
+                !row.success && !row.not_executed,
+                "conflict must be explicit"
+            );
+            assert!(
+                row.message.contains("Receipt request mismatch"),
+                "{}",
+                row.message
+            );
+            assert!(row.ledger_entry_id.is_none() && row.state_change_hash.is_none());
+            continue;
+        }
         ensure!(row.success && !row.not_executed, "{}", row.message);
         assert_eq!(
             row.ledger_entry_id.context("missing journal reference")?,
@@ -114,7 +127,7 @@ async fn dispatch(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn allocation_children_alias_the_envelope_even_after_reopen() -> Result<()> {
+async fn allocation_children_cannot_claim_the_envelope_even_after_reopen() -> Result<()> {
     let treasury = KeyPair::generate()?.did().clone();
     let a = KeyPair::generate()?.did().clone();
     let b = KeyPair::generate()?.did().clone();
@@ -126,9 +139,9 @@ async fn allocation_children_alias_the_envelope_even_after_reopen() -> Result<()
             // Simulate stopping after envelope funding, before either child.
             first.truncate(1);
         }
-        // Even the 6 and 4 children cite only the 10-unit envelope.
-        let original = dispatch(&dir, &treasury, first, RECEIPT, 10, 1).await?;
-        let replayed = dispatch(&dir, &treasury, round(&a, &b)?, RECEIPT, 10, 1).await?;
+        // Only the 10-unit envelope can claim the funding receipt.
+        let original = dispatch(&dir, &treasury, first, RECEIPT, 10, 1, true).await?;
+        let replayed = dispatch(&dir, &treasury, round(&a, &b)?, RECEIPT, 10, 1, true).await?;
         assert_eq!(original, replayed);
     }
     Ok(())
@@ -138,8 +151,7 @@ async fn allocation_children_alias_the_envelope_even_after_reopen() -> Result<()
 // funding the envelope. A receipt per effect on the full round would double
 // the treasury debit. This is not a suggested production receipt scheme.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exact_retry_and_distinct_child_share_one_reference_only_under_same_receipt() -> Result<()>
-{
+async fn exact_retry_survives_but_distinct_child_cannot_claim_its_receipt() -> Result<()> {
     let treasury = KeyPair::generate()?.did().clone();
     let a = KeyPair::generate()?.did().clone();
     let b = KeyPair::generate()?.did().clone();
@@ -148,17 +160,30 @@ async fn exact_retry_and_distinct_child_share_one_reference_only_under_same_rece
     let first = || vec![effects[1].clone()];
     let second = || vec![effects[2].clone()];
 
-    let original = dispatch(&dir, &treasury, first(), RECEIPT, 6, 1).await?;
-    let retry = dispatch(&dir, &treasury, first(), RECEIPT, 6, 1).await?;
+    let original = dispatch(&dir, &treasury, first(), RECEIPT, 6, 1, true).await?;
+    let retry = dispatch(&dir, &treasury, first(), RECEIPT, 6, 1, true).await?;
     assert_eq!(original, retry);
-    // The second option requested 4 but the returned entry still records 6.
-    let aliased = dispatch(&dir, &treasury, second(), RECEIPT, 6, 1).await?;
+    // Changing just the option recipient leaves the budget account and amount
+    // unchanged. Comparing the ledger deltas alone would miss this conflict.
+    let changed = round(&b, &a)?;
+    dispatch(
+        &dir,
+        &treasury,
+        vec![changed[1].clone()],
+        RECEIPT,
+        6,
+        1,
+        false,
+    )
+    .await?;
+    // The second option must also fail, with no new entry or receipt of its own.
+    let aliased = dispatch(&dir, &treasury, second(), RECEIPT, 6, 1, false).await?;
     assert_eq!(original, aliased);
-    let control = dispatch(&dir, &treasury, second(), "example-control", 4, 2).await?;
+    let control = dispatch(&dir, &treasury, second(), "example-control", 4, 2, true).await?;
     assert_ne!(original, control);
     assert_eq!(
         original,
-        dispatch(&dir, &treasury, first(), RECEIPT, 6, 2).await?
+        dispatch(&dir, &treasury, first(), RECEIPT, 6, 2, true).await?
     );
     Ok(())
 }

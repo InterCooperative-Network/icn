@@ -23,7 +23,11 @@ use icn_kernel_api::services::{
 };
 use icn_kernel_api::types::Did;
 use icn_kernel_api::PolicyOracle;
-use icn_ledger::{entry::JournalEntryBuilder, types::ProvenanceRef, AccountDelta, Ledger};
+use icn_ledger::{
+    entry::JournalEntryBuilder,
+    types::{ContentHash, JournalEntry, ProvenanceRef},
+    AccountDelta, Ledger,
+};
 use icn_store::SledStore;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -39,6 +43,12 @@ const RECEIPT_INDEX_WAIT_MS: u64 = 20;
 struct ReceiptIndexRecord {
     entry_hash: String,
     decision_hash: String,
+}
+
+enum ReceiptClaim {
+    New,
+    Pending,
+    Indexed(String),
 }
 
 /// Deterministic synthetic DID for a budget liability line on the ledger.
@@ -93,7 +103,7 @@ pub struct LedgerServiceImpl {
     /// Format: "did:icn:<treasury-pubkey>"
     treasury_did: icn_identity::Did,
 
-    /// Optional receipt-id index store for O(1) treasury idempotency.
+    /// Optional receipt-id index store for O(1) lookup of finalized receipts.
     ///
     /// Keys: `ledger:receipt_index:{decision_receipt_id}`
     /// Values: `ReceiptIndexRecord` JSON or pending marker during in-flight append.
@@ -337,41 +347,81 @@ impl LedgerServiceImpl {
         }
     }
 
-    /// Find an existing journal entry by governance decision receipt id.
-    fn find_existing_entry_for_receipt(
+    // The posting alone cannot distinguish allocations with equal amounts
+    // and different option recipients (carried in the memo). Bind the full
+    // request to the existing journal nonce, independently of the spend
+    // sequence. No new table or rewrite of previous entries is needed.
+    fn request_nonce(req: &TreasuryEntryRequest) -> Result<[u8; 32], String> {
+        let mut hash = Sha256::new();
+        hash.update(b"icn:treasury-request:v1\0");
+        hash.update(serde_json::to_vec(req).map_err(|e| e.to_string())?);
+        Ok(hash.finalize().into())
+    }
+
+    // Called under the same ledger write lock as the append. An index is a
+    // locator, never proof. Missing rows (including a newly attached index)
+    // must not turn an already posted receipt into another append.
+    fn existing_posting(
         ledger: &Ledger,
-        decision_receipt_id: &str,
-    ) -> Result<Option<(String, Option<String>)>, String> {
-        let entries = ledger
-            .get_all_entries()
-            .map_err(|e| format!("Failed to query ledger entries: {e}"))?;
-
-        for mut existing_entry in entries {
-            let (entry_receipt_id, entry_decision_hash) = match &existing_entry.provenance {
-                ProvenanceRef::Governance {
-                    receipt_id,
-                    decision_hash,
-                } => (Some(receipt_id.as_str()), Some(decision_hash.clone())),
-                _ => (None, None),
-            };
-
-            if entry_receipt_id != Some(decision_receipt_id) {
-                continue;
+        claim: &ReceiptClaim,
+        requested: &JournalEntry,
+    ) -> Result<Option<ContentHash>, String> {
+        let ProvenanceRef::Governance { receipt_id, .. } = &requested.provenance else {
+            return Err("Missing governance provenance".into());
+        };
+        let mut entry = match claim {
+            ReceiptClaim::Indexed(id) => {
+                let mut bytes = [0u8; 32];
+                hex::decode_to_slice(id, &mut bytes)
+                    .map_err(|e| format!("Invalid receipt index: {e}"))?;
+                ledger
+                    .get_entry(&ContentHash::from_bytes(bytes))
+                    .map_err(|e| e.to_string())?
+                    .ok_or("Receipt index references a missing journal entry")?
             }
-
-            let entry_hash_hex = if let Some(existing_hash) = existing_entry.id.clone() {
-                existing_hash.to_hex()
-            } else {
-                existing_entry
-                    .get_hash()
-                    .map_err(|e| format!("Failed to compute existing entry hash: {e}"))?
-                    .to_hex()
-            };
-
-            return Ok(Some((entry_hash_hex, entry_decision_hash)));
+            ReceiptClaim::New | ReceiptClaim::Pending => {
+                let mut entries = ledger
+                    .get_all_entries()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .filter(|e| {
+                        matches!(&e.provenance,
+                        ProvenanceRef::Governance {receipt_id: id, ..} if id == receipt_id)
+                    });
+                let Some(found) = entries.next() else {
+                    return if matches!(claim, ReceiptClaim::Pending) {
+                        Err("Receipt is currently in-flight (pending index claim), retry".into())
+                    } else {
+                        Ok(None)
+                    };
+                };
+                if entries.next().is_some() {
+                    return Err("Multiple postings for one receipt require review".into());
+                }
+                found
+            }
+        };
+        if entry.provenance != requested.provenance {
+            return Err(format!("Decision hash mismatch for receipt {receipt_id}"));
         }
-
-        Ok(None)
+        if entry.nonce.is_none() {
+            return Err(
+                "Legacy treasury receipt lacks request evidence and requires review".into(),
+            );
+        }
+        if entry.nonce != requested.nonce
+            || entry.accounts != requested.accounts
+            || entry.author != requested.author
+        {
+            return Err(format!("Receipt request mismatch for {receipt_id}"));
+        }
+        let hash = entry.compute_hash().map_err(|e| e.to_string())?;
+        if let ReceiptClaim::Indexed(id) = claim {
+            if hash.to_hex() != *id {
+                return Err("Receipt index and journal hash disagree".into());
+            }
+        }
+        Ok(Some(hash))
     }
 
     fn receipt_index_key(decision_receipt_id: &str) -> Vec<u8> {
@@ -435,7 +485,7 @@ impl LedgerServiceImpl {
     // Treasury Spend enforcement contract:
     //
     // 1) Receipt idempotency (`decision_receipt_id`) prevents re-applying the same decision.
-    //    Same receipt returns an existing entry hash with no new append.
+    //    Only a matching request can return the existing entry without a new append.
     // 2) Nonce enforcement prevents stale/out-of-order spends.
     //    It is evaluated only when receipt idempotency does not short-circuit.
     // 3) Nonce check + append must run under the same ledger write lock in
@@ -484,38 +534,15 @@ impl LedgerServiceImpl {
         self.set_treasury_nonce(&req.treasury_id, next_nonce)
     }
 
-    /// Try to claim a decision receipt for append, or return an existing entry hash.
-    ///
-    /// Returns:
-    /// - `Ok(None)` when claim succeeds and caller should append.
-    /// - `Ok(Some(entry_hash))` when an existing finalized entry is found.
-    fn claim_or_get_existing_entry_hash(
+    /// Serialize claims across indexed submitters. Even a fresh claim must
+    /// check the journal under lock before performing the first mutation.
+    fn claim_receipt(
         &self,
         decision_receipt_id: &str,
         decision_hash: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<ReceiptClaim, String> {
         let Some(index) = self.receipt_index.as_ref() else {
-            // Compatibility fallback when no index store is configured.
-            return tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    let ledger = self.ledger.write().await;
-                    if let Some((entry_hash, existing_decision_hash)) =
-                        Self::find_existing_entry_for_receipt(&ledger, decision_receipt_id)?
-                    {
-                        if let Some(existing_decision_hash) = existing_decision_hash {
-                            if existing_decision_hash != decision_hash {
-                                return Err(format!(
-                                    "Decision hash mismatch for receipt {}: existing={}, requested={}",
-                                    decision_receipt_id, existing_decision_hash, decision_hash
-                                ));
-                            }
-                        }
-                        Ok(Some(entry_hash))
-                    } else {
-                        Ok(None)
-                    }
-                })
-            });
+            return Ok(ReceiptClaim::New);
         };
 
         let key = Self::receipt_index_key(decision_receipt_id);
@@ -526,7 +553,7 @@ impl LedgerServiceImpl {
                 .compare_and_swap(key.as_slice(), None::<&[u8]>, Some(RECEIPT_INDEX_PENDING))
                 .map_err(|e| format!("Failed to claim receipt index: {e}"))?
             {
-                Ok(()) => return Ok(None),
+                Ok(()) => return Ok(ReceiptClaim::New),
                 Err(cas_err) => {
                     let Some(current) = cas_err.current else {
                         // Key was concurrently removed; retry claim.
@@ -549,52 +576,12 @@ impl LedgerServiceImpl {
                             decision_receipt_id, record.decision_hash, decision_hash
                         ));
                     }
-                    return Ok(Some(record.entry_hash));
+                    return Ok(ReceiptClaim::Indexed(record.entry_hash));
                 }
             }
         }
 
-        // Pending marker exceeded wait budget. Attempt bounded recovery by scanning ledger
-        // once and finalizing the index if the entry already exists.
-        self.resolve_pending_claim_from_ledger(decision_receipt_id, decision_hash)
-    }
-
-    fn resolve_pending_claim_from_ledger(
-        &self,
-        decision_receipt_id: &str,
-        decision_hash: &str,
-    ) -> Result<Option<String>, String> {
-        let maybe_existing = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let ledger = self.ledger.write().await;
-                Self::find_existing_entry_for_receipt(&ledger, decision_receipt_id)
-            })
-        })?;
-
-        let Some((entry_hash, existing_decision_hash)) = maybe_existing else {
-            return Err(format!(
-                "Receipt {} is currently in-flight (pending index claim), retry",
-                decision_receipt_id
-            ));
-        };
-
-        if let Some(existing_decision_hash) = existing_decision_hash {
-            if existing_decision_hash != decision_hash {
-                return Err(format!(
-                    "Decision hash mismatch for receipt {}: existing={}, requested={}",
-                    decision_receipt_id, existing_decision_hash, decision_hash
-                ));
-            }
-        }
-
-        self.finalize_receipt_claim(
-            decision_receipt_id,
-            &ReceiptIndexRecord {
-                entry_hash: entry_hash.clone(),
-                decision_hash: decision_hash.to_string(),
-            },
-        )?;
-        Ok(Some(entry_hash))
+        Ok(ReceiptClaim::Pending)
     }
 
     fn finalize_receipt_claim(
@@ -748,28 +735,14 @@ impl LedgerService for LedgerServiceImpl {
             "Submitting treasury entry to ledger"
         );
 
-        // Claim receipt idempotency key (or return existing entry hash on replay).
-        if let Some(existing_entry_hash) =
-            self.claim_or_get_existing_entry_hash(&req.decision_receipt_id, &req.decision_hash)?
-        {
-            info!(
-                entry_hash = %existing_entry_hash,
-                decision_receipt_id = %req.decision_receipt_id,
-                decision_hash = %req.decision_hash,
-                "Treasury entry already exists for decision receipt (idempotent replay)"
-            );
-            return Ok(TreasuryEntryResult {
-                entry_hash: existing_entry_hash,
-                decision_receipt_id: req.decision_receipt_id,
-                decision_hash: req.decision_hash,
-            });
-        }
-
+        // Validate and build before claiming so malformed requests cannot
+        // strand an index marker.
         // Build account deltas for double-entry bookkeeping
         let deltas = self.build_account_deltas(&req)?;
 
         // Build the journal entry with provenance
-        let mut builder = JournalEntryBuilder::new(self.treasury_did.clone());
+        let mut builder =
+            JournalEntryBuilder::new(self.treasury_did.clone()).nonce(Self::request_nonce(&req)?);
 
         // Add decision provenance (PILOT-CRITICAL INVARIANT)
         builder = builder.with_governance_provenance(&req.decision_receipt_id, &req.decision_hash);
@@ -784,10 +757,14 @@ impl LedgerService for LedgerServiceImpl {
             .build()
             .map_err(|e| format!("Failed to build journal entry: {e}"))?;
 
-        // Append to ledger (async operation in sync context)
+        let claim = self.claim_receipt(&req.decision_receipt_id, &req.decision_hash)?;
+        // The same check covers indexed, recovered and unindexed retries.
         let append_result = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let mut ledger = self.ledger.write().await;
+                if let Some(hash) = Self::existing_posting(&ledger, &claim, &entry)? {
+                    return Ok(hash);
+                }
                 self.check_spend_nonce(&req)?;
                 let entry_hash = ledger
                     .append_entry(entry)
@@ -801,19 +778,23 @@ impl LedgerService for LedgerServiceImpl {
         let entry_hash = match append_result {
             Ok(hash) => hash,
             Err(e) => {
-                self.clear_pending_receipt_claim(&req.decision_receipt_id);
+                if matches!(claim, ReceiptClaim::New) {
+                    self.clear_pending_receipt_claim(&req.decision_receipt_id);
+                }
                 return Err(e);
             }
         };
         let entry_hash_hex = entry_hash.to_hex();
 
-        self.finalize_receipt_claim(
-            &req.decision_receipt_id,
-            &ReceiptIndexRecord {
-                entry_hash: entry_hash_hex.clone(),
-                decision_hash: req.decision_hash.clone(),
-            },
-        )?;
+        if !matches!(claim, ReceiptClaim::Indexed(_)) {
+            self.finalize_receipt_claim(
+                &req.decision_receipt_id,
+                &ReceiptIndexRecord {
+                    entry_hash: entry_hash_hex.clone(),
+                    decision_hash: req.decision_hash.clone(),
+                },
+            )?;
+        }
 
         info!(
             entry_hash = %entry_hash_hex,
@@ -960,10 +941,55 @@ mod tests {
                 ledger.clone(),
                 Arc::new(AllowAllOracle::wildcard()),
                 treasury_did,
-                receipt_index,
+                receipt_index.clone(),
             );
-
-            let second = service.submit_treasury_entry(request).unwrap();
+            let key = LedgerServiceImpl::receipt_index_key(&request.decision_receipt_id);
+            let mut changed = request.clone();
+            changed.recipient = Some(KeyPair::generate().unwrap().did().to_string());
+            let assert_conflict = |attempt| {
+                let error = service.submit_treasury_entry(attempt).unwrap_err();
+                assert!(error.contains("Receipt request mismatch"), "{error}");
+            };
+            assert_conflict(changed.clone());
+            assert_conflict(TreasuryEntryRequest {
+                amount: 74,
+                ..request.clone()
+            });
+            assert_conflict(TreasuryEntryRequest {
+                expected_nonce: Some(1),
+                ..request.clone()
+            });
+            // An absent or pending locator must not grant a fresh append.
+            receipt_index.db().remove(&key).unwrap();
+            assert_conflict(changed.clone());
+            assert_eq!(
+                service
+                    .submit_treasury_entry(request.clone())
+                    .unwrap()
+                    .entry_hash,
+                first_hash
+            );
+            receipt_index
+                .db()
+                .insert(&key, RECEIPT_INDEX_PENDING)
+                .unwrap();
+            assert_conflict(changed);
+            let second = service.submit_treasury_entry(request.clone()).unwrap();
+            assert_eq!(service.get_treasury_nonce(&request.treasury_id).unwrap(), 1);
+            assert_eq!(ledger.read().await.count_entries().unwrap(), 1);
+            // A finalized row without a corresponding posting is not proof.
+            let stale = ReceiptIndexRecord {
+                entry_hash: "00".repeat(32),
+                decision_hash: request.decision_hash.clone(),
+            };
+            receipt_index
+                .db()
+                .insert(&key, serde_json::to_vec(&stale).unwrap())
+                .unwrap();
+            assert!(service
+                .submit_treasury_entry(request)
+                .unwrap_err()
+                .contains("missing journal entry"));
             assert_eq!(ledger.read().await.count_entries().unwrap(), 1);
             second.entry_hash
         };
