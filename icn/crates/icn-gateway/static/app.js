@@ -372,6 +372,12 @@ function getNameSync(did) {
     return truncateDid(did);
 }
 
+// Display names are member-controlled. Keep the raw helper for textContent and
+// form values, and use this helper at every HTML-template boundary.
+function getNameHtml(did) {
+    return escapeHtml(getNameSync(did));
+}
+
 function formatDate(timestamp) {
     return new Date(timestamp * 1000).toLocaleDateString();
 }
@@ -920,7 +926,7 @@ async function renderProposalList(proposals, container, showVoteButtons) {
                     <div class="proposal-title">${escapeHtml(proposal.title)}</div>
                     <div class="proposal-state ${stateClass}">${stateKey}</div>
                 </div>
-                ${proposal.proposer ? `<div class="proposal-proposer" style="font-size:0.85em;color:var(--text-secondary,#666);margin-bottom:0.5em;">Proposed by ${getNameSync(proposal.proposer)}</div>` : ''}
+                ${proposal.proposer ? `<div class="proposal-proposer" style="font-size:0.85em;color:var(--text-secondary,#666);margin-bottom:0.5em;">Proposed by ${getNameHtml(proposal.proposer)}</div>` : ''}
                 ${proposal.description ? `<div class="proposal-description">${escapeHtml(proposal.description)}</div>` : ''}
                 ${deadlineHtml}
                 <div class="proposal-votes">
@@ -1645,7 +1651,7 @@ function renderRecentActivity(transactions) {
             <div class="activity-item">
                 <div class="activity-details">
                     <div class="activity-parties">
-                        ${isReceived ? 'From' : 'To'} ${getNameSync(other)}
+                        ${isReceived ? 'From' : 'To'} ${getNameHtml(other)}
                     </div>
                     ${tx.memo ? `<div class="activity-memo">${escapeHtml(tx.memo)}</div>` : ''}
                 </div>
@@ -1838,7 +1844,7 @@ function renderTopContributors() {
         return `
             <div class="contributor-item">
                 <span class="contributor-rank">${rank}</span>
-                <span class="contributor-did">${getNameSync(did)}</span>
+                <span class="contributor-did">${getNameHtml(did)}</span>
                 <span class="contributor-hours">${hours.toFixed(1)} hrs</span>
             </div>
         `;
@@ -1860,7 +1866,7 @@ function renderTransactionList(transactions) {
             <div class="transaction-item">
                 <div class="transaction-info">
                     <div class="transaction-parties">
-                        ${getNameSync(tx.from)} &rarr; ${getNameSync(tx.to)}
+                        ${getNameHtml(tx.from)} &rarr; ${getNameHtml(tx.to)}
                     </div>
                     <div class="transaction-meta">
                         ${formatDateTime(tx.timestamp)}
@@ -1895,7 +1901,7 @@ function renderMemberList(members) {
         return `
             <div class="member-item" data-did="${encodedDid}">
                 <div class="member-info">
-                    <div class="member-did" title="${escapeHtml(member.did)}">${getNameSync(member.did)}</div>
+                    <div class="member-did" title="${escapeHtml(member.did)}">${getNameHtml(member.did)}</div>
                     <button class="btn-copy-did" data-did="${encodedDid}" title="Copy full DID">📋</button>
                 </div>
                 <div class="member-role ${roleClass}">${escapeHtml(displayRole)}</div>
@@ -3029,7 +3035,7 @@ function createServiceHistoryItem(tx, type) {
     item.innerHTML = `
         <div class="service-history-details">
             <div class="service-history-description">${description}</div>
-            <div class="service-history-date">${formatDate(tx.timestamp)} • ${getNameSync(peer)}</div>
+            <div class="service-history-date">${formatDate(tx.timestamp)} • ${getNameHtml(peer)}</div>
         </div>
         <div class="service-history-hours">${tx.amount}h</div>
     `;
@@ -3216,7 +3222,7 @@ function createServiceListing(service) {
         <p class="service-listing-description">${escapeHtml(service.description)}</p>
         <div class="service-listing-meta">
             <div class="service-listing-poster">
-                Posted by <strong>${getNameSync(service.poster)}</strong>
+                Posted by <strong>${getNameHtml(service.poster)}</strong>
             </div>
             <div class="service-listing-date">${formatDate(service.date)}</div>
         </div>
@@ -3840,7 +3846,7 @@ function initializeTransactionPagination() {
                     <div class="transaction-details">
                         <div class="transaction-party">
                             ${isIncoming ? 'From' : 'To'}:
-                            <span class="did">${getNameSync(isIncoming ? tx.from : tx.to)}</span>
+                            <span class="did">${getNameHtml(isIncoming ? tx.from : tx.to)}</span>
                         </div>
                         <div class="transaction-memo">${tx.memo || 'No description'}</div>
                         <div class="transaction-date">${formatDate(tx.timestamp)}</div>
@@ -3883,10 +3889,10 @@ function initializeMemberPagination() {
             return `
                 <div class="member-item">
                     <div class="member-avatar">
-                        <div class="avatar-placeholder">${(() => { const n = getNameSync(member.did); return n.startsWith('did:') ? member.did.slice(-6, -4).toUpperCase() : n.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase(); })()}</div>
+                        <div class="avatar-placeholder">${escapeHtml((() => { const n = getNameSync(member.did); return n.startsWith('did:') ? member.did.slice(-6, -4).toUpperCase() : n.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase(); })())}</div>
                     </div>
                     <div class="member-info">
-                        <div class="member-did">${getNameSync(member.did)}</div>
+                        <div class="member-did">${getNameHtml(member.did)}</div>
                         <div class="member-role ${escapeHtml(member.role || '')}">${escapeHtml(member.role || 'Member')}</div>
                     </div>
                     <div class="member-balance ${balanceClass}">
@@ -4311,7 +4317,7 @@ function renderPreview() {
 
             return `
                 <tr>
-                    <td>${getNameSync(row.did)}</td>
+                    <td>${getNameHtml(row.did)}</td>
                     <td>${escapeHtml(row.role)}</td>
                     <td>${parseFloat(row.balance).toFixed(1)}</td>
                     <td class="${statusClass}">${statusText}</td>
@@ -4683,8 +4689,8 @@ function renderBatchPreview() {
 
             return `
                 <tr>
-                    <td>${getNameSync(row.from)}</td>
-                    <td>${getNameSync(row.to)}</td>
+                    <td>${getNameHtml(row.from)}</td>
+                    <td>${getNameHtml(row.to)}</td>
                     <td>${parseFloat(row.amount).toFixed(1)} hrs</td>
                     <td>${escapeHtml(row.memo || '')}</td>
                     <td class="${statusClass}">${statusText}</td>
@@ -5797,8 +5803,8 @@ function updateFilterSummary() {
     summary.classList.remove('hidden');
     tagsContainer.innerHTML = filterState.activeFilters.map(filter => `
         <span class="filter-tag">
-            ${filter.label}
-            <button onclick="removeFilter('${filter.type}')" aria-label="Remove ${filter.label} filter">&times;</button>
+            ${escapeHtml(filter.label)}
+            <button onclick="removeFilter('${filter.type}')" aria-label="Remove ${escapeHtml(filter.label)} filter">&times;</button>
         </span>
     `).join('');
 }
@@ -5990,9 +5996,9 @@ function renderFilteredTransactions(transactions) {
     listElement.innerHTML = transactions.map(tx => `
         <div class="transaction-item">
             <div class="transaction-details">
-                <div class="transaction-from">${getNameSync(tx.from)}</div>
+                <div class="transaction-from">${getNameHtml(tx.from)}</div>
                 <div class="transaction-arrow">→</div>
-                <div class="transaction-to">${getNameSync(tx.to)}</div>
+                <div class="transaction-to">${getNameHtml(tx.to)}</div>
             </div>
             <div class="transaction-amount">${tx.amount} ${tx.currency}</div>
             <div class="transaction-memo">${tx.memo || '—'}</div>
