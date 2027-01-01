@@ -9,34 +9,40 @@ on:
         description: 'Version to publish (e.g., 0.2.0)'
         required: true
         type: string
-      dry_run:
-        description: 'Dry run (do not actually publish)'
-        required: false
-        type: boolean
-        default: true
 
 jobs:
-  publish:
-    name: Publish TypeScript SDK
+  build:
+    name: Test and package TypeScript SDK
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'sdk-v')
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ./sdk/typescript
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v6
 
       - uses: actions/setup-node@v6
         with:
           node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
           cache-dependency-path: sdk/typescript/package-lock.json
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Update version (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node scripts/set-release-version.cjs "$VERSION"
+
+      - name: Set version from SDK release tag
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/set-release-version.cjs --release-tag "$RELEASE_TAG"
 
       - name: Run tests
         run: npm test
@@ -44,26 +50,89 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Update version (manual dispatch)
-        if: github.event_name == 'workflow_dispatch'
-        run: npm version ${{ inputs.version }} --no-git-tag-version
+      - name: Pack immutable publication artifact
+        run: |
+          mkdir -p publish-artifact
+          npm pack --ignore-scripts --pack-destination publish-artifact
+          test "$(find publish-artifact -maxdepth 1 -type f -name '*.tgz' | wc -l)" -eq 1
+          cd publish-artifact
+          sha256sum ./*.tgz > SHA256SUMS
 
-      - name: Publish (dry run)
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm publish --dry-run --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Upload tested publication artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-publication-package
+          path: sdk/typescript/publish-artifact/
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Publish to npm
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
-        run: npm publish --access public --provenance
+  manual-dry-run:
+    name: Inspect manual npm package
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./sdk/typescript
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-publication-package
+          path: sdk/typescript/publish-artifact/
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify and inspect tested artifact
+        run: |
+          cd publish-artifact
+          sha256sum --check SHA256SUMS
+          TARBALL=$(find . -maxdepth 1 -type f -name '*.tgz' -print -quit)
+          test -n "$TARBALL"
+          npm publish --dry-run --ignore-scripts --access public "$TARBALL"
+
+  publish:
+    name: Publish tested TypeScript SDK artifact
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'sdk-v')
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    defaults:
+      run:
+        working-directory: ./sdk/typescript
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-publication-package
+          path: sdk/typescript/publish-artifact/
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify and publish tested artifact
+        run: |
+          cd publish-artifact
+          sha256sum --check SHA256SUMS
+          TARBALL=$(find . -maxdepth 1 -type f -name '*.tgz' -print -quit)
+          test -n "$TARBALL"
+          npm publish --ignore-scripts --access public --provenance "$TARBALL"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create GitHub summary
         if: success()
         run: |
-          VERSION=$(node -p "require('./package.json').version")
+          TARBALL=$(find publish-artifact -maxdepth 1 -type f -name '*.tgz' -print -quit)
+          VERSION=$(tar -xOf "$TARBALL" package/package.json | node -e "let data=''; process.stdin.on('data', chunk => data += chunk); process.stdin.on('end', () => console.log(JSON.parse(data).version));")
           echo "## Published @icn/client v${VERSION}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Install with:" >> $GITHUB_STEP_SUMMARY
