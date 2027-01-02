@@ -27,7 +27,7 @@ jobs:
       state: ${{ steps.result.outputs.state }}
       headline: ${{ steps.result.outputs.headline }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@1.95.0
 
