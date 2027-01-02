@@ -54,6 +54,22 @@ ignore = [
     "RUSTSEC-2026-0163",  # pqcrypto-internals unmaintained (PQClean archived)
     "RUSTSEC-2026-0166",  # pqcrypto-mldsa unmaintained (PQClean archived)
 
+    # REVIEW BY 2027-04-01. Three defects in the archived pqcrypto crates, for
+    # which no fixed release is expected. Accepted until ICN moves to a maintained
+    # provider (#2101); on that date, finish the move or decide on them again.
+    # Keep this list in step with .cargo/audit.toml.
+    #
+    # - 0586: the AVX2 verifier disagrees with conforming ones. icn-crypto-pq
+    #   builds both crates without `avx2`, so the code is not compiled in, but
+    #   the audit tools match on the version alone. Do not turn that feature on.
+    # - 0657: `sign_ctx` can return uninitialised memory for a long context. ICN
+    #   does not call it. Do not start to.
+    # - 0585: ML-KEM accepts malformed keys that FIPS 203 tells it to refuse.
+    #   This one stays open wherever ICN uses ML-KEM. It discloses no key material.
+    "RUSTSEC-2026-0585",  # pqcrypto-mlkem input checks
+    "RUSTSEC-2026-0586",  # pqcrypto-mldsa AVX2 verifier
+    "RUSTSEC-2026-0657",  # pqcrypto-mldsa sign_ctx
+
     # proc-macro-error2 is unmaintained, pulled in transitively via
     # i18n-embed-fl ← age ← icn-identity (Age-encrypted keystore). This is an
     # "unmaintained" advisory, not an exploitable vulnerability. Current Cargo.lock
