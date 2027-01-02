@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //!
 //! Tests multi-steward enrollment scenarios including:
-//! - Threshold PRF computation across multiple stewards
+//! - PRF computation across all stewards
 //! - VUI uniqueness verification
 //! - Gossip message coordination
 //! - Client-server enrollment protocol
@@ -85,68 +85,47 @@ fn test_single_steward_enrollment() {
         .unwrap();
 
     // Client computes VUI
-    let client_vui = client.compute_vui().unwrap();
+    let client_vui = client.compute_vui(1).unwrap();
     assert_eq!(server_vui, client_vui);
 
     // Verify uniqueness
     let is_unique = service.verify_uniqueness(&response.ceremony_id).unwrap();
     assert!(is_unique);
 
-    // Issue token
+    // Token issuance is refused until a blind signature scheme exists
     let token_request = client.create_blinded_request(response.ceremony_id).unwrap();
-    let result = service
+    assert!(service
         .issue_blinded_signature(&response.ceremony_id, &token_request.blinded_message)
-        .unwrap();
-
-    assert_eq!(result.vui_hash, server_vui);
+        .is_err());
+    assert_eq!(service.stats().registered_vuis, 0);
 }
 
 #[test]
-fn test_three_of_five_threshold_prf_combination() {
-    // This test verifies that threshold PRF partials from different stewards
-    // can be combined to produce the same VUI. In production, ceremonies
-    // are synchronized via gossip; here we test the cryptographic properties.
-
-    // Setup 5 independent pepper shares (simulating 5 stewards)
+fn test_one_person_gets_one_vui_whichever_stewards_answer() {
+    // Every 3-of-5 subset must be refused, not turned into its own VUI.
     let shares = create_pepper_shares(5);
-    let threshold = 3;
-
-    // Client initiates enrollment
     let id_data_hash = [42u8; 32];
-    let mut client = EnrollmentClient::new(id_data_hash);
-    let _request = client.create_request([1u8; 8]);
+    let compute = |members: &[usize]| {
+        let mut client = EnrollmentClient::new(id_data_hash);
+        for &i in members {
+            client.add_partial(PrfPartial::compute(&shares[i], &id_data_hash));
+        }
+        client.compute_vui(5)
+    };
 
-    // Collect PRF partials from threshold number of stewards
-    // In production, these would come from different steward nodes
-    for share in shares.iter().take(threshold) {
-        let partial = PrfPartial::compute(share, &id_data_hash);
-        client.add_partial(partial);
+    for a in 0..5 {
+        for b in a + 1..5 {
+            for c in b + 1..5 {
+                assert!(compute(&[a, b, c]).is_err(), "subset {a},{b},{c}");
+            }
+        }
     }
 
-    assert!(client.has_enough_partials(threshold));
-
-    // Client computes VUI from partials
-    let vui = client.compute_vui().unwrap();
-
-    // Verify determinism: same partials produce same VUI
-    let mut client2 = EnrollmentClient::new(id_data_hash);
-    for share in shares.iter().take(threshold) {
-        let partial = PrfPartial::compute(share, &id_data_hash);
-        client2.add_partial(partial);
-    }
-    let vui2 = client2.compute_vui().unwrap();
-    assert_eq!(vui, vui2);
-
-    // Using different subset of stewards produces different VUI
-    // (since we're using different pepper shares)
-    let mut client3 = EnrollmentClient::new(id_data_hash);
-    for share in shares.iter().skip(2).take(threshold) {
-        let partial = PrfPartial::compute(share, &id_data_hash);
-        client3.add_partial(partial);
-    }
-    let vui3 = client3.compute_vui().unwrap();
-    // Different shares combination produces different VUI
-    assert_ne!(vui, vui3);
+    // The whole committee gives one VUI in any order.
+    assert_eq!(
+        compute(&[0, 1, 2, 3, 4]).unwrap(),
+        compute(&[4, 2, 0, 3, 1]).unwrap()
+    );
 }
 
 #[test]
@@ -154,7 +133,6 @@ fn test_multi_steward_enrollment_simulation() {
     // Simulates multi-steward enrollment using a coordinator pattern
     // In production, ceremonies would be synchronized via gossip
 
-    let threshold = 3;
     let shares = create_pepper_shares(5);
 
     // Client setup
@@ -167,7 +145,7 @@ fn test_multi_steward_enrollment_simulation() {
     let mut coordinator = EnrollmentService::new(
         coordinator_did.clone(),
         EnrollmentConfig {
-            threshold: threshold as u32,
+            threshold: 5,
             total_stewards: 5,
             ..Default::default()
         },
@@ -179,7 +157,7 @@ fn test_multi_steward_enrollment_simulation() {
 
     // Collect PRF partials (simulating gossip delivery)
     let mut partials = Vec::new();
-    for (i, share) in shares.iter().enumerate().take(threshold) {
+    for (i, share) in shares.iter().enumerate() {
         let partial = PrfPartial::compute(share, &id_data_hash);
         partials.push(partial.clone());
         client.add_partial(partial);
@@ -201,7 +179,12 @@ fn test_multi_steward_enrollment_simulation() {
     }
 
     // Client computes VUI
-    let client_vui = client.compute_vui().unwrap();
+    let client_vui = client.compute_vui(5).unwrap();
+
+    // Four of five partials are refused and leave the ceremony usable
+    assert!(coordinator
+        .complete_vui_computation(&ceremony_id, &partials[..4])
+        .is_err());
 
     // Coordinator completes VUI computation
     let server_vui = coordinator
@@ -215,102 +198,16 @@ fn test_multi_steward_enrollment_simulation() {
     let is_unique = coordinator.verify_uniqueness(&ceremony_id).unwrap();
     assert!(is_unique);
 
-    // Issue token
+    // Token issuance is refused until a blind signature scheme exists
     let token_request = client.create_blinded_request(ceremony_id).unwrap();
-    let result = coordinator
+    assert!(coordinator
         .issue_blinded_signature(&ceremony_id, &token_request.blinded_message)
-        .unwrap();
-
-    assert_eq!(result.vui_hash, server_vui);
-
-    // VUI is now registered
-    let stats = coordinator.stats();
-    assert_eq!(stats.registered_vuis, 1);
+        .is_err());
+    assert_eq!(coordinator.stats().registered_vuis, 0);
 }
 
 #[test]
-fn test_duplicate_enrollment_rejection() {
-    // Setup steward
-    let did = test_did();
-    let mut service = EnrollmentService::new(
-        did,
-        EnrollmentConfig {
-            threshold: 1,
-            total_stewards: 1,
-            ..Default::default()
-        },
-    );
-
-    let share = PepperShare::new(1, [42u8; 32]);
-    service.set_pepper_share(share);
-
-    // First enrollment
-    let id_data_hash = [99u8; 32];
-    let mut client1 = EnrollmentClient::new(id_data_hash);
-    let request1 = client1.create_request([1u8; 8]);
-
-    let response1 = service.start_ceremony(request1).unwrap();
-    let partial1 = service
-        .compute_prf_partial(&response1.ceremony_id, &id_data_hash)
-        .unwrap();
-
-    let contribution1 = ShareContribution {
-        steward_did: service.steward_did().clone(),
-        encrypted_share: vec![1],
-        share_commitment: service.share_commitment().unwrap().commitment,
-        signature: vec![],
-    };
-    service
-        .add_contribution(&response1.ceremony_id, contribution1)
-        .unwrap();
-
-    service
-        .complete_vui_computation(&response1.ceremony_id, std::slice::from_ref(&partial1))
-        .unwrap();
-
-    let is_unique1 = service.verify_uniqueness(&response1.ceremony_id).unwrap();
-    assert!(is_unique1);
-
-    // Complete first enrollment
-    client1.add_partial(partial1);
-    client1.compute_vui().unwrap();
-    let token_request1 = client1
-        .create_blinded_request(response1.ceremony_id)
-        .unwrap();
-    service
-        .issue_blinded_signature(&response1.ceremony_id, &token_request1.blinded_message)
-        .unwrap();
-
-    // Second enrollment with SAME identity data should be rejected
-    let mut client2 = EnrollmentClient::new(id_data_hash); // Same id_data_hash!
-    let request2 = client2.create_request([2u8; 8]); // Different pathway
-
-    let response2 = service.start_ceremony(request2).unwrap();
-    let partial2 = service
-        .compute_prf_partial(&response2.ceremony_id, &id_data_hash)
-        .unwrap();
-
-    let contribution2 = ShareContribution {
-        steward_did: service.steward_did().clone(),
-        encrypted_share: vec![2],
-        share_commitment: service.share_commitment().unwrap().commitment,
-        signature: vec![],
-    };
-    service
-        .add_contribution(&response2.ceremony_id, contribution2)
-        .unwrap();
-
-    service
-        .complete_vui_computation(&response2.ceremony_id, &[partial2])
-        .unwrap();
-
-    // This should fail - VUI already registered
-    let is_unique2 = service.verify_uniqueness(&response2.ceremony_id).unwrap();
-    assert!(!is_unique2);
-}
-
-#[test]
-fn test_different_users_can_enroll() {
+fn test_different_users_get_different_vuis() {
     // Setup steward
     let did = test_did();
     let mut service = EnrollmentService::new(
@@ -351,13 +248,7 @@ fn test_different_users_can_enroll() {
     service.verify_uniqueness(&response1.ceremony_id).unwrap();
 
     client1.add_partial(partial1);
-    client1.compute_vui().unwrap();
-    let token_request1 = client1
-        .create_blinded_request(response1.ceremony_id)
-        .unwrap();
-    service
-        .issue_blinded_signature(&response1.ceremony_id, &token_request1.blinded_message)
-        .unwrap();
+    let vui1 = client1.compute_vui(1).unwrap();
 
     // Second user (different identity) should succeed
     let id_data_hash2 = [22u8; 32]; // Different identity
@@ -388,17 +279,7 @@ fn test_different_users_can_enroll() {
     assert!(is_unique2);
 
     client2.add_partial(partial2);
-    client2.compute_vui().unwrap();
-    let token_request2 = client2
-        .create_blinded_request(response2.ceremony_id)
-        .unwrap();
-    service
-        .issue_blinded_signature(&response2.ceremony_id, &token_request2.blinded_message)
-        .unwrap();
-
-    // Both VUIs registered
-    let stats = service.stats();
-    assert_eq!(stats.registered_vuis, 2);
+    assert_ne!(client2.compute_vui(1).unwrap(), vui1);
 }
 
 #[test]
@@ -540,7 +421,7 @@ fn test_client_blinded_request_creation() {
     client.add_partial(PrfPartial::compute(&share, &id_data_hash));
 
     // Compute VUI
-    client.compute_vui().unwrap();
+    client.compute_vui(1).unwrap();
 
     // Create blinded request
     let ceremony_id = [0u8; 32];
@@ -584,7 +465,7 @@ fn test_client_without_partials_fails() {
     assert!(!client.has_enough_partials(1));
 
     // Should fail
-    let result = client.compute_vui();
+    let result = client.compute_vui(1);
     assert!(result.is_err());
 }
 
