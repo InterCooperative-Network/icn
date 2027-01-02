@@ -7,7 +7,7 @@
 // changes meaningfully so existing installs reliably pick up the new bundle.
 // The activate event purges any cache whose name doesn't match the current
 // CACHE_VERSION, which forces clients off the old asset set.
-const CACHE_VERSION = 'icn-timebank-v1.7';
+const CACHE_VERSION = 'icn-timebank-v1.8';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const DYNAMIC_CACHE = `${CACHE_VERSION}-dynamic`;
 const API_CACHE = `${CACHE_VERSION}-api`;
@@ -80,6 +80,10 @@ self.addEventListener('fetch', (event) => {
     if (request.method !== 'GET') {
         return;
     }
+
+    // Receipt and proof requests opt out of offline fallback: a previous
+    // response must never replace a denial or follow the next signed-in user.
+    if (request.cache === 'no-store') return;
 
     // API requests - Network first, then cache
     if (url.pathname.startsWith('/v1/')) {
