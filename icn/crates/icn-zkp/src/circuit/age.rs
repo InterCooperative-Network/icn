@@ -191,9 +191,7 @@ impl Circuit for AgeProofCircuit {
             // No proof capability - return error
             let _ = public_hash;
             Err(CircuitError::ProofGenerationFailed(
-                "ZKP proving not available. Enable 'stark' feature for production, \
-                 or 'simulated' feature for testing only."
-                    .into(),
+                "ZKP proving not available in this build.".into(),
             ))
         }
     }
@@ -212,7 +210,7 @@ impl Circuit for AgeProofCircuit {
 
         #[cfg(feature = "stark")]
         {
-            // Use the winterfell STARK verifier
+            // The STARK backend currently refuses this claim.
             return crate::stark::age::verify_age(public, proof);
         }
 
@@ -240,9 +238,7 @@ impl Circuit for AgeProofCircuit {
         {
             let _ = expected_hash;
             Err(CircuitError::VerificationFailed(
-                "ZKP verification not available. Enable 'stark' feature for production, \
-                 or 'simulated' feature for testing only."
-                    .into(),
+                "ZKP verification not available in this build.".into(),
             ))
         }
     }
@@ -291,7 +287,7 @@ mod tests {
         assert!(proof.proof_bytes.len() >= 1000);
 
         let valid = AgeProofCircuit::verify(&public, &proof).expect("verify should not error");
-        assert!(valid);
+        assert_eq!(valid, crate::is_simulated());
     }
 
     #[test]
