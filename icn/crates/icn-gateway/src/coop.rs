@@ -235,7 +235,12 @@ impl CoopManager {
             let _cooperative = handle
                 .create_cooperative(Some(id.clone()), name.clone(), coop_type, owner.clone())
                 .await
-                .map_err(|e| GatewayError::InternalError(format!("CoopActor error: {e}")))?;
+                .map_err(|e| match e {
+                    icn_coop::CoopError::AlreadyExists(_) => {
+                        GatewayError::BadRequest("Coop ID already exists".to_string())
+                    }
+                    e => GatewayError::InternalError(format!("CoopActor error: {e}")),
+                })?;
 
             // Also store in local cache for fast lookup
             // This allows get_coop to succeed without hitting the actor every time
@@ -774,6 +779,43 @@ mod tests {
         assert_eq!(coop.name, "Test Coop");
         assert_eq!(coop.members.len(), 1);
         assert_eq!(coop.members[0].role, MemberRole::Steward);
+    }
+
+    #[tokio::test]
+    async fn create_coop_keeps_a_stored_coop_that_has_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = icn_coop::CoopStore::new(Arc::new(sled::open(dir.path()).unwrap()));
+        let handle = icn_coop::CoopHandle::new(icn_coop::CoopActor::spawn(store, None));
+        let first = CoopManager::with_handle(handle.clone());
+        // A new manager has an empty cache, as after a gateway restart.
+        let restarted = CoopManager::with_handle(handle);
+        let id = "food".to_string();
+        let steward = IdentityBundle::generate().unwrap();
+        first
+            .create_coop(
+                id.clone(),
+                "Food".into(),
+                steward.did().clone(),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        for manager in [&first, &restarted] {
+            let other = IdentityBundle::generate().unwrap();
+            let result = manager
+                .create_coop(id.clone(), "Mine".into(), other.did().clone(), timestamp())
+                .await;
+
+            let coop = restarted.get_coop(&id).await.unwrap();
+            assert_eq!(coop.name, "Food");
+            assert_eq!(coop.members.len(), 1);
+            assert!(coop.is_member(steward.did()));
+            assert!(
+                matches!(&result, Err(GatewayError::BadRequest(m)) if m.contains("already exists")),
+                "{result:?}"
+            );
+        }
     }
 
     #[tokio::test]

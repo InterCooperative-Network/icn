@@ -5,6 +5,9 @@ pub enum CoopError {
     #[error("Cooperative not found: {0}")]
     NotFound(String),
 
+    #[error("Cooperative already exists: {0}")]
+    AlreadyExists(String),
+
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 

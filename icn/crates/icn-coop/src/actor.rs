@@ -475,13 +475,12 @@ impl CoopActor {
             .lifecycle
             .create_cooperative(coop, founder.clone())
             .await?;
-        self.store.save_cooperative(&coop)?;
 
         // Add founder as first member
         let member = Member::new(founder, coop.id.clone(), MemberRole::Founder);
         let member = self.membership.add_member(member, 0.0).await?;
         let member = self.membership.approve_member(member).await?;
-        self.store.save_member(&member)?;
+        self.store.create_cooperative(&coop, &member)?;
 
         // Announce to network
         self.announce_coop_update(&coop).await;
@@ -1060,6 +1059,35 @@ mod tests {
 
         assert_eq!(coop.id, "my-custom-id");
         assert_eq!(coop.name, "My Coop");
+    }
+
+    /// A second create must not replace the cooperative or add its caller.
+    #[tokio::test]
+    async fn create_refuses_an_id_that_is_already_taken() {
+        let handle = spawn_test_actor();
+        let (founder, other) = (create_test_did(), create_test_did());
+        let id = || "food".to_string();
+        handle
+            .create_cooperative(Some(id()), "Food".into(), CoopType::Consumer, founder)
+            .await
+            .unwrap();
+        handle
+            .activate_cooperative(id(), "charter".into())
+            .await
+            .unwrap();
+        let before = handle.get_cooperative(id()).await.unwrap();
+
+        let second = handle
+            .create_cooperative(Some(id()), "Mine".into(), CoopType::Worker, other.clone())
+            .await;
+
+        let after = handle.get_cooperative(id()).await.unwrap();
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.status, before.status);
+        let members = handle.list_members(id()).await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_ne!(members[0].did, other, "second caller became a member");
+        assert!(matches!(second, Err(crate::CoopError::AlreadyExists(_))));
     }
 
     #[tokio::test]

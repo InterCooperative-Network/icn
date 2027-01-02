@@ -28,6 +28,36 @@ impl CoopStore {
         Ok(())
     }
 
+    /// Save a new cooperative together with its founder, or nothing.
+    ///
+    /// Fails with [`CoopError::AlreadyExists`] if any record is stored under the
+    /// ID, including one that cannot be decoded. The check and both writes are
+    /// one transaction because other holders of this database also write here.
+    pub fn create_cooperative(&self, coop: &Cooperative, founder: &Member) -> Result<()> {
+        use sled::transaction::{ConflictableTransactionError, TransactionError};
+
+        let coop_key = format!("coop:{}", coop.id);
+        let coop_value = icn_encoding::encode_versioned(coop)?;
+        let member_key = format!("member:{}:{}", founder.coop_id, founder.did);
+        let member_value = icn_encoding::encode_versioned(founder)?;
+
+        self.db
+            .transaction(|tx| {
+                if tx.get(coop_key.as_bytes())?.is_some() {
+                    return Err(ConflictableTransactionError::Abort(
+                        CoopError::AlreadyExists(coop.id.clone()),
+                    ));
+                }
+                tx.insert(coop_key.as_bytes(), coop_value.as_slice())?;
+                tx.insert(member_key.as_bytes(), member_value.as_slice())?;
+                Ok(())
+            })
+            .map_err(|e| match e {
+                TransactionError::Abort(e) => e,
+                TransactionError::Storage(e) => CoopError::Storage(e),
+            })
+    }
+
     pub fn get_cooperative(&self, coop_id: &str) -> Result<Cooperative> {
         let key = format!("coop:{coop_id}");
         let value = self
@@ -225,6 +255,23 @@ mod tests {
     }
 
     // === Cooperative storage tests ===
+
+    #[test]
+    fn create_refuses_an_undecodable_record_and_writes_nothing() {
+        let store = create_test_store();
+        store.db.insert("coop:food", b"not a record").unwrap();
+        let coop = Cooperative::new_with_id("food".into(), "Food".into(), CoopType::Worker);
+        let founder = Member::new(create_test_did(), "food".into(), MemberRole::Founder);
+
+        let result = store.create_cooperative(&coop, &founder);
+
+        assert!(matches!(result, Err(CoopError::AlreadyExists(_))));
+        assert_eq!(
+            &store.db.get("coop:food").unwrap().unwrap(),
+            b"not a record"
+        );
+        assert!(store.get_member("food", &founder.did).is_err());
+    }
 
     #[test]
     fn test_coop_storage() {
