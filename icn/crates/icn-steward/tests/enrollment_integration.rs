@@ -1,13 +1,7 @@
-//! Integration tests for the enrollment flow
+//! Integration tests for the enrollment flow, through the public API
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//!
-//! Tests multi-steward enrollment scenarios including:
-//! - PRF computation across all stewards
-//! - VUI uniqueness verification
-//! - Gossip message coordination
-//! - Client-server enrollment protocol
 
-use icn_crypto_pq::threshold::{PepperShare, PrfPartial, ShareCommitment};
+use icn_crypto_pq::{Committee, SharedKey, StewardKeys};
 use icn_identity::KeyPair;
 use icn_steward::ceremony::enrollment::ShareContribution;
 use icn_steward::gossip::{EnrollmentMessage, StewardMessage, VuiSyncMessage};
@@ -20,295 +14,126 @@ fn test_did() -> icn_identity::Did {
     keypair.did().clone()
 }
 
-/// Create pepper shares for a set of stewards
-fn create_pepper_shares(n: usize) -> Vec<PepperShare> {
-    (1..=n)
-        .map(|i| {
-            let mut seed = [0u8; 32];
-            seed[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-            PepperShare::new(i as u8, seed)
+/// Give every steward of a committee its shared keys
+fn deal(committee: Committee) -> Vec<StewardKeys> {
+    let keys: Vec<_> = committee
+        .key_ids()
+        .map(|id| (id, SharedKey::generate()))
+        .collect();
+    (1..=committee.stewards())
+        .map(|s| {
+            let own = keys.iter().filter(|(id, _)| id.is_held_by(s)).cloned();
+            StewardKeys::new(committee, s, own).unwrap()
         })
         .collect()
 }
 
 #[test]
-fn test_single_steward_enrollment() {
-    // Setup single steward
-    let did = test_did();
-    let mut service = EnrollmentService::new(
-        did,
-        EnrollmentConfig {
-            threshold: 1,
-            total_stewards: 1,
-            ..Default::default()
-        },
-    );
-
-    let share = PepperShare::new(1, [42u8; 32]);
-    service.set_pepper_share(share.clone());
-
-    // Client initiates enrollment
-    let id_data_hash = [99u8; 32];
-    let mut client = EnrollmentClient::new(id_data_hash);
-    let request = client.create_request([1u8; 8]);
-
-    // Verify request commitment
-    assert!(request.verify_commitment(&id_data_hash));
-
-    // Start ceremony
-    let response = service.start_ceremony(request).unwrap();
-    assert!(!response.stewards.is_empty());
-
-    // Compute PRF partial
-    let partial = service
-        .compute_prf_partial(&response.ceremony_id, &id_data_hash)
-        .unwrap();
-
-    // Client collects partial
-    client.add_partial(partial.clone());
-    assert!(client.has_enough_partials(1));
-
-    // Add contribution to ceremony
-    let contribution = ShareContribution {
-        steward_did: service.steward_did().clone(),
-        encrypted_share: vec![1, 2, 3],
-        share_commitment: service.share_commitment().unwrap().commitment,
-        signature: vec![4, 5, 6],
-    };
-    service
-        .add_contribution(&response.ceremony_id, contribution)
-        .unwrap();
-
-    // Complete VUI computation on server
-    let server_vui = service
-        .complete_vui_computation(&response.ceremony_id, &[partial])
-        .unwrap();
-
-    // Client computes VUI
-    let client_vui = client.compute_vui(1).unwrap();
-    assert_eq!(server_vui, client_vui);
-
-    // Verify uniqueness
-    let is_unique = service.verify_uniqueness(&response.ceremony_id).unwrap();
-    assert!(is_unique);
-
-    // Token issuance is refused until a blind signature scheme exists
-    let token_request = client.create_blinded_request(response.ceremony_id).unwrap();
-    assert!(service
-        .issue_blinded_signature(&response.ceremony_id, &token_request.blinded_message)
-        .is_err());
-    assert_eq!(service.stats().registered_vuis, 0);
-}
-
-#[test]
 fn test_one_person_gets_one_vui_whichever_stewards_answer() {
-    // Every 3-of-5 subset must be refused, not turned into its own VUI.
-    let shares = create_pepper_shares(5);
-    let id_data_hash = [42u8; 32];
-    let compute = |members: &[usize]| {
-        let mut client = EnrollmentClient::new(id_data_hash);
-        for &i in members {
-            client.add_partial(PrfPartial::compute(&shares[i], &id_data_hash));
-        }
-        client.compute_vui(5)
-    };
-
-    for a in 0..5 {
-        for b in a + 1..5 {
-            for c in b + 1..5 {
-                assert!(compute(&[a, b, c]).is_err(), "subset {a},{b},{c}");
+    let committee = Committee::new(3, 5).unwrap();
+    let keys = deal(committee);
+    let person = [42u8; 32];
+    let compute = |mask: u32| {
+        let mut client = EnrollmentClient::new(person);
+        for k in &keys {
+            if mask & (1 << (k.steward() - 1)) != 0 {
+                client.add_answer(k.answer(&person));
             }
         }
-    }
+        client.compute_vui(committee)
+    };
 
-    // The whole committee gives one VUI in any order.
-    assert_eq!(
-        compute(&[0, 1, 2, 3, 4]).unwrap(),
-        compute(&[4, 2, 0, 3, 1]).unwrap()
-    );
+    let expected = compute(0b11111).unwrap().value;
+    for mask in 0u32..32 {
+        match compute(mask) {
+            Ok(vui) => {
+                assert!(mask.count_ones() >= 3, "{mask:05b}");
+                assert_eq!(vui.value, expected, "{mask:05b}");
+            }
+            Err(_) => assert!(mask.count_ones() < 3, "{mask:05b}"),
+        }
+    }
 }
 
 #[test]
-fn test_multi_steward_enrollment_simulation() {
-    // Simulates multi-steward enrollment using a coordinator pattern
-    // In production, ceremonies would be synchronized via gossip
+fn test_multi_steward_enrollment() {
+    // One service per steward; gossip delivery is simulated
+    let config = EnrollmentConfig::default();
+    let committee = config.committee().unwrap();
+    let keys = deal(committee);
+    let signing: Vec<_> = (0..5).map(|_| KeyPair::generate().unwrap()).collect();
+    let roster: Vec<_> = signing.iter().map(|k| k.did().clone()).collect();
+    let service = |i: usize| {
+        let mut service = EnrollmentService::new(roster[i].clone(), config.clone());
+        service.set_roster(roster.clone()).unwrap();
+        service.set_steward_keys(keys[i].clone()).unwrap();
+        service.set_signing_key(signing[i].clone()).unwrap();
+        service
+    };
+    let mut coordinator = service(0);
 
-    let shares = create_pepper_shares(5);
+    let person = [42u8; 32];
+    let mut client = EnrollmentClient::new(person);
+    let request = client.create_request([1u8; 8]).clone();
+    let started = coordinator.start_ceremony(&request).unwrap();
+    let ceremony_id = started.ceremony_id;
 
-    // Client setup
-    let id_data_hash = [42u8; 32];
-    let mut client = EnrollmentClient::new(id_data_hash);
-    let request = client.create_request([1u8; 8]);
-
-    // Coordinator steward starts ceremony
-    let coordinator_did = test_did();
-    let mut coordinator = EnrollmentService::new(
-        coordinator_did.clone(),
-        EnrollmentConfig {
-            threshold: 5,
-            total_stewards: 5,
-            ..Default::default()
-        },
-    );
-    coordinator.set_pepper_share(shares[0].clone());
-
-    let response = coordinator.start_ceremony(request).unwrap();
-    let ceremony_id = response.ceremony_id;
-
-    // Collect PRF partials (simulating gossip delivery)
-    let mut partials = Vec::new();
-    for (i, share) in shares.iter().enumerate() {
-        let partial = PrfPartial::compute(share, &id_data_hash);
-        partials.push(partial.clone());
-        client.add_partial(partial);
-
-        // Add contribution to coordinator's ceremony
+    let salt = &request.commitment_salt;
+    let mut answers = vec![coordinator
+        .compute_answer(&ceremony_id, &person, salt)
+        .unwrap()];
+    for i in [2, 4] {
+        let mut participant = service(i);
+        let joined = participant
+            .join_ceremony(
+                &roster[0],
+                request.vui_commitment,
+                request.pathway_hash,
+                started.started_at,
+            )
+            .unwrap();
+        assert_eq!(joined, ceremony_id);
+        answers.push(participant.compute_answer(&joined, &person, salt).unwrap());
+    }
+    for signed in &answers {
+        let index = usize::from(signed.answer.steward) - 1;
+        client.add_answer(signed.answer.clone());
         let contribution = ShareContribution {
-            steward_did: if i == 0 {
-                coordinator_did.clone()
-            } else {
-                test_did() // Simulated steward DID
-            },
-            encrypted_share: vec![i as u8],
-            share_commitment: ShareCommitment::commit(share).commitment,
+            steward_did: roster[index].clone(),
+            encrypted_share: vec![signed.answer.steward],
+            share_commitment: keys[index].commitment(),
             signature: vec![],
         };
         coordinator
             .add_contribution(&ceremony_id, contribution)
             .unwrap();
     }
+    assert!(client.has_enough_answers(3));
 
-    // Client computes VUI
-    let client_vui = client.compute_vui(5).unwrap();
-
-    // Four of five partials are refused and leave the ceremony usable
+    // Two answers are refused and leave the ceremony usable
     assert!(coordinator
-        .complete_vui_computation(&ceremony_id, &partials[..4])
+        .complete_vui_computation(&ceremony_id, &answers[..2])
         .is_err());
-
-    // Coordinator completes VUI computation
     let server_vui = coordinator
-        .complete_vui_computation(&ceremony_id, &partials)
+        .complete_vui_computation(&ceremony_id, &answers)
         .unwrap();
+    assert_eq!(client.compute_vui(committee).unwrap(), server_vui);
 
-    // VUIs match
-    assert_eq!(client_vui, server_vui);
+    assert!(coordinator.verify_uniqueness(&ceremony_id).unwrap());
+    let result = coordinator.issue_token(&ceremony_id).unwrap();
+    assert_eq!(result.vui_hash, server_vui.value);
+    result.token.verify(result.token.issued_at).unwrap();
+}
 
-    // Verify uniqueness
-    let is_unique = coordinator.verify_uniqueness(&ceremony_id).unwrap();
-    assert!(is_unique);
-
-    // Token issuance is refused until a blind signature scheme exists
-    let token_request = client.create_blinded_request(ceremony_id).unwrap();
-    assert!(coordinator
-        .issue_blinded_signature(&ceremony_id, &token_request.blinded_message)
+#[test]
+fn test_enrollment_without_shared_keys_fails() {
+    let mut service = EnrollmentService::new(test_did(), EnrollmentConfig::default());
+    let person = [42u8; 32];
+    let request = EnrollmentRequest::new(&person, [1u8; 8]);
+    let response = service.start_ceremony(&request).unwrap();
+    assert!(service
+        .compute_answer(&response.ceremony_id, &person, &request.commitment_salt)
         .is_err());
-    assert_eq!(coordinator.stats().registered_vuis, 0);
-}
-
-#[test]
-fn test_different_users_get_different_vuis() {
-    // Setup steward
-    let did = test_did();
-    let mut service = EnrollmentService::new(
-        did,
-        EnrollmentConfig {
-            threshold: 1,
-            total_stewards: 1,
-            ..Default::default()
-        },
-    );
-
-    let share = PepperShare::new(1, [42u8; 32]);
-    service.set_pepper_share(share);
-
-    // First user enrolls
-    let id_data_hash1 = [11u8; 32];
-    let mut client1 = EnrollmentClient::new(id_data_hash1);
-    let request1 = client1.create_request([1u8; 8]);
-
-    let response1 = service.start_ceremony(request1).unwrap();
-    let partial1 = service
-        .compute_prf_partial(&response1.ceremony_id, &id_data_hash1)
-        .unwrap();
-
-    let contribution1 = ShareContribution {
-        steward_did: service.steward_did().clone(),
-        encrypted_share: vec![1],
-        share_commitment: service.share_commitment().unwrap().commitment,
-        signature: vec![],
-    };
-    service
-        .add_contribution(&response1.ceremony_id, contribution1)
-        .unwrap();
-
-    service
-        .complete_vui_computation(&response1.ceremony_id, std::slice::from_ref(&partial1))
-        .unwrap();
-    service.verify_uniqueness(&response1.ceremony_id).unwrap();
-
-    client1.add_partial(partial1);
-    let vui1 = client1.compute_vui(1).unwrap();
-
-    // Second user (different identity) should succeed
-    let id_data_hash2 = [22u8; 32]; // Different identity
-    let mut client2 = EnrollmentClient::new(id_data_hash2);
-    let request2 = client2.create_request([1u8; 8]);
-
-    let response2 = service.start_ceremony(request2).unwrap();
-    let partial2 = service
-        .compute_prf_partial(&response2.ceremony_id, &id_data_hash2)
-        .unwrap();
-
-    let contribution2 = ShareContribution {
-        steward_did: service.steward_did().clone(),
-        encrypted_share: vec![2],
-        share_commitment: service.share_commitment().unwrap().commitment,
-        signature: vec![],
-    };
-    service
-        .add_contribution(&response2.ceremony_id, contribution2)
-        .unwrap();
-
-    service
-        .complete_vui_computation(&response2.ceremony_id, std::slice::from_ref(&partial2))
-        .unwrap();
-
-    // Should succeed - different VUI
-    let is_unique2 = service.verify_uniqueness(&response2.ceremony_id).unwrap();
-    assert!(is_unique2);
-
-    client2.add_partial(partial2);
-    assert_ne!(client2.compute_vui(1).unwrap(), vui1);
-}
-
-#[test]
-fn test_enrollment_stats_tracking() {
-    let did = test_did();
-    let mut service = EnrollmentService::new(
-        did,
-        EnrollmentConfig {
-            threshold: 1,
-            total_stewards: 1,
-            ..Default::default()
-        },
-    );
-
-    let share = PepperShare::new(1, [42u8; 32]);
-    service.set_pepper_share(share);
-
-    // Initial stats
-    let stats = service.stats();
-    assert_eq!(stats.active_ceremonies, 0);
-    assert_eq!(stats.registered_vuis, 0);
-
-    // Start ceremony
-    let id_data_hash = [42u8; 32];
-    let request = EnrollmentRequest::new(&id_data_hash, [1u8; 8]);
-    let _response = service.start_ceremony(&request).unwrap();
-
-    let stats = service.stats();
-    assert_eq!(stats.active_ceremonies, 1);
 }
 
 #[test]
@@ -328,33 +153,6 @@ fn test_vui_commitment_verification() {
 
     // Wrong data fails
     assert!(!request1.verify_commitment(&[0u8; 32]));
-}
-
-#[test]
-fn test_prf_partial_consistency() {
-    // Same pepper share + same id_data should produce same partial
-    let share = PepperShare::new(1, [42u8; 32]);
-    let id_data_hash = [99u8; 32];
-
-    let partial1 = PrfPartial::compute(&share, &id_data_hash);
-    let partial2 = PrfPartial::compute(&share, &id_data_hash);
-
-    assert_eq!(partial1.value, partial2.value);
-    assert_eq!(partial1.index, partial2.index);
-}
-
-#[test]
-fn test_different_pepper_shares_different_partials() {
-    let share1 = PepperShare::new(1, [1u8; 32]);
-    let share2 = PepperShare::new(2, [2u8; 32]);
-    let id_data_hash = [99u8; 32];
-
-    let partial1 = PrfPartial::compute(&share1, &id_data_hash);
-    let partial2 = PrfPartial::compute(&share2, &id_data_hash);
-
-    // Different shares produce different partials
-    assert_ne!(partial1.value, partial2.value);
-    assert_ne!(partial1.index, partial2.index);
 }
 
 #[test]
@@ -408,80 +206,6 @@ fn test_vui_sync_message_serialization() {
     } else {
         panic!("Wrong variant");
     }
-}
-
-#[test]
-fn test_client_blinded_request_creation() {
-    let id_data_hash = [42u8; 32];
-    let mut client = EnrollmentClient::new(id_data_hash);
-    client.create_request([1u8; 8]);
-
-    // Add enough partials
-    let share = PepperShare::new(1, [99u8; 32]);
-    client.add_partial(PrfPartial::compute(&share, &id_data_hash));
-
-    // Compute VUI
-    client.compute_vui(1).unwrap();
-
-    // Create blinded request
-    let ceremony_id = [0u8; 32];
-    let request = client.create_blinded_request(ceremony_id).unwrap();
-
-    assert_eq!(request.ceremony_id, ceremony_id);
-    assert!(!request.blinded_message.is_empty());
-    assert_eq!(request.vui_hash, client.vui().unwrap());
-}
-
-#[test]
-fn test_enrollment_without_pepper_share_fails() {
-    let did = test_did();
-    let mut service = EnrollmentService::new(
-        did,
-        EnrollmentConfig {
-            threshold: 1,
-            total_stewards: 1,
-            ..Default::default()
-        },
-    );
-
-    // Don't set pepper share
-
-    let id_data_hash = [42u8; 32];
-    let request = EnrollmentRequest::new(&id_data_hash, [1u8; 8]);
-    let response = service.start_ceremony(&request).unwrap();
-
-    // Should fail - no pepper share
-    let result = service.compute_prf_partial(&response.ceremony_id, &id_data_hash);
-    assert!(result.is_err());
-}
-
-#[test]
-fn test_client_without_partials_fails() {
-    let id_data_hash = [42u8; 32];
-    let mut client = EnrollmentClient::new(id_data_hash);
-    client.create_request([1u8; 8]);
-
-    // Don't add any partials
-    assert!(!client.has_enough_partials(1));
-
-    // Should fail
-    let result = client.compute_vui(1);
-    assert!(result.is_err());
-}
-
-#[test]
-fn test_share_commitment_verification() {
-    let share = PepperShare::new(1, [42u8; 32]);
-    let commitment = ShareCommitment::commit(&share);
-
-    // Commitment should be deterministic
-    let commitment2 = ShareCommitment::commit(&share);
-    assert_eq!(commitment.commitment, commitment2.commitment);
-
-    // Different share has different commitment
-    let share2 = PepperShare::new(2, [43u8; 32]);
-    let commitment3 = ShareCommitment::commit(&share2);
-    assert_ne!(commitment.commitment, commitment3.commitment);
 }
 
 #[test]

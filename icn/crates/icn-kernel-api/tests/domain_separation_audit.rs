@@ -66,6 +66,7 @@ enum Primitive {
     Sha3_256,
     /// A message that is signed rather than hashed (Ed25519, ML-DSA).
     SignatureMessage,
+    HmacSha3_256,
     HkdfInfo,
     HkdfSalt,
 }
@@ -78,6 +79,7 @@ impl Primitive {
             Sha256 => &["sha256", "sha-256"],
             Sha3_256 => &["sha3"],
             SignatureMessage => &["sign"],
+            HmacSha3_256 => &["hmac"],
             HkdfInfo | HkdfSalt => &["hkdf"],
         }
     }
@@ -259,6 +261,9 @@ const PROJECTOR: &str = "projector: postcard(value)";
 const TWO_LAYOUTS: &str = "test-only icn-baseline-lock fixture; recorded in CANONICAL_ENCODING.md \
     §4.1.3 'Two layouts under one tag' and frozen under Rule 2";
 
+const ONE_KEY: &str = "one key: 2-byte key id, then the 32-byte key";
+const ONE_STEWARD: &str = "one steward: 1-byte steward number, then 32 bytes for each key held";
+
 const ACCEPTED: &[Accepted] = &[
     Accepted {
         a: (b"icn:baseline:deliberation_entry:v1", RECEIPT_CHAIN),
@@ -274,6 +279,12 @@ const ACCEPTED: &[Accepted] = &[
         a: (b"icn:baseline:standing_snapshot:v1", RECEIPT_CHAIN),
         b: (b"icn:baseline:standing_snapshot:v1", PROJECTOR),
         reason: TWO_LAYOUTS,
+    },
+    Accepted {
+        a: (b"icn-shared-key-prf-key-commitment-v1", ONE_KEY),
+        b: (b"icn-shared-key-prf-key-commitment-v1", ONE_STEWARD),
+        reason: "the two layouts never have the same length: 34 bytes after the tag for one key, \
+                 1 + 32n for a steward",
     },
 ];
 
@@ -341,16 +352,15 @@ const REGISTRY: &[Domain] = &[
     d(b"gov:action-item:", Blake3, Raw, Production, &["icn/apps/governance/src/actor.rs"]),
     d(b"icn-accumulator-element", Sha3_256, Raw, Production, &["icn/crates/icn-zkp/src/accumulator.rs"]),
     d(b"icn-anchor-v1", Sha256, Raw, Production, &["icn/crates/icn-identity/src/anchor.rs"]),
-    d(b"icn-blind-commitment", Sha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/blind.rs"]),
-    d(b"icn-blind-hash", Sha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/blind.rs"]),
     d(b"icn-enrollment-ack-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
+    d(b"icn-enrollment-answer-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/enrollment.rs"]),
     d(b"icn-enrollment-ceremony-v1", Sha256, Raw, Production, &["icn/crates/icn-steward/src/ceremony/enrollment.rs"]),
     d(b"icn-enrollment-complete-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-enrollment-failed-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-enrollment-participation-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-enrollment-prf-delivery-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
-    d(b"icn-enrollment-token-v1", Sha256, Raw, Production, &["icn/crates/icn-steward/src/token.rs"]),
-    d(b"icn-enrollment-token-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/token.rs"]),
+    d(b"icn-enrollment-token-v2", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/token.rs"]),
+    d(b"icn-enrollment-token-vui-v1", Sha3_256, Raw, Production, &["icn/crates/icn-steward/src/token.rs"]),
     d(b"icn-enrollment-uniqueness-check-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-enrollment-uniqueness-response-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-federation:action:v1", Blake3, Nul, SpecOnly, &["docs/architecture/CANONICAL_ENCODING.md"]),
@@ -379,9 +389,12 @@ const REGISTRY: &[Domain] = &[
     d(b"icn-sdis-ed25519-v", HkdfInfo, Raw, Production, &["icn/crates/icn-crypto-pq/src/kdf.rs"]),
     d(b"icn-sdis-ml-dsa-v", HkdfInfo, Raw, Production, &["icn/crates/icn-crypto-pq/src/kdf.rs"]),
     d(b"icn-sdis-x25519-v", HkdfInfo, Raw, Production, &["icn/crates/icn-crypto-pq/src/kdf.rs"]),
+    d(b"icn-shared-key-prf-answer-v1", HmacSha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/shared_key_prf.rs"]),
+    d(b"icn-shared-key-prf-combine-v1", Sha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/shared_key_prf.rs"]),
+    dn(b"icn-shared-key-prf-key-commitment-v1", Sha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/shared_key_prf.rs"], "one key: 2-byte key id, then the 32-byte key"),
+    dn(b"icn-shared-key-prf-key-commitment-v1", Sha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/shared_key_prf.rs"], "one steward: 1-byte steward number, then 32 bytes for each key held"),
     d(b"icn-steward-announce-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-steward-newvui-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
-    d(b"icn-token-request-v1", Sha3_256, Raw, Production, &["icn/crates/icn-steward/src/enrollment.rs"]),
     d(b"icn-vui-checkpoint-v1", Sha256, Raw, Production, &["icn/crates/icn-steward/src/vui_registry.rs"]),
     d(b"icn-vui-commitment", Sha256, Raw, Production, &["icn/crates/icn-identity/src/anchor.rs", "icn/crates/icn-identity/src/vui.rs"]),
     d(b"icn-vui-commitment-v1", Sha3_256, Raw, Production, &["icn/crates/icn-steward/src/enrollment.rs"]),

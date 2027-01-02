@@ -5,9 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use icn_crypto_pq::{
-    combine_prf_partials, AdditiveSecretSharing, HybridKemKeypair, HybridKeypair, MlDsaKeypair,
-    MlDsaPublicKey, MlDsaSignature, MlKemCiphertext, MlKemKeypair, MlKemPublicKey, PepperShare,
-    PrfPartial, ShareCommitment,
+    AdditiveSecretSharing, HybridKemKeypair, HybridKeypair, MlDsaKeypair, MlDsaPublicKey,
+    MlDsaSignature, MlKemCiphertext, MlKemKeypair, MlKemPublicKey, PepperShare, ShareCommitment,
 };
 
 // =============================================================================
@@ -496,48 +495,6 @@ mod threshold_tests {
         let reconstructed =
             AdditiveSecretSharing::reconstruct(&shares).expect("Reconstruction should succeed");
         assert_eq!(reconstructed, secret, "Reconstructed secret should match");
-    }
-
-    /// Test threshold PRF computation
-    #[test]
-    fn test_threshold_prf() {
-        // Create pepper shares using proper splitting
-        let pepper = [0xABu8; 32];
-        let shares = AdditiveSecretSharing::split(&pepper, 3).expect("Split should succeed");
-
-        let input = b"credential_hash_input";
-
-        // Each steward computes PRF partial
-        let partials: Vec<PrfPartial> = shares
-            .iter()
-            .map(|s| PrfPartial::compute(s, input))
-            .collect();
-
-        assert_eq!(partials.len(), 3, "Should have 3 partials");
-
-        // Combine partials
-        let combined = combine_prf_partials(&partials, 3).expect("Combine should succeed");
-        assert_eq!(combined.len(), 32, "Combined output should be 32 bytes");
-
-        // Same input should produce same output
-        let partials2: Vec<PrfPartial> = shares
-            .iter()
-            .map(|s| PrfPartial::compute(s, input))
-            .collect();
-        let combined2 = combine_prf_partials(&partials2, 3).expect("Combine should succeed");
-        assert_eq!(combined, combined2, "Same input should produce same output");
-
-        // Different input should produce different output
-        let different_input = b"different_credential_hash";
-        let partials3: Vec<PrfPartial> = shares
-            .iter()
-            .map(|s| PrfPartial::compute(s, different_input))
-            .collect();
-        let combined3 = combine_prf_partials(&partials3, 3).expect("Combine should succeed");
-        assert_ne!(
-            combined, combined3,
-            "Different input should produce different output"
-        );
     }
 
     /// Test share commitment verification

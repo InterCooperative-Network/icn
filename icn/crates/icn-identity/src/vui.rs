@@ -2,13 +2,14 @@
 //!
 //! A VUI is a privacy-preserving identifier that proves uniqueness
 //! without revealing the underlying identity data. It's computed via
-//! a distributed PRF (Pseudo-Random Function) by the whole steward committee.
+//! a threshold PRF (Pseudo-Random Function) by the steward network.
 //!
 //! # Protocol
 //!
 //! 1. User provides identity data (ID document, biometrics, etc.) to stewards
-//! 2. Each steward computes a PRF partial: partial_i = HMAC(pepper_share_i, data_hash)
-//! 3. User combines partials to get VUI = H(combine(partials))
+//! 2. Each steward answers with HMAC(key, data_hash) for every shared key it holds
+//! 3. Answers from any `t` stewards are combined into the VUI
+//!    (see `icn_crypto_pq::shared_key_prf`)
 //! 4. VUI is stored as commitment in the anchor
 //!
 //! # Properties
@@ -18,7 +19,7 @@
 //! - **Unlinkable**: Without pepper, can't reverse VUI to identity
 //! - **Distributed**: No single steward knows the full pepper
 
-use icn_crypto_pq::{combine_prf_partials, PrfPartial};
+use icn_crypto_pq::{combine_answers, Committee, StewardAnswer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -56,15 +57,15 @@ impl Vui {
         commitment
     }
 
-    /// Combine PRF partials from stewards to compute VUI
+    /// Combine steward answers into the VUI
     ///
-    /// This is the client-side computation after receiving one partial from
-    /// every steward in the committee. A subset is refused, because it would
-    /// give the same person a different VUI.
-    pub fn from_partials(partials: &[PrfPartial], committee_size: u8) -> anyhow::Result<Self> {
-        let combined = combine_prf_partials(partials, committee_size)
-            .map_err(|e| anyhow::anyhow!("Failed to combine PRF partials: {e}"))?;
-        Ok(Vui(combined))
+    /// Any sufficient group of honest stewards gives the same VUI. This does not
+    /// say whether the result was cross-checked; use
+    /// [`icn_crypto_pq::combine_answers`] directly where that matters.
+    pub fn from_answers(committee: Committee, answers: &[StewardAnswer]) -> anyhow::Result<Self> {
+        let combined = combine_answers(committee, answers)
+            .map_err(|e| anyhow::anyhow!("Failed to combine steward answers: {e}"))?;
+        Ok(Vui(combined.value))
     }
 
     /// Get as hex string
@@ -155,41 +156,12 @@ impl VuiRequest {
 /// Response from steward with PRF partial
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VuiResponse {
-    /// PRF partial from this steward
-    pub partial: SerializedPartial,
-    /// Steward index (for combining)
-    pub steward_index: u8,
+    /// This steward's PRF answer
+    pub answer: StewardAnswer,
     /// Original nonce (for correlation)
     pub nonce: [u8; 16],
-    /// Commitment to the pepper share (for verification)
-    pub share_commitment: [u8; 32],
-}
-
-/// Serializable PRF partial for threshold combination
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SerializedPartial {
-    /// Shard index (1-based)
-    pub index: u8,
-    /// Partial PRF value from this shard
-    pub value: [u8; 32],
-}
-
-impl SerializedPartial {
-    /// Convert to PrfPartial for combination
-    pub fn to_prf_partial(&self) -> PrfPartial {
-        PrfPartial {
-            index: self.index,
-            value: self.value,
-        }
-    }
-
-    /// Create from PrfPartial
-    pub fn from_prf_partial(partial: &PrfPartial) -> Self {
-        Self {
-            index: partial.index,
-            value: partial.value,
-        }
-    }
+    /// Commitment to the steward's shared keys (for verification)
+    pub key_commitment: [u8; 32],
 }
 
 /// VUI registry entry for uniqueness checking
@@ -219,7 +191,7 @@ pub struct VuiAttestation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use icn_crypto_pq::PepperShare;
+    use icn_crypto_pq::{SharedKey, StewardKeys};
 
     #[test]
     fn test_vui_from_bytes() {
@@ -242,18 +214,32 @@ mod tests {
     }
 
     #[test]
-    fn test_vui_from_partials() {
-        let share1 = PepperShare::new(1, [1u8; 32]);
-        let share2 = PepperShare::new(2, [2u8; 32]);
-        let input = [42u8; 32];
+    fn test_vui_from_answers() {
+        let committee = Committee::new(2, 3).unwrap();
+        let keys: Vec<_> = committee
+            .key_ids()
+            .map(|id| (id, SharedKey::generate()))
+            .collect();
+        let answer = |steward: u8| {
+            let own = keys.iter().filter(|(id, _)| id.is_held_by(steward));
+            StewardKeys::new(committee, steward, own.cloned())
+                .unwrap()
+                .answer(&[42u8; 32])
+        };
 
-        let partial1 = icn_crypto_pq::threshold::PrfPartial::compute(&share1, &input);
-        let partial2 = icn_crypto_pq::threshold::PrfPartial::compute(&share2, &input);
+        let vui = Vui::from_answers(committee, &[answer(1), answer(2)]).unwrap();
+        assert_eq!(
+            vui,
+            Vui::from_answers(committee, &[answer(3), answer(2)]).unwrap()
+        );
+        assert!(Vui::from_answers(committee, &[answer(1)]).is_err());
 
-        assert!(Vui::from_partials(std::slice::from_ref(&partial1), 2).is_err());
-        let vui = Vui::from_partials(&[partial1, partial2], 2).unwrap();
-
-        assert_eq!(vui.as_bytes().len(), 32);
+        // An answer survives serialization
+        let json = serde_json::to_string(&answer(1)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StewardAnswer>(&json).unwrap(),
+            answer(1)
+        );
     }
 
     #[test]
@@ -306,19 +292,5 @@ mod tests {
         // Should have randomness
         assert_ne!(request.ephemeral_public, [0u8; 32]);
         assert_ne!(request.nonce, [0u8; 16]);
-    }
-
-    #[test]
-    fn test_serialized_partial_roundtrip() {
-        let original = PrfPartial {
-            index: 5,
-            value: [42u8; 32],
-        };
-
-        let serialized = SerializedPartial::from_prf_partial(&original);
-        let restored = serialized.to_prf_partial();
-
-        assert_eq!(original.index, restored.index);
-        assert_eq!(original.value, restored.value);
     }
 }

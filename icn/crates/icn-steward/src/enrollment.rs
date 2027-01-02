@@ -3,9 +3,9 @@
 //! This module provides the high-level enrollment service that coordinates:
 //! 1. Proof-of-personhood verification
 //! 2. Multi-steward ceremony coordination
-//! 3. VUI computation via a PRF distributed over all stewards (no t-of-n mode)
+//! 3. VUI computation via a threshold PRF with shared keys
 //! 4. Uniqueness verification against registry
-//! 5. Token issuance via blind signatures (not implemented; always refused)
+//! 5. Issuance of a token signed by the steward
 //!
 //! # Protocol Overview
 //!
@@ -24,9 +24,7 @@
 //!   │                      │  partials │
 //!   │                      └─────┬─────┘
 //!   │                            │
-//!   │<── PrfPartials ────────────│  (encrypted partials from all stewards)
-//!   │                            │
-//!   │─── BlindedTokenRequest ───>│  (after computing VUI locally)
+//!   │<── StewardAnswers ─────────│  (encrypted answers from t stewards)
 //!   │                            │
 //!   │                      ┌─────┴─────┐
 //!   │                      │  Check    │
@@ -34,23 +32,23 @@
 //!   │                      │  unique   │
 //!   │                      └─────┬─────┘
 //!   │                            │
-//!   │<── BlindedSignature ───────│  (if VUI is unique)
-//!   │                            │
-//!   │  (unblind locally)         │
+//!   │<── EnrollmentToken ────────│  (if VUI is unique)
 //!   │                            │
 //!   └────────────────────────────┘
 //! ```
 
-use anyhow::{bail, Result};
-use icn_crypto_pq::threshold::{combine_prf_partials, PepperShare, PrfPartial, ShareCommitment};
-use icn_identity::Did;
+use anyhow::{bail, Context, Result};
+use icn_crypto_pq::{combine_answers, CombinedPrf, Committee, StewardAnswer, StewardKeys};
+use icn_identity::{Did, KeyPair};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::ceremony::enrollment::{EnrollmentCeremony, EnrollmentResult, ShareContribution};
-use crate::ceremony::CeremonyId;
+use crate::ceremony::enrollment::{
+    EnrollmentCeremony, EnrollmentPhase, EnrollmentResult, ShareContribution,
+};
+use crate::ceremony::{CeremonyId, CeremonyState};
 use crate::token::EnrollmentToken;
 use crate::vui_registry::{LocalCheckResult, VuiRegistry};
 
@@ -58,10 +56,6 @@ use crate::vui_registry::{LocalCheckResult, VuiRegistry};
 #[derive(Debug, Clone)]
 pub struct EnrollmentConfig {
     /// Threshold of stewards required (t in t-of-n)
-    ///
-    /// Must equal `total_stewards` for now. The VUI computation has no t-of-n
-    /// mode, so `EnrollmentService` refuses ceremonies configured with t < n
-    /// (including the default 3-of-5) rather than give one person several VUIs.
     pub threshold: u32,
     /// Total number of stewards (n in t-of-n)
     pub total_stewards: u32,
@@ -72,21 +66,15 @@ pub struct EnrollmentConfig {
 }
 
 impl EnrollmentConfig {
-    /// Number of stewards whose partials the VUI computation needs.
-    ///
-    /// Fails unless the configuration asks for every steward.
-    pub fn committee_size(&self) -> Result<u8> {
-        if self.threshold != self.total_stewards {
-            bail!(
-                "{}-of-{} enrollment is not supported: the VUI computation needs every steward",
-                self.threshold,
-                self.total_stewards
-            );
-        }
-        match u8::try_from(self.total_stewards) {
-            Ok(n) if n > 0 => Ok(n),
-            _ => bail!("Steward committee size must be between 1 and 255"),
-        }
+    /// The t-of-n committee this configuration describes
+    pub fn committee(&self) -> Result<Committee> {
+        let (Ok(threshold), Ok(stewards)) = (
+            u8::try_from(self.threshold),
+            u8::try_from(self.total_stewards),
+        ) else {
+            bail!("Steward committee is too large");
+        };
+        Ok(Committee::new(threshold, stewards)?)
     }
 }
 
@@ -155,38 +143,77 @@ impl EnrollmentRequest {
 pub struct CeremonyStartResponse {
     /// Ceremony identifier
     pub ceremony_id: CeremonyId,
+    /// When the ceremony started; stewards need it to join
+    pub started_at: u64,
     /// Participating stewards
     pub stewards: Vec<Did>,
     /// Expected completion time
     pub expected_completion: u64,
 }
 
-/// PRF partial from a steward (encrypted to user)
+/// PRF answer from a steward (encrypted to user)
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptedPrfPartial {
-    /// Steward who computed this partial
+pub struct EncryptedStewardAnswer {
+    /// Steward who computed this answer
     pub steward_did: Did,
-    /// Share index for combination
-    pub share_index: u8,
-    /// Encrypted partial value (encrypted to user's public key)
-    pub encrypted_value: Vec<u8>,
-    /// Commitment for verification
+    /// Steward number for combination
+    pub steward_index: u8,
+    /// Encrypted answer (encrypted to user's public key)
+    pub encrypted_answer: Vec<u8>,
+    /// Commitment to the steward's keys, for verification
     pub commitment: [u8; 32],
-    /// Signature over the partial
+    /// Signature over the answer
     pub signature: Vec<u8>,
 }
 
-/// Request to complete enrollment with blinded token
+/// A steward's PRF answer, signed for one ceremony
+///
+/// Without the signature anyone could make up answers that agree with each other
+/// and obtain a token for an identifier that no steward computed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlindedTokenRequest {
-    /// Ceremony this request is for
-    pub ceremony_id: CeremonyId,
-    /// Blinded message for signature
-    pub blinded_message: Vec<u8>,
-    /// VUI hash for uniqueness check
-    pub vui_hash: [u8; 32],
-    /// Proof that VUI was correctly computed (ZKP placeholder)
-    pub vui_proof: Vec<u8>,
+pub struct SignedStewardAnswer {
+    /// The PRF answer
+    pub answer: StewardAnswer,
+    /// Ed25519 signature by the answering steward
+    pub signature: Vec<u8>,
+}
+
+impl SignedStewardAnswer {
+    /// Sign `answer` for the ceremony `ceremony_id`
+    pub fn sign(steward: &KeyPair, ceremony_id: &CeremonyId, answer: StewardAnswer) -> Self {
+        let signature = steward
+            .sign(&Self::signing_message(ceremony_id, &answer))
+            .to_bytes()
+            .to_vec();
+        Self { answer, signature }
+    }
+
+    /// Check that `steward` signed this answer for the ceremony `ceremony_id`
+    pub fn verify(&self, steward: &Did, ceremony_id: &CeremonyId) -> Result<()> {
+        let signature = ed25519_dalek::Signature::from_slice(&self.signature)
+            .context("Malformed steward answer signature")?;
+        steward
+            .to_verifying_key()
+            .context("Steward DID holds no public key")?
+            .verify_strict(
+                &Self::signing_message(ceremony_id, &self.answer),
+                &signature,
+            )
+            .context("Steward answer signature is invalid")
+    }
+
+    /// Every part has a fixed length except the list of values, which comes last.
+    fn signing_message(ceremony_id: &CeremonyId, answer: &StewardAnswer) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"icn-enrollment-answer-v1");
+        msg.extend_from_slice(ceremony_id);
+        msg.push(answer.steward);
+        for (id, value) in &answer.values {
+            msg.extend_from_slice(&id.to_be_bytes());
+            msg.extend_from_slice(value);
+        }
+        msg
+    }
 }
 
 /// Enrollment service state
@@ -195,10 +222,12 @@ pub struct EnrollmentService {
     config: EnrollmentConfig,
     /// This steward's DID
     steward_did: Did,
-    /// This steward's pepper share
-    pepper_share: Option<PepperShare>,
-    /// Share commitment (public)
-    share_commitment: Option<ShareCommitment>,
+    /// The stewards of the committee; steward number `i` is at `i - 1`
+    roster: Vec<Did>,
+    /// This steward's shared PRF keys
+    steward_keys: Option<StewardKeys>,
+    /// This steward's signing key, for enrollment tokens
+    signing_key: Option<KeyPair>,
     /// Active ceremonies
     ceremonies: HashMap<CeremonyId, EnrollmentCeremony>,
     /// VUI registry for uniqueness checking
@@ -213,23 +242,58 @@ impl EnrollmentService {
         Self {
             config,
             steward_did,
-            pepper_share: None,
-            share_commitment: None,
+            roster: Vec::new(),
+            steward_keys: None,
+            signing_key: None,
             ceremonies: HashMap::new(),
             vui_registry: VuiRegistry::with_defaults(),
             issued_tokens: HashMap::new(),
         }
     }
 
-    /// Initialize with a pepper share
-    pub fn set_pepper_share(&mut self, share: PepperShare) {
-        self.share_commitment = Some(ShareCommitment::commit(&share));
-        self.pepper_share = Some(share);
+    /// Set who the stewards of the committee are, in order of steward number
+    ///
+    /// Until this is set, no contribution or answer is accepted.
+    pub fn set_roster(&mut self, roster: Vec<Did>) -> Result<()> {
+        let stewards = usize::from(self.config.committee()?.stewards());
+        if roster.len() != stewards {
+            bail!(
+                "The committee has {stewards} stewards, got {}",
+                roster.len()
+            );
+        }
+        if (1..roster.len()).any(|i| roster[..i].contains(&roster[i])) {
+            bail!("A steward is listed twice");
+        }
+        self.roster = roster;
+        Ok(())
     }
 
-    /// Get this steward's share commitment (public)
-    pub fn share_commitment(&self) -> Option<&ShareCommitment> {
-        self.share_commitment.as_ref()
+    /// Install this steward's shared PRF keys
+    ///
+    /// Refuses keys made for a different committee than the configured one.
+    pub fn set_steward_keys(&mut self, keys: StewardKeys) -> Result<()> {
+        if keys.committee() != self.config.committee()? {
+            bail!("Shared keys belong to a different steward committee");
+        }
+        self.steward_keys = Some(keys);
+        Ok(())
+    }
+
+    /// Install the key that signs enrollment tokens
+    ///
+    /// Refuses a key that does not belong to this steward's DID.
+    pub fn set_signing_key(&mut self, key: KeyPair) -> Result<()> {
+        if key.did() != &self.steward_did {
+            bail!("Signing key does not belong to this steward");
+        }
+        self.signing_key = Some(key);
+        Ok(())
+    }
+
+    /// Public commitment to this steward's shared keys
+    pub fn key_commitment(&self) -> Option<[u8; 32]> {
+        self.steward_keys.as_ref().map(StewardKeys::commitment)
     }
 
     /// Get this steward's DID
@@ -239,7 +303,7 @@ impl EnrollmentService {
 
     /// Start a new enrollment ceremony (coordinator role)
     pub fn start_ceremony(&mut self, request: &EnrollmentRequest) -> Result<CeremonyStartResponse> {
-        self.config.committee_size()?;
+        self.config.committee()?;
 
         let now = icn_time::current_timestamp_secs();
 
@@ -266,21 +330,68 @@ impl EnrollmentService {
 
         Ok(CeremonyStartResponse {
             ceremony_id,
+            started_at: now,
             stewards: vec![self.steward_did.clone()], // Will be populated via gossip
             expected_completion,
         })
     }
 
-    /// Compute PRF partial for a ceremony (participant role)
-    pub fn compute_prf_partial(
+    /// Join a ceremony that another steward coordinates (participant role)
+    ///
+    /// The ceremony ID follows from the commitment and the coordinator's start
+    /// time, so that answers signed here fit the coordinator's ceremony.
+    pub fn join_ceremony(
+        &mut self,
+        coordinator: &Did,
+        vui_commitment: [u8; 32],
+        pathway_hash: [u8; 8],
+        started_at: u64,
+    ) -> Result<CeremonyId> {
+        if !self.roster.contains(coordinator) {
+            bail!("Coordinator is not a steward of this committee");
+        }
+        let now = icn_time::current_timestamp_secs();
+        if started_at > now.saturating_add(EnrollmentToken::MAX_CLOCK_SKEW_SECS) {
+            bail!("Ceremony starts in the future");
+        }
+
+        let ceremony_id = EnrollmentCeremony::generate_ceremony_id(&vui_commitment, started_at);
+        if self.ceremonies.contains_key(&ceremony_id) {
+            bail!("Ceremony already exists for this commitment");
+        }
+        let mut ceremony = EnrollmentCeremony::new(
+            ceremony_id,
+            coordinator.clone(),
+            vui_commitment,
+            pathway_hash,
+            self.config.threshold,
+        );
+        ceremony.state.started_at = started_at;
+        ceremony.state.expires_at = started_at.saturating_add(CeremonyState::DEFAULT_TIMEOUT_SECS);
+        if ceremony.state.is_expired() {
+            bail!("Ceremony has expired");
+        }
+        self.ceremonies.insert(ceremony_id, ceremony);
+        Ok(ceremony_id)
+    }
+
+    /// Compute and sign this steward's PRF answer for a ceremony (participant role)
+    ///
+    /// Refuses identity data other than what the ceremony committed to.
+    pub fn compute_answer(
         &self,
         ceremony_id: &CeremonyId,
         id_data_hash: &[u8; 32],
-    ) -> Result<PrfPartial> {
-        let pepper_share = self
-            .pepper_share
+        commitment_salt: &[u8; 16],
+    ) -> Result<SignedStewardAnswer> {
+        let keys = self
+            .steward_keys
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Pepper share not initialized"))?;
+            .ok_or_else(|| anyhow::anyhow!("Shared keys not initialized"))?;
+        let signing_key = self
+            .signing_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Steward signing key not initialized"))?;
 
         // Verify ceremony exists and is in correct phase
         let ceremony = self
@@ -292,8 +403,17 @@ impl EnrollmentService {
             bail!("Ceremony has expired");
         }
 
-        // Compute PRF partial
-        Ok(PrfPartial::compute(pepper_share, id_data_hash))
+        if EnrollmentRequest::compute_commitment(id_data_hash, commitment_salt)
+            != ceremony.vui_commitment
+        {
+            bail!("Identity data does not match the ceremony's commitment");
+        }
+
+        Ok(SignedStewardAnswer::sign(
+            signing_key,
+            ceremony_id,
+            keys.answer(id_data_hash),
+        ))
     }
 
     /// Add a share contribution to a ceremony
@@ -302,6 +422,10 @@ impl EnrollmentService {
         ceremony_id: &CeremonyId,
         contribution: ShareContribution,
     ) -> Result<()> {
+        if !self.roster.contains(&contribution.steward_did) {
+            bail!("Contribution is not from a steward of this committee");
+        }
+
         let ceremony = self
             .ceremonies
             .get_mut(ceremony_id)
@@ -312,13 +436,30 @@ impl EnrollmentService {
     }
 
     /// Complete VUI computation phase
+    ///
+    /// Every answer must be signed for this ceremony by the steward that the roster
+    /// lists under its number. Those stewards become the recorded participants.
+    ///
+    /// Check [`CombinedPrf::cross_checked`] to learn whether one dishonest
+    /// steward could have changed the result.
     pub fn complete_vui_computation(
         &mut self,
         ceremony_id: &CeremonyId,
-        partials: &[PrfPartial],
-    ) -> Result<[u8; 32]> {
-        // Combine partials to compute VUI (refuses an incomplete committee)
-        let vui = combine_prf_partials(partials, self.config.committee_size()?)?;
+        answers: &[SignedStewardAnswer],
+    ) -> Result<CombinedPrf> {
+        let mut participants = Vec::with_capacity(answers.len());
+        for signed in answers {
+            let steward = usize::from(signed.answer.steward)
+                .checked_sub(1)
+                .and_then(|i| self.roster.get(i))
+                .ok_or_else(|| anyhow::anyhow!("Answer is not from a steward of this committee"))?;
+            signed.verify(steward, ceremony_id)?;
+            participants.push(steward.clone());
+        }
+
+        // Combine answers to compute VUI (refuses fewer than `threshold` stewards)
+        let answers: Vec<_> = answers.iter().map(|signed| signed.answer.clone()).collect();
+        let vui = combine_answers(self.config.committee()?, &answers)?;
 
         // Update ceremony state
         let ceremony = self
@@ -327,7 +468,8 @@ impl EnrollmentService {
             .ok_or_else(|| anyhow::anyhow!("Ceremony not found"))?;
 
         ceremony.begin_vui_computation()?;
-        ceremony.set_vui_hash(vui)?;
+        ceremony.set_vui_hash(vui.value)?;
+        ceremony.state.participants = participants;
 
         Ok(vui)
     }
@@ -351,8 +493,10 @@ impl EnrollmentService {
                 return Ok(false);
             }
             LocalCheckResult::PossiblyRegistered => {
-                // Bloom filter positive but not in exact set - likely unique
-                // In production, would do distributed check
+                // Another steward may have registered this person: VUIs learned by
+                // sync are only in the Bloom filter. Rare false positives are
+                // refused too, until stewards can ask each other.
+                bail!("VUI may already be registered with another steward");
             }
             LocalCheckResult::NotRegistered => {
                 // Definitely unique
@@ -364,18 +508,47 @@ impl EnrollmentService {
         Ok(true)
     }
 
-    /// Issue blinded signature for enrollment token
-    ///
-    /// Always refuses. No blind signature scheme is implemented, and returning a
-    /// placeholder would let an enrollment complete with a token that nobody can
-    /// verify and that claims an unlinkability it does not have. The ceremony
-    /// and the VUI registry are left unchanged.
-    pub fn issue_blinded_signature(
-        &mut self,
-        _ceremony_id: &CeremonyId,
-        _blinded_message: &[u8],
-    ) -> Result<EnrollmentResult> {
-        bail!("Enrollment token issuance is unavailable: no blind signature scheme is implemented")
+    /// Register the VUI and issue the signed enrollment token
+    pub fn issue_token(&mut self, ceremony_id: &CeremonyId) -> Result<EnrollmentResult> {
+        let signing_key = self
+            .signing_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Steward signing key not initialized"))?;
+        let ceremony = self
+            .ceremonies
+            .get_mut(ceremony_id)
+            .ok_or_else(|| anyhow::anyhow!("Ceremony not found"))?;
+
+        if ceremony.state.is_expired() {
+            bail!("Ceremony has expired");
+        }
+        if ceremony.phase != EnrollmentPhase::IssuingToken {
+            bail!("Uniqueness has not been confirmed for this ceremony");
+        }
+        let vui = ceremony
+            .vui_hash
+            .ok_or_else(|| anyhow::anyhow!("VUI not computed"))?;
+
+        // Register first. Another ceremony for the same person may have finished
+        // since uniqueness was confirmed, and only one of them may get a token.
+        if let Err(e) = self.vui_registry.register(
+            vui,
+            self.steward_did.clone(), // registered_by (coordinator in this case)
+            self.steward_did.clone(), // witnessing_steward
+        ) {
+            ceremony.fail(format!("VUI registration refused: {e}"));
+            bail!("VUI registration refused: {e}");
+        }
+
+        let token = EnrollmentToken::issue(
+            signing_key,
+            &vui,
+            icn_time::current_timestamp_secs(),
+            self.config.token_validity.as_secs(),
+        );
+        let result = ceremony.complete(token.clone())?;
+        self.issued_tokens.insert(token.token_id, token);
+        Ok(result)
     }
 
     /// Get ceremony status
@@ -417,8 +590,8 @@ pub struct EnrollmentClient {
     id_data_hash: [u8; 32],
     /// Active enrollment request
     request: Option<EnrollmentRequest>,
-    /// Collected PRF partials
-    collected_partials: Vec<PrfPartial>,
+    /// Collected steward answers
+    answers: Vec<StewardAnswer>,
     /// Computed VUI
     vui: Option<[u8; 32]>,
 }
@@ -429,7 +602,7 @@ impl EnrollmentClient {
         Self {
             id_data_hash,
             request: None,
-            collected_partials: Vec::new(),
+            answers: Vec::new(),
             vui: None,
         }
     }
@@ -443,26 +616,20 @@ impl EnrollmentClient {
         self.request.as_ref().unwrap()
     }
 
-    /// Add a PRF partial from a steward
-    pub fn add_partial(&mut self, partial: PrfPartial) {
-        self.collected_partials.push(partial);
+    /// Add a steward's answer
+    pub fn add_answer(&mut self, answer: StewardAnswer) {
+        self.answers.push(answer);
     }
 
-    /// Check if we have enough partials
-    pub fn has_enough_partials(&self, threshold: usize) -> bool {
-        self.collected_partials.len() >= threshold
+    /// Check if we have enough answers
+    pub fn has_enough_answers(&self, threshold: usize) -> bool {
+        self.answers.len() >= threshold
     }
 
-    /// Compute VUI from collected partials
-    ///
-    /// Needs exactly one partial from each of the `committee_size` stewards.
-    pub fn compute_vui(&mut self, committee_size: u8) -> Result<[u8; 32]> {
-        if self.collected_partials.is_empty() {
-            bail!("No partials collected");
-        }
-
-        let vui = combine_prf_partials(&self.collected_partials, committee_size)?;
-        self.vui = Some(vui);
+    /// Compute VUI from the collected answers
+    pub fn compute_vui(&mut self, committee: Committee) -> Result<CombinedPrf> {
+        let vui = combine_answers(committee, &self.answers)?;
+        self.vui = Some(vui.value);
         Ok(vui)
     }
 
@@ -470,53 +637,210 @@ impl EnrollmentClient {
     pub fn vui(&self) -> Option<[u8; 32]> {
         self.vui
     }
-
-    /// Create blinded token request
-    pub fn create_blinded_request(&self, ceremony_id: CeremonyId) -> Result<BlindedTokenRequest> {
-        let vui = self
-            .vui
-            .ok_or_else(|| anyhow::anyhow!("VUI not computed"))?;
-
-        // In production, this would blind the message
-        // For now, we use a simple hash
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"icn-token-request-v1");
-        hasher.update(vui);
-        hasher.update(ceremony_id);
-        let blinded_message = hasher.finalize().to_vec();
-
-        Ok(BlindedTokenRequest {
-            ceremony_id,
-            blinded_message,
-            vui_hash: vui,
-            vui_proof: Vec::new(), // Placeholder for ZKP
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use icn_crypto_pq::SharedKey;
 
-    fn test_did() -> Did {
-        let keypair = icn_identity::KeyPair::generate().unwrap();
-        keypair.did().clone()
+    fn deal(committee: Committee) -> Vec<StewardKeys> {
+        let keys: Vec<_> = committee
+            .key_ids()
+            .map(|id| (id, SharedKey::generate()))
+            .collect();
+        (1..=committee.stewards())
+            .map(|s| {
+                let own = keys.iter().filter(|(id, _)| id.is_held_by(s)).cloned();
+                StewardKeys::new(committee, s, own).unwrap()
+            })
+            .collect()
     }
 
-    fn all_of(total_stewards: u32) -> EnrollmentConfig {
-        EnrollmentConfig {
-            threshold: total_stewards,
-            total_stewards,
-            ..Default::default()
+    /// A steward's signing key and shared keys
+    struct Steward {
+        signing: KeyPair,
+        keys: StewardKeys,
+    }
+
+    impl Steward {
+        fn answer(&self, ceremony: &CeremonyId, person: [u8; 32]) -> SignedStewardAnswer {
+            SignedStewardAnswer::sign(&self.signing, ceremony, self.keys.answer(&person))
         }
+    }
+
+    /// A 3-of-5 coordinator (steward 1) and all five stewards
+    fn setup() -> (EnrollmentService, Vec<Steward>) {
+        let config = EnrollmentConfig::default();
+        let stewards: Vec<_> = deal(config.committee().unwrap())
+            .into_iter()
+            .map(|keys| Steward {
+                signing: KeyPair::generate().unwrap(),
+                keys,
+            })
+            .collect();
+        let roster: Vec<_> = stewards.iter().map(|s| s.signing.did().clone()).collect();
+        let mut service = EnrollmentService::new(roster[0].clone(), config);
+        service.set_roster(roster).unwrap();
+        service.set_steward_keys(stewards[0].keys.clone()).unwrap();
+        service
+            .set_signing_key(stewards[0].signing.clone())
+            .unwrap();
+        (service, stewards)
+    }
+
+    /// Start a ceremony for `person` that has contributions from `stewards`
+    fn start(
+        service: &mut EnrollmentService,
+        stewards: &[Steward],
+        person: [u8; 32],
+        pathway: u8,
+    ) -> CeremonyId {
+        let request = EnrollmentRequest::new(&person, [pathway; 8]);
+        let id = service.start_ceremony(&request).unwrap().ceremony_id;
+        for s in stewards {
+            service
+                .add_contribution(&id, contribution(s.signing.did().clone()))
+                .unwrap();
+        }
+        id
+    }
+
+    fn contribution(steward_did: Did) -> ShareContribution {
+        ShareContribution {
+            steward_did,
+            encrypted_share: vec![1],
+            share_commitment: [0u8; 32],
+            signature: vec![],
+        }
+    }
+
+    /// Run a ceremony for `person` up to the uniqueness check
+    fn compute(
+        service: &mut EnrollmentService,
+        stewards: &[Steward],
+        person: [u8; 32],
+        pathway: u8,
+    ) -> CeremonyId {
+        let id = start(service, stewards, person, pathway);
+        let answers: Vec<_> = stewards.iter().map(|s| s.answer(&id, person)).collect();
+        service.complete_vui_computation(&id, &answers).unwrap();
+        id
+    }
+
+    /// Answers that nobody in the committee signed for this ceremony must not
+    /// lead to a token, however well they agree with each other.
+    #[test]
+    fn test_unauthenticated_answers_are_refused() {
+        let (mut service, stewards) = setup();
+        let person = [42u8; 32];
+        let id = start(&mut service, &stewards[..3], person, 1);
+        let other = start(&mut service, &stewards[..3], person, 2);
+        let genuine: Vec<_> = stewards[..3]
+            .iter()
+            .map(|s| s.answer(&id, person))
+            .collect();
+
+        // Made-up keys that are consistent with each other, signed by outsiders
+        let invented: Vec<_> = deal(service.config.committee().unwrap())
+            .into_iter()
+            .take(3)
+            .map(|keys| {
+                let signing = KeyPair::generate().unwrap();
+                Steward { signing, keys }.answer(&id, person)
+            })
+            .collect();
+        assert!(service.complete_vui_computation(&id, &invented).is_err());
+
+        // Changed after signing, not signed, from another ceremony, or signed by
+        // a different steward than the number says
+        let bad: [SignedStewardAnswer; 4] = [
+            {
+                let mut a = genuine[2].clone();
+                a.answer.values[0].1[0] ^= 1;
+                a
+            },
+            SignedStewardAnswer {
+                signature: vec![],
+                ..genuine[2].clone()
+            },
+            stewards[2].answer(&other, person),
+            SignedStewardAnswer::sign(&stewards[1].signing, &id, stewards[2].keys.answer(&person)),
+        ];
+        for (i, bad) in bad.into_iter().enumerate() {
+            let answers = [genuine[0].clone(), genuine[1].clone(), bad];
+            assert!(
+                service.complete_vui_computation(&id, &answers).is_err(),
+                "case {i}"
+            );
+        }
+        for number in [0, 6] {
+            let mut answers = genuine.clone();
+            answers[2].answer.steward = number;
+            assert!(service.complete_vui_computation(&id, &answers).is_err());
+        }
+
+        // None of that used up the ceremony
+        service.complete_vui_computation(&id, &genuine).unwrap();
+        assert!(service.verify_uniqueness(&id).unwrap());
+        let result = service.issue_token(&id).unwrap();
+        assert_eq!(result.participants, service.roster[..3].to_vec());
+    }
+
+    #[test]
+    fn test_join_refuses_outsiders_and_bad_times() {
+        let (mut service, stewards) = setup();
+        let coordinator = stewards[1].signing.did();
+        let now = icn_time::current_timestamp_secs();
+        let outsider = KeyPair::generate().unwrap().did().clone();
+        assert!(service
+            .join_ceremony(&outsider, [1; 32], [1; 8], now)
+            .is_err());
+        for started_at in [0, now - 3600, now + 3600, u64::MAX] {
+            assert!(service
+                .join_ceremony(coordinator, [1; 32], [1; 8], started_at)
+                .is_err());
+        }
+        assert_eq!(service.stats().active_ceremonies, 0);
+
+        // The coordinator's clock may differ a little
+        service
+            .join_ceremony(coordinator, [1; 32], [1; 8], now - 5)
+            .unwrap();
+        assert!(service
+            .join_ceremony(coordinator, [1; 32], [1; 8], now - 5)
+            .is_err());
+    }
+
+    #[test]
+    fn test_roster_must_match_the_committee() {
+        let (mut service, stewards) = setup();
+        let roster = service.roster.clone();
+        assert!(service.set_roster(roster[..4].to_vec()).is_err());
+        let mut repeated = roster.clone();
+        repeated[4] = roster[0].clone();
+        assert!(service.set_roster(repeated).is_err());
+
+        // Outsiders can't contribute, and without a roster nobody can
+        let person = [42u8; 32];
+        let id = start(&mut service, &[], person, 1);
+        let outsider = KeyPair::generate().unwrap().did().clone();
+        assert!(service
+            .add_contribution(&id, contribution(outsider))
+            .is_err());
+        service.roster.clear();
+        assert!(service
+            .add_contribution(&id, contribution(roster[1].clone()))
+            .is_err());
+        assert!(service
+            .complete_vui_computation(&id, &[stewards[0].answer(&id, person)])
+            .is_err());
     }
 
     #[test]
     fn test_enrollment_request_creation() {
         let id_data_hash = [42u8; 32];
-        let pathway_hash = [1u8; 8];
-
-        let request = EnrollmentRequest::new(&id_data_hash, pathway_hash);
+        let request = EnrollmentRequest::new(&id_data_hash, [1u8; 8]);
 
         assert!(request.verify_commitment(&id_data_hash));
         assert!(!request.verify_commitment(&[0u8; 32])); // Wrong data fails
@@ -524,190 +848,132 @@ mod tests {
 
     #[test]
     fn test_enrollment_service_creation() {
-        let did = test_did();
-        let service = EnrollmentService::new(did, EnrollmentConfig::default());
-
+        let (service, _) = setup();
         let stats = service.stats();
         assert_eq!(stats.active_ceremonies, 0);
         assert_eq!(stats.registered_vuis, 0);
+        assert!(service.key_commitment().is_some());
     }
 
     #[test]
-    fn test_enrollment_service_with_pepper() {
-        let did = test_did();
-        let mut service = EnrollmentService::new(did, EnrollmentConfig::default());
+    fn test_compute_answer() {
+        let (mut service, stewards) = setup();
+        let person = [42u8; 32];
+        let request = EnrollmentRequest::new(&person, [1u8; 8]);
+        let id = service.start_ceremony(&request).unwrap().ceremony_id;
+        let salt = request.commitment_salt;
 
-        let share = PepperShare::new(1, [99u8; 32]);
-        service.set_pepper_share(share);
+        let signed = service.compute_answer(&id, &person, &salt).unwrap();
+        assert_eq!(signed.answer, stewards[0].keys.answer(&person));
+        signed.verify(service.steward_did(), &id).unwrap();
 
-        assert!(service.share_commitment().is_some());
-    }
-
-    #[test]
-    fn test_start_ceremony() {
-        let did = test_did();
-        let mut service = EnrollmentService::new(did, all_of(5));
-
-        let id_data_hash = [42u8; 32];
-        let pathway_hash = [1u8; 8];
-        let request = EnrollmentRequest::new(&id_data_hash, pathway_hash);
-
-        let response = service.start_ceremony(&request).unwrap();
-        assert!(!response.stewards.is_empty());
-
-        let stats = service.stats();
-        assert_eq!(stats.active_ceremonies, 1);
-    }
-
-    #[test]
-    fn test_compute_prf_partial() {
-        let did = test_did();
-        let mut service = EnrollmentService::new(did, all_of(5));
-
-        let share = PepperShare::new(1, [99u8; 32]);
-        service.set_pepper_share(share);
-
-        let id_data_hash = [42u8; 32];
-        let pathway_hash = [1u8; 8];
-        let request = EnrollmentRequest::new(&id_data_hash, pathway_hash);
-
-        let response = service.start_ceremony(&request).unwrap();
-
-        let partial = service
-            .compute_prf_partial(&response.ceremony_id, &id_data_hash)
-            .unwrap();
-        assert_eq!(partial.index, 1);
-    }
-
-    #[test]
-    fn test_enrollment_client() {
-        let id_data_hash = [42u8; 32];
-        let mut client = EnrollmentClient::new(id_data_hash);
-
-        let request = client.create_request([1u8; 8]);
-        assert!(request.verify_commitment(&id_data_hash));
-
-        // Simulate receiving partials
-        let share1 = PepperShare::new(1, [1u8; 32]);
-        let share2 = PepperShare::new(2, [2u8; 32]);
-        let share3 = PepperShare::new(3, [3u8; 32]);
-
-        client.add_partial(PrfPartial::compute(&share1, &id_data_hash));
-        client.add_partial(PrfPartial::compute(&share2, &id_data_hash));
-        client.add_partial(PrfPartial::compute(&share3, &id_data_hash));
-
-        assert!(client.has_enough_partials(3));
-
-        let vui = client.compute_vui(3).unwrap();
-        assert_eq!(client.vui(), Some(vui));
+        // Only for the person that the ceremony is about
+        assert!(service.compute_answer(&id, &[43u8; 32], &salt).is_err());
+        let mut wrong_salt = salt;
+        wrong_salt[0] ^= 1;
+        assert!(service.compute_answer(&id, &person, &wrong_salt).is_err());
     }
 
     #[test]
     fn test_full_enrollment_flow() {
-        // Setup steward
-        let steward_did = test_did();
-        let mut service = EnrollmentService::new(
-            steward_did,
-            EnrollmentConfig {
-                threshold: 1, // Single steward for test
-                total_stewards: 1,
-                ..Default::default()
-            },
+        let (mut service, keys) = setup();
+        let person = [42u8; 32];
+
+        let id = compute(&mut service, &keys[..3], person, 1);
+        assert!(service.verify_uniqueness(&id).unwrap());
+        let result = service.issue_token(&id).unwrap();
+
+        // The token is verifiable and names this person's VUI
+        let now = icn_time::current_timestamp_secs();
+        result.token.verify(now).unwrap();
+        assert_eq!(&result.token.issuing_steward, service.steward_did());
+        assert_eq!(
+            result.token.vui_commitment,
+            EnrollmentToken::commit_to_vui(&result.vui_hash)
         );
+        assert_eq!(service.stats().registered_vuis, 1);
+        assert_eq!(service.stats().issued_tokens, 1);
 
-        let share = PepperShare::new(1, [99u8; 32]);
-        service.set_pepper_share(share.clone());
+        // A finished ceremony gives no second token
+        assert!(service.issue_token(&id).is_err());
 
-        // Setup client
-        let id_data_hash = [42u8; 32];
-        let mut client = EnrollmentClient::new(id_data_hash);
-        let request = client.create_request([1u8; 8]);
+        // The same person is recognised through a completely different majority
+        let again = compute(&mut service, &keys[2..], person, 2);
+        assert!(!service.verify_uniqueness(&again).unwrap());
+        assert!(service.issue_token(&again).is_err());
 
-        // 1. Start ceremony
-        let response = service.start_ceremony(request).unwrap();
+        // Someone else can enroll
+        let other = compute(&mut service, &keys[1..4], [43u8; 32], 1);
+        assert!(service.verify_uniqueness(&other).unwrap());
+        assert!(service.issue_token(&other).is_ok());
+        assert_eq!(service.stats().registered_vuis, 2);
+    }
 
-        // 2. Compute and collect partial
-        let partial = service
-            .compute_prf_partial(&response.ceremony_id, &id_data_hash)
-            .unwrap();
-        client.add_partial(partial.clone());
+    /// Two ceremonies for one person can both pass the uniqueness check while
+    /// neither is registered. Only the first may get a token.
+    #[test]
+    fn test_parallel_ceremonies_for_one_person_give_one_token() {
+        let (mut service, keys) = setup();
+        let a = compute(&mut service, &keys[..3], [42u8; 32], 1);
+        let b = compute(&mut service, &keys[..3], [42u8; 32], 2);
+        assert!(service.verify_uniqueness(&a).unwrap());
+        assert!(service.verify_uniqueness(&b).unwrap());
 
-        // 3. Add contribution to ceremony
-        let contribution = ShareContribution {
-            steward_did: service.steward_did.clone(),
-            encrypted_share: vec![1, 2, 3],
-            share_commitment: service.share_commitment().unwrap().commitment,
-            signature: vec![4, 5, 6],
-        };
-        service
-            .add_contribution(&response.ceremony_id, contribution)
-            .unwrap();
+        assert!(service.issue_token(&a).is_ok());
+        assert!(service.issue_token(&b).is_err());
+        assert_eq!(service.stats().issued_tokens, 1);
+    }
 
-        // 4. Complete VUI computation (server side)
-        let vui = service
-            .complete_vui_computation(&response.ceremony_id, &[partial])
-            .unwrap();
+    /// A person registered with another steward, known here only through sync,
+    /// must not pass as new.
+    #[test]
+    fn test_person_known_only_through_sync_is_refused() {
+        let (mut service, keys) = setup();
+        let id = compute(&mut service, &keys[..3], [42u8; 32], 1);
+        let vui = service.get_ceremony(&id).unwrap().vui_hash.unwrap();
+        service.vui_registry.apply_sync_batch(&[vui]);
 
-        // 5. Client computes VUI too
-        let client_vui = client.compute_vui(1).unwrap();
-        assert_eq!(vui, client_vui);
-
-        // 6. Verify uniqueness
-        let is_unique = service.verify_uniqueness(&response.ceremony_id).unwrap();
-        assert!(is_unique);
-
-        // 7. Token issuance is refused and changes nothing
-        let token_request = client.create_blinded_request(response.ceremony_id).unwrap();
-        assert!(service
-            .issue_blinded_signature(&response.ceremony_id, &token_request.blinded_message)
-            .is_err());
-        assert_eq!(service.stats().registered_vuis, 0);
-
-        // 8. Register the VUI directly, as completed issuance would
-        service
-            .vui_registry
-            .register(vui, test_did(), service.steward_did.clone())
-            .unwrap();
-
-        // 9. Second enrollment with same VUI should fail
-        let request2 = EnrollmentRequest::new(&id_data_hash, [2u8; 8]);
-        let response2 = service.start_ceremony(&request2).unwrap();
-
-        let partial2 = service
-            .compute_prf_partial(&response2.ceremony_id, &id_data_hash)
-            .unwrap();
-        let contribution2 = ShareContribution {
-            steward_did: service.steward_did.clone(),
-            encrypted_share: vec![1, 2, 3],
-            share_commitment: service.share_commitment().unwrap().commitment,
-            signature: vec![4, 5, 6],
-        };
-        service
-            .add_contribution(&response2.ceremony_id, contribution2)
-            .unwrap();
-        service
-            .complete_vui_computation(&response2.ceremony_id, &[partial2])
-            .unwrap();
-
-        let is_unique2 = service.verify_uniqueness(&response2.ceremony_id).unwrap();
-        assert!(!is_unique2); // Should fail - VUI already exists
+        assert!(service.verify_uniqueness(&id).is_err());
+        assert!(service.issue_token(&id).is_err());
     }
 
     #[test]
-    fn test_threshold_below_total_is_refused() {
-        // The default 3-of-5 cannot give a stable VUI.
-        let mut service = EnrollmentService::new(test_did(), EnrollmentConfig::default());
-        let request = EnrollmentRequest::new(&[42u8; 32], [1u8; 8]);
-        assert!(service.start_ceremony(&request).is_err());
-        assert_eq!(service.stats().active_ceremonies, 0);
+    fn test_token_needs_uniqueness_check_and_signing_key() {
+        let (mut service, keys) = setup();
+        let id = compute(&mut service, &keys[..3], [42u8; 32], 1);
+        assert!(service.issue_token(&id).is_err());
 
-        for total in [0, 256] {
+        assert!(service.verify_uniqueness(&id).unwrap());
+        let key = service.signing_key.take().unwrap();
+        assert!(service.issue_token(&id).is_err());
+        assert_eq!(service.stats().registered_vuis, 0);
+
+        service.set_signing_key(key).unwrap();
+        assert!(service.issue_token(&id).is_ok());
+    }
+
+    #[test]
+    fn test_foreign_keys_are_refused() {
+        let (mut service, _) = setup();
+        assert!(service
+            .set_signing_key(KeyPair::generate().unwrap())
+            .is_err());
+        let other = deal(Committee::new(2, 3).unwrap());
+        assert!(service.set_steward_keys(other[0].clone()).is_err());
+    }
+
+    #[test]
+    fn test_invalid_committee_is_refused() {
+        for (threshold, total_stewards) in [(0, 5), (6, 5), (3, 13), (3, 300)] {
             let config = EnrollmentConfig {
-                threshold: total,
-                total_stewards: total,
+                threshold,
+                total_stewards,
                 ..Default::default()
             };
-            assert!(config.committee_size().is_err(), "total {total}");
+            let did = KeyPair::generate().unwrap().did().clone();
+            let mut service = EnrollmentService::new(did, config);
+            let request = EnrollmentRequest::new(&[42u8; 32], [1u8; 8]);
+            assert!(service.start_ceremony(&request).is_err());
         }
     }
 }

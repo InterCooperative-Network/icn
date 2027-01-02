@@ -3865,7 +3865,6 @@ dependencies = [
  "bloomfilter 3.0.1",
  "ed25519-dalek",
  "hex",
- "hmac",
  "icn-crypto-pq",
  "icn-identity",
  "icn-store",

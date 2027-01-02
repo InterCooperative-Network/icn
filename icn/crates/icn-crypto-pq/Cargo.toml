@@ -58,8 +58,6 @@ serde_json = "1.0"
 default = []
 # Enable threshold cryptography (adds dependencies)
 threshold = []
-# Enable blind signatures
-blind = []
 
 [lints]
 workspace = true
