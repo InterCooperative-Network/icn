@@ -1,0 +1,18 @@
+# Node configuration for the compose stack (mounted at /root/.icn/icn.toml).
+data_dir = "/data/icn"
+
+[network]
+# No multicast link on a container network; peers are reached through bootstrap_peers.
+mdns_enabled = false
+listen_addr = "0.0.0.0:3000"
+rpc_port = 5601
+bootstrap_peers = []
+
+[observability]
+metrics_port = 9100
+# INTENTIONAL exposure: the Prometheus container scrapes icnd:9100 over the compose network, so
+# the exporter must listen on a container interface, not loopback. It is unauthenticated plain
+# HTTP; docker-compose.yml publishes it to the host's loopback only.
+metrics_bind_addr = "0.0.0.0"
+health_port = 8080
+log_level = "info"

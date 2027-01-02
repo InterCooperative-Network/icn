@@ -121,7 +121,7 @@ PrometheusRules include alerts for:
 
 ICN configuration is managed via ConfigMap (`icn-config`). Current settings:
 
-- **Network**: Listen on 0.0.0.0:7777, mDNS enabled
+- **Network**: Listen on 0.0.0.0:7777, mDNS disabled (`mdns_enabled = false` in `configmap.yaml`; the live cluster may still run an older ConfigMap)
 - **Region**: faherty-homelab
 - **Cluster ID**: k3s-icn
 - **Role**: edge

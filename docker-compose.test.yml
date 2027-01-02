@@ -31,7 +31,9 @@ services:
     command: ["--config", "/config/node1.toml"]
     ports:
       - "5001:5001"    # P2P
-      - "9091:9100"    # Metrics (daemon runs on 9100)
+      # Host publish on loopback only: the exporter is unauthenticated and binds `::` in
+      # config/node*.toml so the Prometheus container can scrape it over the compose network.
+      - "127.0.0.1:9091:9100"    # Metrics (daemon runs on 9100)
       - "8081:8080"    # Gateway (if enabled)
     networks:
       - icn_test
@@ -59,7 +61,7 @@ services:
     command: ["--config", "/config/node2.toml"]
     ports:
       - "5002:5002"
-      - "9092:9100"    # Metrics (daemon runs on 9100)
+      - "127.0.0.1:9092:9100"    # Metrics (daemon runs on 9100)
       - "8082:8080"
     networks:
       - icn_test
@@ -87,7 +89,7 @@ services:
     command: ["--config", "/config/node3.toml"]
     ports:
       - "5003:5003"
-      - "9093:9100"    # Metrics (daemon runs on 9100)
+      - "127.0.0.1:9093:9100"    # Metrics (daemon runs on 9100)
       - "8083:8080"
     networks:
       - icn_test
@@ -115,7 +117,7 @@ services:
     command: ["--config", "/config/node4.toml"]
     ports:
       - "5004:5004"
-      - "9094:9100"    # Metrics (daemon runs on 9100)
+      - "127.0.0.1:9094:9100"    # Metrics (daemon runs on 9100)
       - "8084:8080"
     networks:
       - icn_test

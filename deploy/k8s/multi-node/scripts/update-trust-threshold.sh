@@ -3,6 +3,14 @@
 # Update all ICN coop ConfigMaps to set min_trust_threshold = 0.0
 # This fixes connection rejection in cooperative deployments
 #
+# WARNING: this does not patch one key. It REGENERATES each coop's whole ConfigMap from the
+# template below (`kubectl apply`) and then restarts the deployment, so any value an
+# administrator set by hand in the live ConfigMap (bootstrap_peers, mdns_enabled,
+# metrics_bind_addr, ports, topology, ...) is overwritten with the template's. It keeps
+# mdns_enabled = true on purpose (see the template), so it does not change discovery on live coops. Diff the live
+# ConfigMap first (`kubectl -n <ns> get configmap <name> -o yaml`) and copy any hand-set value
+# into the template before running it.
+#
 
 set -e
 
@@ -48,6 +56,9 @@ data:
     [network]
     listen_addr = "0.0.0.0:${QUIC_PORT}"
     rpc_port = ${RPC_PORT}
+    # Kept at the value earlier deploy-coop.sh revisions wrote (true): this script re-applies over RUNNING
+    # coops and must not flip their discovery setting (the daemon ran mDNS regardless of this key
+    # before it was honoured). New coops come from deploy-coop.sh, which writes false.
     mdns_enabled = true
     bootstrap_peers = []
     # Set min_trust_threshold to 0.0 for cooperative deployment
@@ -56,6 +67,8 @@ data:
 
     [observability]
     metrics_port = ${METRICS_PORT}
+    # Scraped by Prometheus from another pod: bind all interfaces (the default is loopback only).
+    metrics_bind_addr = "::"
     health_port = 8080
     log_level = "info"
 

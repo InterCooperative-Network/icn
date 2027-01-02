@@ -47,6 +47,12 @@ echo ""
 # Check if namespace already exists
 if ssh "$K3S_HOST" "sudo kubectl get namespace $NAMESPACE" &>/dev/null; then
     echo "⚠️  Warning: Namespace $NAMESPACE already exists"
+    echo "    Continuing RE-APPLIES this coop's whole ConfigMap from this script's template:"
+    echo "    mdns_enabled = false, bootstrap_peers = [], metrics_bind_addr = \"::\" and the"
+    echo "    ports/topology below overwrite whatever is set in the live ConfigMap, then the"
+    echo "    deployment is applied. If the running coop has hand-set values (bootstrap_peers,"
+    echo "    mdns_enabled, ...), save them first (kubectl -n $NAMESPACE get configmap"
+    echo "    icn-${COOP_NAME}-config -o yaml) and edit the ConfigMap afterwards, or answer N."
     read -p "Continue anyway? (y/N) " -n 1 -r
     echo
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
@@ -117,7 +123,8 @@ data:
     [network]
     listen_addr = "0.0.0.0:${QUIC_PORT}"
     rpc_port = ${RPC_PORT}
-    mdns_enabled = true
+    # Pod network: multicast does not traverse it, so discovery would only expose the pod.
+    mdns_enabled = false
     bootstrap_peers = []
     # Set min_trust_threshold to 0.0 for cooperative deployment
     # This allows nodes to connect without pre-established trust relationships
@@ -126,6 +133,8 @@ data:
 
     [observability]
     metrics_port = ${METRICS_PORT}
+    # Scraped by Prometheus from another pod: bind all interfaces (the default is loopback only).
+    metrics_bind_addr = "::"
     health_port = 8080
     log_level = "info"
 

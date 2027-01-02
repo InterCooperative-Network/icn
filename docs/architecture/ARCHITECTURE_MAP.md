@@ -551,7 +551,7 @@ pub struct SledStore { db: sled::Db }
 **Key Types:**
 ```rust
 pub fn init_metrics() -> Result<()>;
-pub fn start_metrics_server(port: u16) -> Result<()>;
+pub async fn start_metrics_server(addr: SocketAddr) -> Result<()>;
 pub mod metrics {
     pub mod supervisor { ... }
     pub mod gossip { ... }

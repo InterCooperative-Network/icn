@@ -1612,7 +1612,7 @@ category = "design"
 status = "draft"
 title = "IPv6 Endpoint Sets Design"
 description = "Design for managing multiple network endpoints with IPv6"
-last_updated = "2026-03-10"
+last_updated = "2026-12-15"
 owner = "matt"
 audiences = ["architects", "developers"]
 

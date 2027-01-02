@@ -34,7 +34,9 @@ services:
     ports:
       - "5001:5001"    # P2P
       - "8080:8080"    # Gateway (REST + WebSocket)
-      - "9100:9100"    # Metrics
+      # Host publish on loopback only: the exporter is unauthenticated and binds `::` in
+      # config/node*.toml so the Prometheus container can scrape it over the compose network.
+      - "127.0.0.1:9100:9100"    # Metrics
     networks:
       - icn_network
     restart: unless-stopped
@@ -61,7 +63,7 @@ services:
     command: ["--config", "/config/node2.toml"]
     ports:
       - "5002:5002"
-      - "9101:9100"
+      - "127.0.0.1:9101:9100"
     networks:
       - icn_network
     restart: unless-stopped
@@ -88,7 +90,7 @@ services:
     command: ["--config", "/config/node3.toml"]
     ports:
       - "5003:5003"
-      - "9102:9100"
+      - "127.0.0.1:9102:9100"
     networks:
       - icn_network
     restart: unless-stopped

@@ -52,7 +52,9 @@ def load_config_json(config_path):
 def validate_config(config, schema):
     """Validate configuration against schema."""
     try:
-        validate(instance=config, schema=schema)
+        # format_checker: without it `format` keywords (e.g. metrics_bind_addr's ipv4/ipv6) are
+        # annotations only and any string would pass.
+        validate(instance=config, schema=schema, format_checker=jsonschema.FormatChecker())
         return True, []
     except ValidationError as e:
         return False, [str(e)]

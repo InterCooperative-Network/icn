@@ -11,7 +11,11 @@ services:
     ports:
       - "3000:3000/udp"  # P2P QUIC
       - "8000:8000"      # Gateway HTTP/WS
-      - "9100:9100"      # Metrics
+      # Metrics. The exporter is unauthenticated: it listens on all container interfaces so the
+      # Prometheus container below can scrape it over the compose network (icn.toml), and the host
+      # publish is limited to the loopback interface. Drop the `127.0.0.1:` prefix only if a
+      # scraper OUTSIDE this host must reach it, and then firewall port 9100.
+      - "127.0.0.1:9100:9100"
     environment:
       - RUST_LOG=icn=info,actix_web=info
       # REQUIRED: Set JWT_SECRET in .env file or environment
@@ -22,6 +26,8 @@ services:
       - GATEWAY_PORT=8000
     volumes:
       - icn-data:/data/icn
+      # The image runs `icnd --config /root/.icn/icn.toml`; this file is that configuration.
+      - ./icn.toml:/root/.icn/icn.toml:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
       interval: 30s

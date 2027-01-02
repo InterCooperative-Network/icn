@@ -38,12 +38,14 @@ data:
     [network]
     listen_addr = "[::]:7777"
     rpc_port = 5601
-    mdns_enabled = true
+    mdns_enabled = false
     bootstrap_peers = []
     stun_servers = []
 
     [observability]
     metrics_port = 9100
+    # Scraped by Prometheus from another pod: bind all interfaces (the default is loopback only).
+    metrics_bind_addr = "::"
     health_port = 8080
     log_level = "info"
 

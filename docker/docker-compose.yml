@@ -32,7 +32,9 @@ services:
     ports:
       - "4433:4433/udp"  # QUIC peer transport
       - "5050:5050"      # RPC API
-      - "9100:9100"      # Prometheus metrics
+      # Host publish on loopback only: the exporter is unauthenticated and binds `::`
+      # (config/icn-alpha.toml, icn-beta.toml) for the Prometheus container on the compose network.
+      - "127.0.0.1:9100:9100"      # Prometheus metrics
       - "8080:8080"      # Health check
     volumes:
       - icn-alpha-data:/data
@@ -43,11 +45,15 @@ services:
       - ICN_OBSERVABILITY_HEALTH_PORT=8080
       - ICN_OBSERVABILITY_METRICS_PORT=9100
       - ICN_OBSERVABILITY_LOG_LEVEL=info
-      - ICN_NETWORK_MDNS_ENABLED=false  # Use direct addressing in Docker
+      # NOTE: nothing in icnd reads the ICN_NETWORK_* / ICN_OBSERVABILITY_* / ICN_DATA_DIR
+      # variables (verified by grep; other ICN_* variables are read). The effective settings,
+      # including mdns_enabled = true, come from the mounted config/icn-alpha.toml (LAN/bridge demo).
     command:
       - --config
       - /etc/icn/icn.toml
     restart: unless-stopped
+    # NOTE: docker/Dockerfile installs no curl, so this check cannot pass (see docker/README.md,
+    # "Container won't start"). Behaviour deliberately unchanged.
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s
@@ -69,7 +75,7 @@ services:
     ports:
       - "4434:4433/udp"  # QUIC peer transport
       - "5051:5050"      # RPC API
-      - "9101:9100"      # Prometheus metrics
+      - "127.0.0.1:9101:9101"      # Prometheus metrics (config/icn-beta.toml: metrics_port = 9101)
       - "8081:8080"      # Health check
     volumes:
       - icn-beta-data:/data
@@ -78,13 +84,14 @@ services:
       - ICN_DATA_DIR=/data
       - ICN_NETWORK_LISTEN_ADDR=0.0.0.0:4433
       - ICN_OBSERVABILITY_HEALTH_PORT=8080
-      - ICN_OBSERVABILITY_METRICS_PORT=9100
       - ICN_OBSERVABILITY_LOG_LEVEL=info
-      - ICN_NETWORK_MDNS_ENABLED=false
+      # See the note on icn-alpha: the mounted config/icn-beta.toml decides (mdns_enabled = true).
     command:
       - --config
       - /etc/icn/icn.toml
     restart: unless-stopped
+    # NOTE: docker/Dockerfile installs no curl, so this check cannot pass (see docker/README.md,
+    # "Container won't start"). Behaviour deliberately unchanged.
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s

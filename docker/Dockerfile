@@ -7,8 +7,10 @@
 #   docker build -f docker/Dockerfile -t icn:latest .
 #
 # Run:
-#   docker run -p 4433:4433/udp -p 5050:5050 -p 9100:9100 \
+#   docker run -p 4433:4433/udp -p 5050:5050 \
 #     -v ~/.icn:/data icn:latest
+# (The metrics exporter is loopback inside the container by default, so 9100 is not published;
+#  see docker/docker-compose.dev.yml for how to read or expose it.)
 
 # ============================================================================
 # Stage 1: Build environment

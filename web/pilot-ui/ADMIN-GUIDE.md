@@ -1043,8 +1043,8 @@ data_dir = "/var/lib/icn"
 # Listen address for P2P
 listen_addr = "0.0.0.0:7000"
 
-# mDNS discovery enabled
-mdns_enabled = true
+# mDNS LAN discovery is opt-in (LAN demo only): peers are reached via bootstrap_peers
+mdns_enabled = false  # opt-in; LAN demo only
 
 [gateway]
 # Enable REST API gateway

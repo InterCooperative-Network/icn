@@ -15,8 +15,12 @@ data_dir = "~/.icn"
 # NETWORK CONFIGURATION
 # =============================================================================
 [network]
-# Enable mDNS local network discovery
-mdns_enabled = true
+# mDNS local network discovery. OFF by default and for ordinary nodes.
+# LAN demo only: advertises and browses on the local multicast group (UDP 5353) -- set
+# `mdns_enabled = true` only on a trusted LAN where you want nodes to find each other
+# without `bootstrap_peers`. It announces this node's DID, host name and QUIC port to
+# the local link and accepts unauthenticated advertisements from it.
+mdns_enabled = false
 
 # QUIC/TLS listen address (format: "IP:PORT")
 listen_addr = "0.0.0.0:7777"
@@ -53,6 +57,9 @@ min_trust_threshold = 0.1
 [observability]
 # Prometheus metrics server port
 metrics_port = 9100
+# Address the metrics exporter binds (IP literal). Absent = 127.0.0.1 (loopback only).
+# Use "::" or "0.0.0.0" only when another host/container must scrape it; the exporter is unauthenticated.
+# metrics_bind_addr = "127.0.0.1"
 
 # Health check server port
 health_port = 8080

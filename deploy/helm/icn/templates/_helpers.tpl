@@ -47,3 +47,12 @@ Selector labels
 app.kubernetes.io/name: {{ include "icn.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{/*
+Non-empty ("true") when the configured metrics bind address is reachable from outside the pod,
+that is when it is not a loopback address. Empty (falsy) for loopback, which is the default.
+*/}}
+{{- define "icn.metricsExposed" -}}
+{{- $a := toString .Values.icn.config.metricsBindAddr -}}
+{{- if not (or (hasPrefix "127." $a) (eq $a "::1")) -}}true{{- end -}}
+{{- end }}
