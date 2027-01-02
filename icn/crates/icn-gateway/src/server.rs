@@ -2731,14 +2731,20 @@ fn swagger_ui() -> Result<SwaggerUi> {
     Ok(ui.external_url_unchecked("/api-docs/openapi.json", document))
 }
 
+/// The static directory named by `ICN_STATIC_DIR`, if it names one.
+fn static_dir_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|dir| !dir.is_empty()).map(PathBuf::from)
+}
+
 /// Get the static files directory
 ///
 /// In development, uses the source tree static directory.
 /// In production, looks for static files relative to the binary.
 fn get_static_dir() -> PathBuf {
-    // Try environment variable first (for custom installations)
-    if let Ok(static_dir) = std::env::var("ICN_STATIC_DIR") {
-        return PathBuf::from(static_dir);
+    // Try environment variable first (for custom installations). Set but empty counts as
+    // unset: `Files::new` panics on an empty path.
+    if let Some(static_dir) = static_dir_override(std::env::var_os("ICN_STATIC_DIR")) {
+        return static_dir;
     }
 
     // Development: use source tree
@@ -2790,6 +2796,16 @@ pub fn steward_standing_checker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_static_dir_override_counts_as_unset() {
+        assert_eq!(static_dir_override(None), None);
+        assert_eq!(static_dir_override(Some("".into())), None);
+        assert_eq!(
+            static_dir_override(Some("/srv/static".into())),
+            Some(PathBuf::from("/srv/static"))
+        );
+    }
 
     #[actix_web::test]
     async fn swagger_ui_serves_gateway_schema_and_links_to_it() {

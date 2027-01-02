@@ -265,6 +265,20 @@ impl CoopManager {
         }
     }
 
+    /// Read the persisted cooperative's proposal domain directly. The gateway
+    /// cache omits this field and cannot establish a prefixed domain binding.
+    pub(crate) async fn receipt_governance_domain(&self, id: &str) -> Option<String> {
+        let handle = self.coop_handle.as_ref()?;
+        let coop = handle.get_cooperative(id.to_owned()).await.ok()?;
+        if coop.id != id {
+            return None;
+        }
+        // Only the cooperative notation used by Cooperative::from_formation_request.
+        // An arbitrary domain label or another tenant's flat ID is never an alias.
+        coop.governance_domain
+            .filter(|domain| domain.strip_prefix("coop:") == Some(id))
+    }
+
     /// Get a cooperative
     pub async fn get_coop(&self, id: &CoopId) -> Result<Coop> {
         // Try daemon first if available

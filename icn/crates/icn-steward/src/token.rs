@@ -1,6 +1,10 @@
-//! Enrollment Token - Blind signature-based enrollment tokens
+//! Enrollment Token - Blind signature-based enrollment tokens (intended design)
 //!
-//! Enrollment tokens allow privacy-preserving enrollment:
+//! Issuance is not implemented, and the token as defined here is linkable to
+//! its issuance whatever signature scheme is used, because it carries
+//! `vui_commitment`, `issued_at` and `issuing_steward`.
+//!
+//! Intended flow:
 //! 1. User blinds their enrollment request
 //! 2. Steward signs the blinded request (cannot see actual data)
 //! 3. User unblinds to get a valid token
@@ -12,8 +16,8 @@ use sha2::{Digest, Sha256};
 
 /// Enrollment token for SDIS enrollment
 ///
-/// This token proves a person passed verification without revealing
-/// which steward verified them or when (unlinkability via blind signatures).
+/// This token is meant to prove a person passed verification. It names the
+/// issuing steward and the issuance time, so it does not hide either.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollmentToken {
     /// Unique token identifier
@@ -111,11 +115,11 @@ impl EnrollmentToken {
 
 /// Record of token issuance (stored by steward)
 ///
-/// This record cannot be correlated to the actual token due to blind signatures.
-/// It's used for auditing and rate-limiting purposes.
+/// This record can be correlated to the actual token through the VUI commitment
+/// and issuance time that both hold. It's used for auditing and rate-limiting purposes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenIssuanceRecord {
-    /// Hash of the blinded token (cannot correlate to actual token)
+    /// Hash of the blinded token of the issuance request
     pub blinded_token_hash: [u8; 32],
 
     /// VUI commitment that was checked

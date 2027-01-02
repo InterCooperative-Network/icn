@@ -1130,6 +1130,8 @@ async function challengeResponseAuth(did, password) {
 async function login() {
     clearError(elements.loginError);
 
+    if (typeof receiptViewer !== 'undefined') receiptViewer.reset();
+    state.token = ''; // Never pair the previous session with a new gateway during sign-in.
     state.gatewayUrl = elements.gatewayUrl.value.trim().replace(/\/$/, '');
     state.coopId = elements.coopId.value.trim();
     state.did = elements.did.value.trim();
@@ -1244,6 +1246,7 @@ function logout() {
 
     localStorage.removeItem('icn-token');
     localStorage.removeItem('icn-token-expiry');
+    if (typeof receiptViewer !== 'undefined') receiptViewer.reset();
     state.token = '';
     state.tokenExpiry = null;
     elements.mainScreen.classList.add('hidden');
@@ -1927,6 +1930,12 @@ async function loadProposalDetail(proposalId) {
     discussionEl.innerHTML = '';
     metaEl.innerHTML = '';
     timelineEl.innerHTML = '';
+    const receiptsEl = document.getElementById('proposal-detail-receipts');
+    if (receiptsEl) {
+        receiptsEl.receiptRequest = null;
+        receiptsEl.classList.add('hidden');
+        receiptsEl.textContent = '';
+    }
 
     try {
         // Fetch proposal, votes, and discussion in parallel
@@ -1936,6 +1945,10 @@ async function loadProposalDetail(proposalId) {
             apiRequest('GET', `/gov/proposals/${encodedId}/discussion`).catch(() => ({ comments: [], participant_count: 0 })),
         ]);
 
+        // Bind the proof and any receipt reads to the proposal that was clicked.
+        if (currentDetailProposalId !== proposalId) return;
+        if (proposal.id !== proposalId) throw new Error('Unexpected proposal ID.');
+
         // Resolve names for proposer and comment authors
         const dids = [proposal.proposer];
         if (discussion.comments) {
@@ -1943,6 +1956,7 @@ async function loadProposalDetail(proposalId) {
         }
         await resolveNames(dids.filter(Boolean));
 
+        if (currentDetailProposalId !== proposalId) return;
         renderProposalDetailHeader(proposal);
         renderProposalDetailBody(proposal);
         renderProposalVotes(votes, proposalId, proposal.state);
@@ -2283,6 +2297,7 @@ function renderProposalSidebar(proposal, votes, discussion) {
         if (stateKey === 'Accepted' || stateKey === 'Rejected' || stateKey === 'Closed') {
             loadProposalReceiptChain(proposal.id, receiptsEl);
         } else {
+            receiptsEl.receiptRequest = null;
             receiptsEl.classList.add('hidden');
             receiptsEl.innerHTML = '';
         }
@@ -2378,7 +2393,9 @@ async function toggleReaction(commentIdEncoded, emojiEncoded) {
 async function viewProposalProof(proposalIdEncoded) {
     const proposalId = decodeURIComponent(proposalIdEncoded);
     try {
-        const proof = await apiRequest('GET', `/gov/proposals/${encodeURIComponent(proposalId)}/proof`);
+        const session = receiptViewer.openSession();
+        const { proof } = await session.proof(proposalId);
+        if (!session.current() || currentDetailProposalId !== proposalId) return;
         showToast('Proof loaded - check console for details', 'success', 5000);
         console.log('Proposal Outcome Proof:', proof);
     } catch (error) {
@@ -2390,34 +2407,11 @@ async function viewProposalProof(proposalIdEncoded) {
 
 /**
  * Fetch the receipt chain for a governance decision hash.
- * Calls GET /api/v1/receipts/chain?decision_hash={hash}
+ * Calls GET /v1/receipts/chain?decision_hash={hash}
  * Returns { decisionHash, allocations, intents }
  */
-async function fetchReceiptChain(decisionHash) {
-    const url = `${state.gatewayUrl}/v1/receipts/chain?decision_hash=${encodeURIComponent(decisionHash)}`;
-    const headers = { 'Accept': 'application/json' };
-    if (state.token) {
-        headers['Authorization'] = `Bearer ${state.token}`;
-    }
-    const response = await fetch(url, { headers });
-    if (!response.ok) {
-        if (response.status === 404) {
-            return { decisionHash, allocations: [], intents: [] };
-        }
-        throw new Error(`Receipt chain query failed: ${response.status}`);
-    }
-    return response.json();
-}
-
-/**
- * Convert a decision_hash from proof format (byte array or hex string) to hex string.
- */
-function decisionHashToHex(hash) {
-    if (typeof hash === 'string') return hash.toLowerCase();
-    if (Array.isArray(hash)) {
-        return hash.map(b => b.toString(16).padStart(2, '0')).join('');
-    }
-    return '';
+async function fetchReceiptChain(decisionHash, session = receiptViewer.openSession()) {
+    return session.chain(decisionHash);
 }
 
 /**
@@ -2430,35 +2424,20 @@ async function loadProposalReceiptChain(proposalId, containerEl) {
         <p class="loading" style="font-size:0.85rem;">Loading receipt chain...</p>
     `;
 
+    const request = Symbol();
+    containerEl.receiptRequest = request;
+    let session;
     try {
-        // First, fetch the proof to get the decision_hash
-        const proof = await apiRequest('GET', `/gov/proposals/${encodeURIComponent(proposalId)}/proof`);
-        const decisionHash = decisionHashToHex(proof.receipt?.decision_hash);
-
-        if (!decisionHash) {
-            containerEl.innerHTML = `
-                <h3 style="margin-bottom:0.75rem;">Receipt Chain</h3>
-                <p class="empty-state" style="font-size:0.85rem;">No decision hash available</p>
-            `;
-            return;
-        }
-
-        // Now fetch the receipt chain
-        let chainData;
-        try {
-            chainData = await fetchReceiptChain(decisionHash);
-        } catch (e) {
-            // Receipt chain endpoint may not have data yet — that's normal
-            chainData = { decisionHash, allocations: [], intents: [] };
-        }
-
-        renderInlineReceiptChain(containerEl, decisionHash, chainData, proof);
+        session = receiptViewer.openSession();
+        const { proof, decisionHash } = await session.proof(proposalId);
+        if (request !== containerEl.receiptRequest || !session.current()) return;
+        const chain = await fetchReceiptChain(decisionHash, session);
+        if (request !== containerEl.receiptRequest || !session.current()) return;
+        renderInlineReceiptChain(containerEl, decisionHash, chain, proof);
     } catch (error) {
-        // Proof not found or other error — show graceful fallback
-        containerEl.innerHTML = `
-            <h3 style="margin-bottom:0.75rem;">Receipt Chain</h3>
-            <p class="empty-state" style="font-size:0.85rem;">Receipt data not yet available</p>
-        `;
+        if (request !== containerEl.receiptRequest || (session && !session.current())) return;
+        containerEl.innerHTML = '<h3>Receipt Chain</h3><p class="empty-state">' +
+            escapeHtml(error.message) + '</p>';
     }
 }
 
@@ -2503,7 +2482,7 @@ function renderInlineReceiptChain(containerEl, decisionHash, chainData, proof) {
                 <div class="receipt-chain-icon">2</div>
                 <div class="receipt-chain-content">
                     <div class="receipt-chain-label">Allocation</div>
-                    <div class="receipt-chain-detail">Pending</div>
+                    <div class="receipt-chain-detail">None recorded</div>
                 </div>
             </div>
         `;
@@ -2526,7 +2505,7 @@ function renderInlineReceiptChain(containerEl, decisionHash, chainData, proof) {
                 <div class="receipt-chain-icon">3</div>
                 <div class="receipt-chain-content">
                     <div class="receipt-chain-label">Settlement</div>
-                    <div class="receipt-chain-detail">Pending</div>
+                    <div class="receipt-chain-detail">None recorded</div>
                 </div>
             </div>
         `;
@@ -6644,7 +6623,7 @@ async function showQrLogin() {
         qrLoginStatus.textContent = 'Open your ICN Passport app and scan this code to approve sign-in';
 
         // Start polling for approval
-        startSessionPolling(gatewayUrl);
+        startSessionPolling(gatewayUrl, coopId);
 
         // Start countdown timer
         startQrCountdown();
@@ -6658,7 +6637,8 @@ async function showQrLogin() {
 }
 
 // Poll for session approval
-function startSessionPolling(gatewayUrl) {
+function startSessionPolling(gatewayUrl, coopId) {
+    const sessionId = qrLoginState.sessionId;
     if (qrLoginState.pollInterval) {
         clearInterval(qrLoginState.pollInterval);
     }
@@ -6677,8 +6657,9 @@ function startSessionPolling(gatewayUrl) {
 
         try {
             const response = await fetch(
-                `${gatewayUrl}/v1/sessions/${qrLoginState.sessionId}`
+                `${gatewayUrl}/v1/sessions/${sessionId}`, { cache: 'no-store', redirect: 'error' }
             );
+            if (sessionId !== qrLoginState.sessionId) return;
 
             if (!response.ok) {
                 if (response.status === 404) {
@@ -6692,14 +6673,16 @@ function startSessionPolling(gatewayUrl) {
 
             const data = await response.json();
 
+            if (sessionId !== qrLoginState.sessionId) return;
             if (data.status === 'approved') {
                 // Success! Store credentials and proceed
                 stopQrLogin();
                 closeQrLoginModal();
 
                 // Update state
+                if (typeof receiptViewer !== 'undefined') receiptViewer.reset();
                 state.gatewayUrl = gatewayUrl;
-                state.coopId = elements.coopId.value.trim();
+                state.coopId = coopId;
                 state.did = data.did;
                 state.token = data.token;
                 state.tokenExpiry = Date.now() + (data.token_expires_in || 3600) * 1000;
