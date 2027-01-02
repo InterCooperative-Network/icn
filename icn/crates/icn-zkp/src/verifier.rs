@@ -377,7 +377,7 @@ mod tests {
         let result = verifier
             .verify_age(18, &proof, issuer_pk, &context)
             .unwrap();
-        assert!(result.valid);
+        assert_eq!(result.valid, crate::is_simulated());
     }
 
     #[test]
@@ -399,11 +399,11 @@ mod tests {
             .prove_age(18, &attestation, issuer_pk, &context)
             .unwrap();
 
-        // First verification succeeds
+        // Only a simulation may return true. Either way the nonce is consumed.
         let result = verifier
             .verify_age(18, &proof, issuer_pk, &context)
             .unwrap();
-        assert!(result.valid);
+        assert_eq!(result.valid, crate::is_simulated());
 
         // Second verification with same nonce fails
         let result2 = verifier.verify_age(18, &proof, issuer_pk, &context);

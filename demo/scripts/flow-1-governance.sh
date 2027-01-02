@@ -11,11 +11,11 @@
 #   - Ledger action authorized by the approved decision
 #   - Provenance: proposal -> decision -> authorized action visible together
 #
-# What this does NOT yet claim (Flow 1B — ExecutionReceiptGate merged PR #1327, signing key pending):
-#   - Machine-verifiable cryptographic binding of execution to approved governance
+# What this does NOT claim:
+#   - Machine-verifiable binding of execution to approved governance
 #   - Receipt-gated enforcement (unauthorized actions blocked at the kernel level)
-#   - Signed GovernanceReceipt (proof endpoint requires signing key — not yet
-#     configured in current cluster deployment)
+#   - A verified GovernanceReceipt: the proof step reports its own outcome
+#     (see PROOF_OUTCOME). Only RETURNED_AND_MATCHED counts as a verified proof.
 #
 # Core cooperator question: "Did the thing we voted on actually happen,
 #                            and can we prove it?"
@@ -35,6 +35,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib-demo-ports.sh"
+source "$SCRIPT_DIR/lib-governance-receipts.sh"
 
 # Parse presenter mode flag
 for _arg in "$@"; do
@@ -53,11 +54,13 @@ unset _arg
 # per cooperator. The single seeded DID represents the board quorum.
 HARBOR_BOARD_DID="did:icn:zyWqWVqGERfRvUz4LVGd4coCZDuNhnufxRpNVTR1BBA7"
 
-# Domain ID used for this flow — human-readable, not a UUID.
-# Must match what's passed in domain creation request.
-# Suffix with a short random tag so repeated demo runs don't collide.
-_DEMO_RUN_TAG="$(date +%s | tail -c 6)"
-HARBOR_DOMAIN_ID="harbor-homes-roof-repair-${_DEMO_RUN_TAG}"
+# Governance domain for this flow. The domain id equals the cooperative id:
+# receipts recorded under this domain are returned only to a token whose
+# cooperative id matches, so Flow 4 can read them with Harbor's own token.
+# The domain is shared by every run; each run creates a new proposal in it.
+HARBOR_DOMAIN_ID="$HARBOR_COOP_ID"
+# Exact title of this flow's proposal. Flow 4 matches on domain id + this title.
+FLOW1_PROPOSAL_TITLE="Authorize \$12,000 Capital Reserve Draw — Building A Roof Repair"
 
 # Temp file for response bodies — avoids subshell DEMO_LAST_HTTP_CODE loss.
 # demo_curl sets DEMO_LAST_HTTP_CODE in the calling shell; we must NOT call
@@ -90,7 +93,10 @@ _do_curl() {
     args+=(-H "Content-Type: application/json" -d "$body")
   fi
 
-  DEMO_LAST_HTTP_CODE=$(curl "${args[@]}" "$url" 2>/dev/null || echo "000")
+  # curl prints its own code (000 on a connection failure) and exits non-zero.
+  # Do not append another 000: that would make "000000".
+  DEMO_LAST_HTTP_CODE=$(curl "${args[@]}" "$url" 2>/dev/null) || DEMO_LAST_HTTP_CODE="000"
+  [[ "$DEMO_LAST_HTTP_CODE" =~ ^[1-5][0-9][0-9]$ ]] || DEMO_LAST_HTTP_CODE="000"
   export DEMO_LAST_HTTP_CODE
   cp "$_tmp" "$_RESP_FILE"
   rm -f "$_tmp"
@@ -179,20 +185,53 @@ echo ""
 # ---------------------------------------------------------------------------
 narrate "Step 2: Establish the governance domain for this vote"
 _beat "Point to the domain ID. Every coop has its own governance domain — Harbor Homes controls this one."
-aside "Harbor Homes uses a dedicated domain per major decision type."
-aside "quorum: 51% — approval: 60% — voting period: 7 days"
-aside "domain ID: ${HARBOR_DOMAIN_ID}"
+aside "domain ID: ${HARBOR_DOMAIN_ID} (the cooperative's own id)"
 echo ""
 
-_do_curl "${HARBOR_URL}/v1/gov/domains" POST \
-  "{\"id\":\"${HARBOR_DOMAIN_ID}\",\"name\":\"Harbor Homes Capital Reserve\",\"description\":\"Governance domain for capital reserve authorization votes\",\"profile\":\"cooperative_default\",\"quorum_percent\":51,\"approval_percent\":60,\"voting_period_days\":7,\"members\":[\"${HARBOR_BOARD_DID}\"]}" \
-  "$HARBOR_TOKEN"
+# The domain is looked up by exact id in a complete list before anything is
+# created. An existing domain is reused and left unchanged: its rules are the
+# rules that govern this vote, and they are read back and reported below.
+_DOMAIN_LIST="$(mktemp)"
+if ! gov_list_all "$HARBOR_URL" "$HARBOR_TOKEN" "/v1/gov/domains" "$_DOMAIN_LIST"; then
+  fail "Governance domain list unreadable (${GOV_LAST_CLASS}) — not creating a domain"
+  rm -f "$_DOMAIN_LIST"
+  exit 1
+fi
 
-demo_require_2xx "Create governance domain"
-
-DOMAIN_REGISTRY_ID=$(_field "id")
-result "Domain created — registry ID: ${DOMAIN_REGISTRY_ID}"
-aside "The domain_id '${HARBOR_DOMAIN_ID}' is the stable handle for subsequent requests"
+if gov_domain_has_id "$_DOMAIN_LIST" "$HARBOR_DOMAIN_ID"; then
+  result "Domain '${HARBOR_DOMAIN_ID}' already exists — reusing it unchanged"
+else
+  aside "Creating domain '${HARBOR_DOMAIN_ID}' with this flow's rules: quorum 51% — approval 60% — voting period 7 days"
+  _do_curl "${HARBOR_URL}/v1/gov/domains" POST \
+    "{\"id\":\"${HARBOR_DOMAIN_ID}\",\"name\":\"Harbor Homes Cooperative Governance\",\"description\":\"Governance domain for Harbor Homes cooperative decisions\",\"profile\":\"cooperative_default\",\"quorum_percent\":51,\"approval_percent\":60,\"voting_period_days\":7,\"members\":[\"${HARBOR_BOARD_DID}\"]}" \
+    "$HARBOR_TOKEN"
+  if [[ ! "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
+    # Create is not trusted on status or error text alone: re-read the list.
+    rm -f "$_DOMAIN_LIST"
+    _DOMAIN_LIST="$(mktemp)"
+    if ! gov_list_all "$HARBOR_URL" "$HARBOR_TOKEN" "/v1/gov/domains" "$_DOMAIN_LIST" \
+        || ! gov_domain_has_id "$_DOMAIN_LIST" "$HARBOR_DOMAIN_ID"; then
+      fail "Create governance domain failed (HTTP ${DEMO_LAST_HTTP_CODE}) and the domain is not in the list"
+      rm -f "$_DOMAIN_LIST"
+      exit 1
+    fi
+    result "Domain '${HARBOR_DOMAIN_ID}' is present after create returned HTTP ${DEMO_LAST_HTTP_CODE} — reusing it unchanged"
+  else
+    result "Domain '${HARBOR_DOMAIN_ID}' created (HTTP ${DEMO_LAST_HTTP_CODE})"
+    # Read the domain back, so the rules reported below are the stored ones.
+    rm -f "$_DOMAIN_LIST"
+    _DOMAIN_LIST="$(mktemp)"
+    if ! gov_list_all "$HARBOR_URL" "$HARBOR_TOKEN" "/v1/gov/domains" "$_DOMAIN_LIST"; then
+      # Unreadable after create: write an empty list so the rules print as
+      # not-reported. An empty file would be invalid JSON, not an empty list.
+      printf '{"data": []}' > "$_DOMAIN_LIST"
+      warn "Domain '${HARBOR_DOMAIN_ID}' could not be read back; its stored rules are not reported"
+    fi
+  fi
+fi
+DOMAIN_RULES="$(gov_domain_rules "$_DOMAIN_LIST" "$HARBOR_DOMAIN_ID")"
+rm -f "$_DOMAIN_LIST"
+aside "Rules in effect for this domain: ${DOMAIN_RULES}"
 echo ""
 
 # ---------------------------------------------------------------------------
@@ -205,7 +244,7 @@ echo "  and inspection evidence. Every member can read this before voting."
 echo ""
 
 _do_curl "${HARBOR_URL}/v1/gov/proposals" POST \
-  "{\"domain_id\":\"${HARBOR_DOMAIN_ID}\",\"title\":\"Authorize \$12,000 Capital Reserve Draw — Building A Roof Repair\",\"description\":\"Based on the March 2026 structural inspection, Building A requires immediate flat roof membrane repair at the northeast parapet. Three seam failures identified. Delay risks mold remediation costs 3x the repair cost. This proposal authorizes a \$12,000 draw from the capital reserve fund to contract Lakeside Roofing LLC.\",\"payload\":{\"type\":\"text\",\"body\":\"AUTHORIZATION REQUEST\\n\\nInspection Date: 2026-03-05\\nContractor Quote: Lakeside Roofing LLC — \$11,800 (accepted at \$12,000 with 10% contingency)\\nFunding Source: Capital Reserve Fund (current balance: \$47,200)\\nPost-Authorization Reserve: \$35,200\\n\\nProposed by: Delphine Moreau, Board Chair\"}}" \
+  "{\"domain_id\":\"${HARBOR_DOMAIN_ID}\",\"title\":\"${FLOW1_PROPOSAL_TITLE}\",\"description\":\"Based on the March 2026 structural inspection, Building A requires immediate flat roof membrane repair at the northeast parapet. Three seam failures identified. Delay risks mold remediation costs 3x the repair cost. This proposal authorizes a \$12,000 draw from the capital reserve fund to contract Lakeside Roofing LLC.\",\"payload\":{\"type\":\"text\",\"body\":\"AUTHORIZATION REQUEST\\n\\nInspection Date: 2026-03-05\\nContractor Quote: Lakeside Roofing LLC — \$11,800 (accepted at \$12,000 with 10% contingency)\\nFunding Source: Capital Reserve Fund (current balance: \$47,200)\\nPost-Authorization Reserve: \$35,200\\n\\nProposed by: Delphine Moreau, Board Chair\"}}" \
   "$HARBOR_TOKEN"
 
 demo_require_2xx "Create roof repair proposal"
@@ -293,10 +332,10 @@ _pretty
 result "For: ${FOR_VOTES}  Against: ${AGAINST_VOTES}  Total: ${TOTAL_VOTES}"
 echo ""
 echo "  What this means:"
-echo "    The domain requires 51% quorum and 60% approval."
+echo "    Domain rules in effect: ${DOMAIN_RULES}"
 if [ -n "$TOTAL_VOTES" ] && [ "$TOTAL_VOTES" -gt 0 ] 2>/dev/null; then
   echo "    ${TOTAL_VOTES} vote(s) recorded so far."
-  echo "    For votes: ${FOR_VOTES} — this is the approval count toward the 60% threshold."
+  echo "    For votes: ${FOR_VOTES} — this is the approval count toward the domain's approval threshold."
   if [ -n "$AGAINST_VOTES" ] && [ "$AGAINST_VOTES" -gt 0 ] 2>/dev/null; then
     echo "    Against votes: ${AGAINST_VOTES} — dissenting members' positions are recorded."
   fi
@@ -336,33 +375,62 @@ _beat "The vote is final. This record cannot be altered."
 # STEP 8: Governance proof (current deployment status)
 # ---------------------------------------------------------------------------
 narrate "Step 8: Governance proof — what is verifiable now"
-_beat "This is the key idea: the decision is a verifiable artifact. The roof contractor, a lender, a funder — anyone Harbor Homes chooses to share this with can confirm the vote happened."
+_beat "The proof endpoint is queried below. Only a proof that is returned and names this proposal, domain and accepted outcome is reported as a match."
 echo ""
 aside "Querying the governance proof endpoint (GovernanceReceipt)..."
 
-_do_curl "${HARBOR_URL}/v1/gov/proposals/${PROPOSAL_ID}/proof" GET "" "$HARBOR_TOKEN"
-
-if [[ "$DEMO_LAST_HTTP_CODE" =~ ^2 ]]; then
-  result "Governance proof retrieved (GovernanceReceipt):"
-  _pretty
-elif [ "$DEMO_LAST_HTTP_CODE" = "404" ]; then
-  warn "Proof endpoint returned 404 — signing key not configured in this pod"
-  echo ""
-  echo "  The proposal record IS the verifiable audit trail for now:"
-  echo ""
+PROOF_OUTCOME="UNVERIFIED"
+_PROOF_FILE="$(mktemp)"
+_proof_code="$(gov_fetch "${HARBOR_URL}/v1/gov/proposals/${PROPOSAL_ID}/proof" "$HARBOR_TOKEN" "$_PROOF_FILE")"
+_proof_class="$(gov_classify "$_proof_code" "$_PROOF_FILE" proof)"
+case "$_proof_class" in
+  OK)
+    if gov_proof_matches "$_PROOF_FILE" "$PROPOSAL_ID" "$HARBOR_DOMAIN_ID"; then
+      PROOF_OUTCOME="RETURNED_AND_MATCHED"
+      result "Governance proof returned for this proposal and domain (GovernanceReceipt):"
+      cat "$_PROOF_FILE" | python3 -m json.tool 2>/dev/null || cat "$_PROOF_FILE"
+      echo ""
+    else
+      PROOF_OUTCOME="MISMATCH"
+      warn "Proof returned, but its proposal or domain does not match this run — not shown as verified"
+    fi
+    ;;
+  HIDDEN_OR_MISSING)
+    PROOF_OUTCOME="HIDDEN_OR_MISSING"
+    warn "Proof endpoint returned 404: no proof is visible for this proposal to this token."
+    aside "The gateway does not separate 'no proof', 'invalid proof' and 'not visible', so this is not diagnosed further."
+    ;;
+  UNAUTHENTICATED)
+    PROOF_OUTCOME="UNAUTHENTICATED"
+    warn "Proof endpoint returned 401: the token was not accepted."
+    ;;
+  FORBIDDEN)
+    PROOF_OUTCOME="FORBIDDEN"
+    warn "Proof endpoint returned 403: the token lacks the required scope."
+    ;;
+  TRANSPORT)
+    PROOF_OUTCOME="TRANSPORT"
+    warn "Proof request failed at the transport layer (no HTTP status)."
+    ;;
+  EMPTY)
+    PROOF_OUTCOME="EMPTY"
+    warn "Proof endpoint returned 200 with an empty body."
+    ;;
+  *)
+    PROOF_OUTCOME="${_proof_class}"
+    warn "Proof endpoint returned an unexpected response (HTTP ${_proof_code}, ${_proof_class})."
+    ;;
+esac
+rm -f "$_PROOF_FILE"
+echo ""
+if [ "$PROOF_OUTCOME" != "RETURNED_AND_MATCHED" ]; then
+  echo "  The governance record below is what this run can show. Its proof was not verified:"
   echo "    Proposal ID:  ${PROPOSAL_ID}"
   echo "    Domain:       ${HARBOR_DOMAIN_ID}"
-  echo "    Proposer DID: ${HARBOR_BOARD_DID}"
   echo "    Final state:  ${FINAL_STATE}"
   echo "    Vote tally:   For=${FOR_VOTES}, Against=${AGAINST_VOTES}"
   echo ""
-  aside "Signing key not found in pod — verify init container copied identity keystore"
-  aside "(/data/.icn/identity.age → /data/identity.age) — check pod init container logs"
-else
-  warn "Unexpected proof response (HTTP ${DEMO_LAST_HTTP_CODE}):"
-  _pretty
 fi
-echo ""
 
 # ---------------------------------------------------------------------------
 # STEP 9: Full governance record — what any member can verify
@@ -414,7 +482,7 @@ else
   echo "    Decision outcome:     ${FINAL_STATE}"
   echo "    Vote tally:           For=${FOR_VOTES}, Against=${AGAINST_VOTES}"
   echo ""
-  aside "A non-Accepted outcome is itself a verifiable governance record —"
+  aside "A non-Accepted outcome is still a governance record:"
   aside "the cooperative can show exactly what was proposed, what was voted, and what the result was."
   aside "Presenter: check reseed-federation-demo.sh to verify the seeded member count matches quorum."
 fi
@@ -430,20 +498,18 @@ echo ""
 echo " What was shown:"
 echo "   - Domain: Harbor Homes capital reserve governance domain"
 echo "   - Proposal: Board chair raised roof repair with full cost basis"
-echo "   - Voting: Voters cast transparent, recorded votes (each vote"
-echo "             anchored to a member DID — map DID→name via member registry)"
-echo "   - Result: Approval visible to all members, not just the board"
-echo "   - Record: Governance decision persisted on the cooperative's node"
-echo "   - Traceability: Proposal ID links governance to authorized action"
+echo "   - Voting: votes cast in this run, each recorded against a member DID"
+echo "   - Result (read this run): ${FINAL_STATE}, For=${FOR_VOTES}, Against=${AGAINST_VOTES}"
+echo "   - Decision ID for this run: ${PROPOSAL_ID}"
 echo ""
-echo " What is now live (PR #1327 ExecutionReceiptGate, merged 2026-03-07):"
-echo "   ✓ Machine-verifiable binding: execution gate enforced at proposal close"
-echo "     (no ProposalAccepted fires without passing check_execution_gate)"
-echo "   ✓ Kernel enforcement: unauthorized allocation blocked, not just recorded"
-echo "   ✓ Signed GovernanceReceipt: proof endpoint returns Ed25519-signed receipt"
-echo "     (requires signing key configured in pod — see Flow 4 Step 11)"
+echo " Proof check for this run: ${PROOF_OUTCOME}"
+case "$PROOF_OUTCOME" in
+  RETURNED_AND_MATCHED)
+    echo "   ✓ Proof returned for proposal ${PROPOSAL_ID} in domain ${HARBOR_DOMAIN_ID}" ;;
+  *)
+    echo "   · Proof NOT verified this run — do not present the decision as proven" ;;
+esac
 echo ""
 echo " What remains:"
-echo "   · Defense-in-depth at ledger write-path (optional future hardening)"
-echo "   · Pod signing key must be configured for /proof endpoint to return attestation"
+echo "   · Execution is not yet bound to the approved decision (Flow 1B)"
 echo "================================================================"

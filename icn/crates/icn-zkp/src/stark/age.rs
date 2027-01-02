@@ -1,14 +1,14 @@
 //! Age Proof STARK Implementation
 //!
-//! Proves that a person is at least a certain age without revealing their exact birthdate.
+//! Experimental proof generation only. Claim verification is disabled.
 
 use super::common::*;
 use crate::circuit::{AgeProofPrivate, AgeProofPublic, CircuitError};
 use crate::types::StarkProof;
 use winterfell::{
     math::{FieldElement, ToElements},
-    Air, AirContext, Assertion, EvaluationFrame, Proof, ProofOptions, Prover, TraceInfo,
-    TraceTable, TransitionConstraintDegree,
+    Air, AirContext, Assertion, EvaluationFrame, ProofOptions, Prover, TraceInfo, TraceTable,
+    TransitionConstraintDegree,
 };
 
 // ============================================================================
@@ -255,34 +255,9 @@ pub fn prove_age(
     Ok(StarkProof::new(proof_bytes, public_hash))
 }
 
-/// Verify a STARK age proof
-pub fn verify_age(public: &AgeProofPublic, proof: &StarkProof) -> Result<bool, CircuitError> {
-    // Check public inputs hash
-    let expected_hash = crate::circuit::compute_public_inputs_hash(public);
-    if proof.public_inputs_hash != expected_hash {
-        return Ok(false);
-    }
-
-    // Deserialize proof
-    let stark_proof = Proof::from_bytes(&proof.proof_bytes).map_err(|e| {
-        CircuitError::VerificationFailed(format!("STARK proof deserialization failed: {e}"))
-    })?;
-
-    // Create public inputs
-    let pub_inputs = AgePublicInputs::from_circuit(public);
-
-    // Verify
-    match winterfell::verify::<AgeProofAir, Blake3, RandCoin, VC>(
-        stark_proof,
-        pub_inputs,
-        &acceptable_options(),
-    ) {
-        Ok(_) => Ok(true),
-        Err(e) => {
-            tracing::debug!("Age proof verification failed: {}", e);
-            Ok(false)
-        }
-    }
+/// Always returns false until the circuit enforces the full claim.
+pub fn verify_age(_public: &AgeProofPublic, _proof: &StarkProof) -> Result<bool, CircuitError> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -324,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn test_age_proof_full_flow() {
+    fn test_age_verification_disabled() {
         let issuer_pk = [1u8; 32];
         let public = AgeProofPublic::new(18, issuer_pk);
 
@@ -346,7 +321,7 @@ mod tests {
         // Verify proof
         let valid = verify_age(&public, &proof);
         assert!(valid.is_ok(), "Verification should not error");
-        assert!(valid.unwrap(), "Proof should be valid");
+        assert!(!valid.unwrap(), "Unsupported claim must be refused");
     }
 
     #[test]
@@ -369,12 +344,12 @@ mod tests {
         let proof = proof.unwrap();
         let valid = verify_age(&public, &proof);
         assert!(valid.is_ok());
-        assert!(valid.unwrap(), "Exact threshold should verify");
+        assert!(!valid.unwrap(), "Unsupported claim must be refused");
     }
 
     #[test]
     fn test_age_proof_wrong_public_inputs() {
-        // Soundness test: proof should fail if public inputs don't match
+        // A mismatch must also be refused while verification is disabled.
         let issuer_pk = [1u8; 32];
         let public = AgeProofPublic::new(18, issuer_pk);
 

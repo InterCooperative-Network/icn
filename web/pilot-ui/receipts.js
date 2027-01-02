@@ -5,7 +5,7 @@
  * DecisionReceipt → AllocationReceipt → SettlementIntent → LedgerEntry
  */
 
-(function() {
+const receiptViewer = (function() {
     'use strict';
 
     // HTML escape function to prevent XSS
@@ -69,101 +69,138 @@
         console.log('[Receipts] Module initialized');
     }
 
-    // Get gateway URL and coop ID from main app state
-    function getGatewayUrl() {
-        return window.state?.gatewayUrl || localStorage.getItem('icn_gateway_url') || 'http://localhost:8080';
+    // app.js and receipts.js are classic scripts. The live session is the lexical
+    // state in app.js, never a mixture of form defaults and saved credentials.
+    let epoch = 0;
+    let queryId = 0;
+    let lastSession = null;
+
+    function reset() {
+        epoch++;
+        queryId++;
+        lastSession = lastChainData = lastLedgerData = lastDecisionHash = null;
+        elements.chainResults?.classList.add('hidden');
+        elements.errorCard?.classList.add('hidden');
+        if (elements.decisionHashInput) elements.decisionHashInput.value = '';
+        for (const el of [elements.allocationsList, elements.intentsList, elements.ledgerList,
+                          elements.plainLanguageSummary, document.getElementById('proposal-detail-receipts')]) {
+            if (el) el.textContent = '';
+        }
     }
 
-    function getCoopId() {
-        return window.state?.coopId || localStorage.getItem('icn_coop_id') || 'test-coop';
-    }
+    function openSession() {
+        const { gatewayUrl, coopId, token, demoBootstrapped } = state;
+        if (demoBootstrapped || !gatewayUrl || !coopId || !token) {
+            throw new Error('Sign in to the gateway to read receipts.');
+        }
+        const base = new URL(gatewayUrl);
+        const loopback = base.hostname === 'localhost' || base.hostname === '[::1]' ||
+            /^127(?:[.]\d{1,3}){3}$/.test(base.hostname);
+        if (base.protocol !== 'https:' && !(base.protocol === 'http:' && loopback)) {
+            throw new Error('Receipt reads require HTTPS or a local loopback gateway.');
+        }
+        if (base.username || base.password || base.search || base.hash ||
+            coopId === '.' || coopId === '..' || coopId.includes(':')) {
+            throw new Error('Check your gateway and cooperative.');
+        }
+        const started = epoch;
+        const current = () => started === epoch && !state.demoBootstrapped &&
+            state.gatewayUrl === gatewayUrl && state.coopId === coopId && state.token === token;
 
-    function getAuthToken() {
-        return window.state?.token || localStorage.getItem('icn_token') || '';
-    }
-
-    // Validate hex hash
-    function isValidHexHash(hash) {
-        return /^[0-9a-fA-F]{64}$/.test(hash);
-    }
-
-    // Handle query button click
-    async function handleQueryChain() {
-        const decisionHash = elements.decisionHashInput.value.trim().toLowerCase();
-
-        // Validate input
-        if (!decisionHash) {
-            showError('Please enter a decision hash');
-            return;
+        async function read(path, label, scope) {
+            if (!current()) throw new Error('Session changed.');
+            let response;
+            try {
+                response = await fetch(base.href.replace(/\/$/, '') + '/v1/' + path, {
+                    headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+                    cache: 'no-store', redirect: 'error',
+                });
+            } catch {
+                throw new Error(`${label}: gateway unreachable.`);
+            }
+            if (response.status === 401) throw new Error('Session expired. Sign in again (401).');
+            if (response.status === 403) throw new Error(`${label}: access denied (403). Check that your token has ${scope} for this cooperative.`);
+            if (response.status === 404) throw new Error(`${label}: unavailable (404).`);
+            if (!response.ok) throw new Error(`${label}: gateway error (${response.status}).`);
+            const data = await response.json().catch(() => null);
+            if (!current()) throw new Error('Session changed.');
+            if (!data) throw new Error(`${label}: invalid response.`);
+            return data;
         }
 
+        return {
+            current,
+            async proof(id) {
+                const data = await read(`gov/proposals/${encodeURIComponent(id)}/proof`, 'Decision proof', 'governance:read');
+                const receipt = data.receipt;
+                if (!receipt || receipt.proposal_id !== id ||
+                    (receipt.domain_id !== coopId && receipt.domain_id !== `coop:${coopId}`)) {
+                    throw new Error('Decision proof: invalid response.');
+                }
+                return { proof: data, decisionHash: decisionHashToHex(receipt.decision_hash) };
+            },
+            async chain(hash) {
+                if (!isValidHexHash(hash)) throw new Error('Expected a 64-character decision hash.');
+                const data = await read(`receipts/chain?decision_hash=${hash}`, 'Receipt chain', 'settlements:read');
+                const matches = item => sameDecision(item?.decisionHash, hash);
+                if (!matches(data) || !Array.isArray(data.allocations) || !data.allocations.every(matches) ||
+                    !Array.isArray(data.intents) || !data.intents.every(matches)) {
+                    throw new Error('Receipt chain: invalid response.');
+                }
+                return data;
+            },
+            async ledger(hash) {
+                const data = await read(`ledger/${encodeURIComponent(coopId)}/entries/by-decision?decision_hash=${encodeURIComponent(hash)}`, 'Ledger', 'ledger:read');
+                if (!Array.isArray(data.transactions) ||
+                    !data.transactions.every(tx => sameDecision(tx?.decision_hash, hash))) {
+                    throw new Error('Ledger: invalid response.');
+                }
+                return data;
+            },
+        };
+    }
+
+    function isValidHexHash(hash) {
+        return typeof hash === 'string' && /^[0-9a-fA-F]{64}$/.test(hash);
+    }
+
+    function decisionHashToHex(hash) {
+        if (isValidHexHash(hash)) return hash.toLowerCase();
+        if (Array.isArray(hash) && hash.length === 32 &&
+            Array.from(hash).every(b => Number.isInteger(b) && b >= 0 && b <= 255)) {
+            return hash.map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+        throw new Error('Decision proof: invalid decision hash.');
+    }
+
+    function sameDecision(actual, expected) {
+        return isValidHexHash(actual) && actual.toLowerCase() === expected.toLowerCase();
+    }
+
+    async function handleQueryChain() {
+        const id = ++queryId;
+        lastSession = lastChainData = lastLedgerData = lastDecisionHash = null;
+        const decisionHash = elements.decisionHashInput.value.trim().toLowerCase();
         if (!isValidHexHash(decisionHash)) {
-            showError('Invalid hash format. Expected 64 hex characters.');
+            showError(decisionHash ? 'Invalid hash format. Expected 64 hex characters.' : 'Please enter a decision hash');
             return;
         }
 
         hideError();
         showLoading();
-
+        let session;
         try {
-            // Query both endpoints in parallel
-            const [chainData, ledgerData] = await Promise.all([
-                queryReceiptChain(decisionHash),
-                queryLedgerEntries(decisionHash),
-            ]);
-
-            renderResults(chainData, ledgerData, decisionHash);
+            session = openSession();
+            // The ledger is optional. Only query it after a successful chain read.
+            const chain = await session.chain(decisionHash);
+            if (id !== queryId || !session.current()) return;
+            const ledger = await session.ledger(decisionHash).catch(error => ({ unavailable: error.message }));
+            if (id !== queryId || !session.current()) return;
+            renderResults(chain, ledger, decisionHash);
+            lastSession = session;
         } catch (error) {
-            console.error('[Receipts] Query failed:', error);
-            showError(error.message || 'Failed to query receipt chain');
+            if (id === queryId && (!session || session.current())) showError(error.message);
         }
-    }
-
-    // Query /v1/receipts/chain endpoint
-    async function queryReceiptChain(decisionHash) {
-        const url = `${getGatewayUrl()}/v1/receipts/chain?decision_hash=${decisionHash}`;
-        const token = getAuthToken();
-
-        const headers = { 'Accept': 'application/json' };
-        if (token) {
-            headers['Authorization'] = `Bearer ${token}`;
-        }
-
-        const response = await fetch(url, { headers });
-
-        if (!response.ok) {
-            if (response.status === 404) {
-                return { allocations: [], intents: [] };
-            }
-            throw new Error(`Receipt chain query failed: ${response.status}`);
-        }
-
-        return response.json();
-    }
-
-    // Query /v1/ledger/{coop}/entries/by-decision endpoint
-    async function queryLedgerEntries(decisionHash) {
-        const coopId = getCoopId();
-        const url = `${getGatewayUrl()}/v1/ledger/${coopId}/entries/by-decision?decision_hash=${decisionHash}`;
-        const token = getAuthToken();
-
-        const headers = { 'Accept': 'application/json' };
-        if (token) {
-            headers['Authorization'] = `Bearer ${token}`;
-        }
-
-        const response = await fetch(url, { headers });
-
-        if (!response.ok) {
-            if (response.status === 404) {
-                return { entries: [] };
-            }
-            // Ledger query may fail if not authenticated - graceful degradation
-            console.warn('[Receipts] Ledger query failed:', response.status);
-            return { entries: [] };
-        }
-
-        return response.json();
     }
 
     // Render results
@@ -204,7 +241,13 @@
         renderIntents(intents);
 
         // Render ledger entries (from transactions)
-        renderLedgerEntries(transactions);
+        if (ledgerData.unavailable) {
+            elements.ledgerList.textContent = ledgerData.unavailable;
+            elements.chainStatus.textContent = 'Partial view: ' + ledgerData.unavailable;
+            elements.chainStatus.className = 'status-badge warning';
+        } else {
+            renderLedgerEntries(transactions);
+        }
     }
 
     // PR 4: Plain-language summary above the existing chain detail.
@@ -227,7 +270,7 @@
             code.className = 'hash';
             code.textContent = truncateHash(decisionHash);
             empty.appendChild(code);
-            empty.appendChild(document.createTextNode('. Either the decision hash has not produced a chain yet, or the caller does not have access.'));
+            empty.appendChild(document.createTextNode('.'));
             container.appendChild(empty);
             return;
         }
@@ -483,7 +526,7 @@
             // Summarize account deltas
             const accountSummary = (tx.accounts || []).map(acct => {
                 const delta = acct.credit ? `+${acct.credit}` : (acct.debit ? `-${acct.debit}` : '0');
-                return `${escapeHtml(acct.account_id)}: ${escapeHtml(delta)} ${escapeHtml(acct.currency || '')}`;
+                return `${escapeHtml(acct.account_id)}: ${escapeHtml(delta)} ${escapeHtml(acct.unit || '')}`;
             }).join(', ') || 'No accounts';
 
             return `
@@ -524,14 +567,14 @@
 
     // Handle copy chain button
     async function handleCopyChain() {
-        if (!lastChainData || !lastDecisionHash) {
+        if (!lastSession?.current() || !lastChainData || !lastDecisionHash) {
             showError('No chain data to copy. Query a decision hash first.');
             return;
         }
 
         const allocations = lastChainData.allocations || [];
         const intents = lastChainData.intents || [];
-        const entries = lastLedgerData?.entries || [];
+        const entries = lastLedgerData.transactions || [];
 
         // Build summary text
         let text = `ICN Receipt Chain Summary\n`;
@@ -562,20 +605,25 @@
             text += '\n';
         }
 
+        if (lastLedgerData.unavailable) text += lastLedgerData.unavailable + '\n';
         if (entries.length) {
             text += `Ledger Entries (${entries.length}):\n`;
             for (const entry of entries) {
-                text += `  - ${entry.from || '—'} → ${entry.to || '—'}: ${entry.amount || 0} ${entry.currency || ''}\n`;
-                if (entry.decisionHash) {
-                    text += `    Decision Hash: ${entry.decisionHash}\n`;
+                text += `  - ${entry.id} by ${entry.author}\n`;
+                if (entry.decision_hash) text += `    Decision Hash: ${entry.decision_hash}\n`;
+                for (const account of entry.accounts || []) {
+                    const delta = account.credit ? `+${account.credit}` : account.debit ? `-${account.debit}` : '0';
+                    text += `    ${account.account_id}: ${delta} ${account.unit}\n`;
                 }
             }
         }
 
         text += `\n--- Generated ${new Date().toISOString()} ---\n`;
 
+        const session = lastSession;
         try {
             await navigator.clipboard.writeText(text);
+            if (session !== lastSession || !session.current()) return;
             // Visual feedback
             const btn = elements.copyChainBtn;
             const originalText = btn.textContent;
@@ -586,6 +634,7 @@
                 btn.classList.remove('copied');
             }, 2000);
         } catch (err) {
+            if (session !== lastSession || !session.current()) return;
             console.error('[Receipts] Copy failed:', err);
             showError('Failed to copy to clipboard');
         }
@@ -612,6 +661,7 @@
     }
 
     function showLoading() {
+        if (elements.plainLanguageSummary) elements.plainLanguageSummary.textContent = '';
         elements.chainResults.classList.remove('hidden');
         elements.chainStatus.textContent = 'Loading...';
         elements.chainStatus.className = 'status-badge loading';
@@ -636,4 +686,5 @@
     } else {
         init();
     }
+    return { openSession, reset };
 })();
