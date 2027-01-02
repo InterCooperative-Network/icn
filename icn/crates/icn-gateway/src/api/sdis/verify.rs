@@ -218,27 +218,27 @@ impl EphemeralVerifier {
         proof: &EphemeralProof,
         binding: &EphemeralBinding,
     ) -> VerifyResult {
-        // 1. Level 1 checks
-        let l1_result = self.verify_level1(proof);
-        if !l1_result.valid {
-            return l1_result;
-        }
-
-        // 2. Verify binding matches proof
+        // Check the binding before committing the shared replay state.
         if !binding.matches_proof(proof) {
             return VerifyResult::invalid("Binding does not match proof");
         }
 
-        // 3. Check binding not expired
+        // Reject expired bindings.
         let now = icn_time::current_timestamp_secs();
         if now > binding.expires {
             return VerifyResult::invalid("Binding expired");
         }
 
-        // 4. Verify binding signature
+        // Only a presence check. The HTTP routes must stay suspended.
         // In production, would verify against known anchor public key
         if binding.signature.is_empty() {
             return VerifyResult::invalid("Missing binding signature");
+        }
+
+        // Level 1 checks expiry and signature, then atomically records the nonce.
+        let checked = self.verify_level1(proof);
+        if !checked.valid {
+            return checked;
         }
 
         // 5. Check for hybrid signature (optional upgrade)
@@ -419,7 +419,7 @@ mod tests {
         let keybundle1 = test_keybundle();
         let keybundle2 = test_keybundle();
 
-        let (proof, _) = EphemeralProof::generate(
+        let (proof, binding) = EphemeralProof::generate(
             &keybundle1,
             ProofType::NonRevocation,
             Duration::from_secs(3600),
@@ -440,6 +440,10 @@ mod tests {
 
         assert!(!result.valid);
         assert!(result.warnings.iter().any(|w| w.contains("match")));
+        assert_eq!(held(&verifier), 0);
+        assert!(verifier.verify_level2(&proof, &binding).valid);
+        assert_eq!(held(&verifier), 1);
+        assert!(rejected_with(&verifier.verify_level1(&proof), "Replay"));
     }
 
     #[test]
