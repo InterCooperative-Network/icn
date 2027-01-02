@@ -425,6 +425,7 @@ const REGISTRY: &[Domain] = &[
     d(b"icn:budget:liability:v1\0", Sha256, Raw, Production, &["icn/crates/icn-core/src/services/ledger_service.rs"]),
     d(b"icn:community:action_completion:v0", Blake3, Raw, TestOnly, &["icn/crates/icn-gateway/src/authority.rs"]),
     d(b"icn:compute-payment-dedup:v1:", Sha256, Raw, Production, &["icn/bins/icnd/src/compute_wiring.rs"]),
+    d(b"icn:compute:dispute-id:v1", Blake3, Raw, Production, &["icn/crates/icn-ccl/src/disputes.rs"]),
     d(b"icn:compute:quorum-outcome:v1", Blake3, Raw, Production, &["icn/crates/icn-compute/src/result_quorum.rs"]),
     d(b"icn:coop-entity-surrogate:v1", Sha256, Nul, Production, &["icn/crates/icn-entity/src/coop_entity_surrogate.rs"]),
     d(b"icn:divergence-evidence:v1", Blake3, Raw, Production, &["icn/crates/icn-kernel-api/src/proofs.rs"]),
