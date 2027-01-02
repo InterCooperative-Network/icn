@@ -96,7 +96,7 @@ icn-api = { path = "../icn-api" }
 icn-commons = { path = "../icn-commons" }
 
 # Caching
-lru = "0.16"
+lru.workspace = true
 dashmap = "6.0"
 
 # Metrics
@@ -104,7 +104,7 @@ metrics = "0.24"
 
 # OpenAPI documentation
 utoipa = { version = "5.4.0", features = ["actix_extras"] }
-utoipa-swagger-ui = { version = "9.0.2", features = ["actix-web"] }
+utoipa-swagger-ui = { version = "10.0.2", features = ["actix-web", "vendored"] }
 
 # HTTP client for FCM
 reqwest = { workspace = true }
