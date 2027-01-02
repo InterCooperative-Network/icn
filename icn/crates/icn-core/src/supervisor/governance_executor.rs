@@ -215,6 +215,7 @@ impl KernelGovernanceExecutor {
             TreasuryEffect::Spend {
                 budget_id: Some(budget_id),
                 decision_hash,
+                recipient_did,
                 amount,
                 ..
             } => {
@@ -255,14 +256,14 @@ impl KernelGovernanceExecutor {
                 };
 
                 // Phase 1: begin_spend (validates capacity, records pending)
-                match budget.begin_spend(decision_hash, *amount) {
+                match budget.begin_spend(decision_hash, recipient_did, *amount) {
                     Ok(BeginSpendOutcome::Proceed) => {
                         budget_store.put(&budget)?;
                     }
                     Ok(BeginSpendOutcome::RetryNeeded) => {
                         // Crash recovery — pending spend already recorded, skip persist
                     }
-                    Err(BudgetSpendError::AlreadySpentSameDecision) => {
+                    Err(BudgetSpendError::AlreadySpentSameDecision(confirmed)) => {
                         return Ok(EffectResult {
                             effect_id: decision_receipt_id.to_string(),
                             success: true,
@@ -270,8 +271,8 @@ impl KernelGovernanceExecutor {
                                 "Budget spend already confirmed (idempotent, budget={})",
                                 budget_id
                             ),
-                            state_change_hash: None,
-                            ledger_entry_id: None,
+                            state_change_hash: confirmed.state_change_hash,
+                            ledger_entry_id: confirmed.ledger_entry_id,
                             not_executed: false,
                             receipt_ref: None,
                             outcome: None,
@@ -308,7 +309,10 @@ impl KernelGovernanceExecutor {
                             execution_outcome_to_effect_result(outcome, decision_receipt_id);
                         if result.success {
                             // Phase 3: confirm_spend
-                            budget.confirm_spend();
+                            budget.confirm_spend(
+                                result.ledger_entry_id.clone(),
+                                result.state_change_hash.clone(),
+                            );
                             budget_store.put(&budget)?;
                             info!(
                                 budget_id = %budget_id,

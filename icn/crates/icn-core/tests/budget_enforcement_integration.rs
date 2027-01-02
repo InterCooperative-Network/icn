@@ -447,7 +447,9 @@ async fn test_budget_crash_recovery_saga_safe() {
     );
 
     // Simulate: begin_spend was called but confirm_spend was not (process crashed)
-    budget.begin_spend("hash:spend-crash", 500).unwrap();
+    budget
+        .begin_spend("hash:spend-crash", RECIPIENT_ALICE, 500)
+        .unwrap();
     budget_store.put(&budget).unwrap();
 
     // Verify the crash state
@@ -656,4 +658,169 @@ async fn test_budget_state_queryable() {
     assert_eq!(budget_b.total_limit, 3000);
     assert_eq!(budget_b.spent_total, 0);
     assert_eq!(budget_b.remaining(), 3000);
+}
+
+// ============================================================================
+// Replays that reach the budget store
+//
+// A terminal execution record stops a replay before the budget is consulted.
+// A node that stops after the budget is confirmed but before that record is
+// written leaves the decision `Executing`, and recovery runs it again. These
+// tests recreate that state.
+// ============================================================================
+
+/// Creates a 1000-unit budget and returns the executor stack.
+async fn executor_with_budget(
+    budget_store: &Arc<MemoryBudgetStore>,
+) -> (
+    Arc<icn_core::supervisor::decision_executor::DecisionExecutor>,
+    Arc<MemoryExecutionStore>,
+    TempDir,
+) {
+    let (executor, exec_store, tmp) = make_test_executor(budget_store.clone(), TREASURY_OPS);
+    let created = executor
+        .execute(
+            vec![create_budget_effect("b", TREASURY_OPS, 1000, "hash:create")],
+            "receipt:create",
+            "hash:create",
+            "proposal:create",
+        )
+        .await
+        .unwrap();
+    assert!(created[0].success, "{}", created[0].message);
+    (executor, exec_store, tmp)
+}
+
+/// Runs one spend from budget `b` under decision `hash:spend`.
+async fn run_spend(
+    executor: &icn_core::supervisor::decision_executor::DecisionExecutor,
+    recipient: &str,
+    amount: i64,
+) -> icn_kernel_api::effects::EffectResult {
+    let mut results = executor
+        .execute(
+            vec![spend_from_budget_effect(
+                "b",
+                TREASURY_OPS,
+                recipient,
+                amount,
+                "hash:spend",
+                0,
+            )],
+            "receipt:spend",
+            "hash:spend",
+            "proposal:spend",
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1, "the spend must reach the budget");
+    results.remove(0)
+}
+
+/// Puts the decision back into the state a crash before the terminal record leaves.
+fn rewind_to_executing(exec_store: &MemoryExecutionStore) {
+    let mut record = exec_store.get("hash:spend").unwrap().unwrap();
+    record.status = ExecutionStatus::Executing;
+    record.ledger_entry_ids.clear();
+    exec_store.put(&record).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_spend_is_counted_once_and_keeps_its_ledger_entry() {
+    let budgets = Arc::new(MemoryBudgetStore::new());
+    let (executor, exec_store, _tmp) = executor_with_budget(&budgets).await;
+    let first = run_spend(&executor, RECIPIENT_ALICE, 300).await;
+    assert!(first.success && first.ledger_entry_id.is_some());
+
+    rewind_to_executing(&exec_store);
+    let replay = run_spend(&executor, RECIPIENT_ALICE, 300).await;
+
+    assert!(replay.success, "{}", replay.message);
+    assert_eq!(budgets.get_record("b").unwrap().spent_total, 300);
+    assert_eq!(replay.ledger_entry_id, first.ledger_entry_id);
+    assert_eq!(replay.state_change_hash, first.state_change_hash);
+    let record = exec_store.get("hash:spend").unwrap().unwrap();
+    assert_eq!(record.status, ExecutionStatus::Confirmed);
+    assert_eq!(
+        record.ledger_entry_ids,
+        vec![first.ledger_entry_id.unwrap()]
+    );
+}
+
+/// The node stops after the ledger entry is written but before the budget is confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spend_posted_but_not_confirmed_is_finished_from_the_same_entry() {
+    let budgets = Arc::new(MemoryBudgetStore::new());
+    let (executor, exec_store, _tmp) = executor_with_budget(&budgets).await;
+    let mut unconfirmed = budgets.get_record("b").unwrap();
+    unconfirmed
+        .begin_spend("hash:spend", RECIPIENT_ALICE, 300)
+        .unwrap();
+    let first = run_spend(&executor, RECIPIENT_ALICE, 300).await;
+    assert!(first.ledger_entry_id.is_some());
+
+    budgets.put(&unconfirmed).unwrap();
+    rewind_to_executing(&exec_store);
+    let retry = run_spend(&executor, RECIPIENT_ALICE, 300).await;
+
+    assert!(retry.success, "{}", retry.message);
+    assert_eq!(retry.ledger_entry_id, first.ledger_entry_id);
+    let budget = budgets.get_record("b").unwrap();
+    assert_eq!(budget.spent_total, 300);
+    assert!(budget.pending_spend.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_spend_that_used_up_the_budget_still_succeeds() {
+    let budgets = Arc::new(MemoryBudgetStore::new());
+    let (executor, exec_store, _tmp) = executor_with_budget(&budgets).await;
+    assert!(run_spend(&executor, RECIPIENT_ALICE, 1000).await.success);
+
+    rewind_to_executing(&exec_store);
+    let replay = run_spend(&executor, RECIPIENT_ALICE, 1000).await;
+
+    assert!(replay.success, "{}", replay.message);
+    assert_eq!(budgets.get_record("b").unwrap().spent_total, 1000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_with_another_recipient_or_amount_is_refused() {
+    for (recipient, amount) in [(RECIPIENT_BOB, 300), (RECIPIENT_ALICE, 200)] {
+        let budgets = Arc::new(MemoryBudgetStore::new());
+        let (executor, exec_store, _tmp) = executor_with_budget(&budgets).await;
+        assert!(run_spend(&executor, RECIPIENT_ALICE, 300).await.success);
+        let before = budgets.get_record("b").unwrap();
+
+        rewind_to_executing(&exec_store);
+        let replay = run_spend(&executor, recipient, amount).await;
+
+        assert!(
+            !replay.success,
+            "changed replay accepted: {recipient} {amount}"
+        );
+        assert!(replay.ledger_entry_id.is_none());
+        assert_eq!(budgets.get_record("b").unwrap(), before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_of_a_pending_spend_with_other_terms_is_refused() {
+    for (recipient, amount) in [(RECIPIENT_BOB, 300), (RECIPIENT_ALICE, 200)] {
+        let budgets = Arc::new(MemoryBudgetStore::new());
+        let (executor, _exec_store, _tmp) = executor_with_budget(&budgets).await;
+        let mut stored = serde_json::to_value(budgets.get_record("b").unwrap()).unwrap();
+        stored["pending_spend"] = serde_json::json!({
+            "decision_hash": "hash:spend", "amount": 300, "recipient": RECIPIENT_ALICE,
+        });
+        let pending: BudgetRecord = serde_json::from_value(stored).unwrap();
+        budgets.put(&pending).unwrap();
+
+        let retry = run_spend(&executor, recipient, amount).await;
+
+        assert!(
+            !retry.success,
+            "changed retry accepted: {recipient} {amount}"
+        );
+        assert_eq!(budgets.get_record("b").unwrap(), pending);
+    }
 }
