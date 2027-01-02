@@ -153,9 +153,9 @@ If a claim cannot cite a file path, it is labeled <strong>[SPECULATION]</strong>
 <h3 id="step-6-treasury-sagas">Step 6: Treasury Sagas</h3>
 <p><strong>Budget Spend</strong> (governance_executor.rs, Path 2):</p>
 <ol>
-<li><code>budget.begin_spend(decision_hash, amount)</code> → validates capacity, stores pending</li>
+<li><code>budget.begin_spend(decision_hash, recipient, amount)</code> → validates capacity, stores pending</li>
 <li>Ledger mutation via <code>submit_treasury_entry()</code></li>
-<li><code>budget.confirm_spend()</code> → transitions Pending → Spent</li>
+<li><code>budget.confirm_spend(ledger_entry_id, state_change_hash)</code> → transitions Pending → Spent, keeps the evidence for replays</li>
 </ol>
 <p><strong>Escrow Release</strong> (governance_executor.rs, Path 3):</p>
 <ol>
