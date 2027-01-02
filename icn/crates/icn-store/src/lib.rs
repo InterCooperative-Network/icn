@@ -20,6 +20,7 @@ pub mod peer_cache;
 /// Proof-of-storage challenge system
 pub mod pos;
 pub mod recovery;
+pub mod sled_conf;
 pub mod sled_open;
 
 use anyhow::{Context, Result};
