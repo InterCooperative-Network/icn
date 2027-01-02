@@ -272,14 +272,35 @@ async fn authorize_receipt_read(req: &HttpRequest) -> Result<ReceiptTenant, Box<
     if crate::validation::validate_coop_id(&coop_id).is_err() {
         return Err(Box::new(receipt_not_found()));
     }
+    Ok(receipt_tenant(req, coop_id).await)
+}
+
+async fn receipt_tenant(req: &HttpRequest, coop_id: String) -> ReceiptTenant {
     let governance_domain = match req.app_data::<web::Data<Arc<CoopManager>>>() {
         Some(manager) => manager.receipt_governance_domain(&coop_id).await,
         None => None,
     };
-    Ok(ReceiptTenant {
+    ReceiptTenant {
         coop_id,
         governance_domain,
-    })
+    }
+}
+
+/// Whether a cooperative the caller is already authorized for owns a decision.
+/// Without a receipt store or a governance receipt, ownership is unproven.
+pub(crate) async fn coop_owns_decision(
+    req: &HttpRequest,
+    coop_id: &str,
+    decision_hash: &Hash,
+) -> Result<bool, String> {
+    if crate::validation::validate_coop_id(coop_id).is_err() {
+        return Ok(false);
+    }
+    let Some(receipt_store) = req.app_data::<web::Data<Arc<ReceiptStore>>>() else {
+        return Ok(false);
+    };
+    let tenant = receipt_tenant(req, coop_id.to_string()).await;
+    decision_belongs_to_coop(receipt_store, decision_hash, &tenant)
 }
 
 /// Resolve a decision's cooperative from its authoritative governance receipt.

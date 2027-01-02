@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::api::budgets::BudgetStore;
+use crate::api::receipts::coop_owns_decision;
 use crate::error::{GatewayError, Result};
 use crate::ledger_mgr::LedgerManager;
 use crate::middleware::{get_claims, require_coop_access, require_scope};
@@ -383,6 +384,11 @@ pub async fn get_history(
 /// Queries ledger entries that were authorized by a specific governance decision.
 /// This enables tracing the economic effects of governance decisions.
 ///
+/// The shared kernel ledger holds every cooperative's governed entries, so it is
+/// read only when the decision's governance receipt belongs to `coop_id`.
+/// Otherwise only the cooperative's own ledger is searched, and a decision owned
+/// by someone else gives the same answer as one that does not exist.
+///
 /// Query parameters:
 /// - `decision_hash`: The canonical decision hash (hex-encoded)
 /// - `limit`: Maximum number of entries to return (default: 20, max: 100)
@@ -412,8 +418,11 @@ pub async fn get_entries_by_decision(
             "decision_hash must be 64 hex characters (32 bytes)".to_string(),
         ));
     }
-    hex::decode(decision_hash)
+    let mut hash = [0u8; 32];
+    hex::decode_to_slice(decision_hash, &mut hash)
         .map_err(|_| GatewayError::BadRequest("decision_hash must be valid hex".to_string()))?;
+    // Entries are indexed by lowercase hex.
+    let decision_hash = &hex::encode(hash);
 
     let limit: usize = query
         .get("limit")
@@ -421,10 +430,13 @@ pub async fn get_entries_by_decision(
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
 
-    if let Some(service) = ledger_service
+    let shared_ledger = ledger_service
         .as_ref()
-        .and_then(|service| service.get_ref().clone())
-    {
+        .and_then(|service| service.get_ref().clone());
+    let owned = coop_owns_decision(&req, &coop_id, &hash)
+        .await
+        .map_err(GatewayError::InternalError)?;
+    if let Some(service) = shared_ledger.filter(|_| owned) {
         let page = service
             .get_entries_by_decision(decision_hash, limit)
             .await
@@ -875,7 +887,14 @@ mod tests {
         let ledger_mgr = Arc::new(LedgerManager::new());
         let alice = IdentityBundle::generate().unwrap();
         let bob = IdentityBundle::generate().unwrap();
-        let decision_hash = "a".repeat(64);
+        let receipts = Arc::new(crate::receipt_store::ReceiptStore::new(
+            sled::Config::new().temporary(true).open().unwrap(),
+        ));
+        let decision_hash = hex::encode(
+            receipts
+                .put_test_governance_receipt_for_domain("p", "test-coop")
+                .unwrap(),
+        );
 
         let service_store = Arc::new(icn_store::SledStore::temporary().unwrap());
         let mut service_ledger = Ledger::new(service_store).unwrap();
@@ -895,6 +914,7 @@ mod tests {
             App::new()
                 .app_data(web::Data::new(ledger_mgr.clone()))
                 .app_data(web::Data::new(Some(ledger_service)))
+                .app_data(web::Data::new(receipts))
                 .service(web::scope("/ledger").service(get_entries_by_decision)),
         )
         .await;
@@ -924,6 +944,130 @@ mod tests {
             Some(decision_hash.as_str())
         );
         assert_eq!(resp.pagination.count, 1);
+    }
+
+    /// The shared ledger holds every cooperative's governed entries, so naming
+    /// your own cooperative in the path must not open another one's decision.
+    #[actix_web::test]
+    async fn shared_entries_by_decision_are_visible_only_to_the_owning_cooperative() {
+        use crate::coop::CoopManager;
+        use crate::receipt_store::ReceiptStore;
+        use icn_coop::{CoopActor, CoopHandle, CoopStore, CoopType, Cooperative};
+        use icn_ledger::{entry::JournalEntryBuilder, Ledger};
+
+        let temp_db = || sled::Config::new().temporary(true).open().unwrap();
+        let receipts = Arc::new(ReceiptStore::new(temp_db()));
+        let flat = receipts
+            .put_test_governance_receipt_for_domain("p-flat", "food")
+            .unwrap();
+        let prefixed = receipts
+            .put_test_governance_receipt_for_domain("p-prefixed", "coop:food")
+            .unwrap();
+        let without_receipt = [7u8; 32];
+
+        let alice = IdentityBundle::generate().unwrap();
+        let bob = IdentityBundle::generate().unwrap();
+        let mut ledger = Ledger::new(Arc::new(icn_store::SledStore::temporary().unwrap())).unwrap();
+        // Distinct amounts: the entry ID does not cover the decision.
+        for (amount, hash) in [(10, flat), (11, prefixed), (12, without_receipt)] {
+            let entry = JournalEntryBuilder::new(alice.did().clone())
+                .debit(alice.did().clone(), "hours".to_string(), amount)
+                .credit(bob.did().clone(), "hours".to_string(), amount)
+                .with_governance_provenance("receipt", hex::encode(hash))
+                .build()
+                .unwrap();
+            ledger.append_entry(entry).await.unwrap();
+        }
+        let service = Arc::new(icn_api::LedgerService::new(Arc::new(
+            tokio::sync::RwLock::new(ledger),
+        )));
+
+        let coops = CoopStore::new(Arc::new(temp_db()));
+        coops
+            .save_cooperative(&Cooperative::new_with_domain(
+                "food".into(),
+                "Food cooperative".into(),
+                CoopType::Worker,
+                "district".into(),
+                3,
+            ))
+            .unwrap();
+        let coops = CoopManager::with_handle(CoopHandle::new(CoopActor::spawn(coops, None)));
+
+        // Food's own ledger holds an entry for a decision with no receipt.
+        let own_ledgers = Arc::new(LedgerManager::new());
+        let own_entry = JournalEntryBuilder::new(alice.did().clone())
+            .debit(alice.did().clone(), "hours".to_string(), 13)
+            .credit(bob.did().clone(), "hours".to_string(), 13)
+            .with_governance_provenance("receipt", hex::encode(without_receipt))
+            .build()
+            .unwrap();
+        let own = own_ledgers.get_ledger(&"food".to_string()).await.unwrap();
+        own.write().await.append_entry(own_entry).await.unwrap();
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(own_ledgers))
+                .app_data(web::Data::new(Some(service)))
+                .app_data(web::Data::new(receipts))
+                .app_data(web::Data::new(Arc::new(coops)))
+                .service(web::scope("/ledger").service(get_entries_by_decision)),
+        )
+        .await;
+
+        let unknown = [9u8; 32];
+        for (caller, hash, amount) in [
+            ("other", flat, None),
+            ("other", prefixed, None),
+            ("other", without_receipt, None),
+            ("food", flat, Some(10)),
+            ("food", prefixed, Some(11)),
+            ("food", without_receipt, Some(13)),
+            // Not a valid cooperative ID, though it equals food's domain.
+            ("coop:food", prefixed, None),
+        ] {
+            let mut bodies = Vec::new();
+            for hash in [
+                hex::encode(hash),
+                hex::encode_upper(hash),
+                hex::encode(unknown),
+            ] {
+                let req = test::TestRequest::get()
+                    .uri(&format!(
+                        "/ledger/{caller}/entries/by-decision?decision_hash={hash}"
+                    ))
+                    .to_request();
+                req.extensions_mut().insert(TokenClaims {
+                    entity_id: None,
+                    entity_type: None,
+                    sub: alice.did().to_string(),
+                    iat: 1000000000,
+                    coop_id: caller.to_string(),
+                    scopes: vec!["ledger:read".to_string()],
+                    exp: 9999999999,
+                    jti: None,
+                });
+                let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+                bodies.push(body);
+            }
+            let case = format!("{caller} {}", hex::encode(hash));
+            assert_eq!(bodies[0], bodies[1], "hash case must not matter: {case}");
+            match amount {
+                Some(amount) => {
+                    let seen = bodies[0]["transactions"].as_array().unwrap();
+                    assert_eq!(seen.len(), 1, "{case}");
+                    assert!(
+                        seen[0]["accounts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|delta| delta["debit"] == amount),
+                        "wrong entry: {case}"
+                    );
+                }
+                None => assert_eq!(bodies[0], bodies[2], "hidden must look unknown: {case}"),
+            }
+        }
     }
 
     #[actix_web::test]
