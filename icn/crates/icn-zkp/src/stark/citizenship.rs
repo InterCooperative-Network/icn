@@ -1,6 +1,6 @@
 //! Citizenship Proof STARK Implementation
 //!
-//! Proves citizenship or residency status without revealing full identity.
+//! Experimental proof generation only. Claim verification is disabled.
 
 use super::common::*;
 use crate::circuit::{
@@ -9,8 +9,8 @@ use crate::circuit::{
 use crate::types::StarkProof;
 use winterfell::{
     math::{FieldElement, ToElements},
-    Air, AirContext, Assertion, EvaluationFrame, Proof, ProofOptions, Prover, TraceInfo,
-    TraceTable, TransitionConstraintDegree,
+    Air, AirContext, Assertion, EvaluationFrame, ProofOptions, Prover, TraceInfo, TraceTable,
+    TransitionConstraintDegree,
 };
 
 // ============================================================================
@@ -234,33 +234,12 @@ pub fn prove_citizenship(
     Ok(StarkProof::new(proof_bytes, public_hash))
 }
 
-/// Verify a STARK citizenship proof
+/// Always returns false until the circuit enforces the full claim.
 pub fn verify_citizenship(
-    public: &CitizenshipProofPublic,
-    proof: &StarkProof,
+    _public: &CitizenshipProofPublic,
+    _proof: &StarkProof,
 ) -> Result<bool, CircuitError> {
-    let expected_hash = crate::circuit::compute_public_inputs_hash(public);
-    if proof.public_inputs_hash != expected_hash {
-        return Ok(false);
-    }
-
-    let stark_proof = Proof::from_bytes(&proof.proof_bytes).map_err(|e| {
-        CircuitError::VerificationFailed(format!("STARK proof deserialization failed: {e}"))
-    })?;
-
-    let pub_inputs = CitizenshipPublicInputs::from_circuit(public);
-
-    match winterfell::verify::<CitizenshipProofAir, Blake3, RandCoin, VC>(
-        stark_proof,
-        pub_inputs,
-        &acceptable_options(),
-    ) {
-        Ok(_) => Ok(true),
-        Err(e) => {
-            tracing::debug!("Citizenship proof verification failed: {}", e);
-            Ok(false)
-        }
-    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -268,7 +247,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_citizenship_proof_full_flow() {
+    fn test_citizenship_verification_disabled() {
         let issuer_pk = [1u8; 32];
         let public = CitizenshipProofPublic::new([b'U', b'S'], StatusType::Citizen, issuer_pk);
 
@@ -288,6 +267,6 @@ mod tests {
 
         let valid = verify_citizenship(&public, &proof);
         assert!(valid.is_ok());
-        assert!(valid.unwrap());
+        assert!(!valid.unwrap(), "Unsupported claim must be refused");
     }
 }

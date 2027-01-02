@@ -26,8 +26,8 @@
 //! - `POST /v1/sdis/ephemeral/refresh` - Refresh existing proof
 //!
 //! ## Verification
-//! - `POST /v1/sdis/verify/level1` - QR scan verification (no network)
-//! - `POST /v1/sdis/verify/level2` - Binding verification (hybrid)
+//! - `POST /v1/sdis/verify/level1` - Unavailable pending issuer verification
+//! - `POST /v1/sdis/verify/level2` - Unavailable pending issuer verification
 //! - `POST /v1/sdis/verify/level3` - Full STARK verification (network)
 //!
 //! ## Binding
@@ -46,7 +46,6 @@ pub mod verify;
 
 use actix_web::{get, post, web, HttpResponse};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use utoipa::ToSchema;
 
 use crate::error::{GatewayError, Result};
@@ -188,55 +187,26 @@ pub async fn sdis_health() -> HttpResponse {
 // Verification Endpoints
 // ============================================================================
 
-/// POST /v1/sdis/verify/level1 - Level 1 (QR only) verification
-#[post("/verify/level1")]
-pub async fn verify_level1(
-    state: web::Data<Arc<SdisState>>,
-    req: web::Json<VerifyLevel1Request>,
-) -> Result<HttpResponse> {
-    // Decode QR data
-    let qr_bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &req.qr_data)
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid base64: {e}")))?;
-
-    // Decode proof
-    let proof = decode_from_qr(&qr_bytes)
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid QR data: {e}")))?;
-
-    // Verify
-    let result = state.verifier.verify_level1(&proof);
-
-    Ok(HttpResponse::Ok().json(VerifyResponse::from(result)))
+// Keep both HTTP paths closed until issuer trust and replay protection
+// are enforced together. Never consume a nonce or consult a cached binding
+// for a request we cannot verify.
+fn verification_unavailable() -> HttpResponse {
+    let result = VerifyResult::invalid("Credential verification unavailable");
+    HttpResponse::ServiceUnavailable()
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+        .json(VerifyResponse::from(result))
 }
 
-/// POST /v1/sdis/verify/level2 - Level 2 (with binding) verification
+/// POST /v1/sdis/verify/level1 - Verification suspended.
+#[post("/verify/level1")]
+pub async fn verify_level1() -> HttpResponse {
+    verification_unavailable()
+}
+
+/// POST /v1/sdis/verify/level2 - Verification suspended.
 #[post("/verify/level2")]
-pub async fn verify_level2(
-    state: web::Data<Arc<SdisState>>,
-    req: web::Json<VerifyLevel2Request>,
-) -> Result<HttpResponse> {
-    // Decode QR data
-    let qr_bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &req.qr_data)
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid base64: {e}")))?;
-
-    let proof = decode_from_qr(&qr_bytes)
-        .map_err(|e| GatewayError::BadRequest(format!("Invalid QR data: {e}")))?;
-
-    // Get binding
-    let result = if let Some(binding_b64) = &req.binding {
-        let binding_bytes =
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, binding_b64)
-                .map_err(|e| GatewayError::BadRequest(format!("Invalid binding base64: {e}")))?;
-
-        let binding: EphemeralBinding = icn_encoding::decode(&binding_bytes)
-            .map_err(|e| GatewayError::BadRequest(format!("Invalid binding: {e}")))?;
-
-        state.verifier.verify_level2(&proof, &binding)
-    } else {
-        // Try cached binding
-        state.verifier.verify_level2_cached(&proof)
-    };
-
-    Ok(HttpResponse::Ok().json(VerifyResponse::from(result)))
+pub async fn verify_level2() -> HttpResponse {
+    verification_unavailable()
 }
 
 // ============================================================================
@@ -365,10 +335,12 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::http::{header, StatusCode};
     use actix_web::{test, App};
     use base64::Engine;
     use icn_identity::{Anchor, KeyBundle};
     use icn_zkp::ProofType;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn test_keybundle() -> KeyBundle {
@@ -396,100 +368,60 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn test_verify_level1_valid() {
+    async fn verification_unavailable_with_or_without_binding() {
         let state = Arc::new(SdisState::new());
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(state))
-                .service(web::scope("/v1/sdis").service(verify_level1)),
-        )
-        .await;
-
-        // Generate a valid proof
-        let keybundle = test_keybundle();
-        let (proof, _) = EphemeralProof::generate(
-            &keybundle,
+        let (proof, binding) = EphemeralProof::generate(
+            &test_keybundle(),
             ProofType::AgeAtLeast { threshold: 18 },
             Duration::from_secs(3600),
             vec![],
         )
         .unwrap();
+        let encoder = base64::engine::general_purpose::STANDARD;
+        let qr_data = encoder.encode(encode_for_qr(&proof).unwrap());
+        let encoded_binding = encoder.encode(icn_encoding::encode(&binding).unwrap());
+        state.verifier.cache_binding(binding);
+        let app = App::new()
+            .app_data(web::Data::new(state))
+            .configure(configure);
+        let app = test::init_service(app).await;
 
-        let qr_data = encode_for_qr(&proof).unwrap();
-        let qr_b64 = base64::engine::general_purpose::STANDARD.encode(&qr_data);
+        let requests = [
+            test::TestRequest::post()
+                .uri("/v1/sdis/verify/level1")
+                .set_json(VerifyLevel1Request {
+                    qr_data: qr_data.clone(),
+                }),
+            test::TestRequest::post()
+                .uri("/v1/sdis/verify/level2")
+                .set_json(VerifyLevel2Request {
+                    qr_data: qr_data.clone(),
+                    binding: Some(encoded_binding),
+                }),
+            test::TestRequest::post()
+                .uri("/v1/sdis/verify/level2")
+                .set_json(VerifyLevel2Request {
+                    qr_data,
+                    binding: None,
+                }),
+            test::TestRequest::post()
+                .uri("/v1/sdis/verify/level1")
+                .set_json(VerifyLevel1Request {
+                    qr_data: "not-valid-base64!!!".to_string(),
+                }),
+        ];
 
-        let req = test::TestRequest::post()
-            .uri("/v1/sdis/verify/level1")
-            .set_json(VerifyLevel1Request { qr_data: qr_b64 })
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-
-        assert!(resp.status().is_success());
-        let body: VerifyResponse = test::read_body_json(resp).await;
-        assert!(body.valid);
-        assert_eq!(body.level, 1);
-    }
-
-    #[actix_web::test]
-    async fn test_verify_level1_invalid_base64() {
-        let state = Arc::new(SdisState::new());
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(state))
-                .service(web::scope("/v1/sdis").service(verify_level1)),
-        )
-        .await;
-
-        let req = test::TestRequest::post()
-            .uri("/v1/sdis/verify/level1")
-            .set_json(VerifyLevel1Request {
-                qr_data: "not-valid-base64!!!".to_string(),
-            })
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-
-        assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
-    }
-
-    #[actix_web::test]
-    async fn test_verify_level2_with_binding() {
-        let state = Arc::new(SdisState::new());
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(state))
-                .service(web::scope("/v1/sdis").service(verify_level2)),
-        )
-        .await;
-
-        // Generate proof and binding
-        let keybundle = test_keybundle();
-        let (proof, binding) = EphemeralProof::generate(
-            &keybundle,
-            ProofType::AgeAtLeast { threshold: 21 },
-            Duration::from_secs(3600),
-            vec![],
-        )
-        .unwrap();
-
-        let qr_data = encode_for_qr(&proof).unwrap();
-        let qr_b64 = base64::engine::general_purpose::STANDARD.encode(&qr_data);
-
-        let binding_bytes = icn_encoding::encode(&binding).unwrap();
-        let binding_b64 = base64::engine::general_purpose::STANDARD.encode(&binding_bytes);
-
-        let req = test::TestRequest::post()
-            .uri("/v1/sdis/verify/level2")
-            .set_json(VerifyLevel2Request {
-                qr_data: qr_b64,
-                binding: Some(binding_b64),
-            })
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-
-        assert!(resp.status().is_success());
-        let body: VerifyResponse = test::read_body_json(resp).await;
-        assert!(body.valid);
-        assert_eq!(body.level, 2);
+        for request in requests {
+            let resp = test::call_service(&app, request.to_request()).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let cache_control = resp.headers().get(header::CACHE_CONTROL).unwrap();
+            assert_eq!(cache_control, "no-store");
+            let body: VerifyResponse = test::read_body_json(resp).await;
+            assert!(!body.valid);
+            assert_eq!(body.level, 0);
+            assert!(body.proof_type.is_none());
+            assert_eq!(body.warnings, ["Credential verification unavailable"]);
+        }
     }
 
     #[actix_web::test]
