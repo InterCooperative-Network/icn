@@ -359,9 +359,15 @@ async fn test_crash_recovery_no_double_spend() {
 
     let (executor3, exec_store3, _tmp3) = make_executor(escrow_store2.clone());
 
-    // Manually insert an Executing record (simulates mid-flight crash)
-    let mut crashed_record =
-        ExecutionRecord::new_pending("hash-midcrash", "proposal-mid", "receipt-mid", vec![]);
+    // Manually insert an Executing record (simulates mid-flight crash). Every production row
+    // stores its admitted effects (since 4ecb6d6ce); this fixture predates that field, and an
+    // empty row is now refused as ambiguous (S46 A1), so it persists the admitted release.
+    let mut crashed_record = ExecutionRecord::new_pending(
+        "hash-midcrash",
+        "proposal-mid",
+        "receipt-mid",
+        release_escrow_effect("esc-midcrash", "hash-midcrash"),
+    );
     crashed_record.mark_executing();
     exec_store3.put(&crashed_record).unwrap();
 
