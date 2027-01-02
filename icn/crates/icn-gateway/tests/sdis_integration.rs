@@ -338,6 +338,20 @@ async fn test_sdis_health_endpoint() {
     assert_eq!(body["version"], "1.0");
 }
 
+/// Suspended routes refuse requests before inspecting the supplied credential.
+async fn assert_unavailable(resp: actix_web::dev::ServiceResponse) {
+    use actix_web::http::{header, StatusCode};
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let cache_control = resp.headers().get(header::CACHE_CONTROL).unwrap();
+    assert_eq!(cache_control, "no-store");
+    let body: VerifyResponse = actix_web::test::read_body_json(resp).await;
+    assert!(!body.valid);
+    assert_eq!(body.level, 0);
+    assert!(body.proof_type.is_none());
+    assert_eq!(body.warnings, ["Credential verification unavailable"]);
+}
+
 #[actix_web::test]
 async fn test_level1_verification_api() {
     let state = Arc::new(SdisState::new());
@@ -366,12 +380,7 @@ async fn test_level1_verification_api() {
         .to_request();
     let resp = actix_web::test::call_service(&app, req).await;
 
-    assert!(resp.status().is_success());
-
-    let body: VerifyResponse = actix_web::test::read_body_json(resp).await;
-    assert!(body.valid);
-    assert_eq!(body.level, 1);
-    assert!(body.proof_type.is_some());
+    assert_unavailable(resp).await;
 }
 
 #[actix_web::test]
@@ -410,15 +419,7 @@ async fn test_level2_verification_api() {
         .to_request();
     let resp = actix_web::test::call_service(&app, req).await;
 
-    assert!(resp.status().is_success());
-
-    let body: VerifyResponse = actix_web::test::read_body_json(resp).await;
-    assert!(
-        body.valid,
-        "L2 verification failed: {:?}, warnings: {:?}",
-        body.proof_type, body.warnings
-    );
-    assert_eq!(body.level, 2);
+    assert_unavailable(resp).await;
 }
 
 #[actix_web::test]
@@ -439,7 +440,7 @@ async fn test_level1_verification_api_invalid_base64() {
         .to_request();
     let resp = actix_web::test::call_service(&app, req).await;
 
-    assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+    assert_unavailable(resp).await;
 }
 
 #[actix_web::test]
@@ -463,7 +464,7 @@ async fn test_level1_verification_api_invalid_qr_data() {
         .to_request();
     let resp = actix_web::test::call_service(&app, req).await;
 
-    assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+    assert_unavailable(resp).await;
 }
 
 // ============================================================================
@@ -600,11 +601,16 @@ fn test_binding_serialization() {
 // Level 3 STARK Verification Tests
 // ============================================================================
 
+fn assert_level3_unavailable(result: icn_gateway::api::sdis::VerifyResult) {
+    assert!(!result.valid);
+    assert_eq!(result.level, 0);
+    assert!(result.proof_type.is_none());
+    assert_eq!(result.warnings, ["Level 3 verification unavailable"]);
+}
+
 #[test]
 fn test_verification_level3_with_stark_proof() {
-    use icn_zkp::{
-        proof_capability, AgeAttestation, ProofCapability, ProofContext, RsaAccumulator, ZkProver,
-    };
+    use icn_zkp::{proof_capability, AgeAttestation, ProofContext, RsaAccumulator, ZkProver};
 
     // Skip if no proof capability
     let capability = proof_capability();
@@ -653,19 +659,7 @@ fn test_verification_level3_with_stark_proof() {
 
     let result = verifier.verify_level3(&proof, &binding, &stark_proof, &accumulator, issuer_pk);
 
-    assert!(
-        result.valid,
-        "Level 3 verification should pass. Warnings: {:?}",
-        result.warnings
-    );
-    assert_eq!(result.level, 3, "Should report Level 3 verification");
-
-    // Check proof capability is reported correctly
-    if matches!(capability, ProofCapability::Stark) {
-        println!("Using production STARK proofs");
-    } else {
-        println!("WARNING: Using simulated proofs for testing");
-    }
+    assert_level3_unavailable(result);
 }
 
 #[test]
@@ -693,18 +687,11 @@ fn test_verification_level3_empty_stark_proof_fails() {
 
     let accumulator = RsaAccumulator::new_test();
 
-    // Verify at Level 3 - should fail due to empty proof
+    // Level 3 is unavailable even with an empty proof.
     let verifier = EphemeralVerifier::new();
     let result = verifier.verify_level3(&proof, &binding, &empty_stark, &accumulator, issuer_pk);
 
-    assert!(
-        !result.valid,
-        "Empty STARK proof should fail Level 3 verification"
-    );
-    assert!(
-        result.warnings.iter().any(|w| w.contains("STARK")),
-        "Should mention STARK in failure reason"
-    );
+    assert_level3_unavailable(result);
 }
 
 #[test]
@@ -734,18 +721,11 @@ fn test_verification_level3_invalid_public_inputs_fails() {
 
     let accumulator = RsaAccumulator::new_test();
 
-    // Verify at Level 3 - should fail due to invalid public inputs
+    // Level 3 is unavailable before inspecting public inputs.
     let verifier = EphemeralVerifier::new();
     let result = verifier.verify_level3(&proof, &binding, &invalid_stark, &accumulator, issuer_pk);
 
-    assert!(
-        !result.valid,
-        "Invalid public inputs should fail Level 3 verification"
-    );
-    assert!(
-        result.warnings.iter().any(|w| w.contains("public inputs")),
-        "Should mention public inputs in failure reason"
-    );
+    assert_level3_unavailable(result);
 }
 
 #[test]
@@ -761,7 +741,10 @@ fn test_stark_proof_capability_check() {
         ProofCapability::Stark,
         "icn-gateway should have STARK capability via icn-zkp dependency"
     );
-    assert!(capability.is_secure(), "STARK should be secure");
+    assert!(
+        !capability.is_secure(),
+        "No backend establishes these claims"
+    );
     assert!(capability.can_prove(), "Should be able to prove with STARK");
 
     println!(
@@ -843,7 +826,7 @@ fn test_full_sdis_l3_flow_with_stark() {
     assert!(l2_result.valid, "L2 should pass");
     assert_eq!(l2_result.level, 2);
 
-    // 5. Level 3: Full STARK verification
+    // 5. The library must refuse Level 3 even after successful proof generation.
     // Note: Need fresh proof again
     let (ephemeral_proof3, binding3) = generate_proof_and_binding(
         &keybundle,
@@ -858,8 +841,7 @@ fn test_full_sdis_l3_flow_with_stark() {
         &accumulator,
         issuer_pk,
     );
-    assert!(l3_result.valid, "L3 should pass: {:?}", l3_result.warnings);
-    assert_eq!(l3_result.level, 3);
+    assert_level3_unavailable(l3_result);
 
     // === VERIFY STARK PROOF DIRECTLY ===
     let mut zk_verifier = ZkVerifier::new();
@@ -868,14 +850,7 @@ fn test_full_sdis_l3_flow_with_stark() {
         .expect("Direct STARK verification should not error");
 
     assert!(
-        verification.valid,
-        "Direct STARK verification should pass: {:?}",
-        verification.warnings
+        !verification.valid,
+        "Unsupported STARK claim must be refused"
     );
-
-    println!("Full SDIS L3 flow completed successfully!");
-    println!("  - L1 (QR): PASS");
-    println!("  - L2 (Binding): PASS");
-    println!("  - L3 (STARK): PASS");
-    println!("  - Proof capability: {}", proof_capability().description());
 }

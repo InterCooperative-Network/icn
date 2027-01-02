@@ -12,7 +12,8 @@
 //!
 //! # Security
 //!
-//! These are real cryptographic proofs with ~96-bit security level.
+//! The four claim verifiers always refuse. Generating a proof does not
+//! establish the claim. Do not use these circuits for authorization.
 
 #[cfg(feature = "stark")]
 pub mod age;

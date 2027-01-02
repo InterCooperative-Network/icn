@@ -1,14 +1,14 @@
 //! Non-Revocation Proof STARK Implementation
 //!
-//! Proves that a credential has not been revoked using accumulator-based proofs.
+//! Experimental proof generation only. Claim verification is disabled.
 
 use super::common::*;
 use crate::circuit::{CircuitError, NonRevocationPrivate, NonRevocationPublic};
 use crate::types::StarkProof;
 use winterfell::{
     math::{FieldElement, ToElements},
-    Air, AirContext, Assertion, EvaluationFrame, Proof, ProofOptions, Prover, TraceInfo,
-    TraceTable, TransitionConstraintDegree,
+    Air, AirContext, Assertion, EvaluationFrame, ProofOptions, Prover, TraceInfo, TraceTable,
+    TransitionConstraintDegree,
 };
 
 // ============================================================================
@@ -212,33 +212,12 @@ pub fn prove_non_revocation(
     Ok(StarkProof::new(proof_bytes, public_hash))
 }
 
-/// Verify a STARK non-revocation proof
+/// Always returns false until the circuit enforces the full claim.
 pub fn verify_non_revocation(
-    public: &NonRevocationPublic,
-    proof: &StarkProof,
+    _public: &NonRevocationPublic,
+    _proof: &StarkProof,
 ) -> Result<bool, CircuitError> {
-    let expected_hash = crate::circuit::compute_public_inputs_hash(public);
-    if proof.public_inputs_hash != expected_hash {
-        return Ok(false);
-    }
-
-    let stark_proof = Proof::from_bytes(&proof.proof_bytes).map_err(|e| {
-        CircuitError::VerificationFailed(format!("STARK proof deserialization failed: {e}"))
-    })?;
-
-    let pub_inputs = NonRevocationPublicInputs::from_circuit(public);
-
-    match winterfell::verify::<NonRevocationProofAir, Blake3, RandCoin, VC>(
-        stark_proof,
-        pub_inputs,
-        &acceptable_options(),
-    ) {
-        Ok(_) => Ok(true),
-        Err(e) => {
-            tracing::debug!("Non-revocation proof verification failed: {}", e);
-            Ok(false)
-        }
-    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -247,7 +226,7 @@ mod tests {
     use crate::circuit::non_revocation::NonMembershipWitness;
 
     #[test]
-    fn test_non_revocation_proof_full_flow() {
+    fn test_non_revocation_verification_disabled() {
         let issuer_pk = [1u8; 32];
         let accumulator = [2u8; 32];
         let credential_id = [3u8; 32];
@@ -268,6 +247,6 @@ mod tests {
 
         let valid = verify_non_revocation(&public, &proof);
         assert!(valid.is_ok());
-        assert!(valid.unwrap());
+        assert!(!valid.unwrap(), "Unsupported claim must be refused");
     }
 }
