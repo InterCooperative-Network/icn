@@ -36,6 +36,7 @@ pub mod coop;
 pub mod coop_entity_resolver;
 #[cfg(test)]
 mod dispatch_evidence_backfill;
+pub(crate) mod domain_jurisdiction;
 pub mod email_client;
 pub mod entity_audit;
 pub(crate) mod entity_map;
