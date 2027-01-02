@@ -3,18 +3,21 @@
 # CI will override with CARGO_BUILD_JOBS if needed
 jobs = 4
 
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "debuginfo=1"]
-
 [profile.dev]
 opt-level = 0
-debug = 1
+# File and line in panics and backtraces for our own crates. No variable names or types: for a
+# debugger session set CARGO_PROFILE_DEV_DEBUG=full (this rebuilds the workspace crates).
+debug = "line-tables-only"
+# For edit, build, test, again. For a one-off check of a branch, CARGO_INCREMENTAL=0 keeps less on disk
+# and lets sccache serve the workspace crates. It is part of the build identity: do not switch back and forth.
 incremental = true
 # Reduced from 256 to prevent rustc OOM/SIGSEGV on memory-constrained CI
 codegen-units = 64
 
 [profile.dev.package."*"]
 opt-level = 2
+# Third-party code: function names stay, lines do not. This is most of the size of a test program.
+debug = false
 
 [profile.release]
 opt-level = 3
