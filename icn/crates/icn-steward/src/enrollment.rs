@@ -3,9 +3,9 @@
 //! This module provides the high-level enrollment service that coordinates:
 //! 1. Proof-of-personhood verification
 //! 2. Multi-steward ceremony coordination
-//! 3. VUI computation via threshold PRF
+//! 3. VUI computation via a PRF distributed over all stewards (no t-of-n mode)
 //! 4. Uniqueness verification against registry
-//! 5. Token issuance via blind signatures
+//! 5. Token issuance via blind signatures (not implemented; always refused)
 //!
 //! # Protocol Overview
 //!
@@ -24,7 +24,7 @@
 //!   │                      │  partials │
 //!   │                      └─────┬─────┘
 //!   │                            │
-//!   │<── PrfPartials ────────────│  (encrypted partials from t stewards)
+//!   │<── PrfPartials ────────────│  (encrypted partials from all stewards)
 //!   │                            │
 //!   │─── BlindedTokenRequest ───>│  (after computing VUI locally)
 //!   │                            │
@@ -58,6 +58,10 @@ use crate::vui_registry::{LocalCheckResult, VuiRegistry};
 #[derive(Debug, Clone)]
 pub struct EnrollmentConfig {
     /// Threshold of stewards required (t in t-of-n)
+    ///
+    /// Must equal `total_stewards` for now. The VUI computation has no t-of-n
+    /// mode, so `EnrollmentService` refuses ceremonies configured with t < n
+    /// (including the default 3-of-5) rather than give one person several VUIs.
     pub threshold: u32,
     /// Total number of stewards (n in t-of-n)
     pub total_stewards: u32,
@@ -65,6 +69,25 @@ pub struct EnrollmentConfig {
     pub ceremony_timeout: Duration,
     /// Token validity period
     pub token_validity: Duration,
+}
+
+impl EnrollmentConfig {
+    /// Number of stewards whose partials the VUI computation needs.
+    ///
+    /// Fails unless the configuration asks for every steward.
+    pub fn committee_size(&self) -> Result<u8> {
+        if self.threshold != self.total_stewards {
+            bail!(
+                "{}-of-{} enrollment is not supported: the VUI computation needs every steward",
+                self.threshold,
+                self.total_stewards
+            );
+        }
+        match u8::try_from(self.total_stewards) {
+            Ok(n) if n > 0 => Ok(n),
+            _ => bail!("Steward committee size must be between 1 and 255"),
+        }
+    }
 }
 
 impl Default for EnrollmentConfig {
@@ -216,6 +239,8 @@ impl EnrollmentService {
 
     /// Start a new enrollment ceremony (coordinator role)
     pub fn start_ceremony(&mut self, request: &EnrollmentRequest) -> Result<CeremonyStartResponse> {
+        self.config.committee_size()?;
+
         let now = icn_time::current_timestamp_secs();
 
         // Generate ceremony ID
@@ -292,17 +317,8 @@ impl EnrollmentService {
         ceremony_id: &CeremonyId,
         partials: &[PrfPartial],
     ) -> Result<[u8; 32]> {
-        // Verify we have enough partials
-        if (partials.len() as u32) < self.config.threshold {
-            bail!(
-                "Insufficient partials: {} < {}",
-                partials.len(),
-                self.config.threshold
-            );
-        }
-
-        // Combine partials to compute VUI
-        let vui = combine_prf_partials(partials)?;
+        // Combine partials to compute VUI (refuses an incomplete committee)
+        let vui = combine_prf_partials(partials, self.config.committee_size()?)?;
 
         // Update ceremony state
         let ceremony = self
@@ -349,55 +365,17 @@ impl EnrollmentService {
     }
 
     /// Issue blinded signature for enrollment token
+    ///
+    /// Always refuses. No blind signature scheme is implemented, and returning a
+    /// placeholder would let an enrollment complete with a token that nobody can
+    /// verify and that claims an unlinkability it does not have. The ceremony
+    /// and the VUI registry are left unchanged.
     pub fn issue_blinded_signature(
         &mut self,
-        ceremony_id: &CeremonyId,
-        blinded_message: &[u8],
+        _ceremony_id: &CeremonyId,
+        _blinded_message: &[u8],
     ) -> Result<EnrollmentResult> {
-        // Compute blind signature first (before mutable borrow of ceremony)
-        // In production, this would use actual blind signature scheme
-        let blinded_signature = self.compute_blind_signature(blinded_message)?;
-
-        let ceremony = self
-            .ceremonies
-            .get_mut(ceremony_id)
-            .ok_or_else(|| anyhow::anyhow!("Ceremony not found"))?;
-
-        // Set blinded request
-        ceremony.set_blinded_request(blinded_message.to_vec());
-
-        // Complete ceremony
-        let result = ceremony.complete(blinded_signature)?;
-
-        // Register VUI
-        let _ = self.vui_registry.register(
-            result.vui_hash,
-            self.steward_did.clone(), // registered_by (coordinator in this case)
-            self.steward_did.clone(), // witnessing_steward
-        );
-
-        Ok(result)
-    }
-
-    /// Compute blind signature (placeholder - uses HMAC for now)
-    fn compute_blind_signature(&self, blinded_message: &[u8]) -> Result<Vec<u8>> {
-        use hmac::{Hmac, Mac};
-        use sha3::Sha3_256;
-
-        // In production, this would use RSA blind signatures or similar
-        // For now, we use HMAC as a placeholder
-        let pepper_share = self
-            .pepper_share
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Pepper share not initialized"))?;
-
-        // SAFETY: HMAC-SHA3-256 accepts any key length, so new_from_slice never fails
-        #[allow(clippy::unwrap_used)]
-        let mut mac = Hmac::<Sha3_256>::new_from_slice(&pepper_share.value).unwrap();
-        mac.update(b"icn-blind-sig-v1");
-        mac.update(blinded_message);
-
-        Ok(mac.finalize().into_bytes().to_vec())
+        bail!("Enrollment token issuance is unavailable: no blind signature scheme is implemented")
     }
 
     /// Get ceremony status
@@ -476,12 +454,14 @@ impl EnrollmentClient {
     }
 
     /// Compute VUI from collected partials
-    pub fn compute_vui(&mut self) -> Result<[u8; 32]> {
+    ///
+    /// Needs exactly one partial from each of the `committee_size` stewards.
+    pub fn compute_vui(&mut self, committee_size: u8) -> Result<[u8; 32]> {
         if self.collected_partials.is_empty() {
             bail!("No partials collected");
         }
 
-        let vui = combine_prf_partials(&self.collected_partials)?;
+        let vui = combine_prf_partials(&self.collected_partials, committee_size)?;
         self.vui = Some(vui);
         Ok(vui)
     }
@@ -523,6 +503,14 @@ mod tests {
         keypair.did().clone()
     }
 
+    fn all_of(total_stewards: u32) -> EnrollmentConfig {
+        EnrollmentConfig {
+            threshold: total_stewards,
+            total_stewards,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_enrollment_request_creation() {
         let id_data_hash = [42u8; 32];
@@ -558,7 +546,7 @@ mod tests {
     #[test]
     fn test_start_ceremony() {
         let did = test_did();
-        let mut service = EnrollmentService::new(did, EnrollmentConfig::default());
+        let mut service = EnrollmentService::new(did, all_of(5));
 
         let id_data_hash = [42u8; 32];
         let pathway_hash = [1u8; 8];
@@ -574,7 +562,7 @@ mod tests {
     #[test]
     fn test_compute_prf_partial() {
         let did = test_did();
-        let mut service = EnrollmentService::new(did, EnrollmentConfig::default());
+        let mut service = EnrollmentService::new(did, all_of(5));
 
         let share = PepperShare::new(1, [99u8; 32]);
         service.set_pepper_share(share);
@@ -610,7 +598,7 @@ mod tests {
 
         assert!(client.has_enough_partials(3));
 
-        let vui = client.compute_vui().unwrap();
+        let vui = client.compute_vui(3).unwrap();
         assert_eq!(client.vui(), Some(vui));
     }
 
@@ -622,6 +610,7 @@ mod tests {
             steward_did,
             EnrollmentConfig {
                 threshold: 1, // Single steward for test
+                total_stewards: 1,
                 ..Default::default()
             },
         );
@@ -660,24 +649,25 @@ mod tests {
             .unwrap();
 
         // 5. Client computes VUI too
-        let client_vui = client.compute_vui().unwrap();
+        let client_vui = client.compute_vui(1).unwrap();
         assert_eq!(vui, client_vui);
 
         // 6. Verify uniqueness
         let is_unique = service.verify_uniqueness(&response.ceremony_id).unwrap();
         assert!(is_unique);
 
-        // 7. Issue token
+        // 7. Token issuance is refused and changes nothing
         let token_request = client.create_blinded_request(response.ceremony_id).unwrap();
-        let result = service
+        assert!(service
             .issue_blinded_signature(&response.ceremony_id, &token_request.blinded_message)
+            .is_err());
+        assert_eq!(service.stats().registered_vuis, 0);
+
+        // 8. Register the VUI directly, as completed issuance would
+        service
+            .vui_registry
+            .register(vui, test_did(), service.steward_did.clone())
             .unwrap();
-
-        assert_eq!(result.vui_hash, vui);
-
-        // 8. Verify VUI is now registered
-        let stats = service.stats();
-        assert_eq!(stats.registered_vuis, 1);
 
         // 9. Second enrollment with same VUI should fail
         let request2 = EnrollmentRequest::new(&id_data_hash, [2u8; 8]);
@@ -701,5 +691,23 @@ mod tests {
 
         let is_unique2 = service.verify_uniqueness(&response2.ceremony_id).unwrap();
         assert!(!is_unique2); // Should fail - VUI already exists
+    }
+
+    #[test]
+    fn test_threshold_below_total_is_refused() {
+        // The default 3-of-5 cannot give a stable VUI.
+        let mut service = EnrollmentService::new(test_did(), EnrollmentConfig::default());
+        let request = EnrollmentRequest::new(&[42u8; 32], [1u8; 8]);
+        assert!(service.start_ceremony(&request).is_err());
+        assert_eq!(service.stats().active_ceremonies, 0);
+
+        for total in [0, 256] {
+            let config = EnrollmentConfig {
+                threshold: total,
+                total_stewards: total,
+                ..Default::default()
+            };
+            assert!(config.committee_size().is_err(), "total {total}");
+        }
     }
 }

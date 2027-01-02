@@ -2,7 +2,7 @@
 //!
 //! A VUI is a privacy-preserving identifier that proves uniqueness
 //! without revealing the underlying identity data. It's computed via
-//! a threshold PRF (Pseudo-Random Function) by the steward network.
+//! a distributed PRF (Pseudo-Random Function) by the whole steward committee.
 //!
 //! # Protocol
 //!
@@ -58,10 +58,11 @@ impl Vui {
 
     /// Combine PRF partials from stewards to compute VUI
     ///
-    /// This is the client-side computation after receiving partials
-    /// from threshold number of stewards.
-    pub fn from_partials(partials: &[PrfPartial]) -> anyhow::Result<Self> {
-        let combined = combine_prf_partials(partials)
+    /// This is the client-side computation after receiving one partial from
+    /// every steward in the committee. A subset is refused, because it would
+    /// give the same person a different VUI.
+    pub fn from_partials(partials: &[PrfPartial], committee_size: u8) -> anyhow::Result<Self> {
+        let combined = combine_prf_partials(partials, committee_size)
             .map_err(|e| anyhow::anyhow!("Failed to combine PRF partials: {e}"))?;
         Ok(Vui(combined))
     }
@@ -249,7 +250,8 @@ mod tests {
         let partial1 = icn_crypto_pq::threshold::PrfPartial::compute(&share1, &input);
         let partial2 = icn_crypto_pq::threshold::PrfPartial::compute(&share2, &input);
 
-        let vui = Vui::from_partials(&[partial1, partial2]).unwrap();
+        assert!(Vui::from_partials(std::slice::from_ref(&partial1), 2).is_err());
+        let vui = Vui::from_partials(&[partial1, partial2], 2).unwrap();
 
         assert_eq!(vui.as_bytes().len(), 32);
     }

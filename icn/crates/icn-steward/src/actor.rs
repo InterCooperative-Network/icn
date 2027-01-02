@@ -343,6 +343,9 @@ impl StewardActor {
         vui_commitment: [u8; 32],
         pathway_hash: [u8; 8],
     ) -> Result<[u8; 32]> {
+        // Expired ceremonies must not count toward the limit
+        self.prune_expired_ceremonies();
+
         // Check concurrent ceremony limit
         if self.enrollment_ceremonies.len() >= self.config.max_concurrent_enrollments {
             bail!("Maximum concurrent enrollments reached");
@@ -434,62 +437,23 @@ impl StewardActor {
     }
 
     /// Complete an enrollment ceremony
+    ///
+    /// Always refuses. The actor cannot compute a VUI, so it cannot tell whether
+    /// the person is already enrolled, and it cannot check the signature it is
+    /// handed. The ceremony stays open until it expires.
     fn complete_enrollment(
         &mut self,
         ceremony_id: [u8; 32],
-        blinded_signature: Vec<u8>,
+        _blinded_signature: Vec<u8>,
     ) -> Result<crate::EnrollmentResult> {
-        let ceremony = self
-            .enrollment_ceremonies
-            .get_mut(&ceremony_id)
-            .context("Ceremony not found")?;
-
-        // Advance through phases if needed
-        if ceremony.has_enough_contributions() {
-            ceremony.begin_vui_computation()?;
-
-            // In real implementation, VUI would be computed here
-            // For now, use a placeholder hash
-            let vui_hash = sha2::Sha256::digest(ceremony_id).into();
-            ceremony.set_vui_hash(vui_hash)?;
-
-            // Check uniqueness
-            match self.vui_registry.check_local(&vui_hash) {
-                crate::vui_registry::LocalCheckResult::Registered(_) => {
-                    ceremony.fail("VUI already registered".to_string());
-                    bail!("VUI already registered");
-                }
-                _ => {
-                    ceremony.confirm_uniqueness()?;
-                }
-            }
+        if !self.enrollment_ceremonies.contains_key(&ceremony_id) {
+            bail!("Ceremony not found");
         }
 
-        let result = ceremony.complete(blinded_signature)?;
-
-        // Remove completed ceremony
-        self.enrollment_ceremonies.remove(&ceremony_id);
-        self.enrollments_completed += 1;
-
-        // Broadcast completion
-        if let Some(ref send_gossip) = self.send_gossip {
-            let msg = crate::gossip::EnrollmentMessage::CeremonyComplete {
-                ceremony_id,
-                coordinator_did: self.own_did.clone(),
-                vui_hash: result.vui_hash,
-                participants: result.participants.clone(),
-                timestamp: result.completed_at,
-                signature: vec![], // Would be signed in production
-            };
-            send_gossip(crate::gossip::StewardMessage::Enrollment(msg));
-        }
-
-        info!(
-            "Completed enrollment ceremony: {:?}",
-            hex::encode(ceremony_id)
-        );
-
-        Ok(result)
+        bail!(
+            "Enrollment completion is unavailable: VUI computation and token signing \
+             are not implemented in the steward actor"
+        )
     }
 
     /// Start a new recovery ceremony
@@ -500,6 +464,9 @@ impl StewardActor {
         evidence_hash: [u8; 32],
         anchor_commitment: [u8; 32],
     ) -> Result<[u8; 32]> {
+        // Expired ceremonies must not count toward the limit
+        self.prune_expired_ceremonies();
+
         // Check concurrent ceremony limit
         if self.recovery_ceremonies.len() >= self.config.max_concurrent_recoveries {
             bail!("Maximum concurrent recoveries reached");
@@ -716,10 +683,13 @@ impl StewardActor {
     }
 
     /// Issue an enrollment token
+    ///
+    /// Always refuses. No token signature scheme is implemented, and echoing the
+    /// caller's bytes back as a signature would vouch for an unchecked person.
     fn issue_token(
         &mut self,
-        vui_commitment: [u8; 32],
-        blinded_message: Vec<u8>,
+        _vui_commitment: [u8; 32],
+        _blinded_message: Vec<u8>,
     ) -> Result<EnrollmentToken> {
         // Check if steward is active
         if let Some(ref profile) = self.profile {
@@ -728,24 +698,7 @@ impl StewardActor {
             }
         }
 
-        // In production, this would:
-        // 1. Verify the blinded message format
-        // 2. Create a blind signature using the steward's signing key
-        // 3. Return the token with the blind signature
-
-        // For now, create a placeholder token
-        let token = EnrollmentToken::new(
-            blinded_message, // Placeholder - would be blind signature
-            self.own_did.clone(),
-            vui_commitment,
-            Some(self.config.token_validity_secs),
-        );
-
-        self.tokens_issued += 1;
-
-        debug!("Issued enrollment token: {:?}", token.token_id_hex());
-
-        Ok(token)
+        bail!("Enrollment token issuance is unavailable: no token signature scheme is implemented")
     }
 
     /// Cleanup on shutdown
@@ -796,9 +749,6 @@ impl StewardActor {
         (enrollments_pruned, recoveries_pruned)
     }
 }
-
-// Need sha2 for hashing
-use sha2::Digest;
 
 #[cfg(test)]
 mod tests {
@@ -881,19 +831,75 @@ mod tests {
             .await
             .unwrap();
 
-        // Complete enrollment
-        let result = handle
+        // Completion is refused: uniqueness cannot be checked and the supplied
+        // signature cannot be verified
+        assert!(handle
             .complete_enrollment(ceremony_id, vec![0xAB, 0xCD])
             .await
+            .is_err());
+
+        let stats = handle.get_stats().await.unwrap();
+        assert_eq!(stats.enrollments_completed, 0);
+        assert_eq!(stats.active_enrollments, 1);
+    }
+
+    /// Completion is always refused, so only expiry frees an admission slot.
+    #[test]
+    fn test_expired_ceremonies_free_admission_slots() {
+        let (own_did, keypair) = test_did();
+        let (old_did, _) = test_did();
+        let (new_did, _) = test_did();
+        let config = StewardConfig {
+            max_concurrent_enrollments: 1,
+            max_concurrent_recoveries: 1,
+            ..StewardConfig::default()
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        let mut actor = StewardActor {
+            own_did,
+            keypair,
+            profile: None,
+            config: config.clone(),
+            vui_registry: VuiRegistry::new(config),
+            enrollment_ceremonies: HashMap::new(),
+            recovery_ceremonies: HashMap::new(),
+            rx,
+            send_gossip: None,
+            enrollments_completed: 0,
+            recoveries_completed: 0,
+            tokens_issued: 0,
+        };
+
+        let enrollment = actor.start_enrollment([1u8; 32], [1u8; 8]).unwrap();
+        let recovery = actor
+            .start_recovery(old_did.clone(), new_did.clone(), [1u8; 32], [1u8; 32])
             .unwrap();
 
-        assert_eq!(result.ceremony_id, ceremony_id);
-        assert_eq!(result.participants.len(), 2);
+        // Live ceremonies still count
+        assert!(actor.start_enrollment([2u8; 32], [1u8; 8]).is_err());
+        assert!(actor
+            .start_recovery(new_did.clone(), old_did.clone(), [1u8; 32], [1u8; 32])
+            .is_err());
 
-        // Stats should be updated
-        let stats = handle.get_stats().await.unwrap();
-        assert_eq!(stats.enrollments_completed, 1);
-        assert_eq!(stats.active_enrollments, 0);
+        actor
+            .enrollment_ceremonies
+            .get_mut(&enrollment)
+            .unwrap()
+            .state
+            .expires_at = 0;
+        actor
+            .recovery_ceremonies
+            .get_mut(&recovery)
+            .unwrap()
+            .state
+            .expires_at = 0;
+
+        assert!(actor.start_enrollment([2u8; 32], [1u8; 8]).is_ok());
+        assert!(actor
+            .start_recovery(new_did, old_did, [1u8; 32], [1u8; 32])
+            .is_ok());
+        assert_eq!(actor.enrollment_ceremonies.len(), 1);
+        assert_eq!(actor.recovery_ceremonies.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -997,7 +1003,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_token_issuance() {
+    async fn test_token_issuance_is_refused() {
         let (own_did, keypair) = test_did();
         let config = StewardConfig::default();
         let (shutdown_tx, _shutdown_rx) = broadcast::channel(16);
@@ -1009,20 +1015,16 @@ mod tests {
         // Let the actor task start
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-        // Issue token
+        // The caller's own bytes must never come back as a steward signature
         let vui_commitment = [42u8; 32];
         let blinded_message = vec![1, 2, 3, 4];
-        let token = handle
+        assert!(handle
             .issue_token(vui_commitment, blinded_message)
             .await
-            .unwrap();
+            .is_err());
 
-        assert_eq!(token.vui_commitment, vui_commitment);
-        assert!(token.is_valid());
-
-        // Stats should show 1 token issued
         let stats = handle.get_stats().await.unwrap();
-        assert_eq!(stats.tokens_issued, 1);
+        assert_eq!(stats.tokens_issued, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
