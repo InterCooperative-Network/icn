@@ -1,31 +1,27 @@
-//! Blind signature primitives for unlinkable enrollment tokens
+//! Commit-then-sign enrollment token signatures (NOT blind signatures)
 //!
-//! This module provides blind signature functionality needed for SDIS enrollment:
-//! - Stewards issue blind signatures on enrollment tokens
-//! - Users can unblind to get valid signatures
-//! - Signatures are unlinkable to the blinded version
+//! Despite the type names, nothing here is unlinkable. Do not use this module
+//! where a signer must be unable to recognise a token it signed.
 //!
 //! # Protocol
 //!
-//! 1. User generates enrollment token T and blinding factor r
-//! 2. User computes blinded token: T' = Blind(T, r)
-//! 3. Steward signs blinded token: σ' = Sign(T')
-//! 4. User unblinds: σ = Unblind(σ', r)
-//! 5. σ is a valid signature on T, but steward can't link σ to σ'
+//! 1. User commits to token T: C = H(T)
+//! 2. User computes a masked hash with a random factor r: B = H(C || r)
+//! 3. Steward signs B with Ed25519
+//! 4. The final token carries C, r and the steward's signature, unchanged
 //!
-//! # Implementation Note
+//! # Why a steward can link a token to its request
 //!
-//! This is a simplified commit-hash based blind signature scheme.
-//! For production use, consider RSA-BSSA (RFC 9474) or BBS+ signatures
-//! which provide stronger unlinkability guarantees.
+//! - The final token contains the exact signature bytes the steward produced.
+//! - The final token contains r in the clear, so anyone can recompute B.
+//! - `BlindedMessage` also hands the signer C directly.
 //!
-//! The scheme here uses hash-based blinding:
-//! - BlindedMessage = H(message || blinding_factor)
-//! - Signature is on the blinded hash
-//! - Unblinding reveals the original message commitment
+//! What the module does provide: the signer does not see the token contents at
+//! signing time (as far as T is unguessable), and the result is an ordinary
+//! Ed25519 signature over a commitment to T.
 //!
-//! This provides unlinkability from the signer's perspective but
-//! requires trust that the blinding factor is kept secret.
+//! A real blind signature needs a different scheme (for example RSABSSA,
+//! RFC 9474). Choosing one is an open protocol decision.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha3::{Digest, Sha3_256};
@@ -149,7 +145,9 @@ pub struct UnblindedSignature {
 impl UnblindedSignature {
     /// Unblind a signature
     ///
-    /// Converts a blind signature into a verifiable signature on the original message.
+    /// Repackages the signature so it can be checked against the original
+    /// message. The signature bytes are copied unchanged and the blinding factor
+    /// is disclosed, so the signer can link the result to its request.
     pub fn unblind(
         blind_sig: &BlindSignature,
         blinding_factor: &BlindingFactor,
@@ -365,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unlinkability() {
+    fn test_signer_can_link_token_to_request() {
         let (signing_key, verifying_key) = generate_keypair();
         let message = b"enrollment token data";
         let bf1 = BlindingFactor::generate();
@@ -390,8 +388,10 @@ mod tests {
         assert!(unblinded1.verify(message, &verifying_key));
         assert!(unblinded2.verify(message, &verifying_key));
 
-        // The signer (steward) can't link blind_sig1 to unblinded1
-        // without knowing the blinding factor
+        // Known limitation, pinned so nobody relies on unlinkability: the signer
+        // recognises its own signature bytes in the final token.
+        assert_eq!(unblinded1.signature, blind_sig1.signature);
+        assert_ne!(unblinded1.signature, blind_sig2.signature);
     }
 
     #[test]

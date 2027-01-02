@@ -516,7 +516,7 @@ mod threshold_tests {
         assert_eq!(partials.len(), 3, "Should have 3 partials");
 
         // Combine partials
-        let combined = combine_prf_partials(&partials).expect("Combine should succeed");
+        let combined = combine_prf_partials(&partials, 3).expect("Combine should succeed");
         assert_eq!(combined.len(), 32, "Combined output should be 32 bytes");
 
         // Same input should produce same output
@@ -524,7 +524,7 @@ mod threshold_tests {
             .iter()
             .map(|s| PrfPartial::compute(s, input))
             .collect();
-        let combined2 = combine_prf_partials(&partials2).expect("Combine should succeed");
+        let combined2 = combine_prf_partials(&partials2, 3).expect("Combine should succeed");
         assert_eq!(combined, combined2, "Same input should produce same output");
 
         // Different input should produce different output
@@ -533,7 +533,7 @@ mod threshold_tests {
             .iter()
             .map(|s| PrfPartial::compute(s, different_input))
             .collect();
-        let combined3 = combine_prf_partials(&partials3).expect("Combine should succeed");
+        let combined3 = combine_prf_partials(&partials3, 3).expect("Combine should succeed");
         assert_ne!(
             combined, combined3,
             "Different input should produce different output"
