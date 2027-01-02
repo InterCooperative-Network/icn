@@ -564,10 +564,20 @@ impl ReceiptStore {
     /// Test helper: store a governance receipt for a proposal in the test domain.
     #[cfg(test)]
     pub fn put_test_governance_receipt(&self, proposal_id: &str) -> Result<Hash, String> {
+        self.put_test_governance_receipt_for_domain(proposal_id, "test-domain")
+    }
+
+    /// Test helper: store a governance receipt under a specific cooperative domain.
+    #[cfg(test)]
+    pub fn put_test_governance_receipt_for_domain(
+        &self,
+        proposal_id: &str,
+        domain_id: &str,
+    ) -> Result<Hash, String> {
         let votes = vec![];
         let receipt = GovernanceDecisionReceipt::new(
             proposal_id.to_string(),
-            "test-domain".to_string(),
+            domain_id.to_string(),
             ProofOutcome::Accepted,
             VoteTally::empty(),
             &votes,
