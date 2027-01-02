@@ -1,29 +1,27 @@
-//! Enrollment Token - Blind signature-based enrollment tokens (intended design)
+//! Enrollment Token - a steward's signed statement that a person enrolled
 //!
-//! Issuance is not implemented, and the token as defined here is linkable to
-//! its issuance whatever signature scheme is used, because it carries
-//! `vui_commitment`, `issued_at` and `issuing_steward`.
-//!
-//! Intended flow:
-//! 1. User blinds their enrollment request
-//! 2. Steward signs the blinded request (cannot see actual data)
-//! 3. User unblinds to get a valid token
-//! 4. Token used to complete enrollment (unlinkable to issuance)
+//! The steward signs the token with the ordinary Ed25519 key behind its DID.
+//! The token is not anonymous: it names the steward and the time, and the
+//! steward can link it to the enrollment it came from.
 
-use icn_identity::Did;
+use anyhow::{bail, Context, Result};
+use icn_identity::{Did, KeyPair};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha3::{Digest, Sha3_256};
+
+const SIGNING_DOMAIN: &[u8] = b"icn-enrollment-token-v2";
 
 /// Enrollment token for SDIS enrollment
 ///
-/// This token is meant to prove a person passed verification. It names the
-/// issuing steward and the issuance time, so it does not hide either.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// States that `issuing_steward` checked the person behind `vui_commitment` and
+/// found no earlier enrollment. Anyone can verify it from the steward's DID.
+/// Whether that steward may be trusted is for the verifier to decide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentToken {
-    /// Unique token identifier
+    /// Unique random token identifier
     pub token_id: [u8; 32],
 
-    /// Unblinded signature from steward
+    /// Ed25519 signature by the issuing steward over [`Self::signing_message`]
     pub signature: Vec<u8>,
 
     /// DID of the issuing steward (public knowledge)
@@ -35,66 +33,68 @@ pub struct EnrollmentToken {
     /// Unix timestamp when token expires
     pub expires_at: u64,
 
-    /// Commitment to the VUI this token is for
+    /// Commitment to the VUI this token is for (see [`Self::commit_to_vui`])
     pub vui_commitment: [u8; 32],
 
-    /// Token version for future compatibility
+    /// Token version; 2 is the first version with a real signature
     pub version: u8,
 }
 
 impl EnrollmentToken {
     /// Token version
-    pub const VERSION: u8 = 1;
+    pub const VERSION: u8 = 2;
 
     /// Default validity period (7 days)
     pub const DEFAULT_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
 
-    /// Create a new enrollment token
-    pub fn new(
-        signature: Vec<u8>,
-        issuing_steward: Did,
-        vui_commitment: [u8; 32],
-        validity_secs: Option<u64>,
-    ) -> Self {
-        let now = icn_time::current_timestamp_secs();
+    /// How far a steward's clock may run ahead of the verifier's
+    pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 
-        // Generate token ID from signature and timestamp
-        let mut hasher = Sha256::new();
-        hasher.update(b"icn-enrollment-token-v1");
-        hasher.update(&signature);
-        hasher.update(now.to_le_bytes());
-        let hash = hasher.finalize();
+    /// Commitment to a VUI that a token carries instead of the VUI itself
+    pub fn commit_to_vui(vui: &[u8; 32]) -> [u8; 32] {
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"icn-enrollment-token-vui-v1");
+        hasher.update(vui);
+        hasher.finalize().into()
+    }
 
+    /// Issue a token signed by `steward`
+    pub fn issue(steward: &KeyPair, vui: &[u8; 32], now: u64, validity_secs: u64) -> Self {
         let mut token_id = [0u8; 32];
-        token_id.copy_from_slice(&hash);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut token_id);
 
-        Self {
+        let mut token = Self {
             token_id,
-            signature,
-            issuing_steward,
+            signature: Vec::new(),
+            issuing_steward: steward.did().clone(),
             issued_at: now,
-            expires_at: now + validity_secs.unwrap_or(Self::DEFAULT_VALIDITY_SECS),
-            vui_commitment,
+            expires_at: now.saturating_add(validity_secs),
+            vui_commitment: Self::commit_to_vui(vui),
             version: Self::VERSION,
+        };
+        token.signature = steward.sign(&token.signing_message()).to_bytes().to_vec();
+        token
+    }
+
+    /// Check version, validity period and signature at time `now`
+    pub fn verify(&self, now: u64) -> Result<()> {
+        if self.version != Self::VERSION {
+            bail!("Unsupported enrollment token version {}", self.version);
         }
-    }
+        if self.issued_at > now.saturating_add(Self::MAX_CLOCK_SKEW_SECS) {
+            bail!("Enrollment token is not valid yet");
+        }
+        if now > self.expires_at {
+            bail!("Enrollment token has expired");
+        }
 
-    /// Check if the token has expired
-    pub fn is_expired(&self) -> bool {
-        let now = icn_time::current_timestamp_secs();
-        now > self.expires_at
-    }
-
-    /// Check if the token is currently valid
-    pub fn is_valid(&self) -> bool {
-        !self.is_expired()
-    }
-
-    /// Get remaining validity time in seconds
-    pub fn remaining_validity(&self) -> u64 {
-        let now = icn_time::current_timestamp_secs();
-
-        self.expires_at.saturating_sub(now)
+        let signature = ed25519_dalek::Signature::from_slice(&self.signature)
+            .context("Malformed enrollment token signature")?;
+        self.issuing_steward
+            .to_verifying_key()
+            .context("Issuing steward DID holds no public key")?
+            .verify_strict(&self.signing_message(), &signature)
+            .context("Enrollment token signature is invalid")
     }
 
     /// Get token ID as hex string
@@ -102,145 +102,19 @@ impl EnrollmentToken {
         hex::encode(self.token_id)
     }
 
-    /// Create the message that was signed (for verification)
+    /// The message that the steward signs: every field except the signature
+    ///
+    /// The steward DID is the only variable-length field and comes last.
     pub fn signing_message(&self) -> Vec<u8> {
         let mut msg = Vec::new();
-        msg.extend_from_slice(b"icn-enrollment-token-v1");
+        msg.extend_from_slice(SIGNING_DOMAIN);
+        msg.push(self.version);
+        msg.extend_from_slice(&self.token_id);
         msg.extend_from_slice(&self.vui_commitment);
         msg.extend_from_slice(&self.issued_at.to_le_bytes());
         msg.extend_from_slice(&self.expires_at.to_le_bytes());
+        msg.extend_from_slice(self.issuing_steward.as_str().as_bytes());
         msg
-    }
-}
-
-/// Record of token issuance (stored by steward)
-///
-/// This record can be correlated to the actual token through the VUI commitment
-/// and issuance time that both hold. It's used for auditing and rate-limiting purposes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenIssuanceRecord {
-    /// Hash of the blinded token of the issuance request
-    pub blinded_token_hash: [u8; 32],
-
-    /// VUI commitment that was checked
-    pub vui_checked: [u8; 32],
-
-    /// Unix timestamp when issued
-    pub issued_at: u64,
-
-    /// DID of the issuing steward
-    pub steward_did: Did,
-
-    /// Enrollment pathway used
-    pub pathway_hash: [u8; 8],
-
-    /// Jurisdiction tier at time of issuance
-    pub jurisdiction_tier: u8,
-}
-
-impl TokenIssuanceRecord {
-    /// Create a new issuance record
-    pub fn new(
-        blinded_token_hash: [u8; 32],
-        vui_checked: [u8; 32],
-        steward_did: Did,
-        pathway_hash: [u8; 8],
-        jurisdiction_tier: u8,
-    ) -> Self {
-        let now = icn_time::current_timestamp_secs();
-
-        Self {
-            blinded_token_hash,
-            vui_checked,
-            issued_at: now,
-            steward_did,
-            pathway_hash,
-            jurisdiction_tier,
-        }
-    }
-}
-
-/// Token request from user to steward
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenRequest {
-    /// Blinded message to sign
-    pub blinded_message: Vec<u8>,
-
-    /// VUI commitment
-    pub vui_commitment: [u8; 32],
-
-    /// Requested validity period in seconds
-    pub validity_secs: Option<u64>,
-
-    /// Enrollment pathway being used
-    pub pathway: EnrollmentPathwayProof,
-
-    /// Nonce for freshness
-    pub nonce: [u8; 16],
-
-    /// Timestamp of request
-    pub requested_at: u64,
-}
-
-/// Proof of enrollment pathway (hashed for privacy)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnrollmentPathwayProof {
-    /// Hash of pathway type and evidence
-    pub pathway_hash: [u8; 8],
-
-    /// Zero-knowledge proof of valid enrollment (placeholder for Phase S4)
-    pub zk_proof: Option<Vec<u8>>,
-}
-
-impl TokenRequest {
-    /// Create a new token request
-    pub fn new(blinded_message: Vec<u8>, vui_commitment: [u8; 32], pathway_hash: [u8; 8]) -> Self {
-        let mut nonce = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
-
-        let now = icn_time::current_timestamp_secs();
-
-        Self {
-            blinded_message,
-            vui_commitment,
-            validity_secs: None,
-            pathway: EnrollmentPathwayProof {
-                pathway_hash,
-                zk_proof: None,
-            },
-            nonce,
-            requested_at: now,
-        }
-    }
-}
-
-/// Response from steward with signed token
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenResponse {
-    /// Signed blinded message
-    pub blinded_signature: Vec<u8>,
-
-    /// Steward's DID
-    pub steward_did: Did,
-
-    /// Original nonce (for correlation)
-    pub nonce: [u8; 16],
-
-    /// Unix timestamp of response
-    pub responded_at: u64,
-}
-
-impl TokenResponse {
-    /// Create a new token response
-    pub fn new(blinded_signature: Vec<u8>, steward_did: Did, nonce: [u8; 16]) -> Self {
-        let now = icn_time::current_timestamp_secs();
-
-        Self {
-            blinded_signature,
-            steward_did,
-            nonce,
-            responded_at: now,
-        }
     }
 }
 
@@ -248,90 +122,62 @@ impl TokenResponse {
 mod tests {
     use super::*;
 
-    fn test_did() -> Did {
-        let keypair = icn_identity::KeyPair::generate().unwrap();
-        keypair.did().clone()
+    const NOW: u64 = 1_800_000_000;
+
+    fn token() -> EnrollmentToken {
+        let steward = KeyPair::generate().unwrap();
+        EnrollmentToken::issue(&steward, &[42; 32], NOW, 3600)
     }
 
     #[test]
-    fn test_enrollment_token_creation() {
-        let steward_did = test_did();
-        let vui_commitment = [42u8; 32];
-        let signature = vec![1, 2, 3, 4];
+    fn issued_token_verifies_until_it_expires() {
+        let token = token();
+        assert!(token.verify(NOW).is_ok());
+        assert!(token.verify(NOW + 3600).is_ok());
+        assert!(token.verify(NOW + 3601).is_err());
+    }
 
-        let token = EnrollmentToken::new(signature, steward_did, vui_commitment, None);
-
-        assert_eq!(token.version, EnrollmentToken::VERSION);
-        assert!(!token.is_expired());
-        assert!(token.is_valid());
-        assert!(token.remaining_validity() > 0);
+    /// A verifier whose clock reads 0 must not treat every token as valid.
+    #[test]
+    fn token_from_the_future_is_refused() {
+        let token = token();
+        assert!(token
+            .verify(NOW - EnrollmentToken::MAX_CLOCK_SKEW_SECS)
+            .is_ok());
+        assert!(token
+            .verify(NOW - EnrollmentToken::MAX_CLOCK_SKEW_SECS - 1)
+            .is_err());
+        assert!(token.verify(0).is_err());
     }
 
     #[test]
-    fn test_token_expiration() {
-        let steward_did = test_did();
-        let vui_commitment = [42u8; 32];
-        let signature = vec![1, 2, 3, 4];
+    fn changing_any_field_breaks_the_signature() {
+        let changes: [fn(&mut EnrollmentToken); 7] = [
+            |t| t.token_id[0] ^= 1,
+            |t| t.signature[0] ^= 1,
+            |t| t.signature = vec![1, 2, 3, 4],
+            |t| t.issuing_steward = KeyPair::generate().unwrap().did().clone(),
+            |t| t.issued_at -= 1,
+            |t| t.expires_at += 1,
+            |t| t.vui_commitment[0] ^= 1,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut token = token();
+            change(&mut token);
+            assert!(token.verify(NOW).is_err(), "change {i}");
+        }
 
-        // Create token that's already expired (set expires_at to past)
-        let mut token = EnrollmentToken::new(signature, steward_did, vui_commitment, Some(0));
-        token.expires_at = token.issued_at.saturating_sub(1); // Set to 1 second before issued_at
-
-        assert!(token.is_expired());
-        assert!(!token.is_valid());
-        assert_eq!(token.remaining_validity(), 0);
+        let mut old = token();
+        old.version = 1;
+        assert!(old.verify(NOW).is_err());
     }
 
     #[test]
-    fn test_token_id_hex() {
-        let steward_did = test_did();
-        let vui_commitment = [42u8; 32];
-        let signature = vec![1, 2, 3, 4];
-
-        let token = EnrollmentToken::new(signature, steward_did, vui_commitment, None);
-
-        let hex_id = token.token_id_hex();
-        assert_eq!(hex_id.len(), 64); // 32 bytes = 64 hex chars
-    }
-
-    #[test]
-    fn test_token_issuance_record() {
-        let steward_did = test_did();
-        let blinded_hash = [1u8; 32];
-        let vui_checked = [2u8; 32];
-        let pathway_hash = [3u8; 8];
-
-        let record =
-            TokenIssuanceRecord::new(blinded_hash, vui_checked, steward_did, pathway_hash, 1);
-
-        assert_eq!(record.blinded_token_hash, blinded_hash);
-        assert_eq!(record.vui_checked, vui_checked);
-        assert!(record.issued_at > 0);
-    }
-
-    #[test]
-    fn test_token_request() {
-        let blinded_message = vec![1, 2, 3, 4];
-        let vui_commitment = [42u8; 32];
-        let pathway_hash = [1u8; 8];
-
-        let request = TokenRequest::new(blinded_message.clone(), vui_commitment, pathway_hash);
-
-        assert_eq!(request.blinded_message, blinded_message);
-        assert_eq!(request.vui_commitment, vui_commitment);
-        assert_ne!(request.nonce, [0u8; 16]); // Should be random
-    }
-
-    #[test]
-    fn test_token_response() {
-        let steward_did = test_did();
-        let blinded_signature = vec![5, 6, 7, 8];
-        let nonce = [9u8; 16];
-
-        let response = TokenResponse::new(blinded_signature.clone(), steward_did, nonce);
-
-        assert_eq!(response.blinded_signature, blinded_signature);
-        assert_eq!(response.nonce, nonce);
-        assert!(response.responded_at > 0);
+    fn token_survives_serialization() {
+        let token = token();
+        let json = serde_json::to_string(&token).unwrap();
+        let back: EnrollmentToken = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, token);
+        assert!(back.verify(NOW).is_ok());
     }
 }

@@ -9,8 +9,6 @@ description = "Unified cryptography layer for ICN"
 default = []
 # Threshold cryptography (forwards to icn-crypto-pq)
 threshold = ["icn-crypto-pq/threshold"]
-# Blind signatures (forwards to icn-crypto-pq)
-blind = ["icn-crypto-pq/blind"]
 
 [dependencies]
 # Re-export post-quantum crypto

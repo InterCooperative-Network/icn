@@ -451,8 +451,8 @@ impl StewardActor {
         }
 
         bail!(
-            "Enrollment completion is unavailable: VUI computation and token signing \
-             are not implemented in the steward actor"
+            "Enrollment completion is unavailable: the steward actor is not \
+             connected to EnrollmentService"
         )
     }
 
@@ -684,8 +684,8 @@ impl StewardActor {
 
     /// Issue an enrollment token
     ///
-    /// Always refuses. No token signature scheme is implemented, and echoing the
-    /// caller's bytes back as a signature would vouch for an unchecked person.
+    /// Always refuses. Tokens are issued by `EnrollmentService::issue_token`, after
+    /// the person's VUI was computed and found to be new. The actor does neither.
     fn issue_token(
         &mut self,
         _vui_commitment: [u8; 32],
@@ -698,7 +698,7 @@ impl StewardActor {
             }
         }
 
-        bail!("Enrollment token issuance is unavailable: no token signature scheme is implemented")
+        bail!("Token issuance is unavailable: the steward actor is not connected to EnrollmentService")
     }
 
     /// Cleanup on shutdown

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{CeremonyError, CeremonyId, CeremonyState};
+use crate::token::EnrollmentToken;
 
 /// Enrollment ceremony phases
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,9 +59,6 @@ pub struct EnrollmentCeremony {
     /// Enrollment pathway proof hash
     pub pathway_hash: [u8; 8],
 
-    /// Blinded token request (for blind signature)
-    pub blinded_request: Option<Vec<u8>>,
-
     /// Failure reason if ceremony failed
     pub failure_reason: Option<String>,
 }
@@ -90,8 +88,8 @@ pub struct EnrollmentResult {
     /// VUI hash (stored in registry)
     pub vui_hash: [u8; 32],
 
-    /// Blinded signature for enrollment token
-    pub blinded_signature: Vec<u8>,
+    /// Token signed by the issuing steward
+    pub token: EnrollmentToken,
 
     /// Participating stewards
     pub participants: Vec<Did>,
@@ -116,7 +114,6 @@ impl EnrollmentCeremony {
             share_contributions: Vec::new(),
             vui_hash: None,
             pathway_hash,
-            blinded_request: None,
             failure_reason: None,
         }
     }
@@ -222,16 +219,8 @@ impl EnrollmentCeremony {
         Ok(())
     }
 
-    /// Set the blinded token request
-    pub fn set_blinded_request(&mut self, blinded_request: Vec<u8>) {
-        self.blinded_request = Some(blinded_request);
-    }
-
-    /// Complete the ceremony with a blinded signature
-    pub fn complete(
-        &mut self,
-        blinded_signature: Vec<u8>,
-    ) -> Result<EnrollmentResult, CeremonyError> {
+    /// Complete the ceremony with the issued token
+    pub fn complete(&mut self, token: EnrollmentToken) -> Result<EnrollmentResult, CeremonyError> {
         if self.phase != EnrollmentPhase::IssuingToken {
             return Err(CeremonyError::InvalidStateTransition {
                 from: format!("{:?}", self.phase),
@@ -250,7 +239,7 @@ impl EnrollmentCeremony {
         Ok(EnrollmentResult {
             ceremony_id: self.state.ceremony_id,
             vui_hash,
-            blinded_signature,
+            token,
             participants: self.state.participants.clone(),
             completed_at: now,
         })
@@ -384,7 +373,9 @@ mod tests {
         ceremony.confirm_uniqueness().unwrap();
         assert_eq!(ceremony.phase, EnrollmentPhase::IssuingToken);
 
-        let result = ceremony.complete(vec![1, 2, 3]).unwrap();
+        let steward = icn_identity::KeyPair::generate().unwrap();
+        let token = EnrollmentToken::issue(&steward, &[4u8; 32], 1_800_000_000, 60);
+        let result = ceremony.complete(token).unwrap();
         assert_eq!(ceremony.phase, EnrollmentPhase::Completed);
         assert_eq!(result.vui_hash, [42u8; 32]);
     }

@@ -6,7 +6,7 @@
 //!
 //! - **VUI Computation**: Threshold PRF for Verifiable Unique Identifiers
 //! - **Enrollment Ceremonies**: Proof-of-Personhood verification
-//! - **Token Issuance**: Blind signatures for privacy-preserving enrollment
+//! - **Token Issuance**: Tokens signed by the issuing steward (not anonymous)
 //! - **Key Recovery**: Social recovery through steward attestations
 //! - **VUI Registry**: Distributed uniqueness checking
 //!
@@ -20,8 +20,8 @@
 //! │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐           │
 //! │  │  Steward A   │  │  Steward B   │  │  Steward C   │  ...      │
 //! │  │              │  │              │  │              │           │
-//! │  │ PepperShare  │  │ PepperShare  │  │ PepperShare  │           │
-//! │  │     [1]      │  │     [2]      │  │     [3]      │           │
+//! │  │ Shared keys  │  │ Shared keys  │  │ Shared keys  │           │
+//! │  │  6 of 10     │  │  6 of 10     │  │  6 of 10     │           │
 //! │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘           │
 //! │         │                 │                 │                    │
 //! │         └─────────────────┼─────────────────┘                    │
@@ -38,7 +38,7 @@
 //! - [`actor`] - StewardActor for managing steward operations
 //! - [`handle`] - StewardHandle for async interaction with actor
 //! - [`profile`] - StewardProfile with status, jurisdiction, and statistics
-//! - [`token`] - EnrollmentToken for blind signature-based enrollment
+//! - [`token`] - EnrollmentToken signed by the issuing steward
 //! - [`vui_registry`] - Distributed VUI uniqueness checking
 //! - [`ceremony`] - Enrollment and recovery ceremonies
 //! - [`enrollment`] - End-to-end enrollment service
@@ -68,13 +68,13 @@ pub use gossip::{
 };
 pub use handle::{StewardHandle, StewardMsg, StewardStats as ActorStats, VuiReservationResult};
 pub use profile::{JurisdictionTier, StewardProfile, StewardStats, StewardStatus};
-pub use token::{EnrollmentToken, TokenIssuanceRecord, TokenRequest, TokenResponse};
+pub use token::EnrollmentToken;
 pub use vui_registry::{DistributedCheckResult, LocalCheckResult, VuiRegistry, VuiRegistryError};
 
 // Enrollment service exports
 pub use enrollment::{
-    BlindedTokenRequest, CeremonyStartResponse, EnrollmentClient, EnrollmentConfig,
-    EnrollmentRequest, EnrollmentService, EnrollmentStats,
+    CeremonyStartResponse, EnrollmentClient, EnrollmentConfig, EnrollmentRequest,
+    EnrollmentService, EnrollmentStats,
 };
 
 // Recovery service exports
