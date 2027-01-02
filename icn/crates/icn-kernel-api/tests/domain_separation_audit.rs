@@ -66,7 +66,6 @@ enum Primitive {
     Sha3_256,
     /// A message that is signed rather than hashed (Ed25519, ML-DSA).
     SignatureMessage,
-    HmacSha3_256,
     HkdfInfo,
     HkdfSalt,
 }
@@ -79,7 +78,6 @@ impl Primitive {
             Sha256 => &["sha256", "sha-256"],
             Sha3_256 => &["sha3"],
             SignatureMessage => &["sign"],
-            HmacSha3_256 => &["hmac"],
             HkdfInfo | HkdfSalt => &["hkdf"],
         }
     }
@@ -345,7 +343,6 @@ const REGISTRY: &[Domain] = &[
     d(b"icn-anchor-v1", Sha256, Raw, Production, &["icn/crates/icn-identity/src/anchor.rs"]),
     d(b"icn-blind-commitment", Sha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/blind.rs"]),
     d(b"icn-blind-hash", Sha3_256, Raw, Production, &["icn/crates/icn-crypto-pq/src/blind.rs"]),
-    d(b"icn-blind-sig-v1", HmacSha3_256, Raw, Production, &["icn/crates/icn-steward/src/enrollment.rs"]),
     d(b"icn-enrollment-ack-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-enrollment-ceremony-v1", Sha256, Raw, Production, &["icn/crates/icn-steward/src/ceremony/enrollment.rs"]),
     d(b"icn-enrollment-complete-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
