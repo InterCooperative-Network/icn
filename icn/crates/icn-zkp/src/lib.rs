@@ -48,15 +48,14 @@
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! # Example Usage
+//! # Example Usage (simulation only)
 //!
 //! ```rust,ignore
 //! use icn_zkp::{ZkProver, ZkVerifier, ProofContext, AgeAttestation};
 //!
 //! // Check proof capability first
-//! let capability = icn_zkp::proof_capability();
-//! if !capability.can_prove() {
-//!     panic!("ZKP proving not available in this build");
+//! if !icn_zkp::is_simulated() {
+//!     panic!("This example requires simulation only");
 //! }
 //!
 //! // Prover side
@@ -77,14 +76,14 @@
 //!
 //! # Features
 //!
-//! - `stark` - Enable full STARK proving with winterfell (adds ~10MB binary size)
+//! - `stark` - Experimental proof generation only. Claim verification is disabled.
 //! - `simulated` - Enable simulated proofs for testing (NO cryptographic security!)
 //!
 //! ## Security Warning
 //!
 //! **Default builds (no features) will return errors when attempting to generate proofs.**
 //!
-//! - For production: Enable the `stark` feature for real cryptographic proofs
+//! - No current feature combination supports production claim verification.
 //! - For testing only: Enable the `simulated` feature (NEVER in production!)
 //!
 //! Use [`proof_capability()`] to check what this build supports.
@@ -123,7 +122,7 @@ pub use verifier::{VerifierError, ZkVerifier};
 /// Describes the proof capabilities of this build
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofCapability {
-    /// Full STARK proofs available (production-ready)
+    /// Experimental STARK generation only. Claim verification is disabled.
     Stark,
     /// Simulated proofs only (NO cryptographic security - testing only!)
     Simulated,
@@ -137,15 +136,15 @@ impl ProofCapability {
         matches!(self, ProofCapability::Stark | ProofCapability::Simulated)
     }
 
-    /// Check if proofs from this build are cryptographically secure
+    /// No available backend establishes these claims for production use.
     pub fn is_secure(&self) -> bool {
-        matches!(self, ProofCapability::Stark)
+        false
     }
 
     /// Get a human-readable description
     pub fn description(&self) -> &'static str {
         match self {
-            ProofCapability::Stark => "STARK proofs (cryptographically secure)",
+            ProofCapability::Stark => "Experimental STARK generation (verification disabled)",
             ProofCapability::Simulated => "SIMULATED proofs (NO SECURITY - testing only!)",
             ProofCapability::None => "No proof capability (enable 'stark' or 'simulated' feature)",
         }
@@ -164,7 +163,7 @@ impl ProofCapability {
 ///
 /// let cap = proof_capability();
 /// match cap {
-///     ProofCapability::Stark => println!("Production-ready STARK proofs"),
+///     ProofCapability::Stark => println!("Experimental STARK generation only"),
 ///     ProofCapability::Simulated => eprintln!("WARNING: Using simulated proofs!"),
 ///     ProofCapability::None => panic!("No proof capability in this build"),
 /// }
@@ -248,7 +247,14 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(feature = "simulated")]
+    fn no_backend_advertises_secure_claim_verification() {
+        assert!(!ProofCapability::Stark.is_secure());
+        assert!(!ProofCapability::Simulated.is_secure());
+        assert!(!ProofCapability::None.is_secure());
+    }
+
+    #[test]
+    #[cfg(any(feature = "simulated", feature = "stark"))]
     fn test_full_age_proof_flow() {
         // Setup
         let prover = ZkProver::new();
@@ -276,7 +282,7 @@ mod tests {
             .verify_age(21, &proof, issuer_pk, &context)
             .expect("verification should not error");
 
-        assert!(result.valid, "proof should be valid");
+        assert_eq!(result.valid, is_simulated());
     }
 
     #[test]
@@ -335,7 +341,7 @@ mod tests {
             .verify_non_revocation(&proof, &accumulator, issuer_pk, &context)
             .expect("verification should not error");
 
-        assert!(result.valid, "non-revoked credential should verify");
+        assert_eq!(result.valid, is_simulated());
     }
 
     #[test]
