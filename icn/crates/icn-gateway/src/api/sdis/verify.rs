@@ -4,7 +4,7 @@
 //!
 //! - **Level 1**: QR scan only (classical, no network, <2s)
 //! - **Level 2**: NFC/BLE with binding verification (hybrid)
-//! - **Level 3**: Full network verification with STARK proofs
+//! - **Level 3**: Unavailable pending full claim verification
 
 use super::ephemeral::{EphemeralBinding, EphemeralProof, VerifyResult};
 use icn_zkp::{RsaAccumulator, StarkProof, ZkVerifier};
@@ -263,50 +263,20 @@ impl EphemeralVerifier {
     }
 
     // ========================================================================
-    // Level 3: Full Network Verification
+    // Level 3: Unavailable
     // ========================================================================
 
-    /// Level 3 verification: with STARK proof
-    ///
-    /// - All Level 2 checks
-    /// - Verifies STARK proof of attribute
-    /// - Verifies non-revocation against accumulator
-    ///
-    /// Requires network access for accumulator lookup.
+    /// Refuse this level until issuer, claim and revocation checks are available.
+    /// Do not consume replay state for a verification we cannot perform.
     pub fn verify_level3(
         &self,
-        proof: &EphemeralProof,
-        binding: &EphemeralBinding,
-        stark_proof: &StarkProof,
-        accumulator: &RsaAccumulator,
+        _proof: &EphemeralProof,
+        _binding: &EphemeralBinding,
+        _stark_proof: &StarkProof,
+        _accumulator: &RsaAccumulator,
         _issuer_pk: [u8; 32],
     ) -> VerifyResult {
-        // 1. Level 2 checks
-        let l2_result = self.verify_level2(proof, binding);
-        if !l2_result.valid {
-            return l2_result;
-        }
-
-        // 2. Verify STARK proof
-        // Note: In production, would verify the actual STARK proof
-        // For now, check structure
-        if stark_proof.proof_bytes.is_empty() {
-            return VerifyResult::invalid("Empty STARK proof");
-        }
-
-        // 3. Verify proof matches claimed attribute
-        // The public inputs hash should match what we're verifying
-        if stark_proof.public_inputs_hash == [0u8; 32] {
-            return VerifyResult::invalid("Invalid STARK public inputs");
-        }
-
-        // 4. Check accumulator epoch is recent
-        if accumulator.epoch() == 0 {
-            return VerifyResult::valid(3, proof.t.clone())
-                .with_warning("Accumulator epoch is 0 (test mode)");
-        }
-
-        VerifyResult::valid(3, proof.t.clone())
+        VerifyResult::invalid("Level 3 verification unavailable")
     }
 }
 
@@ -421,6 +391,27 @@ mod tests {
 
         assert!(result.valid);
         assert_eq!(result.level, 2);
+    }
+
+    #[test]
+    fn level3_refuses_without_consuming_replay_state() {
+        let verifier = EphemeralVerifier::new();
+        let (proof, binding) = EphemeralProof::generate(
+            &test_keybundle(),
+            ProofType::AgeAtLeast { threshold: 18 },
+            Duration::from_secs(3600),
+            vec![],
+        )
+        .unwrap();
+        let simulated = StarkProof::new_simulated(vec![], [0; 32]);
+        let accumulator = RsaAccumulator::new_test();
+
+        let result = verifier.verify_level3(&proof, &binding, &simulated, &accumulator, [0; 32]);
+        assert!(!result.valid);
+        assert_eq!(result.level, 0);
+        assert!(result.proof_type.is_none());
+        assert_eq!(result.warnings, ["Level 3 verification unavailable"]);
+        assert!(verifier.verify_level1(&proof).valid);
     }
 
     #[test]

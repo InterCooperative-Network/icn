@@ -1,14 +1,14 @@
 //! Membership Proof STARK Implementation
 //!
-//! Proves membership in an organization without revealing member identity.
+//! Experimental proof generation only. Claim verification is disabled.
 
 use super::common::*;
 use crate::circuit::{CircuitError, MembershipProofPrivate, MembershipProofPublic};
 use crate::types::StarkProof;
 use winterfell::{
     math::{FieldElement, ToElements},
-    Air, AirContext, Assertion, EvaluationFrame, Proof, ProofOptions, Prover, TraceInfo,
-    TraceTable, TransitionConstraintDegree,
+    Air, AirContext, Assertion, EvaluationFrame, ProofOptions, Prover, TraceInfo, TraceTable,
+    TransitionConstraintDegree,
 };
 
 // ============================================================================
@@ -238,33 +238,12 @@ pub fn prove_membership(
     Ok(StarkProof::new(proof_bytes, public_hash))
 }
 
-/// Verify a STARK membership proof
+/// Always returns false until the circuit enforces the full claim.
 pub fn verify_membership(
-    public: &MembershipProofPublic,
-    proof: &StarkProof,
+    _public: &MembershipProofPublic,
+    _proof: &StarkProof,
 ) -> Result<bool, CircuitError> {
-    let expected_hash = crate::circuit::compute_public_inputs_hash(public);
-    if proof.public_inputs_hash != expected_hash {
-        return Ok(false);
-    }
-
-    let stark_proof = Proof::from_bytes(&proof.proof_bytes).map_err(|e| {
-        CircuitError::VerificationFailed(format!("STARK proof deserialization failed: {e}"))
-    })?;
-
-    let pub_inputs = MembershipPublicInputs::from_circuit(public);
-
-    match winterfell::verify::<MembershipProofAir, Blake3, RandCoin, VC>(
-        stark_proof,
-        pub_inputs,
-        &acceptable_options(),
-    ) {
-        Ok(_) => Ok(true),
-        Err(e) => {
-            tracing::debug!("Membership proof verification failed: {}", e);
-            Ok(false)
-        }
-    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -281,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn test_membership_proof_full_flow() {
+    fn test_membership_verification_disabled() {
         let public = MembershipProofPublic::new(test_org_did());
 
         let private = MembershipProofPrivate {
@@ -301,6 +280,6 @@ mod tests {
 
         let valid = verify_membership(&public, &proof);
         assert!(valid.is_ok());
-        assert!(valid.unwrap());
+        assert!(!valid.unwrap(), "Unsupported claim must be refused");
     }
 }
