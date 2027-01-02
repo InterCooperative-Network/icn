@@ -13,8 +13,10 @@ curve25519-dalek = "4.1"
 
 # Post-quantum cryptography (NIST FIPS 203/204 standards)
 # Updated to use NIST-finalized algorithm names (2024)
-pqcrypto-mldsa = "0.1"       # ML-DSA (FIPS 204) - Module-Lattice Digital Signature Algorithm
-pqcrypto-mlkem = "0.1"       # ML-KEM (FIPS 203) - Module-Lattice Key Encapsulation Mechanism
+# Keep the portable backends. ML-DSA verification with AVX2 can disagree
+# with other nodes (RUSTSEC-2026-0586). This does not fix ML-KEM input checks.
+pqcrypto-mldsa = { version = "0.1", default-features = false, features = ["std"] }
+pqcrypto-mlkem = { version = "0.1", default-features = false, features = ["std"] }
 pqcrypto-traits = "0.3"
 
 # Pure Rust ML-DSA for deterministic key generation (accepts custom RNG)
