@@ -46,13 +46,13 @@ impl CommunityLifecycle {
             });
         }
         community.status = CommunityStatus::Active;
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         Ok(())
     }
 
     pub fn dissolve(&self, community: &mut Community) -> Result<()> {
         community.status = CommunityStatus::Dissolved;
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         for member in community.members.values_mut() {
             member.active = false;
         }
@@ -64,7 +64,7 @@ impl CommunityLifecycle {
 mod tests {
     use super::*;
     use crate::community_core::types::{Member, MemberType};
-    use chrono::Utc;
+    use icn_time::utc::UtcTimestamp;
 
     fn create_formation_request(name: &str, founders: Vec<&str>) -> FormationRequest {
         FormationRequest {
@@ -361,7 +361,7 @@ mod tests {
                 Member {
                     id: format!("member-{i}"),
                     member_type: MemberType::Individual(format!("did:icn:user{i}")),
-                    joined_at: Utc::now(),
+                    joined_at: UtcTimestamp::now(),
                     voting_weight: 1,
                     active: true,
                 },
@@ -434,7 +434,7 @@ mod tests {
             Member {
                 id: "alice".to_string(),
                 member_type: MemberType::Individual("did:icn:alice".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 1,
                 active: true,
             },
@@ -444,7 +444,7 @@ mod tests {
             Member {
                 id: "bob".to_string(),
                 member_type: MemberType::Individual("did:icn:bob".to_string()),
-                joined_at: Utc::now(),
+                joined_at: UtcTimestamp::now(),
                 voting_weight: 1,
                 active: true,
             },

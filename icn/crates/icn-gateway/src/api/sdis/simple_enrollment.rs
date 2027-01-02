@@ -830,9 +830,9 @@ fn generate_verification_code() -> String {
 }
 
 fn format_timestamp(ts: u64) -> String {
-    use chrono::{DateTime, Utc};
-    DateTime::from_timestamp(ts as i64, 0)
-        .unwrap_or_else(Utc::now)
+    use icn_time::utc::UtcTimestamp;
+    UtcTimestamp::from_timestamp(ts as i64)
+        .unwrap_or_else(UtcTimestamp::now)
         .to_rfc3339()
 }
 

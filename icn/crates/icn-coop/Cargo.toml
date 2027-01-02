@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["full"] }
 thiserror = "2.0"
 tracing = "0.1"
 sled = "0.34"
-chrono = { version = "0.4", features = ["serde"] }
+icn-time.workspace = true
 uuid = { version = "1.20", features = ["v4", "serde"] }
 hex = "0.4"
 blake3 = "1"

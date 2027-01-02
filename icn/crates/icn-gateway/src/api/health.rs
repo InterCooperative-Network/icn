@@ -37,7 +37,7 @@ fn get_uptime_seconds() -> u64 {
 pub async fn liveness() -> HttpResponse {
     HttpResponse::Ok().json(serde_json::json!({
         "status": "alive",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": icn_time::utc::UtcTimestamp::now().to_rfc3339(),
     }))
 }
 

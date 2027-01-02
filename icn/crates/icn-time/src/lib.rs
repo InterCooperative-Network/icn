@@ -34,6 +34,7 @@
 pub mod error;
 pub mod sync;
 mod timestamp;
+pub mod utc;
 
 pub use error::{Result, TimeError};
 pub use sync::{

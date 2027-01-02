@@ -444,7 +444,7 @@ impl ResponseMeta {
     pub fn now() -> Self {
         Self {
             request_id: generate_request_id(),
-            timestamp: chrono_timestamp(),
+            timestamp: utc_timestamp(),
         }
     }
 
@@ -452,7 +452,7 @@ impl ResponseMeta {
     pub fn with_request_id(request_id: impl Into<String>) -> Self {
         Self {
             request_id: request_id.into(),
-            timestamp: chrono_timestamp(),
+            timestamp: utc_timestamp(),
         }
     }
 }
@@ -641,9 +641,9 @@ fn rand_u16() -> u16 {
     hasher.finish() as u16
 }
 
-fn chrono_timestamp() -> String {
-    use chrono::Utc;
-    Utc::now().to_rfc3339()
+fn utc_timestamp() -> String {
+    use icn_time::utc::UtcTimestamp;
+    UtcTimestamp::now().to_rfc3339()
 }
 
 // ============================================================================

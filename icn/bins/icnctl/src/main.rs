@@ -7998,7 +7998,7 @@ fn handle_restore_command(data_dir: &Path, input: &Path, force: bool) -> Result<
     println!("  ICN version: {}", metadata.icn_version);
     println!(
         "  Created: {}",
-        chrono::DateTime::from_timestamp(metadata.created_at as i64, 0)
+        icn_time::utc::UtcTimestamp::from_timestamp(metadata.created_at as i64)
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_else(|| "Unknown".to_string())
     );
@@ -9319,7 +9319,7 @@ fn handle_verify_backup_command(input: &Path, verify_ledger: bool) -> Result<()>
     println!("  ICN version: {}", metadata.icn_version);
     println!(
         "  Created: {}",
-        chrono::DateTime::from_timestamp(metadata.created_at as i64, 0)
+        icn_time::utc::UtcTimestamp::from_timestamp(metadata.created_at as i64)
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_else(|| "Unknown".to_string())
     );
@@ -11452,8 +11452,16 @@ async fn handle_auth_command(cmd: AuthCommands, data_dir: &Path) -> Result<()> {
 
             // Gateway returns expires_in (relative seconds), calculate absolute expiry
             let expires_in = token_data["expires_in"].as_u64().unwrap_or(3600);
-            let expiry_time = chrono::Utc::now() + chrono::Duration::seconds(expires_in as i64);
-            let expiry_str = expiry_time.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            let expiry_time = (icn_time::utc::UtcTimestamp::now()
+                + icn_time::utc::Duration::seconds(expires_in as i64))
+            .utc();
+            let expiry_str = format!(
+                "{} {:02}:{:02}:{:02} UTC",
+                expiry_time.date(),
+                expiry_time.hour(),
+                expiry_time.minute(),
+                expiry_time.second()
+            );
 
             println!("✓ Token obtained successfully!");
             println!();

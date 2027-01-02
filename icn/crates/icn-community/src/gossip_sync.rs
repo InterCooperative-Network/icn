@@ -156,7 +156,7 @@ mod tests {
 
         let mut newer = older.clone();
         newer.name = "Renamed".to_string();
-        newer.updated_at = older.updated_at + chrono::Duration::seconds(60);
+        newer.updated_at = older.updated_at + icn_time::utc::Duration::seconds(60);
         let encoded = icn_encoding::encode(&newer).expect("encode");
 
         apply_gossip_update(encoded, store.clone()).await;
@@ -178,7 +178,7 @@ mod tests {
 
         let mut stale = current.clone();
         stale.name = "Stale".to_string();
-        stale.updated_at = current.updated_at - chrono::Duration::seconds(60);
+        stale.updated_at = current.updated_at - icn_time::utc::Duration::seconds(60);
         let encoded = icn_encoding::encode(&stale).expect("encode");
 
         apply_gossip_update(encoded, store.clone()).await;

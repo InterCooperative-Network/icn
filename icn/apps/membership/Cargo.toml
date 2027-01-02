@@ -52,9 +52,6 @@ tokio.workspace = true
 # Sync primitives
 parking_lot = "0.12"
 
-# Date/time (used by coop types)
-chrono = { version = "0.4", features = ["serde"] }
-
 # UUID generation (used by coop/community types)
 uuid = { version = "1", features = ["v4"] }
 

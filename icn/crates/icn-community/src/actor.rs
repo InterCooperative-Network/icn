@@ -491,7 +491,7 @@ impl CommunityActor {
             community.metadata.extend(new_metadata);
         }
 
-        community.updated_at = chrono::Utc::now();
+        community.updated_at = icn_time::utc::UtcTimestamp::now();
         self.store.put(&community)?;
 
         self.announce_update(&community).await;
