@@ -176,15 +176,19 @@ mod tests {
         store.put(&record).unwrap();
 
         // Simulate a spend saga
-        record.begin_spend("spend-decision-1", 300).unwrap();
+        record
+            .begin_spend("spend-decision-1", "alice", 300)
+            .unwrap();
         store.put(&record).unwrap(); // Persist Spending state
 
-        record.confirm_spend();
+        record.confirm_spend(Some("entry-1".into()), None);
         store.put(&record).unwrap(); // Persist confirmed state
 
         let retrieved = store.get("budget-1").unwrap().unwrap();
         assert_eq!(retrieved.spent_total, 300);
         assert_eq!(retrieved.remaining(), 700);
         assert!(retrieved.pending_spend.is_none());
+        // The evidence a replay is answered from survives storage.
+        assert_eq!(retrieved, record);
     }
 }
