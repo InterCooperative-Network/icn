@@ -10,7 +10,8 @@ use crate::interpreter::Interpreter;
 use crate::{Contract, Value};
 use anyhow::{anyhow, Result};
 use icn_identity::Did;
-use icn_store::{ContentHash, Store};
+use icn_kernel_api::canonical::{CanonicalHasher, DomainTag};
+use icn_store::{CompareAndPut, ContentHash, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,6 +19,9 @@ use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
 use icn_time;
+
+/// Domain tag of dispute IDs (CANONICAL_ENCODING.md §4.1.3).
+const DISPUTE_ID_TAG: DomainTag = DomainTag::new(b"icn:compute:dispute-id:v1");
 
 /// Gossip topic for filing disputes
 pub const TOPIC_DISPUTES_FILE: &str = "disputes:file";
@@ -428,6 +432,12 @@ impl DisputeResolutionSystem {
     }
 
     /// File a dispute for a compute task result
+    ///
+    /// # Errors
+    ///
+    /// If the dispute cannot be stored, or a dispute with the same ID is already on file (the
+    /// same filing repeated within one clock tick). In both cases nothing is recorded in memory
+    /// and nothing is broadcast, and a dispute already on file is left as it was.
     pub async fn file_dispute(
         &mut self,
         task_hash: ContentHash,
@@ -435,8 +445,21 @@ impl DisputeResolutionSystem {
         challenger: Did,
         evidence: DisputeEvidence,
     ) -> Result<DisputeId> {
-        // Generate dispute ID from task hash + challenger + timestamp
-        let dispute_id = self.generate_dispute_id(&task_hash, &challenger);
+        let filed_at_nanos = icn_time::current_timestamp_nanos();
+        self.file_dispute_at(task_hash, executor, challenger, evidence, filed_at_nanos)
+    }
+
+    /// [`Self::file_dispute`] with the clock reading that goes into the dispute ID.
+    fn file_dispute_at(
+        &mut self,
+        task_hash: ContentHash,
+        executor: Did,
+        challenger: Did,
+        evidence: DisputeEvidence,
+        filed_at_nanos: u128,
+    ) -> Result<DisputeId> {
+        let dispute_id =
+            Self::generate_dispute_id(&task_hash, &executor, &challenger, filed_at_nanos);
 
         info!(
             "Filing dispute {} for task {:?} by {}",
@@ -457,9 +480,9 @@ impl DisputeResolutionSystem {
             updated_at: SystemTime::now(),
         };
 
-        // Store dispute
-        self.disputes.insert(dispute_id, dispute.clone());
-        self.persist_dispute(&dispute)?;
+        // Store first: a refused or failed write must leave no trace in memory.
+        self.persist_new_dispute(&dispute)?;
+        self.disputes.insert(dispute_id, dispute);
 
         // Broadcast DisputeFiled message via gossip
         if let Some(ref callback) = self.gossip_callback {
@@ -989,27 +1012,53 @@ impl DisputeResolutionSystem {
         stats
     }
 
-    /// Generate a dispute ID from task hash and challenger
-    fn generate_dispute_id(&self, task_hash: &ContentHash, challenger: &Did) -> DisputeId {
-        use sha2::{Digest, Sha256};
-
-        let mut hasher = Sha256::new();
-        hasher.update(task_hash);
-        hasher.update(challenger.to_string().as_bytes());
-        hasher.update(icn_time::current_timestamp_nanos().to_le_bytes());
-
-        let result = hasher.finalize();
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&result);
-        id
+    /// Generate a dispute ID from the task, both parties and the filing time.
+    ///
+    /// The accused executor is part of the ID: one challenger can accuse several executors over
+    /// the same task within one clock tick, and those are different disputes.
+    fn generate_dispute_id(
+        task_hash: &ContentHash,
+        executor: &Did,
+        challenger: &Did,
+        filed_at_nanos: u128,
+    ) -> DisputeId {
+        CanonicalHasher::new(DISPUTE_ID_TAG)
+            .digest(task_hash)
+            .str(&executor.to_string())
+            .str(&challenger.to_string())
+            .fixed(&filed_at_nanos.to_le_bytes())
+            .finish()
     }
 
-    /// Persist a dispute to storage
+    /// Write a new dispute to storage, refusing if its ID is already on file.
+    ///
+    /// The check is made by the store, not against `self.disputes`, because disputes from before
+    /// a restart are not loaded back into memory.
+    fn persist_new_dispute(&self, dispute: &Dispute) -> Result<()> {
+        let key = Self::storage_key(&dispute.dispute_id);
+        let value = serde_json::to_vec(dispute)?;
+        match self
+            .dispute_store
+            .compare_and_put(key.as_bytes(), None, &value)?
+        {
+            CompareAndPut::Applied => Ok(()),
+            CompareAndPut::Conflict { .. } => Err(anyhow!(
+                "dispute {} is already on file",
+                hex::encode(dispute.dispute_id)
+            )),
+        }
+    }
+
+    /// Write the current state of a dispute that is already on file.
     fn persist_dispute(&self, dispute: &Dispute) -> Result<()> {
-        let key = format!("dispute:{}", hex::encode(dispute.dispute_id));
+        let key = Self::storage_key(&dispute.dispute_id);
         let value = serde_json::to_vec(dispute)?;
         self.dispute_store.put(key.as_bytes(), &value)?;
         Ok(())
+    }
+
+    fn storage_key(dispute_id: &DisputeId) -> String {
+        format!("dispute:{}", hex::encode(dispute_id))
     }
 }
 
@@ -1619,6 +1668,167 @@ mod tests {
         assert_eq!(dispute.executor, executor);
         assert_eq!(dispute.challenger, challenger);
         assert!(matches!(dispute.status, DisputeStatus::Pending));
+    }
+
+    fn make_evidence(task_hash: ContentHash, claimed: i64) -> DisputeEvidence {
+        DisputeEvidence {
+            task_hash,
+            claimed_result: Value::Int(claimed),
+            reason: DisputeReason::IncorrectResult {
+                expected: Value::Int(5),
+                actual: Value::Int(claimed),
+            },
+            additional_data: vec![],
+            filed_at: SystemTime::now(),
+        }
+    }
+
+    fn stored_dispute(store: &dyn Store, id: &DisputeId) -> Dispute {
+        let key = format!("dispute:{}", hex::encode(id));
+        let bytes = store.get(key.as_bytes()).unwrap().expect("dispute stored");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// One challenger accuses two executors over one task within a single clock
+    /// tick, which is what auto-filing does for a multi-executor divergence.
+    #[test]
+    fn disputes_against_two_executors_in_one_clock_tick_both_persist() {
+        let store = Arc::new(SledStore::temporary().unwrap()) as Arc<dyn Store>;
+        let mut system = DisputeResolutionSystem::new(DisputeConfig::default(), store.clone());
+        let task_hash = [7u8; 32];
+        let challenger = make_test_did();
+        let accused = [make_test_did(), make_test_did()];
+
+        let ids: Vec<DisputeId> = accused
+            .iter()
+            .map(|executor| {
+                system
+                    .file_dispute_at(
+                        task_hash,
+                        executor.clone(),
+                        challenger.clone(),
+                        make_evidence(task_hash, 10),
+                        1_000,
+                    )
+                    .unwrap()
+            })
+            .collect();
+
+        assert_eq!(system.get_stats().total_disputes, 2);
+        for (id, executor) in ids.iter().zip(&accused) {
+            assert_eq!(&system.get_dispute(id).unwrap().executor, executor);
+            assert_eq!(&stored_dispute(store.as_ref(), id).executor, executor);
+            assert_eq!(system.get_disputes_by_executor(executor).len(), 1);
+        }
+    }
+
+    /// The same filing repeated in the same tick has the same ID. It is refused,
+    /// and the record already on file keeps its evidence.
+    #[test]
+    fn a_dispute_id_already_on_file_is_refused_not_overwritten() {
+        let store = Arc::new(SledStore::temporary().unwrap()) as Arc<dyn Store>;
+        let mut system = DisputeResolutionSystem::new(DisputeConfig::default(), store.clone());
+        let task_hash = [7u8; 32];
+        let (executor, challenger) = (make_test_did(), make_test_did());
+        let broadcasts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = broadcasts.clone();
+        system.set_gossip_callback(Arc::new(move |_, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let mut file = |claimed| {
+            system.file_dispute_at(
+                task_hash,
+                executor.clone(),
+                challenger.clone(),
+                make_evidence(task_hash, claimed),
+                1_000,
+            )
+        };
+
+        let id = file(10).unwrap();
+        assert!(file(99).is_err());
+
+        let kept = Value::Int(10);
+        assert_eq!(system.get_stats().total_disputes, 1);
+        assert_eq!(
+            system.get_dispute(&id).unwrap().evidence.claimed_result,
+            kept
+        );
+        assert_eq!(
+            stored_dispute(store.as_ref(), &id).evidence.claimed_result,
+            kept
+        );
+        assert_eq!(broadcasts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Disputes are not loaded back into memory at startup, so the stored record
+    /// has to be protected by the store itself.
+    #[test]
+    fn a_stored_dispute_survives_an_id_collision_after_restart() {
+        let store = Arc::new(SledStore::temporary().unwrap()) as Arc<dyn Store>;
+        let task_hash = [7u8; 32];
+        let (executor, challenger) = (make_test_did(), make_test_did());
+        let file = |claimed| {
+            DisputeResolutionSystem::new(DisputeConfig::default(), store.clone()).file_dispute_at(
+                task_hash,
+                executor.clone(),
+                challenger.clone(),
+                make_evidence(task_hash, claimed),
+                1_000,
+            )
+        };
+
+        let id = file(10).unwrap();
+        assert!(file(99).is_err());
+        assert_eq!(
+            stored_dispute(store.as_ref(), &id).evidence.claimed_result,
+            Value::Int(10)
+        );
+    }
+
+    #[test]
+    fn dispute_id_depends_on_every_input() {
+        let (a, b) = (make_test_did(), make_test_did());
+        let id = DisputeResolutionSystem::generate_dispute_id;
+        let base = id(&[1u8; 32], &a, &b, 1);
+        assert_eq!(base, id(&[1u8; 32], &a, &b, 1));
+        assert_ne!(base, id(&[2u8; 32], &a, &b, 1), "task");
+        assert_ne!(base, id(&[1u8; 32], &b, &b, 1), "executor");
+        assert_ne!(base, id(&[1u8; 32], &a, &a, 1), "challenger");
+        assert_ne!(base, id(&[1u8; 32], &b, &a, 1), "roles swapped");
+        assert_ne!(base, id(&[1u8; 32], &a, &b, 2), "time");
+    }
+
+    /// Pins the layout: tag, task digest, executor, challenger, 16-byte LE nanos.
+    #[test]
+    fn dispute_id_golden_vector() {
+        let executor = "did:icn:zyWqWVqGERfRvUz4LVGd4coCZDuNhnufxRpNVTR1BBA7";
+        let challenger = "did:icn:zHdQuwTTniwcV4TT1ZcfXsVP7dCojE5czv7vUghmNSmgB";
+        let id = DisputeResolutionSystem::generate_dispute_id(
+            &[7u8; 32],
+            &executor.parse().unwrap(),
+            &challenger.parse().unwrap(),
+            1_000,
+        );
+
+        // Built by hand from the documented layout, not through CanonicalHasher.
+        let preimage = [
+            b"icn:compute:dispute-id:v1".as_slice(),
+            &[7u8; 32],
+            &(executor.len() as u64).to_le_bytes(),
+            executor.as_bytes(),
+            &(challenger.len() as u64).to_le_bytes(),
+            challenger.as_bytes(),
+            &1_000u128.to_le_bytes(),
+        ]
+        .concat();
+        assert_eq!(id, *blake3::hash(&preimage).as_bytes());
+
+        // Computed with a separate BLAKE3 implementation.
+        assert_eq!(
+            hex::encode(id),
+            "26c63d0b0aa1707c1d88a62c0e08101bcbaa19502e1bea69332bd7a76bec4160"
+        );
     }
 
     #[tokio::test]
