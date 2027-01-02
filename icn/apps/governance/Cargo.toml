@@ -46,7 +46,8 @@ icn-encoding = { path = "../../crates/icn-encoding" }
 icn-http-kit = { path = "../../crates/icn-http-kit" }
 
 # HTTP framework (for governance HTTP handlers)
-actix-web = "4"
+# HTTP/1.x only: no listener negotiates HTTP/2, and the `http2` feature pulls h2 0.3 (RUSTSEC-2026-0258).
+actix-web = { version = "4", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "unicode", "compat", "ws"] }
 utoipa = { version = "5", features = ["actix_extras"] }
 
 # Persistent storage for action items

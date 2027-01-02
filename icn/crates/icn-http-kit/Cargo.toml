@@ -7,7 +7,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-actix-web = "4"
+# HTTP/1.x only: no listener negotiates HTTP/2, and the `http2` feature pulls h2 0.3 (RUSTSEC-2026-0258).
+actix-web = { version = "4", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "unicode", "compat", "ws"] }
 serde = { workspace = true }
 serde_json.workspace = true
 thiserror.workspace = true
