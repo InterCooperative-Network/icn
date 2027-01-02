@@ -530,6 +530,7 @@ async function copyAuthCommand() {
 async function login() {
     clearError(elements.loginError);
 
+    if (typeof receiptViewer !== 'undefined') receiptViewer.reset();
     state.gatewayUrl = elements.gatewayUrl.value.trim().replace(/\/$/, '');
     state.coopId = elements.coopId.value.trim();
     state.did = elements.did.value.trim();
@@ -621,6 +622,7 @@ function logout() {
 
     localStorage.removeItem('icn-token');
     localStorage.removeItem('icn-token-expiry');
+    if (typeof receiptViewer !== 'undefined') receiptViewer.reset();
     state.token = '';
     state.tokenExpiry = null;
     elements.mainScreen.classList.add('hidden');
@@ -1039,6 +1041,10 @@ async function loadProposalDetail(proposalId) {
             apiRequest('GET', `/gov/proposals/${encodedId}/discussion`).catch(() => ({ comments: [], participant_count: 0 })),
         ]);
 
+        // Bind the proof and any receipt reads to the proposal that was clicked.
+        if (currentDetailProposalId !== proposalId) return;
+        if (proposal.id !== proposalId) throw new Error('Unexpected proposal ID.');
+
         // Resolve names for proposer and comment authors
         const dids = [proposal.proposer];
         if (discussion.comments) {
@@ -1046,6 +1052,7 @@ async function loadProposalDetail(proposalId) {
         }
         await resolveNames(dids.filter(Boolean));
 
+        if (currentDetailProposalId !== proposalId) return;
         renderProposalDetailHeader(proposal);
         renderProposalDetailBody(proposal);
         renderProposalVotes(votes, proposalId, proposal.state);
@@ -1470,7 +1477,9 @@ async function toggleReaction(commentIdEncoded, emojiEncoded) {
 async function viewProposalProof(proposalIdEncoded) {
     const proposalId = decodeURIComponent(proposalIdEncoded);
     try {
-        const proof = await apiRequest('GET', `/gov/proposals/${encodeURIComponent(proposalId)}/proof`);
+        const session = receiptViewer.openSession();
+        const { proof } = await session.proof(proposalId);
+        if (!session.current() || currentDetailProposalId !== proposalId) return;
         showToast('Proof loaded - check console for details', 'success', 5000);
         console.log('Proposal Outcome Proof:', proof);
     } catch (error) {
@@ -5286,7 +5295,7 @@ async function showQrLogin() {
         qrLoginStatus.textContent = 'Open your ICN Passport app and scan this code to approve sign-in';
 
         // Start polling for approval
-        startSessionPolling(gatewayUrl);
+        startSessionPolling(gatewayUrl, coopId);
 
         // Start countdown timer
         startQrCountdown();
@@ -5300,7 +5309,8 @@ async function showQrLogin() {
 }
 
 // Poll for session approval
-function startSessionPolling(gatewayUrl) {
+function startSessionPolling(gatewayUrl, coopId) {
+    const sessionId = qrLoginState.sessionId;
     if (qrLoginState.pollInterval) {
         clearInterval(qrLoginState.pollInterval);
     }
@@ -5319,8 +5329,9 @@ function startSessionPolling(gatewayUrl) {
 
         try {
             const response = await fetch(
-                `${gatewayUrl}/v1/sessions/${qrLoginState.sessionId}`
+                `${gatewayUrl}/v1/sessions/${sessionId}`, { cache: 'no-store', redirect: 'error' }
             );
+            if (sessionId !== qrLoginState.sessionId) return;
 
             if (!response.ok) {
                 if (response.status === 404) {
@@ -5334,14 +5345,16 @@ function startSessionPolling(gatewayUrl) {
 
             const data = await response.json();
 
+            if (sessionId !== qrLoginState.sessionId) return;
             if (data.status === 'approved') {
                 // Success! Store credentials and proceed
                 stopQrLogin();
                 closeQrLoginModal();
 
                 // Update state
+                if (typeof receiptViewer !== 'undefined') receiptViewer.reset();
                 state.gatewayUrl = gatewayUrl;
-                state.coopId = elements.coopId.value.trim();
+                state.coopId = coopId;
                 state.did = data.did;
                 state.token = data.token;
                 state.tokenExpiry = Date.now() + (data.token_expires_in || 3600) * 1000;

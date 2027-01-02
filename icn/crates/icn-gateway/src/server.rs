@@ -2200,8 +2200,7 @@ impl GatewayServer {
             .build()
             .unwrap();
 
-        // Generate OpenAPI spec
-        let openapi = crate::openapi::ApiDoc::openapi();
+        let swagger = swagger_ui()?;
 
         let server = HttpServer::new(move || {
             // Create JWT authentication middleware
@@ -2213,10 +2212,7 @@ impl GatewayServer {
 
             App::new()
                 // Swagger UI for API documentation
-                .service(
-                    SwaggerUi::new("/swagger-ui/{_:.*}")
-                        .url("/api-docs/openapi.json", openapi.clone()),
-                )
+                .service(swagger.clone())
                 // Shared state
                 // Authority composition boundary: issuance handlers and every
                 // authenticated request resolve this one object, so a router
@@ -2725,6 +2721,16 @@ impl GatewayServer {
     }
 }
 
+/// Keep the gateway's utoipa 5 schema graph separate from Swagger UI 10's
+/// utoipa 6 types. Only the locally generated document crosses this boundary.
+fn swagger_ui() -> Result<SwaggerUi> {
+    let document = serde_json::to_value(crate::openapi::ApiDoc::openapi()).map_err(|err| {
+        GatewayError::InternalError(format!("Failed to serialize OpenAPI: {err}"))
+    })?;
+    let ui = SwaggerUi::new("/swagger-ui/{_:.*}");
+    Ok(ui.external_url_unchecked("/api-docs/openapi.json", document))
+}
+
 /// Get the static files directory
 ///
 /// In development, uses the source tree static directory.
@@ -2784,6 +2790,36 @@ pub fn steward_standing_checker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[actix_web::test]
+    async fn swagger_ui_serves_gateway_schema_and_links_to_it() {
+        use actix_web::{http::StatusCode, test};
+
+        let ui = swagger_ui().expect("gateway OpenAPI document must serialize");
+        let app = test::init_service(App::new().service(ui)).await;
+        let req = test::TestRequest::get()
+            .uri("/api-docs/openapi.json")
+            .to_request();
+        let response = test::call_service(&app, req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let served: serde_json::Value = test::read_body_json(response).await;
+        let expected = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+        assert_eq!(served, expected);
+
+        let req = test::TestRequest::get().uri("/swagger-ui/").to_request();
+        let response = test::call_service(&app, req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let req = test::TestRequest::get()
+            .uri("/swagger-ui/swagger-initializer.js")
+            .to_request();
+        let response = test::call_service(&app, req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let script = test::read_body(response).await;
+        assert!(std::str::from_utf8(&script)
+            .unwrap()
+            .contains("/api-docs/openapi.json"));
+    }
 
     /// SECURITY (#2075): self-asserted coop issuance requires BOTH a dev opt-in
     /// AND a loopback bind. A dev posture on a routable/all-interfaces listener
