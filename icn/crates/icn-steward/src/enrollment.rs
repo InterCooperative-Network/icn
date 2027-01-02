@@ -869,7 +869,9 @@ mod tests {
 
         // Only for the person that the ceremony is about
         assert!(service.compute_answer(&id, &[43u8; 32], &salt).is_err());
-        assert!(service.compute_answer(&id, &person, &[0u8; 16]).is_err());
+        let mut wrong_salt = salt;
+        wrong_salt[0] ^= 1;
+        assert!(service.compute_answer(&id, &person, &wrong_salt).is_err());
     }
 
     #[test]
