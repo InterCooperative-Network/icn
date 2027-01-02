@@ -5,7 +5,14 @@ metadata:
   labels:
     {{- include "icn.labels" . | nindent 4 }}
 spec:
+  {{- if gt (int .Values.icn.replicaCount) 1 }}
+  {{- fail "ERROR: icn.replicaCount must be 1: each node identity (identity.age) and sled data dir lives on one ReadWriteOnce volume" }}
+  {{- end }}
   replicas: {{ .Values.icn.replicaCount }}
+  # One node identity and one exclusively locked data dir per volume: never run
+  # an old and a new pod against the same volume at once.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "icn.selectorLabels" . | nindent 6 }}
@@ -17,10 +24,41 @@ spec:
       labels:
         {{- include "icn.selectorLabels" . | nindent 8 }}
     spec:
+      # Provision the node identity on the data volume BEFORE icnd starts.
+      # icnd reads its keystore only at startup; governance requires a node
+      # identity. icn-identity-init keeps and verifies an existing keystore and
+      # never overwrites it; an empty, non-regular, corrupt or unreadable
+      # keystore, or a wrong passphrase, fails the pod here (untouched). A
+      # keystore is created only on empty storage; nothing generates a
+      # replacement identity. The gateway posture
+      # is unchanged (icnd's gateway is disabled unless explicitly enabled).
+      initContainers:
+      - name: init-identity
+        image: "{{ .Values.icn.image.repository }}:{{ .Values.icn.image.tag }}"
+        imagePullPolicy: {{ .Values.icn.image.pullPolicy }}
+        # The image's tested helper (deploy/docker/icn-identity-init.sh): keeps
+        # and verifies an existing keystore, creates one only on empty storage,
+        # and fails the pod on any other state without touching it.
+        command: ["icn-identity-init", "/data/icn"]
+        env:
+        - name: ICN_KEYSTORE_PASSPHRASE
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "icn.fullname" . }}-secret
+              key: keystore-passphrase
+        volumeMounts:
+        - name: data
+          mountPath: /data/icn
       containers:
       - name: icnd
         image: "{{ .Values.icn.image.repository }}:{{ .Values.icn.image.tag }}"
         imagePullPolicy: {{ .Values.icn.image.pullPolicy }}
+        # Pin the data dir to the volume the init container provisioned.
+        # Without it icnd uses its built-in default data dir (not this volume)
+        # and the image's default `--config /root/.icn/icn.toml` (absent here).
+        args:
+          - --data-dir
+          - /data/icn
         ports:
         - name: p2p
           containerPort: 3000
@@ -32,28 +70,33 @@ spec:
         env:
         - name: RUST_LOG
           value: {{ .Values.icn.env.RUST_LOG | quote }}
-        - name: JWT_SECRET
+        # icnd reads the gateway JWT secret from ICN_GATEWAY_JWT_SECRET (it does
+        # not read JWT_SECRET). It is consulted only when the gateway is
+        # enabled; this chart does not enable it.
+        - name: ICN_GATEWAY_JWT_SECRET
           valueFrom:
             secretKeyRef:
               name: {{ include "icn.fullname" . }}-secret
               key: jwt-secret
+        # Unlocks the node identity at startup without a TTY.
+        - name: ICN_KEYSTORE_PASSPHRASE
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "icn.fullname" . }}-secret
+              key: keystore-passphrase
         volumeMounts:
         - name: data
           mountPath: /data/icn
         resources:
           {{- toYaml .Values.icn.resources | nindent 10 }}
-        livenessProbe:
-          httpGet:
-            path: /health/liveness
-            port: 8000
-          initialDelaySeconds: 30
-          periodSeconds: 10
-        readinessProbe:
-          httpGet:
-            path: /health/readiness
-            port: 8000
-          initialDelaySeconds: 10
-          periodSeconds: 5
+        # No liveness/readiness probes: the previous probes targeted gateway
+        # routes that do not exist, and this chart does not enable the gateway.
+        # icnd has no daemon-native health endpoint independent of the gateway
+        # yet (separate engineering obligation). Consequences: Kubernetes
+        # restarts icnd only when the process exits (identity, storage and
+        # config failures do exit), not when it hangs; the pod is reported
+        # Ready once its containers start, which says nothing about node
+        # service, gateway or authority readiness.
       volumes:
       - name: data
         {{- if .Values.icn.persistence.enabled }}

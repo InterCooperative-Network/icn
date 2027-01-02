@@ -101,6 +101,45 @@ Generate secure JWT secret:
 openssl rand -base64 32
 ```
 
+### Node identity
+
+`KEYSTORE_PASSPHRASE` (required, non-empty) protects the node identity keystore
+`/data/icn/identity.age` on `icn-data-pvc`. Before `icnd` starts, the
+`init-identity` init container:
+
+- keeps an existing keystore, never overwrites it, and verifies that it opens and
+  unlocks with the passphrase;
+- fails the pod (`Init:Error`) if the keystore is empty, not a regular file,
+  corrupt, unreadable, or the passphrase is wrong, and leaves it untouched;
+- creates a keystore **only on empty storage**. If the volume already holds node
+  state but no `identity.age` (a lost or unrestored keystore), the pod fails
+  instead of minting a new node identity over that state. Restore the original
+  keystore and passphrase, or start a new node on an empty volume.
+
+`icnd` also refuses to start on a keystore it cannot unlock. Nothing generates a
+replacement identity. Keep `KEYSTORE_PASSPHRASE` the same for the life of the
+node. On success, the `icnd` log shows
+`Identity loaded: did:icn:…`. The identity survives pod restarts and Deployment
+replacement because it lives on the PVC; deleting the PVC deletes the identity.
+
+The Deployment runs exactly one replica with `strategy: Recreate`, so one
+identity and one locked data dir are never used by two pods at once. Before
+upgrading an existing installation, check for an existing key with
+`kubectl -n icn exec deploy/icn-node -- ls -l /data/icn/identity.age`.
+
+The gateway is not enabled by this manifest: `icnd`'s gateway stays disabled
+unless explicitly enabled.
+
+**Health probes: none for now.** The earlier liveness and readiness probes targeted gateway routes
+that do not exist, and the gateway is disabled, so they would have restart-looped a healthy
+`icnd`. `icnd` has no daemon-native health endpoint that works without the gateway (a tracked
+follow-up). Until it does:
+
+- Kubernetes restarts `icnd` only when the process exits. Identity, storage and config failures
+  do exit; a hang is not detected.
+- `Ready` means "containers started". It says nothing about node service, gateway or authority
+  readiness. Check `kubectl -n icn logs deploy/icn-node` for `Identity loaded: did:icn:`.
+
 ### Resource Requests
 
 | Resource | Request | Limit |
