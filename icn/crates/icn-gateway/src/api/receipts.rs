@@ -293,6 +293,9 @@ pub(crate) async fn coop_owns_decision(
     coop_id: &str,
     decision_hash: &Hash,
 ) -> Result<bool, String> {
+    if crate::validation::validate_coop_id(coop_id).is_err() {
+        return Ok(false);
+    }
     let Some(receipt_store) = req.app_data::<web::Data<Arc<ReceiptStore>>>() else {
         return Ok(false);
     };

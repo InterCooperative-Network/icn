@@ -421,6 +421,8 @@ pub async fn get_entries_by_decision(
     let mut hash = [0u8; 32];
     hex::decode_to_slice(decision_hash, &mut hash)
         .map_err(|_| GatewayError::BadRequest("decision_hash must be valid hex".to_string()))?;
+    // Entries are indexed by lowercase hex.
+    let decision_hash = &hex::encode(hash);
 
     let limit: usize = query
         .get("limit")
@@ -992,9 +994,20 @@ mod tests {
             .unwrap();
         let coops = CoopManager::with_handle(CoopHandle::new(CoopActor::spawn(coops, None)));
 
+        // Food's own ledger holds an entry for a decision with no receipt.
+        let own_ledgers = Arc::new(LedgerManager::new());
+        let own_entry = JournalEntryBuilder::new(alice.did().clone())
+            .debit(alice.did().clone(), "hours".to_string(), 13)
+            .credit(bob.did().clone(), "hours".to_string(), 13)
+            .with_governance_provenance("receipt", hex::encode(without_receipt))
+            .build()
+            .unwrap();
+        let own = own_ledgers.get_ledger(&"food".to_string()).await.unwrap();
+        own.write().await.append_entry(own_entry).await.unwrap();
+
         let app = test::init_service(
             App::new()
-                .app_data(web::Data::new(Arc::new(LedgerManager::new())))
+                .app_data(web::Data::new(own_ledgers))
                 .app_data(web::Data::new(Some(service)))
                 .app_data(web::Data::new(receipts))
                 .app_data(web::Data::new(Arc::new(coops)))
@@ -1003,20 +1016,25 @@ mod tests {
         .await;
 
         let unknown = [9u8; 32];
-        for (caller, hash, visible) in [
-            ("other", flat, 0),
-            ("other", prefixed, 0),
-            ("food", flat, 1),
-            ("food", prefixed, 1),
-            ("food", without_receipt, 0),
-            ("other", without_receipt, 0),
+        for (caller, hash, amount) in [
+            ("other", flat, None),
+            ("other", prefixed, None),
+            ("other", without_receipt, None),
+            ("food", flat, Some(10)),
+            ("food", prefixed, Some(11)),
+            ("food", without_receipt, Some(13)),
+            // Not a valid cooperative ID, though it equals food's domain.
+            ("coop:food", prefixed, None),
         ] {
             let mut bodies = Vec::new();
-            for hash in [hash, unknown] {
+            for hash in [
+                hex::encode(hash),
+                hex::encode_upper(hash),
+                hex::encode(unknown),
+            ] {
                 let req = test::TestRequest::get()
                     .uri(&format!(
-                        "/ledger/{caller}/entries/by-decision?decision_hash={}",
-                        hex::encode(hash)
+                        "/ledger/{caller}/entries/by-decision?decision_hash={hash}"
                     ))
                     .to_request();
                 req.extensions_mut().insert(TokenClaims {
@@ -1032,10 +1050,22 @@ mod tests {
                 let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
                 bodies.push(body);
             }
-            let seen = bodies[0]["transactions"].as_array().unwrap().len();
-            assert_eq!(seen, visible, "{caller} {}", hex::encode(hash));
-            if visible == 0 {
-                assert_eq!(bodies[0], bodies[1], "a hidden entry must look unknown");
+            let case = format!("{caller} {}", hex::encode(hash));
+            assert_eq!(bodies[0], bodies[1], "hash case must not matter: {case}");
+            match amount {
+                Some(amount) => {
+                    let seen = bodies[0]["transactions"].as_array().unwrap();
+                    assert_eq!(seen.len(), 1, "{case}");
+                    assert!(
+                        seen[0]["accounts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|delta| delta["debit"] == amount),
+                        "wrong entry: {case}"
+                    );
+                }
+                None => assert_eq!(bodies[0], bodies[2], "hidden must look unknown: {case}"),
             }
         }
     }
