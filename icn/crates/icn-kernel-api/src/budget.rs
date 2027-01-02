@@ -28,7 +28,8 @@
 //! If it crashes after confirm_spend but before the decision is recorded as
 //! executed, recovery runs the same spend again. Each confirmed spend is kept
 //! in the record with its ledger evidence, so the replay is answered from there
-//! and counted once. A replay whose amount or recipient differs is refused.
+//! and counted once. A replay whose amount or recipient differs is refused, and
+//! so is one whose original recipient was never recorded.
 
 use std::collections::BTreeMap;
 
@@ -127,6 +128,9 @@ pub enum BudgetSpendError {
     AlreadySpentSameDecision(ConfirmedSpend),
     /// This decision already has a spend with another amount or recipient.
     MismatchedReplay { decision_hash: String },
+    /// This decision's spend was confirmed without a recorded recipient, so a
+    /// replay cannot be checked against it. Needs reconciling with the ledger.
+    UnverifiableReplay { decision_hash: String },
     /// Budget limit would be exceeded.
     OverBudget {
         budget_id: String,
@@ -150,6 +154,11 @@ impl std::fmt::Display for BudgetSpendError {
             Self::MismatchedReplay { decision_hash } => write!(
                 f,
                 "Decision {} already has a spend with a different amount or recipient",
+                decision_hash
+            ),
+            Self::UnverifiableReplay { decision_hash } => write!(
+                f,
+                "Decision {} was already spent but its recipient was not recorded; check the ledger",
                 decision_hash
             ),
             Self::OverBudget {
@@ -232,10 +241,14 @@ impl BudgetRecord {
         // Before the status check: the spend that used up the budget must still
         // replay as done, not as refused.
         if let Some(confirmed) = self.confirmed_spends.get(decision_hash) {
-            return Err(if same_terms(confirmed.amount, &confirmed.recipient) {
-                BudgetSpendError::AlreadySpentSameDecision(confirmed.clone())
-            } else {
+            return Err(if !same_terms(confirmed.amount, &confirmed.recipient) {
                 mismatch()
+            } else if confirmed.recipient.is_none() {
+                BudgetSpendError::UnverifiableReplay {
+                    decision_hash: decision_hash.to_string(),
+                }
+            } else {
+                BudgetSpendError::AlreadySpentSameDecision(confirmed.clone())
             });
         }
 
@@ -505,8 +518,20 @@ mod tests {
             budget.begin_spend("d1", "alice", 300),
             Ok(BeginSpendOutcome::RetryNeeded)
         );
-        budget.confirm_spend(None, None);
+        budget.confirm_spend(Some("entry".into()), None);
         assert_eq!(budget.spent_total, 400);
+
+        // Nobody can check who was paid, so no replay is reported as done.
+        let before = budget.clone();
+        for recipient in ["bob", "alice"] {
+            let replay = budget.begin_spend("d1", recipient, 300);
+            assert!(
+                !matches!(replay, Err(BudgetSpendError::AlreadySpentSameDecision(_))),
+                "unverified replay reported as done for {recipient}"
+            );
+            assert!(replay.is_err());
+        }
+        assert_eq!(budget, before);
     }
 
     #[test]
