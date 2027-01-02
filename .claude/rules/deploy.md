@@ -19,12 +19,12 @@ paths:
 - Nodes: node-a (8080/9000/9090), node-b (8081/9001/9091), node-c (8082/9002/9092)
 - Lifecycle via `deploy/devnet/Makefile` (up/down/logs/status/test)
 
-## K3s Production
+## Kubernetes
 
-- Deploy via `deploy/k8s/Makefile`
-- Always create backup before deploying: `make backup`
-- Verify health after deploy: `make verify-health`
-- Rollback available: `make rollback`
+- Supported Kubernetes entry points: `deploy/helm/icn/` and `deploy/kubernetes/` (ADR-0086).
+- `deploy/k8s/` is **legacy, unsupported homelab material** (ADR-0086): not an
+  operator entry point. Do not direct operators or deploys at it; an archive,
+  genericization, or private-repository move is pending.
 
 ## Changes to Deploy Manifests
 

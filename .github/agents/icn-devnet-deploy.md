@@ -92,18 +92,19 @@ livenessProbe:
 
 ## Verification Commands
 
+> `deploy/k8s/` is **legacy, unsupported homelab material** per ADR-0086 and is
+> not an operator entry point. Use the supported paths `deploy/helm/icn/` and
+> `deploy/kubernetes/`.
+
 ```bash
-# Validate manifests
-kubectl apply --dry-run=client -f deploy/k8s/
+# Validate manifests (supported generic manifests)
+kubectl apply --dry-run=client -f deploy/kubernetes/
+
+# Lint the supported Helm chart
+helm lint deploy/helm/icn
 
 # Check for secrets
-grep -r "password\|secret\|key" deploy/k8s/*.yaml | grep -v example | grep -v placeholder
-
-# Build image
-cd deploy/k8s && make build
-
-# Full deploy
-make full-deploy-dev
+grep -rn "password\|secret\|key" deploy/kubernetes/ deploy/helm/icn/ | grep -v example | grep -v placeholder
 ```
 
 ## Output Format
