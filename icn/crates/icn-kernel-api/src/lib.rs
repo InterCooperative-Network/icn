@@ -73,7 +73,8 @@ pub use bootstrap::{
     GenesisCapabilities, OracleRegistry,
 };
 pub use budget::{
-    BeginSpendOutcome, BudgetRecord, BudgetSpendError, BudgetStatus, BudgetStore, PendingSpend,
+    BeginSpendOutcome, BudgetRecord, BudgetSpendError, BudgetStatus, BudgetStore, ConfirmedSpend,
+    PendingSpend,
 };
 pub use canonical::{
     ordered_commitment, tags_are_prefix_free, CanonicalHasher, CommitmentError, DomainTag,

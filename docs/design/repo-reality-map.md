@@ -144,9 +144,9 @@ Pending → Executing → Confirmed
 ### Step 6: Treasury Sagas
 
 **Budget Spend** (governance_executor.rs, Path 2):
-1. `budget.begin_spend(decision_hash, amount)` → validates capacity, stores pending
+1. `budget.begin_spend(decision_hash, recipient, amount)` → validates capacity, stores pending
 2. Ledger mutation via `submit_treasury_entry()`
-3. `budget.confirm_spend()` → transitions Pending → Spent
+3. `budget.confirm_spend(ledger_entry_id, state_change_hash)` → transitions Pending → Spent, keeps the evidence for replays
 
 **Escrow Release** (governance_executor.rs, Path 3):
 1. `escrow.begin_release(decision_hash)` → transitions Locked → Releasing, stores `release_decision_hash`
