@@ -74,7 +74,7 @@ pub use vui_registry::{DistributedCheckResult, LocalCheckResult, VuiRegistry, Vu
 // Enrollment service exports
 pub use enrollment::{
     CeremonyStartResponse, EnrollmentClient, EnrollmentConfig, EnrollmentRequest,
-    EnrollmentService, EnrollmentStats,
+    EnrollmentService, EnrollmentStats, SignedStewardAnswer,
 };
 
 // Recovery service exports

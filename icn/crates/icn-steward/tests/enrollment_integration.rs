@@ -6,7 +6,9 @@ use icn_identity::KeyPair;
 use icn_steward::ceremony::enrollment::ShareContribution;
 use icn_steward::gossip::{EnrollmentMessage, StewardMessage, VuiSyncMessage};
 use icn_steward::vui_registry::VuiRegistry;
-use icn_steward::{EnrollmentClient, EnrollmentConfig, EnrollmentRequest, EnrollmentService};
+use icn_steward::{
+    EnrollmentClient, EnrollmentConfig, EnrollmentRequest, EnrollmentService, SignedStewardAnswer,
+};
 
 /// Create a test DID
 fn test_did() -> icn_identity::Did {
@@ -61,24 +63,31 @@ fn test_multi_steward_enrollment() {
     let config = EnrollmentConfig::default();
     let committee = config.committee().unwrap();
     let keys = deal(committee);
-    let steward = KeyPair::generate().unwrap();
-    let mut coordinator = EnrollmentService::new(steward.did().clone(), config);
+    let signing: Vec<_> = (0..5).map(|_| KeyPair::generate().unwrap()).collect();
+    let roster: Vec<_> = signing.iter().map(|k| k.did().clone()).collect();
+    let mut coordinator = EnrollmentService::new(roster[0].clone(), config);
+    coordinator.set_roster(roster.clone()).unwrap();
     coordinator.set_steward_keys(keys[0].clone()).unwrap();
-    coordinator.set_signing_key(steward).unwrap();
+    coordinator.set_signing_key(signing[0].clone()).unwrap();
 
     let person = [42u8; 32];
     let mut client = EnrollmentClient::new(person);
     let request = client.create_request([1u8; 8]);
     let ceremony_id = coordinator.start_ceremony(request).unwrap().ceremony_id;
 
-    let mut answers = vec![coordinator.compute_answer(&ceremony_id, &person).unwrap()];
-    answers.extend([keys[2].answer(&person), keys[4].answer(&person)]);
-    for answer in &answers {
-        client.add_answer(answer.clone());
+    let mut answers = vec![coordinator
+        .compute_answer(&ceremony_id, &person, &request.commitment_salt)
+        .unwrap()];
+    answers.extend([2, 4].map(|i: usize| {
+        SignedStewardAnswer::sign(&signing[i], &ceremony_id, keys[i].answer(&person))
+    }));
+    for signed in &answers {
+        let index = usize::from(signed.answer.steward) - 1;
+        client.add_answer(signed.answer.clone());
         let contribution = ShareContribution {
-            steward_did: test_did(),
-            encrypted_share: vec![answer.steward],
-            share_commitment: keys[usize::from(answer.steward) - 1].commitment(),
+            steward_did: roster[index].clone(),
+            encrypted_share: vec![signed.answer.steward],
+            share_commitment: keys[index].commitment(),
             signature: vec![],
         };
         coordinator
@@ -109,7 +118,7 @@ fn test_enrollment_without_shared_keys_fails() {
     let request = EnrollmentRequest::new(&person, [1u8; 8]);
     let response = service.start_ceremony(&request).unwrap();
     assert!(service
-        .compute_answer(&response.ceremony_id, &person)
+        .compute_answer(&response.ceremony_id, &person, &request.commitment_salt)
         .is_err());
 }
 

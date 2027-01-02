@@ -353,6 +353,7 @@ const REGISTRY: &[Domain] = &[
     d(b"icn-accumulator-element", Sha3_256, Raw, Production, &["icn/crates/icn-zkp/src/accumulator.rs"]),
     d(b"icn-anchor-v1", Sha256, Raw, Production, &["icn/crates/icn-identity/src/anchor.rs"]),
     d(b"icn-enrollment-ack-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
+    d(b"icn-enrollment-answer-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/enrollment.rs"]),
     d(b"icn-enrollment-ceremony-v1", Sha256, Raw, Production, &["icn/crates/icn-steward/src/ceremony/enrollment.rs"]),
     d(b"icn-enrollment-complete-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),
     d(b"icn-enrollment-failed-v1", SignatureMessage, Raw, Production, &["icn/crates/icn-steward/src/gossip.rs"]),

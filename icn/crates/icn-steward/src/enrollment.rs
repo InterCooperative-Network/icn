@@ -37,7 +37,7 @@
 //!   └────────────────────────────┘
 //! ```
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use icn_crypto_pq::{combine_answers, CombinedPrf, Committee, StewardAnswer, StewardKeys};
 use icn_identity::{Did, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -164,12 +164,64 @@ pub struct EncryptedStewardAnswer {
     pub signature: Vec<u8>,
 }
 
+/// A steward's PRF answer, signed for one ceremony
+///
+/// Without the signature anyone could make up answers that agree with each other
+/// and obtain a token for an identifier that no steward computed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedStewardAnswer {
+    /// The PRF answer
+    pub answer: StewardAnswer,
+    /// Ed25519 signature by the answering steward
+    pub signature: Vec<u8>,
+}
+
+impl SignedStewardAnswer {
+    /// Sign `answer` for the ceremony `ceremony_id`
+    pub fn sign(steward: &KeyPair, ceremony_id: &CeremonyId, answer: StewardAnswer) -> Self {
+        let signature = steward
+            .sign(&Self::signing_message(ceremony_id, &answer))
+            .to_bytes()
+            .to_vec();
+        Self { answer, signature }
+    }
+
+    /// Check that `steward` signed this answer for the ceremony `ceremony_id`
+    pub fn verify(&self, steward: &Did, ceremony_id: &CeremonyId) -> Result<()> {
+        let signature = ed25519_dalek::Signature::from_slice(&self.signature)
+            .context("Malformed steward answer signature")?;
+        steward
+            .to_verifying_key()
+            .context("Steward DID holds no public key")?
+            .verify_strict(
+                &Self::signing_message(ceremony_id, &self.answer),
+                &signature,
+            )
+            .context("Steward answer signature is invalid")
+    }
+
+    /// Every part has a fixed length except the list of values, which comes last.
+    fn signing_message(ceremony_id: &CeremonyId, answer: &StewardAnswer) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"icn-enrollment-answer-v1");
+        msg.extend_from_slice(ceremony_id);
+        msg.push(answer.steward);
+        for (id, value) in &answer.values {
+            msg.extend_from_slice(&id.to_be_bytes());
+            msg.extend_from_slice(value);
+        }
+        msg
+    }
+}
+
 /// Enrollment service state
 pub struct EnrollmentService {
     /// Configuration
     config: EnrollmentConfig,
     /// This steward's DID
     steward_did: Did,
+    /// The stewards of the committee; steward number `i` is at `i - 1`
+    roster: Vec<Did>,
     /// This steward's shared PRF keys
     steward_keys: Option<StewardKeys>,
     /// This steward's signing key, for enrollment tokens
@@ -188,12 +240,31 @@ impl EnrollmentService {
         Self {
             config,
             steward_did,
+            roster: Vec::new(),
             steward_keys: None,
             signing_key: None,
             ceremonies: HashMap::new(),
             vui_registry: VuiRegistry::with_defaults(),
             issued_tokens: HashMap::new(),
         }
+    }
+
+    /// Set who the stewards of the committee are, in order of steward number
+    ///
+    /// Until this is set, no contribution or answer is accepted.
+    pub fn set_roster(&mut self, roster: Vec<Did>) -> Result<()> {
+        let stewards = usize::from(self.config.committee()?.stewards());
+        if roster.len() != stewards {
+            bail!(
+                "The committee has {stewards} stewards, got {}",
+                roster.len()
+            );
+        }
+        if (1..roster.len()).any(|i| roster[..i].contains(&roster[i])) {
+            bail!("A steward is listed twice");
+        }
+        self.roster = roster;
+        Ok(())
     }
 
     /// Install this steward's shared PRF keys
@@ -262,16 +333,23 @@ impl EnrollmentService {
         })
     }
 
-    /// Compute this steward's PRF answer for a ceremony (participant role)
+    /// Compute and sign this steward's PRF answer for a ceremony (participant role)
+    ///
+    /// Refuses identity data other than what the ceremony committed to.
     pub fn compute_answer(
         &self,
         ceremony_id: &CeremonyId,
         id_data_hash: &[u8; 32],
-    ) -> Result<StewardAnswer> {
+        commitment_salt: &[u8; 16],
+    ) -> Result<SignedStewardAnswer> {
         let keys = self
             .steward_keys
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Shared keys not initialized"))?;
+        let signing_key = self
+            .signing_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Steward signing key not initialized"))?;
 
         // Verify ceremony exists and is in correct phase
         let ceremony = self
@@ -283,7 +361,17 @@ impl EnrollmentService {
             bail!("Ceremony has expired");
         }
 
-        Ok(keys.answer(id_data_hash))
+        if EnrollmentRequest::compute_commitment(id_data_hash, commitment_salt)
+            != ceremony.vui_commitment
+        {
+            bail!("Identity data does not match the ceremony's commitment");
+        }
+
+        Ok(SignedStewardAnswer::sign(
+            signing_key,
+            ceremony_id,
+            keys.answer(id_data_hash),
+        ))
     }
 
     /// Add a share contribution to a ceremony
@@ -292,6 +380,10 @@ impl EnrollmentService {
         ceremony_id: &CeremonyId,
         contribution: ShareContribution,
     ) -> Result<()> {
+        if !self.roster.contains(&contribution.steward_did) {
+            bail!("Contribution is not from a steward of this committee");
+        }
+
         let ceremony = self
             .ceremonies
             .get_mut(ceremony_id)
@@ -303,15 +395,29 @@ impl EnrollmentService {
 
     /// Complete VUI computation phase
     ///
+    /// Every answer must be signed for this ceremony by the steward that the roster
+    /// lists under its number. Those stewards become the recorded participants.
+    ///
     /// Check [`CombinedPrf::cross_checked`] to learn whether one dishonest
     /// steward could have changed the result.
     pub fn complete_vui_computation(
         &mut self,
         ceremony_id: &CeremonyId,
-        answers: &[StewardAnswer],
+        answers: &[SignedStewardAnswer],
     ) -> Result<CombinedPrf> {
+        let mut participants = Vec::with_capacity(answers.len());
+        for signed in answers {
+            let steward = usize::from(signed.answer.steward)
+                .checked_sub(1)
+                .and_then(|i| self.roster.get(i))
+                .ok_or_else(|| anyhow::anyhow!("Answer is not from a steward of this committee"))?;
+            signed.verify(steward, ceremony_id)?;
+            participants.push(steward.clone());
+        }
+
         // Combine answers to compute VUI (refuses fewer than `threshold` stewards)
-        let vui = combine_answers(self.config.committee()?, answers)?;
+        let answers: Vec<_> = answers.iter().map(|signed| signed.answer.clone()).collect();
+        let vui = combine_answers(self.config.committee()?, &answers)?;
 
         // Update ceremony state
         let ceremony = self
@@ -321,6 +427,7 @@ impl EnrollmentService {
 
         ceremony.begin_vui_computation()?;
         ceremony.set_vui_hash(vui.value)?;
+        ceremony.state.participants = participants;
 
         Ok(vui)
     }
@@ -508,38 +615,159 @@ mod tests {
             .collect()
     }
 
-    /// A 3-of-5 coordinator (steward 1) and the keys of all five stewards
-    fn setup() -> (EnrollmentService, Vec<StewardKeys>) {
-        let steward = KeyPair::generate().unwrap();
-        let config = EnrollmentConfig::default();
-        let keys = deal(config.committee().unwrap());
-        let mut service = EnrollmentService::new(steward.did().clone(), config);
-        service.set_steward_keys(keys[0].clone()).unwrap();
-        service.set_signing_key(steward).unwrap();
-        (service, keys)
+    /// A steward's signing key and shared keys
+    struct Steward {
+        signing: KeyPair,
+        keys: StewardKeys,
     }
 
-    /// Run a ceremony for `person` up to the uniqueness check
-    fn compute(
+    impl Steward {
+        fn answer(&self, ceremony: &CeremonyId, person: [u8; 32]) -> SignedStewardAnswer {
+            SignedStewardAnswer::sign(&self.signing, ceremony, self.keys.answer(&person))
+        }
+    }
+
+    /// A 3-of-5 coordinator (steward 1) and all five stewards
+    fn setup() -> (EnrollmentService, Vec<Steward>) {
+        let config = EnrollmentConfig::default();
+        let stewards: Vec<_> = deal(config.committee().unwrap())
+            .into_iter()
+            .map(|keys| Steward {
+                signing: KeyPair::generate().unwrap(),
+                keys,
+            })
+            .collect();
+        let roster: Vec<_> = stewards.iter().map(|s| s.signing.did().clone()).collect();
+        let mut service = EnrollmentService::new(roster[0].clone(), config);
+        service.set_roster(roster).unwrap();
+        service.set_steward_keys(stewards[0].keys.clone()).unwrap();
+        service
+            .set_signing_key(stewards[0].signing.clone())
+            .unwrap();
+        (service, stewards)
+    }
+
+    /// Start a ceremony for `person` that has contributions from `stewards`
+    fn start(
         service: &mut EnrollmentService,
-        keys: &[StewardKeys],
+        stewards: &[Steward],
         person: [u8; 32],
         pathway: u8,
     ) -> CeremonyId {
         let request = EnrollmentRequest::new(&person, [pathway; 8]);
         let id = service.start_ceremony(&request).unwrap().ceremony_id;
-        for k in keys {
-            let contribution = ShareContribution {
-                steward_did: KeyPair::generate().unwrap().did().clone(),
-                encrypted_share: vec![1],
-                share_commitment: k.commitment(),
-                signature: vec![],
-            };
-            service.add_contribution(&id, contribution).unwrap();
+        for s in stewards {
+            service
+                .add_contribution(&id, contribution(s.signing.did().clone()))
+                .unwrap();
         }
-        let answers: Vec<_> = keys.iter().map(|k| k.answer(&person)).collect();
+        id
+    }
+
+    fn contribution(steward_did: Did) -> ShareContribution {
+        ShareContribution {
+            steward_did,
+            encrypted_share: vec![1],
+            share_commitment: [0u8; 32],
+            signature: vec![],
+        }
+    }
+
+    /// Run a ceremony for `person` up to the uniqueness check
+    fn compute(
+        service: &mut EnrollmentService,
+        stewards: &[Steward],
+        person: [u8; 32],
+        pathway: u8,
+    ) -> CeremonyId {
+        let id = start(service, stewards, person, pathway);
+        let answers: Vec<_> = stewards.iter().map(|s| s.answer(&id, person)).collect();
         service.complete_vui_computation(&id, &answers).unwrap();
         id
+    }
+
+    /// Answers that nobody in the committee signed for this ceremony must not
+    /// lead to a token, however well they agree with each other.
+    #[test]
+    fn test_unauthenticated_answers_are_refused() {
+        let (mut service, stewards) = setup();
+        let person = [42u8; 32];
+        let id = start(&mut service, &stewards[..3], person, 1);
+        let other = start(&mut service, &stewards[..3], person, 2);
+        let genuine: Vec<_> = stewards[..3]
+            .iter()
+            .map(|s| s.answer(&id, person))
+            .collect();
+
+        // Made-up keys that are consistent with each other, signed by outsiders
+        let invented: Vec<_> = deal(service.config.committee().unwrap())
+            .into_iter()
+            .take(3)
+            .map(|keys| {
+                let signing = KeyPair::generate().unwrap();
+                Steward { signing, keys }.answer(&id, person)
+            })
+            .collect();
+        assert!(service.complete_vui_computation(&id, &invented).is_err());
+
+        // Changed after signing, not signed, from another ceremony, or signed by
+        // a different steward than the number says
+        let bad: [SignedStewardAnswer; 4] = [
+            {
+                let mut a = genuine[2].clone();
+                a.answer.values[0].1[0] ^= 1;
+                a
+            },
+            SignedStewardAnswer {
+                signature: vec![],
+                ..genuine[2].clone()
+            },
+            stewards[2].answer(&other, person),
+            SignedStewardAnswer::sign(&stewards[1].signing, &id, stewards[2].keys.answer(&person)),
+        ];
+        for (i, bad) in bad.into_iter().enumerate() {
+            let answers = [genuine[0].clone(), genuine[1].clone(), bad];
+            assert!(
+                service.complete_vui_computation(&id, &answers).is_err(),
+                "case {i}"
+            );
+        }
+        for number in [0, 6] {
+            let mut answers = genuine.clone();
+            answers[2].answer.steward = number;
+            assert!(service.complete_vui_computation(&id, &answers).is_err());
+        }
+
+        // None of that used up the ceremony
+        service.complete_vui_computation(&id, &genuine).unwrap();
+        assert!(service.verify_uniqueness(&id).unwrap());
+        let result = service.issue_token(&id).unwrap();
+        assert_eq!(result.participants, service.roster[..3].to_vec());
+    }
+
+    #[test]
+    fn test_roster_must_match_the_committee() {
+        let (mut service, stewards) = setup();
+        let roster = service.roster.clone();
+        assert!(service.set_roster(roster[..4].to_vec()).is_err());
+        let mut repeated = roster.clone();
+        repeated[4] = roster[0].clone();
+        assert!(service.set_roster(repeated).is_err());
+
+        // Outsiders can't contribute, and without a roster nobody can
+        let person = [42u8; 32];
+        let id = start(&mut service, &[], person, 1);
+        let outsider = KeyPair::generate().unwrap().did().clone();
+        assert!(service
+            .add_contribution(&id, contribution(outsider))
+            .is_err());
+        service.roster.clear();
+        assert!(service
+            .add_contribution(&id, contribution(roster[1].clone()))
+            .is_err());
+        assert!(service
+            .complete_vui_computation(&id, &[stewards[0].answer(&id, person)])
+            .is_err());
     }
 
     #[test]
@@ -562,16 +790,19 @@ mod tests {
 
     #[test]
     fn test_compute_answer() {
-        let (mut service, keys) = setup();
+        let (mut service, stewards) = setup();
         let person = [42u8; 32];
-        let id = service
-            .start_ceremony(&EnrollmentRequest::new(&person, [1u8; 8]))
-            .unwrap()
-            .ceremony_id;
-        assert_eq!(
-            service.compute_answer(&id, &person).unwrap(),
-            keys[0].answer(&person)
-        );
+        let request = EnrollmentRequest::new(&person, [1u8; 8]);
+        let id = service.start_ceremony(&request).unwrap().ceremony_id;
+        let salt = request.commitment_salt;
+
+        let signed = service.compute_answer(&id, &person, &salt).unwrap();
+        assert_eq!(signed.answer, stewards[0].keys.answer(&person));
+        signed.verify(service.steward_did(), &id).unwrap();
+
+        // Only for the person that the ceremony is about
+        assert!(service.compute_answer(&id, &[43u8; 32], &salt).is_err());
+        assert!(service.compute_answer(&id, &person, &[0u8; 16]).is_err());
     }
 
     #[test]

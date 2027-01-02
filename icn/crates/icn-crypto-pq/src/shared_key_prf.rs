@@ -111,6 +111,11 @@ impl KeyId {
     pub fn is_held_by(&self, steward: u8) -> bool {
         (1..=MAX_STEWARDS).contains(&steward) && self.0 & (1 << (steward - 1)) == 0
     }
+
+    /// Fixed-length encoding, for signing
+    pub fn to_be_bytes(self) -> [u8; 2] {
+        self.0.to_be_bytes()
+    }
 }
 
 /// One of the shared keys

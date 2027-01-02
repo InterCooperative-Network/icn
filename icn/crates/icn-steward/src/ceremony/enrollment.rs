@@ -220,6 +220,8 @@ impl EnrollmentCeremony {
     }
 
     /// Complete the ceremony with the issued token
+    ///
+    /// Refuses a token for a different VUI and then stays in the same phase.
     pub fn complete(&mut self, token: EnrollmentToken) -> Result<EnrollmentResult, CeremonyError> {
         if self.phase != EnrollmentPhase::IssuingToken {
             return Err(CeremonyError::InvalidStateTransition {
@@ -231,6 +233,12 @@ impl EnrollmentCeremony {
         let vui_hash = self
             .vui_hash
             .ok_or_else(|| CeremonyError::InvalidEvidence("VUI hash not set".to_string()))?;
+
+        if token.vui_commitment != EnrollmentToken::commit_to_vui(&vui_hash) {
+            return Err(CeremonyError::InvalidEvidence(
+                "Token was issued for a different VUI".to_string(),
+            ));
+        }
 
         self.phase = EnrollmentPhase::Completed;
 
@@ -374,8 +382,16 @@ mod tests {
         assert_eq!(ceremony.phase, EnrollmentPhase::IssuingToken);
 
         let steward = icn_identity::KeyPair::generate().unwrap();
-        let token = EnrollmentToken::issue(&steward, &[4u8; 32], 1_800_000_000, 60);
-        let result = ceremony.complete(token).unwrap();
+        let token = |vui| EnrollmentToken::issue(&steward, &vui, 1_800_000_000, 60);
+
+        // A token for someone else is refused and changes nothing
+        assert!(matches!(
+            ceremony.complete(token([4u8; 32])),
+            Err(CeremonyError::InvalidEvidence(_))
+        ));
+        assert_eq!(ceremony.phase, EnrollmentPhase::IssuingToken);
+
+        let result = ceremony.complete(token([42u8; 32])).unwrap();
         assert_eq!(ceremony.phase, EnrollmentPhase::Completed);
         assert_eq!(result.vui_hash, [42u8; 32]);
     }
