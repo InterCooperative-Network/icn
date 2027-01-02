@@ -48,7 +48,7 @@ use std::time::Duration;
 use crate::ceremony::enrollment::{
     EnrollmentCeremony, EnrollmentPhase, EnrollmentResult, ShareContribution,
 };
-use crate::ceremony::CeremonyId;
+use crate::ceremony::{CeremonyId, CeremonyState};
 use crate::token::EnrollmentToken;
 use crate::vui_registry::{LocalCheckResult, VuiRegistry};
 
@@ -143,6 +143,8 @@ impl EnrollmentRequest {
 pub struct CeremonyStartResponse {
     /// Ceremony identifier
     pub ceremony_id: CeremonyId,
+    /// When the ceremony started; stewards need it to join
+    pub started_at: u64,
     /// Participating stewards
     pub stewards: Vec<Did>,
     /// Expected completion time
@@ -328,9 +330,49 @@ impl EnrollmentService {
 
         Ok(CeremonyStartResponse {
             ceremony_id,
+            started_at: now,
             stewards: vec![self.steward_did.clone()], // Will be populated via gossip
             expected_completion,
         })
+    }
+
+    /// Join a ceremony that another steward coordinates (participant role)
+    ///
+    /// The ceremony ID follows from the commitment and the coordinator's start
+    /// time, so that answers signed here fit the coordinator's ceremony.
+    pub fn join_ceremony(
+        &mut self,
+        coordinator: &Did,
+        vui_commitment: [u8; 32],
+        pathway_hash: [u8; 8],
+        started_at: u64,
+    ) -> Result<CeremonyId> {
+        if !self.roster.contains(coordinator) {
+            bail!("Coordinator is not a steward of this committee");
+        }
+        let now = icn_time::current_timestamp_secs();
+        if started_at > now.saturating_add(EnrollmentToken::MAX_CLOCK_SKEW_SECS) {
+            bail!("Ceremony starts in the future");
+        }
+
+        let ceremony_id = EnrollmentCeremony::generate_ceremony_id(&vui_commitment, started_at);
+        if self.ceremonies.contains_key(&ceremony_id) {
+            bail!("Ceremony already exists for this commitment");
+        }
+        let mut ceremony = EnrollmentCeremony::new(
+            ceremony_id,
+            coordinator.clone(),
+            vui_commitment,
+            pathway_hash,
+            self.config.threshold,
+        );
+        ceremony.state.started_at = started_at;
+        ceremony.state.expires_at = started_at.saturating_add(CeremonyState::DEFAULT_TIMEOUT_SECS);
+        if ceremony.state.is_expired() {
+            bail!("Ceremony has expired");
+        }
+        self.ceremonies.insert(ceremony_id, ceremony);
+        Ok(ceremony_id)
     }
 
     /// Compute and sign this steward's PRF answer for a ceremony (participant role)
@@ -743,6 +785,31 @@ mod tests {
         assert!(service.verify_uniqueness(&id).unwrap());
         let result = service.issue_token(&id).unwrap();
         assert_eq!(result.participants, service.roster[..3].to_vec());
+    }
+
+    #[test]
+    fn test_join_refuses_outsiders_and_bad_times() {
+        let (mut service, stewards) = setup();
+        let coordinator = stewards[1].signing.did();
+        let now = icn_time::current_timestamp_secs();
+        let outsider = KeyPair::generate().unwrap().did().clone();
+        assert!(service
+            .join_ceremony(&outsider, [1; 32], [1; 8], now)
+            .is_err());
+        for started_at in [0, now - 3600, now + 3600, u64::MAX] {
+            assert!(service
+                .join_ceremony(coordinator, [1; 32], [1; 8], started_at)
+                .is_err());
+        }
+        assert_eq!(service.stats().active_ceremonies, 0);
+
+        // The coordinator's clock may differ a little
+        service
+            .join_ceremony(coordinator, [1; 32], [1; 8], now - 5)
+            .unwrap();
+        assert!(service
+            .join_ceremony(coordinator, [1; 32], [1; 8], now - 5)
+            .is_err());
     }
 
     #[test]

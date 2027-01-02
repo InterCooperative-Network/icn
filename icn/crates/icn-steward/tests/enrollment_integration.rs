@@ -6,9 +6,7 @@ use icn_identity::KeyPair;
 use icn_steward::ceremony::enrollment::ShareContribution;
 use icn_steward::gossip::{EnrollmentMessage, StewardMessage, VuiSyncMessage};
 use icn_steward::vui_registry::VuiRegistry;
-use icn_steward::{
-    EnrollmentClient, EnrollmentConfig, EnrollmentRequest, EnrollmentService, SignedStewardAnswer,
-};
+use icn_steward::{EnrollmentClient, EnrollmentConfig, EnrollmentRequest, EnrollmentService};
 
 /// Create a test DID
 fn test_did() -> icn_identity::Did {
@@ -59,28 +57,44 @@ fn test_one_person_gets_one_vui_whichever_stewards_answer() {
 
 #[test]
 fn test_multi_steward_enrollment() {
-    // Coordinator pattern; gossip delivery is simulated
+    // One service per steward; gossip delivery is simulated
     let config = EnrollmentConfig::default();
     let committee = config.committee().unwrap();
     let keys = deal(committee);
     let signing: Vec<_> = (0..5).map(|_| KeyPair::generate().unwrap()).collect();
     let roster: Vec<_> = signing.iter().map(|k| k.did().clone()).collect();
-    let mut coordinator = EnrollmentService::new(roster[0].clone(), config);
-    coordinator.set_roster(roster.clone()).unwrap();
-    coordinator.set_steward_keys(keys[0].clone()).unwrap();
-    coordinator.set_signing_key(signing[0].clone()).unwrap();
+    let service = |i: usize| {
+        let mut service = EnrollmentService::new(roster[i].clone(), config.clone());
+        service.set_roster(roster.clone()).unwrap();
+        service.set_steward_keys(keys[i].clone()).unwrap();
+        service.set_signing_key(signing[i].clone()).unwrap();
+        service
+    };
+    let mut coordinator = service(0);
 
     let person = [42u8; 32];
     let mut client = EnrollmentClient::new(person);
-    let request = client.create_request([1u8; 8]);
-    let ceremony_id = coordinator.start_ceremony(request).unwrap().ceremony_id;
+    let request = client.create_request([1u8; 8]).clone();
+    let started = coordinator.start_ceremony(&request).unwrap();
+    let ceremony_id = started.ceremony_id;
 
+    let salt = &request.commitment_salt;
     let mut answers = vec![coordinator
-        .compute_answer(&ceremony_id, &person, &request.commitment_salt)
+        .compute_answer(&ceremony_id, &person, salt)
         .unwrap()];
-    answers.extend([2, 4].map(|i: usize| {
-        SignedStewardAnswer::sign(&signing[i], &ceremony_id, keys[i].answer(&person))
-    }));
+    for i in [2, 4] {
+        let mut participant = service(i);
+        let joined = participant
+            .join_ceremony(
+                &roster[0],
+                request.vui_commitment,
+                request.pathway_hash,
+                started.started_at,
+            )
+            .unwrap();
+        assert_eq!(joined, ceremony_id);
+        answers.push(participant.compute_answer(&joined, &person, salt).unwrap());
+    }
     for signed in &answers {
         let index = usize::from(signed.answer.steward) - 1;
         client.add_answer(signed.answer.clone());
