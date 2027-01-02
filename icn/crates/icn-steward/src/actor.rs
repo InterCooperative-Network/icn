@@ -343,6 +343,9 @@ impl StewardActor {
         vui_commitment: [u8; 32],
         pathway_hash: [u8; 8],
     ) -> Result<[u8; 32]> {
+        // Expired ceremonies must not count toward the limit
+        self.prune_expired_ceremonies();
+
         // Check concurrent ceremony limit
         if self.enrollment_ceremonies.len() >= self.config.max_concurrent_enrollments {
             bail!("Maximum concurrent enrollments reached");
@@ -461,6 +464,9 @@ impl StewardActor {
         evidence_hash: [u8; 32],
         anchor_commitment: [u8; 32],
     ) -> Result<[u8; 32]> {
+        // Expired ceremonies must not count toward the limit
+        self.prune_expired_ceremonies();
+
         // Check concurrent ceremony limit
         if self.recovery_ceremonies.len() >= self.config.max_concurrent_recoveries {
             bail!("Maximum concurrent recoveries reached");
@@ -835,6 +841,65 @@ mod tests {
         let stats = handle.get_stats().await.unwrap();
         assert_eq!(stats.enrollments_completed, 0);
         assert_eq!(stats.active_enrollments, 1);
+    }
+
+    /// Completion is always refused, so only expiry frees an admission slot.
+    #[test]
+    fn test_expired_ceremonies_free_admission_slots() {
+        let (own_did, keypair) = test_did();
+        let (old_did, _) = test_did();
+        let (new_did, _) = test_did();
+        let config = StewardConfig {
+            max_concurrent_enrollments: 1,
+            max_concurrent_recoveries: 1,
+            ..StewardConfig::default()
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        let mut actor = StewardActor {
+            own_did,
+            keypair,
+            profile: None,
+            config: config.clone(),
+            vui_registry: VuiRegistry::new(config),
+            enrollment_ceremonies: HashMap::new(),
+            recovery_ceremonies: HashMap::new(),
+            rx,
+            send_gossip: None,
+            enrollments_completed: 0,
+            recoveries_completed: 0,
+            tokens_issued: 0,
+        };
+
+        let enrollment = actor.start_enrollment([1u8; 32], [1u8; 8]).unwrap();
+        let recovery = actor
+            .start_recovery(old_did.clone(), new_did.clone(), [1u8; 32], [1u8; 32])
+            .unwrap();
+
+        // Live ceremonies still count
+        assert!(actor.start_enrollment([2u8; 32], [1u8; 8]).is_err());
+        assert!(actor
+            .start_recovery(new_did.clone(), old_did.clone(), [1u8; 32], [1u8; 32])
+            .is_err());
+
+        actor
+            .enrollment_ceremonies
+            .get_mut(&enrollment)
+            .unwrap()
+            .state
+            .expires_at = 0;
+        actor
+            .recovery_ceremonies
+            .get_mut(&recovery)
+            .unwrap()
+            .state
+            .expires_at = 0;
+
+        assert!(actor.start_enrollment([2u8; 32], [1u8; 8]).is_ok());
+        assert!(actor
+            .start_recovery(new_did, old_did, [1u8; 32], [1u8; 32])
+            .is_ok());
+        assert_eq!(actor.enrollment_ceremonies.len(), 1);
+        assert_eq!(actor.recovery_ceremonies.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
